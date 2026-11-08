@@ -2063,7 +2063,7 @@ if [ "$IS_PROD" -eq 1 ]; then
         CYMPHO_ENCRYPTION_KEY=$(mix phx.gen.secret 32)
         CYMPHO_USER_JWT_SECRET=$(mix phx.gen.secret)
         CYMPHO_AGENT_JWT_SECRET=$(mix phx.gen.secret)
-        LIVE_VIEW_SALT=$(mix phx.gen.secret 16)
+        LIVE_VIEW_SALT=$(mix phx.gen.secret 32)
         PRODUCTION_ENV_STAGE=$(mktemp "${ENV_FILE}.cympho-install.XXXXXX")
         chmod 600 "$PRODUCTION_ENV_STAGE"
 

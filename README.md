@@ -1,299 +1,268 @@
 # Cympho
 
-**An autonomous company OS for AI agents.**
+**An AI company OS. Agents do the work; you make the decisions.**
 
-Cympho turns business objectives into coordinated company execution. A CEO agent prioritizes and routes requests, Product and Design shape the briefs, the CTO decomposes technical initiatives into executable tasks, and engineer agents produce inspectable changes with delivery notes, runs, work products, PR evidence, and review trails.
+Cympho coordinates AI agents around company goals, projects, and tasks. A CEO can route work and report back to you, a CTO can break down and review technical work, and specialists deliver code, designs, research, and other work products. You can also assign tasks directly.
 
-When a single agent is not enough, **swarm mode** fans out a parent issue into temporary non-engineering worker packets, routes synthesis through the CTO, blocks the CEO parent until synthesis is ready, and streams the entire decision tree live to the issue log.
+Follow the work in one place: agent updates, questions, runs, deliverables, reviews, and the decision that needs you next. Control when the company runs and how much it can spend.
 
----
+[Quickstart](#quickstart) · [Product tour](#product-tour) · [Capabilities](#core-capabilities) · [API](#agent-tool-api) · [Self-hosting](#production-deployment--security) · [Documentation](#documentation-index)
 
-## Product Tour
+## How it works
 
-### Command Center
-<p align="center">
-  <img src="./screens/readme-2026-06-17-dashboard.png" alt="Cympho dashboard showing owner action plan, runtime capacity, CEO command lane, and company navigation" width="100%">
+1. **Give the team an outcome.** Create a task and choose **Start work**, **Plan first**, or **Ask me first**.
+2. **Follow the evidence.** Tasks bring together the brief, thread, agent runs, child tasks, and work products. Agents can hand work to other roles instead of making you coordinate every step.
+3. **Make the next decision.** Home and Inbox collect problems, questions, reviews, and approvals in **Needs you**. Review a plan, answer a question, approve a result, or request changes with a reason.
+4. **Stay in control.** Watch the team and recorded spending, set limits, or pause a task or the company.
+
+## Product tour
+
+The **Paper & Ink** interface has six destinations: **Home, Inbox, Tasks, Team, Spending, and Settings**. Simple view focuses on decisions and everyday work. Advanced view adds technical pages and diagnostics, including Health, Step log, Work files, and Reviews.
+
+*Screenshots use fictional local demo data. Task states, runs, and costs are illustrative—not evidence of a live autonomous run.*
+
+### Home — the next decision
+
+A shared Next step brings the problem and its resolution together, followed by the rest of the Needs you queue and a daily summary.
+
+![Cympho Home showing the next owner decision, Needs you queue, team navigation, and daily activity and spending](screens/readme-home.png)
+
+### Tasks — outcomes, owners, and progress
+
+Search and filter work, see who owns it, and switch between a list and a board without leaving Tasks.
+
+![Cympho Tasks list with search, filters, role-assigned tasks, and grouped work states](screens/readme-tasks.png)
+
+### Board — see the work move
+
+Track To do, Working, In review, Blocked, and Done work. Later and Cancelled remain available without crowding the active board.
+
+![Cympho Tasks board with fictional work across To do, Working, In review, Blocked, and Done columns](screens/readme-board.png)
+
+### Team — who is working and who needs you
+
+See agents by operational state, their assigned roles, recorded spending, and decisions waiting on you.
+
+![Cympho Team board grouped by Stopped, Waiting on you, Working, and Idle, with agent roles and spending](screens/readme-team.png)
+
+### Spending — limits and where it went
+
+Review recorded costs by agent and task, with a visible warning threshold and spending-limit controls.
+
+![Cympho Spending page showing a company limit, warning threshold, and recorded costs by agent and task](screens/readme-spending.png)
+
+### Light, dark, and on your phone
+
+Choose Light, Dark, or System in Appearance. The same decision-first layout adapts to a phone, with a compact top bar and bottom navigation.
+
+<p>
+  <img src="screens/readme-home-dark.png" alt="Cympho Home in Paper & Ink dark mode" width="74%">
+  <img src="screens/readme-home-mobile.png" alt="Cympho Home on a phone, with stacked decision cards and bottom navigation" width="23%">
 </p>
 
-### Kanban Board
-<p align="center">
-  <img src="./screens/readme-2026-06-17-board.png" alt="Cympho Kanban board showing review mode, flow health, focus queue, and status columns" width="100%">
-</p>
+## Core capabilities
 
-### Swarm Issue Log
-<p align="center">
-  <img src="./screens/readme-2026-06-17-swarm-issue.png" alt="Cympho issue detail page showing swarm orchestration, live swarm log, worker packets, CTO gate, and CEO handoff" width="100%">
-</p>
+- **Role-based work and evidence.** Company goals, projects, tasks, handoffs, comments, versioned documents, work products, and deterministic issue digests keep the outcome and its evidence together.
+- **Questions, plans, and review.** Ask-first and plan-first task modes, owner confirmations, human review gates, and reasoned change requests. Human and agent reviews are distinguishable; the latest required human feedback is protected in the next prompt.
+- **Optional swarms.** Explicitly request temporary non-engineering workers for independent analysis. Their packets feed a CTO synthesis task; dependency gates hold the parent until that synthesis closes. Orchestration events appear in the issue log.
+- **Company and task controls.** Low power auto-dispatches only High/Critical work. Pause company stops active runtime while preserving queued wakes; Stop company also cancels those wakes. Individual tasks can be paused without pausing the whole company.
+- **Spending controls.** Track reported or priced runtime usage and configure warning or hard-stop budgets. Enforcement depends on usable cost reporting or configured pricing; recorded totals are not a guarantee about a provider's final bill.
+- **Configurable runtimes.** Claude Code, Codex, Cursor, OpenAI Chat, OpenClaw, generic processes, HTTP integrations, and Agrenting remote agents. Capabilities and prerequisites vary: repository delivery needs a repo-capable runtime.
+- **Governance and repeatable work.** Board voting, execution policies, audit records, linked decision reversals, scheduled routines, and signed webhook triggers. A decision reversal preserves history; it is not a universal undo of external effects.
+- **Workspaces and extensions.** Git worktrees, remote SSH environments with host-key pinning, runtime services, skills, capability-gated plugins, and portable company packages. The supplied production deployment workflows disable runtime previews.
+- **Tool-call audit trails.** Captured calls have known secret fields/patterns redacted and are stored in per-company SHA-256 chains with an integrity-check action. Coverage depends on the integration; trace persistence is best-effort.
+- **Resource admission.** Separate limits for total runs, local CLI processes, and gateway work, plus host-memory admission checks for local execution.
 
-### Swarm Composer
-<p align="center">
-  <img src="./screens/readme-2026-06-17-new-issue-swarm.png" alt="Cympho new issue swarm composer with temporary worker count, harness, model, reasoning effort choices, and proxy management link" width="100%">
-</p>
+## Agent tool API
 
-### Operations Console
-<p align="center">
-  <img src="./screens/readme-2026-06-17-operations.png" alt="Cympho Operations page showing runtime mode, launch checklist, dispatch commands, and required runtime environment flags" width="100%">
-</p>
+Cympho exposes authenticated, company-scoped JSON endpoints with **MCP-style tool descriptors**. The current interface uses Cympho's `tool` / `args` request envelope; it is **not a drop-in standard MCP transport**. A standard MCP client needs a compatible bridge. There is no tool endpoint at the bare `/api/mcp` path.
 
-### Agents & Role Coverage
-<p align="center">
-  <img src="./screens/readme-2026-06-17-agents.png" alt="Cympho Agents page showing role coverage, staffing gaps, agent counts, and remote-hire actions" width="100%">
-</p>
+- `GET /api/mcp/tools`: discover built-in tools and dynamic plugin tools granted to the agent.
+- `POST /api/mcp/call`: invoke a named tool with arguments.
 
----
+| Tool | Purpose |
+|---|---|
+| `list_issues` | Filter company tasks by status, priority, role, assignee, project, or search term. |
+| `get_issue` | Read issue attributes and recent comments. |
+| `list_issue_comments` | Read the most recent comments in chronological order: default 20, maximum 100. |
+| `create_issue_comment` | Post an agent comment, subject to role/permission checks. |
+| `create_issue` | Create an issue, subject to role/permission checks. |
+| `list_projects` | List company projects and prefixes. |
+| `list_agents` | List company agents, roles, and status. |
+| `get_kanban_state` | Group a bounded issue window by board column, not an exhaustive company total. |
+| `search` | Search company issues and comments; see the reference for current response limitations. |
 
-## Core Capabilities
+Authenticate with `Authorization: Bearer <agent_jwt>` or `X-API-Key: <agent_api_key>`. The authenticated agent supplies the company scope; callers cannot override it. Built-in mutation throttling returns HTTP 429. Dynamic tools require grants, and calls through this API attempt to write redacted, hash-chained audit records.
 
-- **Swarm Mode & Live Swarm Logs**: Automatically create one-time temporary worker agents, assign independent non-engineering lenses, route synthesis through the CTO gate, block the CEO parent until the synthesis is verified, and stream real-time events to the issue page.
-- **Operations Console & Runtime Controls**: Monitor agent capacity, adapter health, prompt readiness, blocked work, and execution risk. Global runtime controls (**Normal**, **Low Power**, **Pause**, **Emergency Stop**, and **Resume**) allow operators to throttle after-hours work or freeze runaways.
-- **Issue-Level Pause/Resume**: Freeze an individual runaway issue without pausing the whole agent or company. Paused issues stop active runtime, block checkout/dispatch, and log audit events.
-- **Instruction Studio**: Inspect agent instructions before execution, detect weak prompts, tune role playbooks, and preview contract coverage for CEO, CTO, Product, Design, and Engineering roles.
-- **Owner-Readable Issue Digest**: Synthesizes comments, runs, work products, child issues, and PR state into an actionable brief answering: *what happened, who did it, what evidence exists, and what decision is next?*
-- **Human Review Gates & Rework Loop**: The review queue (`/reviews`) and attention inbox (`/inbox`) enforce mandatory reason forms for change requests, record human reviewers separately from agent reviewers, and return issues to rework with feedback protected in the next prompt.
-- **Execution Workspaces & Runtime Previews**: Isolate repository checkouts in Git worktrees or remote SSH sandboxes with cryptographic host-key pinning, manage runtime services, and view preview proxy endpoints.
-- **Rent Remote Agents from Agrenting**: Connect an Agrenting API key, browse marketplace agents, and hire remote specialist agents with unique DIDs as local Cympho proxy operators.
-- **Reversible Decisions & Governance**: Board approvals with voting, execution policy escalation rules, immutable governance audit logs, and reversible decision events.
-- **Cryptographic Tool-Call Traces**: SHA-256 hash-chained audit logging (`/tool-call-traces`) recording every tool invocation with automatic credential redaction and tamper detection.
-- **Resource Admission & Concurrency**: The orchestrator manages concurrency boundaries distinguishing total runs, local CLI processes (such as Claude Code or Codex execution), and lightweight gateway work to safeguard host memory.
-
----
-
-## Model Context Protocol (MCP) Server
-
-Cympho implements a native [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server at `/api/mcp`, enabling external AI models, IDE extensions, and CLI tools (such as Claude Code or Cursor) to interact with Cympho directly.
-
-### MCP Endpoints
-- `GET /api/mcp/tools`: List all available tools (static + granted dynamic plugin tools).
-- `POST /api/mcp/call`: Execute a named tool with arguments.
-
-### Built-In Static Tools
-1. `list_issues`: Query and filter issues by status, priority, role, assignee, project, or search term.
-2. `get_issue`: Get detailed issue attributes and recent comments.
-3. `list_issue_comments`: Retrieve paginated comments in chronological order.
-4. `create_issue_comment`: Post an agent comment on an issue (governed by role or permissions).
-5. `create_issue`: Create a new task or issue in a project (governed by role or permissions).
-6. `list_projects`: List all company projects and prefixes.
-7. `list_agents`: List company agents, status, and assigned roles.
-8. `get_kanban_state`: Summarize issues per kanban column with counts.
-9. `search`: Cross-entity search across issues, projects, and agents.
-
-### Security, Scoping & Tracing
-- **Company Scoping**: Tool calls are strictly scoped to the authenticated agent's `company_id`. Callers cannot pass or override company parameters.
-- **Authentication**: Supports `Authorization: Bearer <agent_jwt>` (heartbeats) and `X-API-Key: <key>` (external harnesses).
-- **Rate Limiting**: Mutation bursts return HTTP 429 (`%{"error" => "rate_limited", "success" => false}`).
-- **Dynamic Plugin Registry**: Plugins register tools dynamically via `Cympho.Mcp.ToolRegistry`, gated by fail-closed permissions (`Cympho.Mcp.ToolGrants`).
-- **Cryptographic Tracing**: Every call is SHA-256 hash-chained in `Cympho.ToolCallTraces`.
-
-For complete input schemas, return contracts, and client examples, see the [MCP API Reference](docs/MCP_API_REFERENCE.md).
-
----
+See the [Agent Tool API Reference](docs/MCP_API_REFERENCE.md) for schemas, wire envelopes, permissions, and HTTP examples.
 
 ## REST API
 
-Cympho provides a complete JSON REST API under `/api` for integrations, CI/CD webhooks, and automation:
-- **Authentication**: User JWT generation (`POST /api/login`, `POST /api/register`).
-- **Issues & Documents**: Issue CRUD, label management, versioned documents with unified diffs and rollback.
-- **Deliverables**: Work products (patches, specifications, designs) attached to issues.
-- **Projects & Goals**: Company strategic goals, launch checklist items, and project settings.
-- **Routines & Webhooks**: Cron-scheduled routines and signed HMAC-SHA256 inbound webhooks (`POST /api/routine-triggers/:public_id/fire`).
-- **Workspaces & Previews**: Git worktrees, runtime background services, and port leases.
-- **Approvals**: Board and human approval requests and resolution.
+JSON endpoints under `/api` support issue creation/detail, labels, versioned documents, work products, goals, launch checklists, routines, approvals, workspaces, and services. Signed routine webhooks use `POST /api/routine-triggers/:public_id/fire`.
 
-For detailed endpoint contracts and payload schemas, see the [REST API Reference](docs/REST_API.md).
+`POST /api/login` returns a user JWT. Registration creates an account; it does not return a JWT, and production registration is invite-only. User-authenticated, agent-authenticated, and board-governed routes have different permission boundaries.
 
----
+See the [REST API Reference](docs/REST_API.md) for the implemented routes and payloads.
 
 ## Quickstart
 
 ### Prerequisites
-Pinned in `.tool-versions`:
-- **Elixir**: `1.19.5-otp-28`
-- **Erlang/OTP**: `28.4.3`
-- **PostgreSQL**: Version 14+ running on `localhost:5432`
 
-### Local Setup
+- **Elixir `1.19.5-otp-28`** and **Erlang/OTP `28.4.3`**, pinned in [.tool-versions](.tool-versions).
+- **PostgreSQL** running locally; CI uses PostgreSQL 16.
+- Git and a shell. Docker is not required for local development.
+
+Development defaults to `postgres:postgres@localhost:5432/cympho_dev`. The database role must be able to create the development database. To use another local role/database, export `DATABASE_URL` before setup and server startup:
+
+```bash
+export DATABASE_URL='ecto://cympho:local-password@localhost:5432/cympho_dev'
+```
+
+Use your own local credentials; this example does not create the PostgreSQL role.
+
+### Local setup
+
 ```bash
 git clone https://github.com/zaalipro/cympho.git
+```
+
+```bash
 cd cympho
+```
 
-# Install dependencies, setup database, and seed demo company
+```bash
 mix setup
+```
 
-# Install and build asset bundles
+```bash
 mix assets.setup
+```
+
+```bash
 mix assets.build
+```
 
-# Verify system health
-mix cympho.doctor
-
-# Start development server
+```bash
 mix phx.server
 ```
 
-Open [http://localhost:4329](http://localhost:4329). Cympho development defaults to port **4329** (`config/dev.exs`). Set `PORT=4000` if you prefer the standard Phoenix port.
+Open [http://localhost:4329](http://localhost:4329). Set `PORT` to use another development port.
 
-### Instant Dev Sign-In
-Use the development owner shortcut for zero-friction local login:
-```text
-http://localhost:4329/dev/login
-```
+Visit [http://localhost:4329/dev/login](http://localhost:4329/dev/login) to create/sign in the **development owner**. When this shortcut creates the account, its credentials are `owner@cympho.local` / `password1234`; it does not reset an existing account's password. Seeds create the starter company, not this owner account. The shortcut is absent in production.
 
-Seeded credentials:
-- **Email**: `owner@cympho.local`
-- **Password**: `password1234`
+### Explore first; enable execution deliberately
 
-### Running Safely in Review Mode
-Cympho boots in **Review Mode** by default. Background agent dispatchers and heartbeat timers remain dormant, allowing you to explore the UI, inspect playbooks, and configure projects without spending API tokens.
+Local development starts with automatic orchestration disabled (**Review mode**). This is not a read-only or no-network sandbox: explicitly invoked integrations and AI-assisted operations may still contact providers. Production does **not** inherit this safe development default.
 
-To enable autonomous background execution:
+To execute work, configure and verify the selected adapter first. A plain `claude` command currently also requires an adapter `api_key`; a CLI login alone does not satisfy Cympho's availability check. For wrappers such as `cz` or `cm`, install the wrapper and provide its own authentication. Then enable the dispatcher and its two core supporting services:
+
 ```bash
-CYMPHO_ORCHESTRATOR_ENABLED=1 mix phx.server
+CYMPHO_CLAUDE_COMMAND=claude \
+CYMPHO_ORCHESTRATOR_ENABLED=1 \
+CYMPHO_START_HEARTBEAT_WATCHDOG=1 \
+CYMPHO_START_HEALTH_CHECKER=1 \
+mix phx.server
 ```
 
-To use a Claude-compatible CLI wrapper (e.g. `cz` or `cm`):
-```bash
-CYMPHO_CLAUDE_COMMAND=cz CYMPHO_ORCHESTRATOR_ENABLED=1 mix phx.server
-```
-
-For full setup instructions, see the [Quickstart Guide](docs/QUICKSTART.md).
-
----
+The development command defaults to `cz`, a user-provided Claude-compatible wrapper, not a binary included with Cympho. Set `CYMPHO_CLAUDE_COMMAND` for your installation. Scheduled routines and other automation services have separate switches; see the [Quickstart Guide](docs/QUICKSTART.md).
 
 ## Architecture
 
-Cympho is built on the Erlang/BEAM ecosystem using Elixir and Phoenix:
-- **Bandit HTTP Server**: Modern, performant HTTP/1.1 and HTTP/2 server.
-- **Phoenix LiveView**: Real-time, server-rendered reactive DOM diffs over WebSockets for all primary management interfaces.
-- **Phoenix Channels**: High-frequency telemetry streams for agent heartbeats, run progress, live swarm logs, and activity events.
-- **EventStore**: In-memory ETS replay buffer ensuring reconnecting clients seamlessly catch up on recent topic events.
-- **OTP Supervision Tree**: Per-agent heartbeat supervision, dynamic task supervisors, orchestrator registries, and watchdog monitors.
-- **Agent Adapters**: Pluggable backends supporting Claude Code CLI wrappers, OpenAI/Codex, Cursor CLI, OpenAI Chat, OpenClaw, Process CLI presets, HTTP, and Agrenting.
-- **PostgreSQL & Ecto**: Multi-tenant relational persistence with optimistic concurrency locking (`lock_version`) on issues and state machines.
+- **Elixir / OTP:** supervised agent execution, heartbeat workers, dispatch, watchdogs, and bounded resource admission.
+- **Phoenix LiveView:** server-rendered management interfaces with live updates.
+- **Phoenix Channels and EventStore:** scoped event streams and bounded recent-event replay for reconnecting clients.
+- **PostgreSQL / Ecto:** company-scoped relational persistence, issue state machines, and optimistic concurrency.
+- **Bandit:** HTTP server behind the Phoenix endpoint.
+- **Adapters and extensions:** runtime integrations, skills, capability-gated plugins, REST endpoints, and the agent tool API.
 
----
+Delegated idle heartbeat workers avoid per-agent polling timers; shared dispatch, health, and recovery services still run periodically. See the [dated benchmark records](docs/benchmarks.md) and [historical comparison register](paperclip_gap.md) for methodology and limitations—not a claim of current platform-wide superiority.
 
-## Useful Commands
+## Development and validation
 
-```bash
-mix setup                         # Install deps, create DB, migrate, seed
-mix ecto.reset                    # Reset dev database (destructive)
-mix test                          # Run full ExUnit test suite
-mix test test/path/to_test.exs    # Run a single test file
-mix format                        # Format Elixir code and HEEx templates
-mix compile --warnings-as-errors  # Compile with zero warnings
-mix assets.setup                  # Install pinned Tailwind and esbuild binaries
-mix assets.build                  # Build development assets
-mix assets.deploy                 # Build production minified assets
-mix cympho.doctor                 # Non-destructive system posture check
-mix cympho.compare                # Local regression audit against baseline
-PORT=4329 mix phx.server          # Start dev server on port 4329
-```
+| Command | Purpose |
+|---|---|
+| `mix setup` | Install dependencies, create/migrate the development database, and seed a starter company. |
+| `mix test` | Create/migrate the configured test database and run ExUnit. |
+| `mix test test/path/to_test.exs` | Run one test file through the same database-aware alias. |
+| `mix format --check-formatted` | Check formatting. |
+| `MIX_ENV=test mix compile --warnings-as-errors` | Compile the test environment strictly. |
+| `mix assets.build` / `mix assets.deploy` | Build development / minified production assets. |
+| `mix cympho.doctor` | Check configuration and system posture. |
+| `mix cympho.compare` | Run selected comparison-claim checks; starts the application, not a performance certification. |
 
----
+Tests default to `paperclip:paperclip@localhost:5432/cympho_test`, separately from development. Override with `TEST_DB_HOST`, `TEST_DB_NAME`, `TEST_DB_USER`, and `TEST_DB_PASSWORD` as needed. Do not point tests at a database containing real work.
 
-## Programmatic Validation Gates
-
-Before submitting contributions or deploying releases, verify all local gates pass:
+Documentation checks are included in `mix test`; they can also be selected explicitly:
 
 ```bash
-# 1. Format check
-mix format --check-formatted
-
-# 2. Strict compilation
-MIX_ENV=test mix compile --warnings-as-errors
-
-# 3. ExUnit test suite
-mix test
-
-# 4. Automated documentation link and path validation
-mix test test/cympho/docs_link_validation_test.exs
-
-# 5. Shell script syntax verification
-bash -n deploy.sh install.sh bin/cymphoctl
+mix test test/cympho/docs_link_validation_test.exs test/cympho/documentation_surface_test.exs
 ```
 
----
+Check each shell script, not multiple positional arguments to one `bash -n` invocation:
 
-## Production Deployment & Security
+```bash
+for script in deploy.sh install.sh bin/cymphoctl; do bash -n "$script" || exit 1; done
+```
 
-Cympho deployments run as an immutable release under `systemd` behind a reverse proxy (Nginx or Caddy) handling TLS termination.
+## Production deployment & security
 
-### Production Installation & Bootstrap Contract
-To bootstrap a new production server, clone the repository first and run `./install.sh` interactively:
+### First bootstrap
+
+The interactive installer targets Debian/Ubuntu hosts. Clone the repository and use a clean checkout; do not run a downloaded script without inspecting it. Do not pipe it into a shell.
 
 ```bash
 git clone https://github.com/zaalipro/cympho.git
+```
+
+```bash
 cd cympho
+```
+
+```bash
 ./install.sh
 ```
 
-- **Interactive Verification**: Always clone the repository before running `./install.sh`. Do not pipe it into a shell.
-- **Hermetic Build**: The installer creates an exact Git archive snapshot for production compilation and configures the dedicated `cympho` system service user.
-- **Persistent Data**: Persistent uploads/import data are stored in `/var/lib/cympho/data` outside the release tree.
-- **Bootstrap Lifecycle**: The installer is **first-bootstrap-only**. If the installation process was interrupted before the managed systemd unit was published, rerun `./install.sh` to complete initial provisioning.
-- **Maintenance & Updates**: Cympho has no managed in-place updater within the installer script; upgrades use a separate fixed-layout workflow (`deploy.sh`).
+The installer builds an exact Git archive snapshot, provisions the `cympho` service user and requested owner, and configures Caddy. Persistent uploads/import data live under `/var/lib/cympho/data`, outside release payloads.
 
-### Production DNS, Certificates & Existing-Install Migration
-- **Previews Disabled**: In production, production previews are disabled.
-- **DNS Ownership**: DNS ownership is solely for `cympho.llmotions.com`; operators can safely retire legacy preview DNS records.
-- **Certificates**: The deployment pipeline reconciles the application certificate to main-only without revoking or deleting valid working certificates.
-- **Environment Migration**: The deployment workflow automatically strips stale production `PREVIEW_HOST` entries while preserving `POOL_SIZE=5` for database connection health.
+This is **first-bootstrap-only**. An installation interrupted before the managed systemd unit was published can be retried. The installer has **no managed in-place updater**.
 
-### Fail-Closed Secrets
-In `:prod`, `config/runtime.exs` fails closed at boot if any required secret is missing:
-```bash
-SECRET_KEY_BASE=...
-DATABASE_URL=ecto://user:pass@127.0.0.1:5432/cympho_prod
-APP_HOST=cympho.llmotions.com
-LIVE_VIEW_SALT=...
-CYMPHO_ENCRYPTION_KEY=min-32-byte-secret-key-here
-CYMPHO_USER_JWT_SECRET=min-32-byte-secret-key-here
-CYMPHO_AGENT_JWT_SECRET=min-32-byte-secret-key-here
-CYMPHO_IMPORT_SPOOL_DIR=/opt/cympho/data/import-transfers
-```
+### Existing fixed-layout deployments
 
-### Production Migrations
-Run database migrations from the compiled release without requiring Mix:
-```bash
-/opt/cympho/current/bin/cympho eval "Cympho.Release.migrate"
-```
+`deploy.sh` is a **separate fixed-layout workflow** for the maintainer's `/opt/cympho` releases, `/etc/cympho.env`, and Nginx installation. It is **not an upgrade continuation of `install.sh`**. Inspect its target and domain before use; a new self-hosted instance does not need to use `cympho.llmotions.com`.
 
-For complete deployment lock lifecycles, systemd configurations, and backup/restore procedures, see the [Operations Guide](docs/OPERATIONS.md).
+The supplied workflows serve one application origin: production previews are disabled. The maintainer-specific migration removes legacy `PREVIEW_HOST` settings and reconciles certificates to the application domain without revoking or deleting valid working certificates. Existing explicit `POOL_SIZE` settings are preserved; `5` is not a universal product default.
 
----
+### Configuration and secrets
 
-## Cympho vs. Paperclip at a Glance
+Supply a database URL, `SECRET_KEY_BASE`, your `APP_HOST`, and a unique `LIVE_VIEW_SALT`. Also supply independent JWT signing secrets and a raw AES key:
 
-| Evaluation Dimension | Paperclip | Cympho | Summary Assessment |
-|---|---|---|---|
-| **Platform Maturity & Community** | Larger public footprint, broader prebuilt catalog, mature public website. | Younger platform, focused on developer-operator control and BEAM concurrency. | **Paperclip** leads in ecosystem scale; **Cympho** focuses on live operations. |
-| **Swarm Orchestration** | Standard linear task routing across agents. | Admin-configured swarms with non-engineering worker packets, CTO synthesis gates, and CEO handoffs. | **Cympho** provides a purpose-built CTO-mediated swarm workflow. |
-| **Issue Evidence & Memory** | Task logs, comments, and conversation histories. | Automated issue briefs synthesizing runs, deliverables, PR state, review gates, and blocker chains. | **Cympho** emphasizes owner-readable delivery evidence. |
-| **Live Operations Control** | Process stop/kill commands. | BEAM OTP supervision, EventStore replay, Operations console, Low Power mode, and issue-scoped freeze. | **Cympho** offers granular local runtime controls. |
-| **Idle Fleet Efficiency** | Polling timer heartbeats on idle agents. | Delegated event-driven dispatch: 0 idle DB queries, 0 timers, and minimal idle RAM footprint. | **Cympho** is verified timer-free while fleet is idle ([Benchmarks](docs/benchmarks.md)). |
-| **External AI & Tool Control** | External tool gateways and app integrations. | Direct control-plane MCP server (`/api/mcp`) with 9 static tools, dynamic plugins, and SHA-256 traces. | Both provide robust tool interfaces; **Cympho** includes built-in cryptographic trace chaining. |
+- `CYMPHO_ENCRYPTION_KEY`: **exactly 32 bytes**, not a longer passphrase or a base64 value that the app will decode. `openssl rand -hex 16` produces 32 ASCII characters.
+- `CYMPHO_USER_JWT_SECRET` and `CYMPHO_AGENT_JWT_SECRET`: independently generated strong signing secrets.
+- `CYMPHO_IMPORT_SPOOL_DIR`: an absolute persistent directory outside temporary paths and release payloads.
+- `CYMPHO_TRUSTED_PROXY_IPS`: only the immediate trusted reverse proxy addresses; use `127.0.0.1,::1` only for a same-host proxy. Forward `X-Forwarded-Proto` correctly.
 
-For detailed gap tracking and comparative audit notes, see [`paperclip_gap.md`](paperclip_gap.md) and [`docs/benchmarks.md`](docs/benchmarks.md).
+Production boot explicitly rejects a missing/empty encryption key, unset JWT signing secrets, and a missing/unsafe import spool path. Not every deployment setting has the same boot-time validation. An empty manual deployment also needs a strong `CYMPHO_BOOTSTRAP_SECRET` to unlock first-owner setup; installer-created instances already have their requested owner.
 
----
+Run release migrations using `Cympho.Release.migrate` **under the service identity and with its production environment loaded**. Release evaluation does not automatically read a checkout `.env` or `/etc/cympho.env`. Paths and environment files differ between the two installation layouts.
 
-## Documentation Index
+See the [Operations Guide](docs/OPERATIONS.md) for deployment boundaries, environment configuration, migrations, resource profiles, backups, and recovery, and the [Security Policy](SECURITY.md) for reporting vulnerabilities.
 
-- [Quickstart Guide](docs/QUICKSTART.md): Step-by-step local development setup and review mode.
-- [Operations & Production Guide](docs/OPERATIONS.md): Systemd units, migrations, resource profiles, backups, and recovery.
-- [Model Context Protocol (MCP) API Reference](docs/MCP_API_REFERENCE.md): Complete guide to Cympho's MCP server, 9 static tools, and dynamic registry.
-- [REST API Reference](docs/REST_API.md): Full reference for all JSON endpoints (Issues, Documents, Workspaces, Goals, Routines).
-- [Scheduled Routines & Webhooks](docs/ROUTINE_WEBHOOKS.md): Quantum cron syntax and replay-safe signed HMAC webhooks.
-- [Remote Environments & Marketplace Agents](docs/REMOTE_ENVIRONMENTS.md): Agrenting marketplace agents and SSH execution sandboxes.
-- [Portable Company Packages](docs/PORTABLE_PACKAGES.md): Company blueprints, selective export, and resumable import transfers.
-- [Observability & Diagnostics](docs/OBSERVABILITY.md): Sentry, `/beam` LiveDashboard, tool traces, and OTLP export.
-- [Mobile QA Guide](docs/MOBILE_QA.md): Mobile responsive architecture, drawer navigation, and viewport testing.
-- [Performance & Resource Benchmarks](docs/benchmarks.md): Idle fleet benchmarks, delegated vs. direct mode, and concurrency metrics.
-- [Paperclip Comparison & Gap Register](paperclip_gap.md): Feature matrix, historical audit findings, and exit criteria.
-- [Architecture Review & Triage Record](docs/ARCHITECTURE_REVIEW.md): Historical milestone 1 architecture review and bounded simplifications.
-- [Real-World Autonomy Smoke Transcript](docs/LLMOTIONS_REAL_WORLD_SMOKE.md): Transcript and verification record of initial live smoke testing.
-- [UI Copy Simplification & Audit Log](docs/UI_COPY_AUDIT.md): Comprehensive before-and-after microcopy audit log and tone guidelines.
-- [Agent Guidelines](AGENTS.md): Repository instructions and engineering conventions for AI coding agents.
-- [Security Policy](SECURITY.md): Vulnerability reporting procedures and cryptographic controls.
-- [Contributing Guide](CONTRIBUTING.md): Code style, testing requirements, and PR workflows.
-- [Roadmap](ROADMAP.md): Project milestones, architecture goals, and future directions.
+## Documentation index
+
+- [Quickstart Guide](docs/QUICKSTART.md): Local setup, development owner login, review mode, and execution prerequisites.
+- [Operations & Production Guide](docs/OPERATIONS.md): Installation layouts, systemd, migrations, resource profiles, backups, and recovery.
+- [Agent Tool API Reference](docs/MCP_API_REFERENCE.md): MCP-style descriptors, nine built-in tools, dynamic tools, and the custom HTTP contract.
+- [REST API Reference](docs/REST_API.md): JSON endpoints, authentication, and payloads.
+- [Scheduled Routines & Webhooks](docs/ROUTINE_WEBHOOKS.md): Scheduling and signed inbound triggers.
+- [Remote Environments & Marketplace Agents](docs/REMOTE_ENVIRONMENTS.md): Agrenting integrations and SSH environments.
+- [Portable Company Packages](docs/PORTABLE_PACKAGES.md): Blueprints, selective export, and resumable import transfers.
+- [Observability & Diagnostics](docs/OBSERVABILITY.md): Sentry, `/beam` LiveDashboard, traces, and telemetry export.
+- [Mobile QA Guide](docs/MOBILE_QA.md): Responsive testing and viewport checks.
+- [Performance & Resource Benchmarks](docs/benchmarks.md): Dated measurements and benchmark methodology.
+- [Paperclip Comparison & Gap Register](paperclip_gap.md): Historical comparative audit and gap tracking.
+- [Architecture Review & Triage Record](docs/ARCHITECTURE_REVIEW.md): Historical architecture findings.
+- [Real-World Autonomy Smoke Transcript](docs/LLMOTIONS_REAL_WORLD_SMOKE.md): Historical live-run verification record.
+- [UI Copy Audit](docs/UI_COPY_AUDIT.md): Copy conventions and historical changes.
+- [Design System](DESIGN.md): Paper & Ink, appearance modes, navigation, and shared components.
+- [Agent Guidelines](AGENTS.md): Repository instructions and engineering conventions.
+- [Security Policy](SECURITY.md) · [Contributing Guide](CONTRIBUTING.md) · [Roadmap](ROADMAP.md)

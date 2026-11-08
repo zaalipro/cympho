@@ -1,6 +1,6 @@
 # REST API Reference
 
-Cympho exposes a comprehensive JSON REST API for user interfaces, automation scripts, external CI/CD pipelines, and headless integrations.
+Cympho exposes JSON APIs for automation and integrations alongside its LiveView UI. This guide covers selected routes, not every UI capability or a complete CRUD surface. The source of truth for available methods, paths, and authentication pipelines is [`lib/cympho_web/router.ex`](../lib/cympho_web/router.ex).
 
 ---
 
@@ -18,10 +18,24 @@ Most REST endpoints require user authentication:
 ```http
 Authorization: Bearer <user_jwt_token>
 ```
-Obtain this token via `POST /api/login` or `POST /api/register`.
+Obtain this token via `POST /api/login`. `POST /api/register` creates an account but does **not** issue a token; log in after registration.
 
 #### 2. Agent Token / API Key
-Endpoints in the agent scope (`/api/agents/*`, `/api/issues/:id/attachments`, `/api/mcp/*`) accept:
+Only the following routed endpoints use agent authentication:
+
+| Method | Path |
+|---|---|
+| GET | `/api/agents/:id/inbox` |
+| PATCH | `/api/agents/:id/status` |
+| GET | `/api/agents/:id/health` |
+| GET | `/api/agents/health` |
+| GET, POST | `/api/issues/:issue_id/attachments` |
+| GET, DELETE | `/api/attachments/:id` |
+| GET | `/api/attachments/:id/download` |
+| GET | `/api/mcp/tools` |
+| POST | `/api/mcp/call` |
+
+These endpoints accept:
 ```http
 Authorization: Bearer <agent_jwt_token>
 ```
@@ -30,11 +44,13 @@ or
 X-API-Key: <agent_api_key>
 ```
 
+The two other routed agent paths are not agent-authenticated: `POST /api/agents` and `PATCH /api/agents/:id/role` require a **user JWT plus the board authorization gate**, not an agent credential. User issue creation/detail and the document/work-product routes below also require a user JWT.
+
 An agent that belongs to no company cannot authenticate. A valid token or key for it returns **HTTP 403 Forbidden** with `{"errors": [{"detail": "Agent is not assigned to a company"}]}`, not 401. To find and repair such agents, see [Upgrade Notes](OPERATIONS.md#11-upgrade-notes) in the Operations guide.
 
 #### 3. Webhook Authentication
 Inbound webhooks use specific signing methods:
-- Routine triggers (`/api/routine-triggers/:public_id/fire`): HMAC-SHA256 signature (`x-cympho-signature`, `x-cympho-timestamp`) or legacy bearer (`x-webhook-secret`).
+- Routine triggers (`/api/routine-triggers/:public_id/fire`): HMAC-SHA256 signature (`x-cympho-signature`, `x-cympho-timestamp`) or the legacy secret header (`x-webhook-secret`).
 - GitHub webhooks (`/api/github/webhook`): GitHub HMAC signature (`X-Hub-Signature-256`).
 
 ### 1.3 Multi-Tenant Company Scoping
@@ -42,12 +58,12 @@ Cympho enforces strict multi-tenancy. For user endpoints, the active company is 
 1. `x-company-id: <company_uuid>` request header
 2. `company_id` claim in the user JWT
 3. User's default `company_id`
-4. First active company membership for the user
+4. First company membership returned for the user
 
-If the user is not an active member of the resolved company, the API returns **HTTP 403 Forbidden**.
+If the user is not a member of the resolved company, the API returns **HTTP 403 Forbidden**. A user with no company memberships receives HTTP 401, except on invitation acceptance. Authenticated user mutations also pass company-role checks; destructive and security-sensitive actions require stronger permissions.
 
-### 1.4 Standard Error Response Format
-All errors return consistent JSON payloads:
+### 1.4 Common Error Response Formats
+User/agent authentication and many resource errors use this envelope:
 ```json
 {
   "errors": [
@@ -57,7 +73,7 @@ All errors return consistent JSON payloads:
   ]
 }
 ```
-Or for validation errors on changesets:
+Changeset validation errors commonly use:
 ```json
 {
   "errors": {
@@ -66,6 +82,8 @@ Or for validation errors on changesets:
   }
 }
 ```
+
+These envelopes are not universal: some controllers return a top-level `error` string. The [custom MCP tool API](MCP_API_REFERENCE.md) uses `result`, and throttling returns HTTP 429 with both top-level `error` and a nested `result`.
 
 ---
 
@@ -93,7 +111,9 @@ Authenticates user credentials and returns a signed user JWT token with company 
     "id": "1e7cb801-b3b3-467b-99f2-ff6b42b78119",
     "email": "owner@cympho.local",
     "name": "Company Owner",
-    "company_id": "8bbbb9a8-e161-460d-8889-131db2fc3796"
+    "company_id": "8bbbb9a8-e161-460d-8889-131db2fc3796",
+    "inserted_at": "2026-11-08T09:00:00Z",
+    "updated_at": "2026-11-08T09:00:00Z"
   },
   "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
 }
@@ -104,7 +124,7 @@ Authenticates user credentials and returns a signed user JWT token with company 
 ### 2.2 User Registration
 `POST /api/register` (Public)
 
-Registers a new user account. When open registration is disabled, a valid invitation token is required.
+Registers a new user account and returns account data only, **not a JWT or signed-in session**. Production registration is invite-only by default; a valid invitation token is required. Development enables open registration. After successful registration, call `POST /api/login` to obtain a user JWT.
 
 #### Request Body
 ```json
@@ -124,7 +144,10 @@ Registers a new user account. When open registration is disabled, a valid invita
   "data": {
     "id": "2d9ab802-c1c1-477c-aa92-ee5b32a67220",
     "email": "engineer@cympho.local",
-    "name": "Lead Engineer"
+    "name": "Lead Engineer",
+    "company_id": "8bbbb9a8-e161-460d-8889-131db2fc3796",
+    "inserted_at": "2026-11-08T09:05:00Z",
+    "updated_at": "2026-11-08T09:05:00Z"
   }
 }
 ```
@@ -140,7 +163,7 @@ Accepts an invitation to join an existing company.
 
 ## 3. Issues & Tasks API
 
-All issue endpoints require `Authorization: Bearer <user_jwt_token>` and are scoped to the current company.
+The routes in this section require `Authorization: Bearer <user_jwt_token>` and are scoped to the current company. The top-level issue resource exposes **create and show only**: `POST /api/issues` and `GET /api/issues/:id`. There are no general REST issue index, update, or delete routes. Issue attachments use the separate agent-authenticated routes listed above.
 
 ### 3.1 Create Issue
 `POST /api/issues`
@@ -215,7 +238,7 @@ Retrieves an issue by ID within the authenticated company.
 ---
 
 ### 3.4 Issue Read State & Attention
-- `GET /api/issues/:issue_id/read-state`: Check whether current user/agent has read the issue.
+- `GET /api/issues/:issue_id/read-state`: Check whether the current user has read the issue.
 - `POST /api/issues/:issue_id/mark-read`: Mark an issue as read.
 - `POST /api/inbox/mark-all-read`: Mark all items in the user's inbox as read.
 
@@ -253,10 +276,10 @@ Work products are concrete deliverables (code patches, test plans, wireframe des
 - `POST /api/issues/:issue_id/work-products`: Create a work product:
   ```json
   {
-    "kind": "patch",
+    "kind": "code_change",
     "title": "Database connection pool patch",
     "description": "Applies pool size clamping and timeout handling.",
-    "payload": "diff --git a/lib/repo.ex b/lib/repo.ex ...",
+    "payload": {"summary": "Clamp the database pool size and bound checkout timeouts."},
     "url": "https://github.com/org/repo/pull/42"
   }
   ```
@@ -266,12 +289,14 @@ Work products are concrete deliverables (code patches, test plans, wireframe des
 
 ---
 
-## 6. Projects & Goals API
+## 6. Goals, Labels & Launch Items API
+
+Project pages and settings are LiveView surfaces (`/projects`, `/projects/new`, `/projects/:id`, `/projects/:id/edit`), not a general `/api/projects` CRUD API. The router does not expose project-settings REST routes. The project workspace routes in section 8 operate on workspaces, not project CRUD.
 
 ### 6.1 Goals
 - `GET /api/goals`: List company strategic goals.
 - `POST /api/goals`: Create a goal (`{"goal": {"title": "Q4 Enterprise Launch", "target_date": "2026-12-31"}}`).
-- `GET /api/goals/:id`: Get goal details and linked issues.
+- `GET /api/goals/:id`: Get goal details (`id`, `title`, `description`, `status`, `priority`, `project_id`, and timestamps), not linked issue records.
 - `PATCH /api/goals/:id`: Update goal attributes or status.
 - `DELETE /api/goals/:id`: Delete goal.
 
@@ -284,7 +309,7 @@ Work products are concrete deliverables (code patches, test plans, wireframe des
 ### 6.3 Launch Items
 - `GET /api/launch-items`: List pre-launch checklist items.
 - `POST /api/launch-items`: Create launch item.
-- `PATCH /api/launch-items/:id`: Mark item verified or update description.
+- `PATCH /api/launch-items/:id`: Update the item title, status (`planned`, `in_progress`, `completed`), or blocked flag.
 - `DELETE /api/launch-items/:id`: Delete launch item.
 
 ---
@@ -293,15 +318,15 @@ Work products are concrete deliverables (code patches, test plans, wireframe des
 
 Routines manage recurring autonomous jobs and inbound event-driven automations.
 
-### 7.1 Routines CRUD
+### 7.1 Routine routes (CRUD plus run actions)
 - `GET /api/routines`: List company routines.
 - `POST /api/routines`: Create a routine:
   ```json
   {
     "routine": {
-      "title": "Nightly Security Audit",
+      "name": "Nightly Security Audit",
       "description": "Audit dependencies and repository permissions.",
-      "assigned_agent_id": "c1f7a61d-3bb3-4c90-93dc-8a716c5222ef",
+      "agent_id": "c1f7a61d-3bb3-4c90-93dc-8a716c5222ef",
       "project_id": "3c983c21-f81d-4008-8e6f-fb94e1d1f054"
     }
   }
@@ -313,7 +338,7 @@ Routines manage recurring autonomous jobs and inbound event-driven automations.
 - `PATCH /api/routines/:id/resume`: Resume scheduled runs.
 - `PATCH /api/routines/:id/archive`: Archive routine.
 - `POST /api/routines/:id/run`: Manually trigger an immediate run.
-- `GET /api/routines/:id/runs`: View historical routine execution runs.
+- `GET /api/routines/:id/runs`: View recent routine execution runs (optional `limit`).
 
 ---
 
@@ -353,6 +378,9 @@ Routines manage recurring autonomous jobs and inbound event-driven automations.
       }
     }
     ```
+- `GET /api/routines/:routine_id/triggers/:id`: Show one trigger.
+- `PATCH /api/routines/:routine_id/triggers/:id`: Update a trigger's cron expression or enabled state.
+- `DELETE /api/routines/:routine_id/triggers/:id`: Delete a trigger.
 - `POST /api/routine-triggers/:id/rotate-secret`: Rotate the signing secret for a webhook trigger. Returns the new secret.
 
 ---
@@ -377,7 +405,7 @@ Signature calculation:
 {
   "message": "trigger fired",
   "issue_id": "8bbbb9a8-e161-460d-8889-131db2fc3796",
-  "issue_title": "[Routine] Nightly Security Audit - 2026-10-15",
+  "issue_title": "[Routine] Nightly Security Audit — Webhook trigger 2026-10-15 08:30",
   "run_id": "97ac8801-b3b3-467b-99f2-ff6b42b78119"
 }
 ```
@@ -392,12 +420,13 @@ Workspaces manage repositories, git worktree checkouts, execution sandboxes, and
 - `GET /api/workspaces`: List company project workspaces.
 - `POST /api/workspaces`: Create project workspace (`{"project_workspace": {"project_id": "...", "name": "Main Repo", "cwd": "/repo"}}`).
 - `GET /api/workspaces/:id`: Show workspace detail.
-- `PATCH /api/workspaces/:id`: Update workspace settings.
-- `DELETE /api/workspaces/:id`: Archive project workspace.
+- `PATCH /api/workspaces/:id`: Update project-workspace fields.
+- `PATCH /api/workspaces/:id/worktree-config`: Update worktree configuration.
+- `DELETE /api/workspaces/:id`: Archive the project workspace.
 
 ### 8.2 Execution Workspaces & Worktrees
 - `GET /api/workspaces/:id/exec-workspaces`: List execution workspaces (isolated worktrees or remote sandboxes).
-- `POST /api/workspaces/:id/exec-workspaces`: Provision execution workspace:
+- `POST /api/workspaces/:id/exec-workspaces`: Create an execution-workspace record (this call alone does not provision a remote environment):
   ```json
   {
     "execution_workspace": {
@@ -410,20 +439,24 @@ Workspaces manage repositories, git worktree checkouts, execution sandboxes, and
   ```
 - `GET /api/exec-workspaces/:id`: View execution workspace status.
 - `PATCH /api/exec-workspaces/:id`: Update execution workspace parameters.
-- `DELETE /api/exec-workspaces/:id`: Teardown and delete execution workspace.
-- `POST /api/exec-workspaces/:id/seed`: Seed worktree from base ref.
-- `POST /api/exec-workspaces/:id/secrets`: Inject company secrets into workspace environment.
-- `GET /api/exec-workspaces/:id/default-branch`: Auto-detect default git branch.
+- `DELETE /api/exec-workspaces/:id`: Attempt provider cancellation/release and mark the execution workspace closed; the record is retained.
+- `POST /api/exec-workspaces/:id/seed`: Persist the supplied `{"seed_config": {...}}` in execution-workspace metadata. This endpoint does not create or seed a filesystem worktree.
+- `POST /api/exec-workspaces/:id/secrets`: Persist the supplied `{"secret_mappings": {...}}` in execution-workspace metadata. This endpoint does not resolve company secrets or inject values into a process environment; do not submit plaintext credentials.
+- `GET /api/exec-workspaces/:id/default-branch`: Despite the route name, `:id` is a **project-workspace ID**. Returns that record's `default_ref`, otherwise `repo_ref`, otherwise `"main"`; it does not inspect the Git repository.
 
-### 8.3 Runtime Services & Port Leases
-- `GET /api/exec-workspaces/:id/services`: List background services running in the workspace.
-- `POST /api/exec-workspaces/:id/services`: Start runtime service (e.g., dev web server, Phoenix server).
-- `GET /api/services/:id`: Show service status, port, and health check.
-- `PATCH /api/services/:id/start`: Start stopped service.
-- `PATCH /api/services/:id/stop`: Stop service.
-- `PATCH /api/services/:id/restart`: Restart service.
-- `POST /api/exec-workspaces/:id/leases`: Lease a host port for an execution workspace.
-- `DELETE /api/leases/:id`: Revoke port lease.
+### 8.3 Runtime Services & Environment Leases
+- `GET /api/exec-workspaces/:id/services`: List runtime services for an execution workspace.
+- `POST /api/exec-workspaces/:id/services`: Create a stopped runtime-service record (for example, a dev web server or Phoenix server).
+- `GET /api/services/:id`: Show service status, port, URL, and health fields.
+- `PATCH /api/services/:id/start`: Set lifecycle status to `starting` and clear port/preview identity.
+- `PATCH /api/services/:id/stop`: Set lifecycle status to `stopped` and clear port/preview identity.
+- `PATCH /api/services/:id/restart`: Set lifecycle status to `starting` and clear port/preview identity.
+
+These lifecycle handlers update service records; they do not themselves launch or terminate OS processes.
+
+- `GET /api/exec-workspaces/:id/operations`: List workspace operations (optional `limit`).
+- `POST /api/exec-workspaces/:id/leases`: Create an environment lease associated with the execution workspace. This is not a host-port allocator; port data belongs to runtime services.
+- `DELETE /api/leases/:id`: Revoke an environment lease.
 
 ---
 
@@ -431,8 +464,8 @@ Workspaces manage repositories, git worktree checkouts, execution sandboxes, and
 
 Governance approvals require human authorization before sensitive actions can proceed.
 
-- `GET /api/approvals`: List company approvals, optionally filtered by `?status=pending|approved|denied`.
-- `POST /api/approvals`: Create approval request:
+- `GET /api/approvals`: List company approvals, optionally filtered by `?status=pending|approved|denied|cancelled`.
+- `POST /api/approvals`: Create an approval request (requires a company owner or admin role):
   ```json
   {
     "approval": {
@@ -443,8 +476,8 @@ Governance approvals require human authorization before sensitive actions can pr
     }
   }
   ```
-- `GET /api/approvals/:id`: Get approval details, status, and voters.
-- `PATCH /api/approvals/:id`: Resolve approval (requires board member or authorized user):
+- `GET /api/approvals/:id`: Get approval fields, status, payload, resolution metadata, and linked issue IDs.
+- `PATCH /api/approvals/:id`: Resolve an approval (company owner, admin, or board member with a writable company role; a viewer remains read-only):
   ```json
   {
     "approval": {

@@ -6,70 +6,65 @@ This guide covers production deployment, systemd service management, database mi
 
 ## 1. Operating Posture & Runtime Modes
 
-Cympho provides four global runtime modes to control agent dispatch and provider spend:
+The company menu controls runtime work for the **selected company**, not every tenant on the server. These browser POST actions require a signed-in company owner or admin, or a board member with a writable company role; viewers remain read-only. They require CSRF protection and are not agent REST endpoints.
 
-| Mode | Trigger | Behavior |
+| Company menu control | Trigger | Behavior |
 |---|---|---|
-| **Normal** | Default / `POST /runtime-control/resume` | Full autonomous dispatch across all issue priorities. |
-| **Low Power** | `POST /runtime-control/low-power` | Restricts automatic dispatcher selection to `critical` and `high` priority issues only. Routine background loops slow down. |
-| **Pause** | `POST /runtime-control/pause` | Halts automatic checkout and dispatch. Pending wakes remain safely queued in PostgreSQL. |
-| **Emergency Stop** | `POST /runtime-control/stop` | Immediately stops active orchestrator processes, cancels running database rows, signals registered adapter workers to terminate, and releases issue checkouts. |
+| **Full power** / **Resume agents** | `POST /runtime-control/resume` | Makes the company active and clears Low power. Eligible work at all priorities can dispatch, subject to runtime, budget, and capacity checks. |
+| **Low power** | `POST /runtime-control/low-power` | Restricts automatic dispatcher selection to `critical` and `high` priority issues. It is not a general throttle for all background jobs or a stop for active runs. |
+| **Pause company** | `POST /runtime-control/pause` | Pauses the company and its agents, stops active runtime sessions, cancels running rows, and releases issue checkouts. Pending wakes are preserved. |
+| **Stop company** | `POST /runtime-control/stop` | Performs the pause cleanup and also cancels queued wakes. Registered adapter sessions receive cancellation requests; check the result for sessions still registered. |
+
+**Production is not review mode by default.** The dispatcher defaults to enabled, and production starts background services unless application configuration explicitly disables them. `CYMPHO_ORCHESTRATOR_ENABLED` and the development background-service opt-ins are read by `config/dev.exs`, not by production runtime configuration. Setting the development flag to `0` in a production environment file does not establish a dispatch-disabled review environment. Starting or restarting the production service can resume work immediately.
 
 ### 1.1 Issue-Level Pause
 Operators can freeze an individual runaway issue without pausing the whole agent or company:
-- Toggle **Pause** on the issue detail page (`/issues/:id`).
+- Choose **Pause agents** on the issue detail page (`/issues/:id`); **Resume agents** clears the pause.
 - Sets `monitor_state["issue_runtime"]["paused"] = true`.
-- The dispatcher immediately skips the issue and rejects wake events until resumed.
+- The dispatcher skips the issue and wake creation rejects it until resumed.
 
 ---
 
 ## 2. Production Deployment & Systemd Service
 
-### 2.1 File System Layout
-In a standard production deployment (`deploy.sh` layout):
+### 2.1 Choose the Deployment Workflow
+
+The repository supplies two different workflows. **`deploy.sh` is not an upgrade continuation for `install.sh`.**
+
+| | Interactive production installer (`install.sh`) | Maintainer release deployment (`deploy.sh`) |
+|---|---|---|
+| Intended use | First bootstrap on a Debian/Ubuntu VPS with systemd, using the Debian/Ubuntu `apt` path | Deployment to the maintainer's prepared Linux host over SSH; builds in Docker, runs the release natively |
+| Source | A clean Git checkout at an exact commit, staged into a root-owned, read-only snapshot under `/var/lib/cympho/source/` | Attested source and timestamped releases under the fixed `/opt/cympho` layout |
+| Application environment | `.env` in the original installation checkout, referenced by the generated systemd unit | `/etc/cympho.env` |
+| Reverse proxy | Caddy; the domain is prompted during installation | Nginx and Certbot; checked-in defaults target `cympho.llmotions.com` |
+| Persistent storage | `/var/lib/cympho/data/uploads` and `/var/lib/cympho/data/import-transfers` | `/opt/cympho/data/uploads` and `/opt/cympho/data/import-transfers` |
+| Database / owner | Provisions the database on first bootstrap and seeds the supplied admin and company | Expects PostgreSQL to be provisioned separately; does not seed an owner |
+
+Run the installer from a terminal in the checkout, not through a pipe. Production requires a clean Git checkout with no tracked changes or untracked, non-ignored files. It is **first-bootstrap-only** once `/etc/systemd/system/cympho.service` exists, including a symlink at that path. There is **no managed in-place updater**. A retry after an attempt interrupted before the managed systemd unit was published must retain its valid `.env`; validation reuses existing credentials rather than rotating them. Do not delete the unit or environment file to bypass these checks. Unsafe environment/source paths are refused, and Caddy candidates are validated before activation, with guarded restoration on failure.
+
+The maintainer workflow is a **separate fixed-layout workflow**. Its checked-in unit fixes the app, service and Unix account to `cympho`, the root to `/opt/cympho`, the environment to `/etc/cympho.env`, and the port to `4000`; incompatible overrides are rejected. Its host/domain defaults and certificate setup are maintainer-specific, not requirements for other installations.
+
+### 2.2 Maintainer File System Layout and Unit
+
+This layout applies only to `deploy.sh`:
+
 ```text
 /opt/cympho/
-├── current -> /opt/cympho/releases/20261015120000   # Active release symlink
-├── releases/                                       # Immutable timestamped releases
+├── current                 # Symlink to the active immutable release
+├── releases/               # Timestamped releases
+├── sources/                # Attested build source snapshots
 ├── data/
-│   ├── uploads/                                    # Persistent user attachment storage
-│   └── import-transfers/                           # Resumable company import spool
-└── db.env                                          # Restricted database environment file
-/etc/cympho.env                                     # Production application environment file
-/etc/systemd/system/cympho.service                  # Systemd service unit
+│   ├── uploads/            # Persistent user attachment storage
+│   └── import-transfers/   # Resumable company import spool
+├── claude-home/            # Writable local CLI configuration
+└── db.env                  # Restricted database environment file
+/etc/cympho.env             # Production application environment file
+/etc/systemd/system/cympho.service
 ```
 
-### 2.2 Systemd Unit Configuration
-`/etc/systemd/system/cympho.service`:
-```ini
-[Unit]
-Description=Cympho Autonomous Company OS
-After=network.target postgresql.service
-Wants=postgresql.service
+Use [`deploy/cympho.service`](../deploy/cympho.service) as the source of truth for this workflow, not as a replacement for the installer-generated unit. It runs as `cympho:cympho` from `/opt/cympho/current`, reads `/etc/cympho.env` (and optional `/etc/cympho-git.env`), and starts `bin/cympho start`. It uses `Restart=on-failure`, `ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, and `PrivateTmp=true`; its explicit writable paths are the upload directory, import spool, and CLI home.
 
-[Service]
-Type=exec
-User=cympho
-Group=cympho
-WorkingDirectory=/opt/cympho/current
-EnvironmentFile=/etc/cympho.env
-ExecStart=/opt/cympho/current/bin/cympho start
-ExecStop=/opt/cympho/current/bin/cympho stop
-Restart=always
-RestartSec=5
-LimitNOFILE=65536
-TimeoutStartSec=60
-TimeoutStopSec=30
-
-# Hardened security sandbox
-ProtectSystem=full
-ProtectHome=true
-NoNewPrivileges=true
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-```
+The installer instead generates a unit pointing directly at its sealed source snapshot's `_build/prod/rel/cympho/bin/cympho` and the original checkout's `.env`. Inspect the installed unit before choosing paths for maintenance.
 
 ### 2.3 Managing the Service
 ```bash
@@ -92,95 +87,108 @@ sudo journalctl -u cympho -f
 
 ## 3. Production Environment & Secrets
 
-Never commit real credentials to repository configuration or environment files. In staging or recovery, verify system behavior in review mode before enabling autonomous background execution.
+Never commit real credentials to repository configuration or environment files. Protect and back up the environment file separately from the release. Production does not inherit development's review mode; keep the service stopped or use an explicitly isolated recovery environment until execution is intended.
 
-Production enforces **fail-closed secret validation**. `config/runtime.exs` will abort application boot if any of the following required variables are missing:
+**Operational requirements are not all boot-time checks.** [`config/runtime.exs`](../config/runtime.exs) explicitly rejects missing/empty encryption keys, missing JWT environment variables, and missing or unsafe import spool paths. Other values still need correct production configuration even where that file supplies a default or does not validate them.
 
-| Variable | Description | Requirement |
-|---|---|---|
-| `DATABASE_URL` | PostgreSQL connection string (`ecto://user:pass@127.0.0.1:5432/cympho_prod`) | Required |
-| `SECRET_KEY_BASE` | Phoenix secret key base (min 64 bytes) | Required |
-| `CYMPHO_ENCRYPTION_KEY` | AES encryption key for company secrets (min 32 bytes) | Required (fail-closed) |
-| `CYMPHO_USER_JWT_SECRET` | Secret for signing user authentication JWTs | Required (fail-closed) |
-| `CYMPHO_AGENT_JWT_SECRET` | Secret for signing agent heartbeat JWTs | Required (fail-closed) |
-| `APP_HOST` | Production domain name (`cympho.llmotions.com`) | Required |
-| `LIVE_VIEW_SALT` | Signing salt for LiveView sessions | Required |
-| `POOL_SIZE` | Database connection pool size (default: 25) | Optional (integer) |
-| `CYMPHO_IMPORT_SPOOL_DIR`| Persistent directory for resumable imports (`/opt/cympho/data/import-transfers`) | Required in prod |
-| `CYMPHO_UPLOADS_DIR` | Persistent directory for file attachments (when not using S3) | Optional |
-| `SENTRY_DSN` | Sentry exception reporting endpoint | Optional |
+| Variable | Production requirement and actual validation |
+|---|---|
+| `DATABASE_URL` | Set the real PostgreSQL connection URL. Operationally required for the supplied deployments; runtime configuration applies it when present rather than explicitly rejecting absence. Installer and maintainer database names differ; use the installed environment, not a copied example. |
+| `SECRET_KEY_BASE` | Set a high-entropy value of at least 64 bytes for Phoenix sessions. Runtime configuration applies it when present; the cookie store enforces its requirement, not a dedicated `runtime.exs` presence check. |
+| `CYMPHO_ENCRYPTION_KEY` | **Exactly 32 bytes**, consumed as the raw AES-256-GCM key; no hex/base64 decoding is performed. Missing/empty fails production configuration. Exact length is checked when encrypted secret storage uses the key, not by `runtime.exs`. |
+| `CYMPHO_USER_JWT_SECRET` / `CYMPHO_AGENT_JWT_SECRET` | Supply separate high-entropy signing secrets. Production uses `System.fetch_env!`, so an unset variable aborts configuration; it does not explicitly reject empty strings or enforce a minimum length. Do not use empty values. |
+| `APP_HOST` | Set the bare public hostname, without scheme or path. Defaults to `localhost` if absent; that is not a usable public production default. |
+| `LIVE_VIEW_SALT` | Set a per-install signing salt. Runtime configuration otherwise uses a fixed fallback; absence is not a fail-closed check. |
+| `CYMPHO_TRUSTED_PROXY_IPS` | Comma-separated IP addresses or CIDRs for the immediate reverse proxy. Defaults to none; supplied workflows set `127.0.0.1,::1`. Invalid entries raise. Trust only the proxy peers that may assert HTTPS/client addresses. |
+| `CYMPHO_BOOTSTRAP_SECRET` | Needed for first-owner browser setup on an empty production instance. Optional at boot, but if set must be at least 32 bytes. Without it, `/setup` is unavailable until an owner is provisioned another way. |
+| `CYMPHO_RESOURCE_PROFILE` | `low`, `balanced` (default), or `throughput`; other values raise. See section 6. |
+| `POOL_SIZE` | Optional positive-integer override. Defaults by profile: `5`, `10`, or `25`, respectively, when configuring `DATABASE_URL`. |
+| `CYMPHO_IMPORT_SPOOL_DIR` | Required absolute persistent directory. Production rejects temporary paths and release payload paths. Use the workflow's durable `data/import-transfers` directory. |
+| `CYMPHO_UPLOADS_DIR` | Set a durable directory when using local attachment storage. Not mandatory at boot: the fallback is `priv/static/uploads`, which is unsuitable for immutable releases. Both supplied workflows set a durable path. |
+| `S3_BUCKET` | Optional alternative attachment backend. When set, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are fetched as required environment variables. The import spool is still required. |
+| `CYMPHO_DASHBOARD_USER` / `CYMPHO_DASHBOARD_PASSWORD` | Optional separate instance-operator credentials for `/beam`. The route returns 404 unless both are nonblank. |
+| `SENTRY_DSN` | Optional Sentry exception reporting endpoint. |
 
-Generate secrets using Mix:
+For a new installation, generate each secret independently and store it securely:
+
 ```bash
+# SECRET_KEY_BASE, each JWT secret, or a first-owner bootstrap secret
 mix phx.gen.secret
+
+# CYMPHO_ENCRYPTION_KEY: 32 ASCII characters are 32 raw bytes
+mix phx.gen.secret 32
+
+# LIVE_VIEW_SALT
+mix phx.gen.secret 32
 ```
+
+Do not use the default-length generated secret as the AES key, and do not rotate an existing encryption key without a migration plan for stored ciphertext. The installer already seeds an admin and owner membership; it does not need browser `/setup`. `deploy.sh` does not generate `CYMPHO_BOOTSTRAP_SECRET` or seed that owner, so first-owner setup on its empty database requires deliberate provisioning.
+
+The durable upload directory (or S3 bucket), import spool, database, and encryption key are separate recovery assets. Replacing a release must not replace or delete them.
 
 ---
 
 ## 4. Production Database Migrations
 
-In production releases (where `mix` is not installed on the target host), migrations are executed via the compiled release entry point:
+A compiled release can run migrations without Mix. Run it **as the service identity and with the service environment file**; invoking `bin/cympho eval` from an unrelated login shell supplies neither. Do not shell-source a systemd environment file.
+
+For the fixed maintainer layout, the following follows `deploy.sh`'s transient-unit pattern. Take a database backup and do not run it concurrently with a deployment:
 
 ```bash
-# Run pending migrations
-/opt/cympho/current/bin/cympho eval "Cympho.Release.migrate"
-
-# Roll back to a specific migration version if needed
-/opt/cympho/current/bin/cympho eval "Cympho.Release.rollback(Cympho.Repo, 20261007000001)"
+sudo systemd-run --wait --pipe --collect --quiet \
+  --uid=cympho --gid=cympho \
+  --property=EnvironmentFile=/etc/cympho.env \
+  --property=PrivateTmp=true \
+  --working-directory=/opt/cympho/current \
+  --setenv=RELEASE_TMP=/tmp \
+  /opt/cympho/current/bin/cympho eval 'Cympho.Release.migrate'
 ```
 
-> **Connection Safety**: `Cympho.Release.migrate` automatically clamps its migration pool size to `2`. This ensures migrations running during deployments do not exhaust PostgreSQL's `max_connections` or starve the active application.
+For an installer deployment, use the release path and `.env` path in its installed unit instead; the `/opt` and `/etc/cympho.env` paths above do not apply. `deploy.sh` already runs migrations against its new release before activating it.
+
+`Cympho.Release.rollback/2` is also available through release `eval`, using the same identity/environment pattern and a deliberately chosen repository/version. Review the migration's reversibility and application compatibility before using it. The deploy script's release rollback **does not reverse database migrations**.
+
+> **Connection Budget**: Both release migration and rollback tasks use a pool size of `2`, reducing the extra database connections alongside the live app. This does not guarantee spare capacity on an already-exhausted PostgreSQL server.
 
 ---
 
 ## 5. Reverse Proxy & SSL Configuration
 
-Cympho runs under Bandit HTTP server binding loopback port `4000` (or `4329`). A reverse proxy (Nginx or Caddy) terminates HTTPS on port 443 with Let's Encrypt certificates.
+The supplied production workflows put Bandit on `127.0.0.1:4000` behind a TLS-terminating reverse proxy. `4329` is the development default, not their production listener. Production generates public HTTPS URLs on port 443; `HTTP_BIND_IP` can override the loopback bind in custom deployments, which need their own network isolation.
 
-### 5.1 Nginx Reverse Proxy Configuration
-```nginx
-server {
-    server_name cympho.llmotions.com;
-    listen 80;
-    return 301 https://$host$request_uri;
-}
+### 5.1 Proxy Configuration by Workflow
 
-server {
-    server_name cympho.llmotions.com;
-    listen 443 ssl http2;
+- **Installer / Caddy:** the prompted bare domain must resolve to the server before activation. `install.sh` writes `/etc/caddy/cympho.caddy` with `reverse_proxy 127.0.0.1:4000` and a managed import in `/etc/caddy/Caddyfile`. It validates the candidate and final configuration before reload. Local exact-revision readiness is checked by the installer; verify public HTTPS separately.
+- **Maintainer / Nginx:** `deploy.sh` manages a domain-specific site under `/etc/nginx/sites-available/`, linked from `sites-enabled`. New sites forward WebSocket upgrades and HTTPS information to port 4000, and Certbot configures TLS. It checks both local and public exact-revision readiness. The domain, DNS and certificate notes in section 5.2 describe this workflow, not a universal Cympho host.
 
-    ssl_certificate /etc/letsencrypt/live/cympho.llmotions.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/cympho.llmotions.com/privkey.pem;
+For both workflows, `CYMPHO_TRUSTED_PROXY_IPS=127.0.0.1,::1` trusts the local proxy. Production only honors `X-Forwarded-Proto: https` from a trusted immediate peer; forwarding the header without configuring that trust is insufficient. If your proxy is elsewhere, allow only its actual addresses/CIDRs. Do not broaden trust to arbitrary clients to fix redirect loops.
 
-    location / {
-        proxy_pass http://127.0.0.1:4000;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
-    }
-}
-```
+### 5.2 Untrusted Runtime Previews & Maintainer DNS
 
-### 5.2 Untrusted Runtime Previews & Production DNS
-In production, production previews are disabled. Production DNS ownership requires only `cympho.llmotions.com`. Existing-install migration is reconciled to main-only by `deploy.sh`, which automatically removes legacy `PREVIEW_HOST` settings and aligns web certificates with single-origin production hosting. Untrusted preview content is never routed through `cympho.llmotions.com` to prevent cross-site scripting and cookie leakage across tenant boundaries.
+With the supplied workflows, **production previews are disabled**: production defaults to no preview host, and both scripts remove stale `PREVIEW_HOST` assignments. The runtime can accept an explicitly configured, separate preview origin in a custom deployment, but neither workflow provisions one. Never serve untrusted previews from the authenticated application origin.
+
+**Maintainer-specific:** for the checked-in `deploy.sh` domain default, production DNS ownership requires only `cympho.llmotions.com`. Existing fixed-layout deployments are reconciled to main-only by `deploy.sh`, which removes legacy `PREVIEW_HOST` settings, unlinks the legacy preview Nginx site, and reconciles the application's certificate to the chosen domain without revoking or deleting working certificates. Operators of that host can retire legacy preview DNS records after confirming nothing else uses them. Other installations use their own `APP_HOST` and DNS; this is not an installer upgrade procedure.
 
 ---
 
 ## 6. Resource Profiles & Memory Safety
 
-Cympho uses named resource profiles to enforce multi-tiered concurrency boundaries:
-1. **Total Concurrent Runs**: Overall ceiling for agent executions across all adapters.
-2. **Local Process Concurrency**: Bounded by `CYMPHO_MAX_LOCAL_AGENT_RUNS` to limit simultaneous execution of local CLI adapters (Claude Code, Cursor, Codex).
-3. **Memory Admission Threshold**: Bounded by `CYMPHO_LOCAL_AGENT_MEMORY_RESERVE_MB` (default: 512 MB). This gate evaluates available host/cgroup memory before launching an agent process. Note that this is not a per-process memory reservation; it is a system-level admission threshold. Setting `CYMPHO_LOCAL_AGENT_MEMORY_RESERVE_MB=0` selects a disabled memory gate.
-4. **Host Cgroup Compatibility**: On environments that are not cgroup-aware, memory inspection falls back to `/proc/meminfo`.
-5. **Operating System Dependencies**: Package dependencies for external CLIs and tooling follow the Debian/Ubuntu `apt` path.
-6. **Unified Architecture**: Agent dispatch and supervision run directly within the BEAM supervision tree and are not a separately running Cympho service.
+`CYMPHO_RESOURCE_PROFILE` selects defaults for database/HTTP pools and runtime admission. It defaults to `balanced`; both supplied workflows generate that profile for new environments.
+
+| Profile | Repo pool | Finch pool | Total runs | Local-process runs | Memory reserve (MB) |
+|---|---:|---:|---:|---:|---:|
+| `low` | 5 | 2 | 1 | 1 | 384 |
+| `balanced` | 10 | 5 | 3 | 2 | 768 |
+| `throughput` | 25 | 10 | CPU-derived | 4 | 1,536 |
+
+The throughput total is twice the number of online BEAM schedulers, clamped to 4–32. These are defaults, not measurements of what a particular VPS can sustain.
+
+1. **Total Concurrent Runs**: `CYMPHO_MAX_CONCURRENT_AGENTS` overrides the overall admission ceiling across adapters.
+2. **Local Process Concurrency**: `CYMPHO_MAX_LOCAL_AGENT_RUNS` separately limits local CLI/process executions. Its default is capped by the effective total; an explicit local limit above that total is rejected.
+3. **Memory Admission Threshold**: `CYMPHO_LOCAL_AGENT_MEMORY_RESERVE_MB` gates new local processes on available host/cgroup memory. This is **not a per-process memory reservation**. The default is 768 MB for `balanced`, not a universal 512 MB. All these overrides must be positive integers: **`CYMPHO_LOCAL_AGENT_MEMORY_RESERVE_MB=0` is rejected**, not a supported way to disable the gate. Memory admission is enabled in production; development/test configuration differs.
+4. **Host Cgroup Compatibility**: On Linux the probe combines `/proc/meminfo` with detected cgroup limits. Hosts without a detected cgroup memory constraint use the host sample. Unavailable required memory data causes admission to fail closed, rather than ignoring a detected constraint.
+5. **Pool Overrides**: `POOL_SIZE` and `CYMPHO_FINCH_POOL_SIZE` are positive-integer overrides; measure database checkout latency and host load before raising them.
+6. **Unified Architecture**: Agent dispatch and supervision run directly within the BEAM supervision tree and are not a separately running Cympho service. External local CLI processes still consume their own host resources.
 
 ---
 
@@ -189,10 +197,7 @@ Cympho uses named resource profiles to enforce multi-tiered concurrency boundari
 Input prompts default to **100,000 UTF-8 bytes** (configurable via `CYMPHO_PROMPT_INPUT_BUDGET_BYTES` or per-agent `input_budget_bytes`).
 
 ### Context Trimming Hierarchy
-When prompt size exceeds budget, optional sections are trimmed in strict order:
-1. Historical completed sub-issue summaries
-2. Older comment history
-3. File attachments (replaced with omission notice)
+When the prompt exceeds its budget, optional sections are omitted in a deterministic order, with an omission notice. Attachments are removed first, followed by optional team/company/coordination context, then historical context and other optional sections. The exact ordered list is `Cympho.AgentPromptBudget.optional_trim_order/0` in [`lib/cympho/agent_prompt_budget.ex`](../lib/cympho/agent_prompt_budget.ex); required sections are not candidates for trimming.
 
 ### Protected Content
 The following sections are **never trimmed**:
@@ -207,26 +212,19 @@ If the protected content alone exceeds the input budget, the run halts with a cl
 ## 8. Database Backups & Disaster Recovery
 
 ### 8.1 Database Backup (`pg_dump`)
-Run scheduled nightly backups using PostgreSQL's custom compressed archive format:
+Schedule backups using PostgreSQL's custom archive format. This example uses the maintainer deployment's default role/database (`cympho`); the installer instead creates `cympho_user` / `cympho_prod`. Confirm the actual host, port, database and credentials in the installed environment, and use a protected backup destination writable by the backup operator.
+
 ```bash
-pg_dump -Fc -h 127.0.0.1 -U cympho cympho_prod > /var/backups/cympho_$(date +%Y%m%d_%H%M%S).dump
+pg_dump -Fc -h 127.0.0.1 -p 5432 -U cympho cympho > /var/backups/cympho_$(date +%Y%m%d_%H%M%S).dump
 ```
 
 ### 8.2 Database Restore (`pg_restore`)
 Before restoring:
-1. Stop the Cympho service: `sudo systemctl stop cympho`.
-2. Restore database:
-   ```bash
-   pg_restore --clean --if-exists -h 127.0.0.1 -U cympho -d cympho_prod /var/backups/cympho_backup.dump
-   ```
-3. Run release migration check:
-   ```bash
-   /opt/cympho/current/bin/cympho eval "Cympho.Release.migrate"
-   ```
-4. Start service in Review Mode first to inspect state before enabling background agents:
-   ```bash
-   sudo systemctl start cympho
-   ```
+1. Take a current backup and stop the application service: `sudo systemctl stop cympho`. This stops the web process; it does not turn the production release into a dispatch-disabled review environment.
+2. Restore a selected backup with `pg_restore --clean --if-exists` against the intended database. This is destructive: verify the destination and the backup first. Use the installed database URL's host, port, database and role, not values copied from another workflow.
+3. Run the release migration command in section 4, with the service identity **and the environment file**. Adapt both release and environment paths to the installed unit; do not shell-source that file.
+4. Inspect the restored data using a deliberate recovery plan, backups, and logs before starting production. `sudo systemctl start cympho` starts the normal production configuration; it is **not** a safe “review mode” or dispatch-disabled check. If you need dispatch disabled, build an explicitly isolated recovery environment with configuration that actually disables the relevant services, and keep it off the production network until verified.
+5. Once the restored release and configuration are approved, start the service and validate local/public health. Expect background services and eligible dispatch to operate according to the production configuration; use the company **Pause company** or **Stop company** control only after authentication if further runtime intervention is needed.
 
 ### 8.3 Company Blueprint Exports
 For portable, database-independent tenant backups, export individual company packages (`/companies/:id/export`). Note that package exports intentionally omit secret keys; restore credentials separately via the in-app secret store.
@@ -236,11 +234,11 @@ For portable, database-independent tenant backups, export individual company pac
 ## 9. Incident Response Playbook
 
 When an operational anomaly or runaway agent is detected:
-1. **Emergency Stop**: Click **Stop** on the Operations Console (`/operations`) or issue `POST /runtime-control/stop`.
-2. **Inspect Run Logs**: Review the issue's runtime ledger and recent tool-call traces at `/tool-call-traces`.
-3. **Inspect BEAM Metrics**: Open `/beam` to check process mailboxes, ETS table growth, and memory distribution.
-4. **Credential Revocation**: If an agent leaked credentials or misbehaved, revoke affected API keys immediately in **Settings -> Secrets**.
-5. **Resume in Low Power**: Address the root cause, verify adapter configuration, and resume in **Low Power Mode** before returning to full power.
+1. **Stop the company runtime**: In the selected company's menu choose **Stop company** (or issue the authenticated `POST /runtime-control/stop`). This cancels queued wakes as well as active work; use **Pause company** when queued wakes should remain.
+2. **Inspect run state**: Review the issue's runtime ledger and the **Step log** at `/tool-call-traces`. The trace page is not a universal event recorder: it displays persisted MCP tool calls and tool-use messages that the runner successfully extracts from a provider response; ordinary adapter output, prompts, and provider events without those shapes do not automatically become traces.
+3. **Inspect BEAM metrics**: Open `/beam` with the separately configured instance-operator Basic Auth credentials. The route is 404 when `CYMPHO_DASHBOARD_USER` and `CYMPHO_DASHBOARD_PASSWORD` are not both configured; it is not a company-role screen. Use it for process mailboxes, ETS, memory, sockets, request logging, and configured telemetry metrics.
+4. **Revoke credentials**: Revoke or rotate leaked provider credentials at their issuer, then update the stored values in **Settings → Keys and secrets** (`/settings/secrets`). Changing a stored secret is not provider-side revocation.
+5. **Resume cautiously**: Keep the company paused until the root cause and adapter configuration are verified. **Resume agents** returns it to **Full power**; **Low power** is a separate control for an active company, not an atomic low-power resume or a dispatch-disabled recovery mode. These controls do not disable the server-wide dispatcher.
 
 ---
 
@@ -264,11 +262,11 @@ Under a hard stop, a runtime is only started if its cost can be `reported`, `pri
 - **Reports no usage** (Cursor, HTTP, OpenClaw, Agrenting, generic process commands): allowed only as flat rate.
 
 ### 10.2 Setting pricing: the Billing fieldset
-Open the agent, then **Configuration** and **Billing**:
+Open the agent, then **Setup** (the `configuration` tab) and **Billing**:
 - **Billing mode**: Metered (the default) or Flat rate.
 - **Input, output and cached input USD per million tokens**, for the agent's current model. Set a model first; with no model the fieldset says "Set a model first".
 
-Saving a built-in runtime profile keeps these settings. The `process-codex` and `codex-mini` profiles ship with the gpt-5.4-mini list price (input 0.75, cached input 0.075, output 4.50 USD per million tokens: OpenAI standard-tier list price, checked 2026-10-19). Regional (data-residency) processing adds 10%, so enter 1.1x these values if your key is billed that way. If the agent signs in with a ChatGPT subscription rather than an API key, the list price over-counts; switch that agent to Flat rate.
+Saving a built-in runtime profile keeps these settings. The `process-codex` and `codex-mini` profiles currently carry the **historical record** of the gpt-5.4-mini list price (input 0.75, cached input 0.075, output 4.50 USD per million tokens: OpenAI standard-tier list price, checked 2026-10-19). Treat that date and provider as part of the record; this guide does not refresh or guarantee provider pricing. Regional (data-residency) processing adds 10% according to that recorded note, so enter 1.1x these values only if your key is billed that way. If the agent signs in with a ChatGPT subscription rather than an API key, the list price over-counts; switch that agent to Flat rate.
 
 Flat rate covers only the agent's own runtime profile. If a run falls back to another runtime profile, that runtime must be priceable itself: it reports a cost, or rates exist for its model, from the fallback profile or from the agent's own rates (the agent's win). Otherwise the fallback is skipped and the next one is tried.
 
@@ -311,7 +309,7 @@ Claude Code reports a run's USD cost in a single result envelope, printed when t
 
 ## 12. Operations Guide Index
 
-- [Quickstart Guide](QUICKSTART.md): Local development, seeding, and review mode.
+- [Quickstart Guide](QUICKSTART.md): Local development, seeding, and development-only review mode.
 - [MCP API Reference](MCP_API_REFERENCE.md): Model Context Protocol server tools and schemas.
 - [REST API Reference](REST_API.md): Comprehensive JSON API endpoint reference.
 - [Scheduled Routines & Webhooks](ROUTINE_WEBHOOKS.md): Quantum cron and signed HMAC webhooks.

@@ -57,6 +57,34 @@ defmodule Cympho.DocsLinkValidationTest do
              "Found broken internal relative links in documentation: #{inspect(broken_links)}"
     end
 
+    test "README tour documents the current interface using fictional demo data" do
+      readme = File.read!(Path.join(@repo_root, "README.md"))
+
+      assert readme =~ "Paper & Ink"
+      assert readme =~ "fictional local demo data"
+      assert readme =~ "Simple view"
+      assert readme =~ "Advanced view"
+      refute readme =~ "screens/readme-2026-06-17-"
+
+      for screen <- ~w(home tasks board team spending home-dark home-mobile) do
+        assert readme =~ "screens/readme-#{screen}.png"
+      end
+    end
+
+    test "README distinguishes supported tool transport and development defaults" do
+      readme = File.read!(Path.join(@repo_root, "README.md"))
+
+      assert readme =~ "not a drop-in standard MCP transport"
+      assert readme =~ "tool` / `args"
+      assert readme =~ "trace persistence is best-effort"
+      assert readme =~ "exactly 32 bytes"
+      assert readme =~ "Production does **not** inherit"
+      assert readme =~ "CYMPHO_START_HEARTBEAT_WATCHDOG=1"
+      assert readme =~ "CYMPHO_START_HEALTH_CHECKER=1"
+      refute readme =~ "recording every tool invocation"
+      refute readme =~ "verified timer-free"
+    end
+
     test "all user guides in docs/ are indexed in README.md" do
       readme_path = Path.join(@repo_root, "README.md")
       readme_content = File.read!(readme_path)

@@ -108,7 +108,7 @@ defmodule Cympho.DocumentationSurfaceTest do
     refute service =~ "After=docker.service"
   end
 
-  test "operator docs state production previews are disabled and only cympho.llmotions.com is configured" do
+  test "operator docs state supplied production workflows disable previews" do
     readme = File.read!("README.md")
     operations = File.read!("docs/OPERATIONS.md")
     security = File.read!("SECURITY.md")
@@ -119,20 +119,33 @@ defmodule Cympho.DocumentationSurfaceTest do
     assert security =~ ~r/production previews are disabled/i
   end
 
-  test "README and operator docs describe existing-install migration and DNS ownership" do
+  test "deployment docs distinguish installer bootstrap from maintainer migration" do
     readme = File.read!("README.md")
     operations = File.read!("docs/OPERATIONS.md")
 
-    assert readme =~ ~r/DNS ownership is solely for `cympho\.llmotions\.com`/
-    assert readme =~ ~r/operators can safely retire legacy preview DNS\s+records/
-    assert readme =~ ~r/reconciles the application certificate to\s+main-only/
-    assert readme =~ ~r/without revoking or deleting valid working\s+certificates/
-    assert readme =~ ~r/strips stale\s+production `PREVIEW_HOST` entries/
-    assert readme =~ ~r/preserving `POOL_SIZE=5`/
+    for doc <- [readme, operations] do
+      assert doc =~ "/var/lib/cympho"
+      assert doc =~ "/opt/cympho"
+      assert doc =~ "not an upgrade continuation"
+      assert doc =~ "PREVIEW_HOST"
+      assert doc =~ ~r/without revoking or deleting (?:valid )?working\s+certificates/
+    end
 
-    assert operations =~ ~r/Production DNS ownership requires only `cympho\.llmotions\.com`/
-    assert operations =~ ~r/reconciled to main-only by `deploy\.sh`/
-    assert operations =~ ~r/automatically removes legacy `PREVIEW_HOST`/
+    assert readme =~ "not a universal product default"
+    assert operations =~ "Maintainer-specific"
+    assert operations =~ "Other installations use their own"
+    refute readme =~ ~r/DNS ownership is solely for `cympho\.llmotions\.com`/
+  end
+
+  test "API and operator docs qualify workspace effects and board authority" do
+    api = File.read!("docs/REST_API.md")
+    operations = File.read!("docs/OPERATIONS.md")
+
+    assert api =~ "does not create or seed a filesystem worktree"
+    assert api =~ "does not resolve company secrets or inject values"
+    assert api =~ "does not inspect the Git repository"
+    assert operations =~ "board member with a writable company role"
+    assert operations =~ "viewers remain read-only"
   end
 
   test "deploy.sh safely reconciles application certificate without deleting working certificates" do
@@ -172,8 +185,9 @@ defmodule Cympho.DocumentationSurfaceTest do
 
     assert operations =~ "host/cgroup memory"
     assert operations =~ "not a per-process memory reservation"
-    assert operations =~ "disabled memory gate"
-    assert operations =~ "not cgroup-aware"
+    assert operations =~ "CYMPHO_LOCAL_AGENT_MEMORY_RESERVE_MB=0` is rejected"
+    assert operations =~ "unavailable" or operations =~ "Unavailable"
+    assert operations =~ "fail closed"
     assert operations =~ "Debian/Ubuntu `apt` path"
     assert operations =~ ~r/not a\s+separately running Cympho service/
     assert quickstart =~ "named resource profile"

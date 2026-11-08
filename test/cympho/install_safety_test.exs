@@ -136,6 +136,39 @@ defmodule Cympho.InstallSafetyTest do
     assert restart_offset < caddy_activation_offset
   end
 
+  test "fresh installer secret commands succeed with the pinned Phoenix generator" do
+    assignments =
+      Regex.scan(
+        ~r/^ *([A-Z_]+)=\$\(mix phx\.gen\.secret(?: \d+)?\) *$/m,
+        File.read!("install.sh")
+      )
+
+    variables =
+      ~w(SECRET_KEY_BASE CYMPHO_ENCRYPTION_KEY CYMPHO_USER_JWT_SECRET CYMPHO_AGENT_JWT_SECRET LIVE_VIEW_SALT)
+
+    assert Enum.sort(Enum.map(assignments, &Enum.at(&1, 1))) == Enum.sort(variables)
+
+    commands = Enum.map_join(assignments, "\n", &hd/1)
+    lengths = Enum.map_join(variables, "\n", &~s(printf '%s\\n' "${##{&1}}"))
+
+    {output, status} =
+      System.cmd("bash", ["-c", "set -e\n" <> commands <> "\n" <> lengths],
+        env: [{"MIX_ENV", "test"}],
+        stderr_to_stdout: true
+      )
+
+    assert status == 0, output
+
+    [session, encryption, user_jwt, agent_jwt, live_view] =
+      output |> String.split() |> Enum.map(&String.to_integer/1)
+
+    assert session >= 64
+    assert encryption == 32
+    assert user_jwt >= 32
+    assert agent_jwt >= 32
+    assert live_view >= 32
+  end
+
   test "README downloads the repository before invoking the interactive installer" do
     readme = File.read!("README.md")
 

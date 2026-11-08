@@ -50,5 +50,4 @@ erl_crash.dump
 
 # Browser test artifacts
 .playwright-mcp/
-*.png
 issues-snapshot.md

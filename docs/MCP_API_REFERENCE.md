@@ -1,6 +1,6 @@
 # Model Context Protocol (MCP) API Reference
 
-Cympho implements a native [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server at `/api/mcp`. This enables external AI agents, autonomous models, and developer tools (such as Claude Code, Cursor, Codex, or custom CLI harnesses) to discover, inspect, and execute company tools through a standardized, governed interface.
+Cympho exposes a **custom authenticated JSON tool API with MCP-style descriptors**. The two routes are `GET /api/mcp/tools` and `POST /api/mcp/call`; there is no `/api/mcp` base endpoint. The controller accepts `tool`/`args` JSON, not a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) JSON-RPC transport. Direct compatibility with standard MCP clients is not established: use these HTTP endpoints from a custom harness, or supply a protocol bridge for clients such as Claude Code or Cursor.
 
 ---
 
@@ -8,10 +8,10 @@ Cympho implements a native [Model Context Protocol (MCP)](https://modelcontextpr
 
 The Cympho MCP server is implemented in `Cympho.Mcp.Server` (`lib/cympho/mcp/server.ex`) and exposed via `CymphoWeb.McpController` (`lib/cympho_web/controllers/mcp_controller.ex`).
 
-### 1.1 Strict Multi-Tenant Scoping
-Every MCP request requires an authenticated agent. The server extracts the agent's `company_id` directly from the authenticated agent record.
-- **No Cross-Tenant Leakage**: Callers cannot pass or override `company_id` in request payloads. All database queries and operations are strictly scoped to the calling agent's company.
-- **Actor Attribution**: All mutations record the invoking agent's ID as the actor, preserving verifiable provenance.
+### 1.1 Company Scoping
+Both endpoints require an authenticated agent assigned to a company. Built-in tools take `company_id` from that agent record, not from request arguments; issue/project/agent lookups use that company scope.
+- **Actor Attribution**: Built-in issue creation records the invoking agent as actor and creator; comment creation records that agent as the author.
+- **Plugin Boundary**: Dynamic tools are company-scoped and grant-checked before invocation. The plugin receives the authenticated `company_id` and `agent_id` as context; its implementation remains responsible for its own data access and side effects.
 
 ### 1.2 Authentication Methods
 Authentication is handled by the `CymphoWeb.Plugs.AgentAuth` plug via either of two headers:
@@ -27,7 +27,7 @@ Authentication is handled by the `CymphoWeb.Plugs.AgentAuth` plug via either of 
    ```
    Used for persistent, long-lived agent connections and external harnesses.
 
-Unauthenticated or expired credentials return HTTP 401:
+Missing, invalid, or expired credentials return HTTP 401. For example, a request without credentials returns:
 ```json
 {
   "errors": [
@@ -39,12 +39,12 @@ Unauthenticated or expired credentials return HTTP 401:
 ```
 
 ### 1.3 Governance & Permission Gates
-Built-in query tools are accessible to any active agent in the company. Mutations (`create_issue`, `create_issue_comment`) enforce strict governance gates:
-- **Executive Default**: Agents with the `ceo` or `cto` role possess default authority to create issues and comments.
+Built-in query tools are accessible to an authenticated company agent. Mutations (`create_issue`, `create_issue_comment`) enforce governance gates and the agent action rate limiter:
+- **Executive Default**: Agents with the `ceo` or `cto` role have default authority to create issues and comments.
 - **Contextual Authority**: Agents may comment on issues they created or are currently assigned to.
-- **Granular Permissions**: Non-executive agents require explicit permission grants in their agent permissions or company RBAC:
-  - For `create_issue`: `mcp.create_issue`, `issue.create`, `issues.create`, `task.create`, `tasks.create`, `tasks:create`, `task.assign`, `tasks.assign`, `tasks:assign`, `can_assign_tasks`, `can_create_tasks`.
-  - For `create_issue_comment`: `mcp.create_issue_comment`, `issue.comment`, `issues.comment`, `comments.create`, `can_comment`.
+- **Granular Permissions**: Other agents need an accepted permission in their agent permissions, capabilities, or scoped principal permissions. For `create_issue`, accepted names include `mcp.create_issue`, `issue.create`, `issues.create`, `task.create`, `tasks.create`, `tasks:create`, `task.assign`, `tasks.assign`, `tasks:assign`, `can_assign_tasks`, and `can_create_tasks`. For `create_issue_comment`, accepted names include `mcp.create_issue_comment`, `issue.comment`, `issues.comment`, `comments.create`, and `can_comment`.
+
+An agent marked paused, pending approval, or terminated cannot authenticate. A credential for an agent with no company is rejected with HTTP 403.
 
 Unauthorized mutation calls return:
 ```json
@@ -57,10 +57,10 @@ Unauthorized mutation calls return:
   }
 }
 ```
-Authorization decisions are audited in `Cympho.GovernanceAuditLogs` under the `"mcp_mutation_authorize"` event.
+The mutation authorization path attempts an audit entry in `Cympho.GovernanceAuditLogs` under the `"mcp_mutation_authorize"` event. Audit persistence is best-effort.
 
 ### 1.4 Rate Limiting & Throttling
-Mutations pass through `Cympho.RateLimiting.AgentActionLimiter`. When an agent exceeds action frequency limits, the server returns **HTTP 429 Too Many Requests** with a stable error envelope:
+The two built-in mutations pass through `Cympho.RateLimiting.AgentActionLimiter` after authorization. When an agent exceeds action frequency limits, the server returns **HTTP 429 Too Many Requests** with top-level `error` and a nested `result` (not a bare tool result):
 ```json
 {
   "error": "rate_limited",
@@ -71,11 +71,11 @@ Mutations pass through `Cympho.RateLimiting.AgentActionLimiter`. When an agent e
 }
 ```
 
-### 1.5 Cryptographic Tool-Call Tracing
-Every MCP tool invocation—whether successful, denied, or failed—is automatically recorded to `Cympho.ToolCallTraces`.
-- Traces are recorded with `trace_type: "mcp_tool_call"`.
-- Tool arguments are normalized and automatically redacted before persistence.
-- Traces are anchored in a SHA-256 cryptographic hash chain, allowing operators to detect any post-hoc tampering or database log alterations.
+### 1.5 Best-Effort Tool-Call Tracing
+`Cympho.Mcp.Server.call_tool/3` attempts to record completed calls, denials, and rescued exceptions for company-scoped authenticated agents in `Cympho.ToolCallTraces`. Tracing is best-effort: a trace write failure does not fail the tool call. Requests rejected before this boundary, including authentication failures and bodies missing `tool`, are not covered. This is not a guarantee that every HTTP request or every internal tool used by an agent runtime is captured.
+- Traces use `trace_type: "mcp_tool_call"` and record the tool name, normalized arguments, actor/company, outcome, and error message. This boundary does not persist the full tool result.
+- Before persistence, `Cympho.ToolCallTraces` redacts known secret-like field names/suffixes and recognized credential patterns. Arbitrary secrets in free text are not guaranteed to be detected; do not submit credentials as tool arguments.
+- Stored traces use a per-company SHA-256 hash chain. Integrity checks can detect content/hash inconsistencies; this is not an externally anchored, tamper-proof audit log.
 - Traces are inspectable in the Cympho web interface at `/tool-call-traces`.
 
 ---
@@ -87,7 +87,7 @@ The MCP server exposes two HTTP endpoints:
 ### 2.1 List Available Tools
 `GET /api/mcp/tools`
 
-Returns the list of all available tools for the calling agent, including all 9 built-in static tools plus any active dynamic plugin tools granted to this agent.
+Returns the list of all available tools for the calling agent: exactly 9 built-in static tools, plus any active dynamic plugin tools granted to this agent.
 
 #### Request Headers
 ```http
@@ -96,7 +96,9 @@ Host: localhost:4329
 Authorization: Bearer <agent_jwt_token>
 ```
 
-#### Response (HTTP 200)
+#### Response (HTTP 200, one descriptor shown)
+The full response includes all nine built-in descriptors plus granted dynamic tools.
+
 ```json
 {
   "tools": [
@@ -173,6 +175,7 @@ Authorization: Bearer <agent_jwt_token>
   "result": {
     "id": "8bbbb9a8-e161-460d-8889-131db2fc3796",
     "title": "Build landing page",
+    "description": "Build the public website landing page.",
     "status": "todo",
     "priority": "high",
     "assignee": {
@@ -184,14 +187,15 @@ Authorization: Bearer <agent_jwt_token>
       "name": "Website Revamp",
       "prefix": "WEB"
     },
-    "comments_count": 2,
+    "comments_count": 1,
     "comments": [
       {
         "id": "37f42cf5-ebf2-490b-9c17-9195b0aa2bc9",
         "author_type": "agent",
         "author_id": "c1f7a61d-3bb3-4c90-93dc-8a716c5222ef",
         "body": "Initial wireframes uploaded.",
-        "inserted_at": "2026-10-15T08:00:00Z"
+        "inserted_at": "2026-10-15T08:00:00Z",
+        "updated_at": "2026-10-15T08:00:00Z"
       }
     ],
     "inserted_at": "2026-10-15T07:30:00Z",
@@ -210,13 +214,13 @@ Cympho includes 9 built-in static tools:
 |---|---|---|
 | `list_issues` | Query and filter issues | Read |
 | `get_issue` | Detailed issue view with recent comments | Read |
-| `list_issue_comments` | Chronological issue comment history | Read |
+| `list_issue_comments` | Recent comments, oldest to newest within the window | Read |
 | `create_issue_comment` | Post an agent comment on an issue | Write (governed) |
 | `create_issue` | Create a new task/issue | Write (governed) |
 | `list_projects` | List company projects and prefixes | Read |
 | `list_agents` | List company agents, status, and roles | Read |
 | `get_kanban_state` | Summarize kanban statuses and card counts | Read |
-| `search` | Global search across issues and comments | Read |
+| `search` | Company-scoped search across issues and comments | Read |
 
 ---
 
@@ -274,6 +278,8 @@ List company issues with optional status, priority, role, and text filtering.
 ```
 
 #### Return Contract
+The result contains `total`, `page`, `per_page`, and `issues`. This tool exposes `limit`, not a page selector. Each issue summary has `id`, `title`, `status`, `priority`, `assignee`, `assignee_id`, `assigned_role`, and `project`; `assignee` and `project` are name/prefix values or `null` when absent or not loaded. It does not return `project_id` or timestamps in this summary.
+
 ```json
 {
   "result": {
@@ -286,10 +292,10 @@ List company issues with optional status, priority, role, and text filtering.
         "title": "Resolve production database connection leak",
         "status": "in_progress",
         "priority": "critical",
+        "assignee": "Backend Engineer",
         "assignee_id": "c1f7a61d-3bb3-4c90-93dc-8a716c5222ef",
         "assigned_role": "engineer",
-        "project_id": "3c983c21-f81d-4008-8e6f-fb94e1d1f054",
-        "inserted_at": "2026-10-15T08:00:00Z"
+        "project": "CORE"
       }
     ]
   }
@@ -299,7 +305,7 @@ List company issues with optional status, priority, role, and text filtering.
 ---
 
 ### 3.2 `get_issue`
-Retrieve detailed issue attributes, assignment, and the last 10 comments.
+Retrieve detailed issue attributes, assignment, and the most recent 10 comments.
 
 #### Input Schema
 ```json
@@ -328,7 +334,7 @@ Retrieve detailed issue attributes, assignment, and the last 10 comments.
 ---
 
 ### 3.3 `list_issue_comments`
-Retrieve paginated comments for an issue in chronological order.
+Retrieve the most recent **last N comments**, returned in chronological order within that window. `limit` defaults to **20** and is clamped to **1–100**; there is no page or offset parameter. `total` is the full comment count, not the size of the returned window.
 
 #### Input Schema
 ```json
@@ -365,7 +371,7 @@ Retrieve paginated comments for an issue in chronological order.
 {
   "result": {
     "issue_id": "8bbbb9a8-e161-460d-8889-131db2fc3796",
-    "total": 3,
+    "total": 1,
     "limit": 10,
     "comments": [
       {
@@ -373,7 +379,8 @@ Retrieve paginated comments for an issue in chronological order.
         "author_type": "agent",
         "author_id": "c1f7a61d-3bb3-4c90-93dc-8a716c5222ef",
         "body": "Identified unclosed pool connections in DB adapter.",
-        "inserted_at": "2026-10-15T08:15:00Z"
+        "inserted_at": "2026-10-15T08:15:00Z",
+        "updated_at": "2026-10-15T08:15:00Z"
       }
     ]
   }
@@ -430,7 +437,7 @@ Requires that the calling agent is:
 ---
 
 ### 3.5 `create_issue`
-Create a new task or issue within a project.
+Create a new task or issue in the calling agent's company, optionally within a company project.
 
 #### Input Schema
 ```json
@@ -494,8 +501,10 @@ Requires CEO or CTO role, or explicit issue creation permission (`tasks:create`,
       "title": "Implement rate limiting middleware on MCP router",
       "status": "todo",
       "priority": "high",
+      "assignee": null,
+      "assignee_id": null,
       "assigned_role": "engineer",
-      "project": "CORE"
+      "project": null
     }
   }
 }
@@ -504,7 +513,7 @@ Requires CEO or CTO role, or explicit issue creation permission (`tasks:create`,
 ---
 
 ### 3.6 `list_projects`
-List all company projects and issue counters.
+List company project IDs, names, and prefixes. The current result does not include issue counts.
 
 #### Input Schema
 ```json
@@ -568,7 +577,7 @@ List all agents belonging to the company, optionally filtered by status (`idle`,
 ---
 
 ### 3.8 `get_kanban_state`
-Retrieve issues grouped by kanban statuses (`backlog`, `todo`, `in_progress`, `in_review`, `done`, `blocked`, `cancelled`) with card counts.
+Retrieve issues grouped by kanban statuses (`backlog`, `todo`, `in_progress`, `in_review`, `done`, `blocked`, `cancelled`) with counts for the returned cards. The current implementation uses the issue pagination query, which caps the result at 100 issues; these are not guaranteed company-wide totals. An unknown or other-company `project_id` is ignored, leaving the result company-scoped.
 
 #### Input Schema
 ```json
@@ -584,24 +593,30 @@ Retrieve issues grouped by kanban statuses (`backlog`, `todo`, `in_progress`, `i
 ```
 
 #### Return Contract
+Selected columns are shown here; the full result includes every status listed above.
+
 ```json
 {
   "result": [
     {
       "status": "todo",
-      "count": 4,
+      "count": 1,
       "issues": [
         {
           "id": "e2275eb1-344c-43f1-b94d-2a13ccfc0298",
           "title": "Implement rate limiting middleware on MCP router",
+          "status": "todo",
           "priority": "high",
-          "assignee_id": null
+          "assignee": null,
+          "assignee_id": null,
+          "assigned_role": "engineer",
+          "project": "CORE"
         }
       ]
     },
     {
       "status": "in_progress",
-      "count": 1,
+      "count": 0,
       "issues": []
     }
   ]
@@ -627,29 +642,19 @@ Execute full-text search across issues and comments.
 }
 ```
 
-#### Return Contract
+#### Return Boundary
+The server delegates to `Cympho.Search.search/2`, which returns `issues` and `comments`, not projects or agents. An empty result can be represented as:
+
 ```json
 {
   "result": {
-    "issues": [
-      {
-        "id": "8bbbb9a8-e161-460d-8889-131db2fc3796",
-        "title": "Resolve production database connection leak",
-        "status": "in_progress"
-      }
-    ],
-    "comments": [
-      {
-        "id": "97adfc40-7f28-4034-8c80-cb85145b23d9",
-        "body": "Fix applied and verified in test suite.",
-        "author_type": "agent",
-        "author_id": "c1f7a61d-3bb3-4c90-93dc-8a716c5222ef",
-        "inserted_at": "2026-10-15T08:30:00Z"
-      }
-    ]
+    "issues": [],
+    "comments": []
   }
 }
 ```
+
+**Current limitation:** non-empty results contain Ecto schema structs. The MCP handler forwards them without a JSON serializer for those records, so a successful non-empty HTTP response is not established by this implementation. Do not rely on the abbreviated issue/comment response shape of other tools for `search`.
 
 ---
 
@@ -708,19 +713,8 @@ curl -fsS -X POST http://localhost:4329/api/mcp/call \
   -d '{"tool": "list_issues", "args": {"status": "todo"}}'
 ```
 
-### 5.2 Configuring Claude Code or Cursor Wrapper
+### 5.2 Standard MCP Clients Need a Bridge
 
-Add the Cympho MCP endpoints to your agent runner environment:
+Do not point a standard client's `mcpServers` URL directly at `/api/mcp`: that route does not exist, and the two routes above do not implement the client's JSON-RPC lifecycle or transport.
 
-```json
-{
-  "mcpServers": {
-    "cympho": {
-      "url": "http://localhost:4329/api/mcp",
-      "headers": {
-        "X-API-Key": "cmp_live_agent_api_key_here"
-      }
-    }
-  }
-}
-```
+A compatible bridge must handle the client-facing MCP transport, retrieve descriptors from `GET /api/mcp/tools`, translate tool invocations into `POST /api/mcp/call` with `tool` and `args`, and translate results/errors back to the client's protocol. Authenticate the bridge's HTTP requests with the intended company's agent credential and preserve HTTP 429 plus the nested error result. This guide does not provide or validate a bridge implementation; direct client configuration is not a supported example here.
