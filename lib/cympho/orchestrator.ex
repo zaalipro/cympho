@@ -247,9 +247,16 @@ defmodule Cympho.Orchestrator do
     {:via, Registry, {@registry, issue_id}}
   end
 
+  # The checkout preloads every comment on the task, and this process can live for an
+  # hour, so the session does not keep them. The prompt loads comments by query; its
+  # two owner-feedback lookups use the preloaded list only as a fallback when their
+  # own query returns nothing.
+  defp without_comments(%Issue{} = issue), do: Ecto.reset_fields(issue, [:comments])
+  defp without_comments(issue), do: issue
+
   @impl true
   def init({issue, agent_id, opts}) do
-    session = %__MODULE__{issue: issue, agent_id: agent_id, opts: opts}
+    session = %__MODULE__{issue: without_comments(issue), agent_id: agent_id, opts: opts}
 
     case create_pending_run(session, issue, agent_id) do
       {:ok, session} -> {:ok, session, {:continue, :start_session}}

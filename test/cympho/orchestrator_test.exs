@@ -3209,6 +3209,40 @@ defmodule Cympho.OrchestratorTest do
 
       assert Enum.any?(comments, &(&1.body == "Actions ran from the removed middle."))
     end
+
+    test "the session state does not hold the task's comments", %{
+      agent_id: agent_id,
+      issue: issue
+    } do
+      MockAdapter.clear()
+      on_exit(fn -> MockAdapter.clear() end)
+
+      {:ok, _note} =
+        Comments.create_comment(%{
+          body: "Earlier owner note",
+          author_type: "user",
+          author_id: "owner-1",
+          issue_id: issue.id
+        })
+
+      MockAdapter.script(agent_id, issue.id, [:silent])
+      {:ok, checked_out} = Issues.checkout_issue(issue, agent_id)
+
+      # The checkout preloads every comment on the task.
+      assert [%Comments.Comment{body: "Earlier owner note"}] = checked_out.comments
+
+      with_mocks([
+        {Cympho.Adapters, [], [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]}
+      ]) do
+        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, agent_id)
+        wait_until(fn -> assert :sys.get_state(pid).session_id end)
+
+        assert %Ecto.Association.NotLoaded{} = :sys.get_state(pid).issue.comments
+
+        assert :ok = Orchestrator.stop(issue.id)
+        assert :ok = wait_until_stopped(pid)
+      end
+    end
   end
 
   defp registered_session(session_id, recipient_pid, opts) do
