@@ -2545,7 +2545,7 @@ defmodule Cympho.Orchestrator do
 
   defp create_agent_comment(issue, agent_id, body) do
     case Comments.create_comment(%{
-           body: body,
+           body: Comments.cut_stored_body(body),
            author_type: "agent",
            author_id: agent_id,
            issue_id: issue.id

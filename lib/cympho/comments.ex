@@ -200,4 +200,44 @@ defmodule Cympho.Comments do
   end
 
   defp auto_nudge_system_comment?(_comment), do: false
+
+  @max_stored_comment_bytes 65_536
+  @comment_cut_marker "\n\n[Comment cut at 64 KB for storage.]\n\n"
+
+  @doc """
+  Cuts the middle of stored comment text to at most 64 KB (marker included),
+  keeping both ends on UTF-8 boundaries.
+  """
+  def cut_stored_body(body)
+      when is_binary(body) and byte_size(body) > @max_stored_comment_bytes do
+    budget = @max_stored_comment_bytes - byte_size(@comment_cut_marker)
+    start_size = utf8_boundary(body, div(budget, 2))
+    ending_at = utf8_suffix_boundary(body, byte_size(body) - (budget - start_size))
+    start = binary_part(body, 0, start_size)
+    ending = binary_part(body, ending_at, byte_size(body) - ending_at)
+
+    start <> @comment_cut_marker <> ending
+  end
+
+  def cut_stored_body(body), do: body
+
+  # A cut at `at` splits a character when the byte at `at` is a UTF-8
+  # continuation byte (0x80..0xBF): step back to the character's first byte.
+  defp utf8_boundary(body, at) when at > 0 do
+    case :binary.at(body, at) do
+      byte when byte in 0x80..0xBF -> utf8_boundary(body, at - 1)
+      _byte -> at
+    end
+  end
+
+  defp utf8_boundary(_body, at), do: at
+
+  defp utf8_suffix_boundary(body, at) when at < byte_size(body) do
+    case :binary.at(body, at) do
+      byte when byte in 0x80..0xBF -> utf8_suffix_boundary(body, at + 1)
+      _byte -> at
+    end
+  end
+
+  defp utf8_suffix_boundary(_body, at), do: at
 end

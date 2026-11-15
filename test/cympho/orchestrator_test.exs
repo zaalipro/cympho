@@ -2380,6 +2380,7 @@ defmodule Cympho.OrchestratorTest do
          ]},
         {Cympho.Comments, [],
          [
+           cut_stored_body: fn body -> body end,
            create_comment: fn _ -> {:ok, %{}} end
          ]}
       ]) do
@@ -2412,6 +2413,7 @@ defmodule Cympho.OrchestratorTest do
          ]},
         {Cympho.Comments, [],
          [
+           cut_stored_body: fn body -> body end,
            create_comment: fn _ -> {:ok, %{}} end
          ]}
       ]) do
@@ -2461,6 +2463,7 @@ defmodule Cympho.OrchestratorTest do
          ]},
         {Cympho.Comments, [],
          [
+           cut_stored_body: fn body -> body end,
            create_comment: fn attrs ->
              send(test_pid, {:comment, attrs})
              {:ok, %{}}
@@ -2505,6 +2508,7 @@ defmodule Cympho.OrchestratorTest do
          ]},
         {Cympho.Comments, [],
          [
+           cut_stored_body: fn body -> body end,
            create_comment: fn _ -> {:ok, %{id: Ecto.UUID.generate()}} end
          ]}
       ]) do
@@ -2764,6 +2768,7 @@ defmodule Cympho.OrchestratorTest do
          ]},
         {Cympho.Comments, [],
          [
+           cut_stored_body: fn body -> body end,
            create_comment: fn _ -> {:error, :database_down} end
          ]},
         {Cympho.AgentRunner, [],
@@ -3104,6 +3109,105 @@ defmodule Cympho.OrchestratorTest do
 
       assert log =~ "adapter dispatch aborted"
       assert log =~ "engine run did not start"
+    end
+  end
+
+  describe "stored agent comments" do
+    test "a 1 MB reply keeps both ends within 64 KB and its actions still run", %{
+      agent_id: agent_id,
+      issue: issue
+    } do
+      marker = "\n\n[Comment cut at 64 KB for storage.]\n\n"
+
+      MockAdapter.clear()
+      on_exit(fn -> MockAdapter.clear() end)
+
+      # 42 bytes x 25_000 lines = 1_050_000 bytes of prose, then the actions
+      # block at the very end, which is kept in the stored ending.
+      reply =
+        "Large reply start.\n" <>
+          String.duplicate("Long agent output line for the size test.\n", 25_000) <>
+          "\n```cympho-actions\n" <>
+          ~s({"actions":[{"type":"comment","body":"Actions ran after the cut."}]}) <>
+          "\n```\n"
+
+      assert byte_size(reply) > 1_048_576
+
+      MockAdapter.script(agent_id, issue.id, [
+        %{result: %{"content" => [%{"type" => "text", "text" => reply}]}}
+      ])
+
+      {:ok, checked_out} = Issues.checkout_issue(issue, agent_id)
+
+      with_mocks([
+        {Cympho.Adapters, [], [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]}
+      ]) do
+        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, agent_id)
+        assert :ok = wait_until_stopped(pid)
+      end
+
+      comments = Comments.list_comments(issue.id)
+
+      assert [stored] = Enum.filter(comments, &String.starts_with?(&1.body, "Large reply start."))
+      assert stored.author_type == "agent"
+      assert byte_size(stored.body) <= 65_536
+      assert String.ends_with?(stored.body, binary_part(reply, byte_size(reply) - 32_749, 32_749))
+      assert stored.body =~ marker
+
+      # The full reply still reached the action parser.
+      assert Enum.any?(comments, &(&1.body == "Actions ran after the cut."))
+    end
+
+    test "actions in the removed middle still run on the full reply", %{
+      agent_id: agent_id,
+      issue: issue
+    } do
+      marker = "\n\n[Comment cut at 64 KB for storage.]\n\n"
+
+      MockAdapter.clear()
+      on_exit(fn -> MockAdapter.clear() end)
+
+      before_actions =
+        "Middle block reply start.\n" <>
+          String.duplicate("Long agent output line for the size test.\n", 12_500)
+
+      action_block =
+        "\n```cympho-actions\n" <>
+          ~s({"actions":[{"type":"comment","body":"Actions ran from the removed middle."}]}) <>
+          "\n```\n"
+
+      after_actions = String.duplicate("Ordinary prose after the action block.\n", 15_000)
+      reply = before_actions <> action_block <> after_actions
+
+      assert byte_size(reply) > 1_048_576
+      assert byte_size(before_actions) > 32_748
+      assert byte_size(after_actions) > 32_749
+
+      MockAdapter.script(agent_id, issue.id, [
+        %{result: %{"content" => [%{"type" => "text", "text" => reply}]}}
+      ])
+
+      {:ok, checked_out} = Issues.checkout_issue(issue, agent_id)
+
+      with_mocks([
+        {Cympho.Adapters, [], [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]}
+      ]) do
+        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, agent_id)
+        assert :ok = wait_until_stopped(pid)
+      end
+
+      comments = Comments.list_comments(issue.id)
+
+      assert [stored] =
+               Enum.filter(comments, &String.starts_with?(&1.body, "Middle block reply start."))
+
+      assert stored.author_type == "agent"
+      assert byte_size(stored.body) <= 65_536
+      assert stored.body =~ marker
+      refute stored.body =~ "cympho-actions"
+      refute stored.body =~ "Actions ran from the removed middle."
+
+      assert Enum.any?(comments, &(&1.body == "Actions ran from the removed middle."))
     end
   end
 

@@ -234,4 +234,79 @@ defmodule Cympho.CommentsTest do
       end
     end
   end
+
+  describe "cut_stored_body/1" do
+    test "keeps non-binaries and bodies up to 64 KB unchanged" do
+      assert Comments.cut_stored_body(nil) == nil
+      assert Comments.cut_stored_body(123) == 123
+      assert Comments.cut_stored_body("") == ""
+      assert Comments.cut_stored_body("short body") == "short body"
+
+      fits = String.duplicate("a", 65_536)
+      assert Comments.cut_stored_body(fits) == fits
+    end
+
+    test "keeps both ends when cutting an ASCII body" do
+      marker = "\n\n[Comment cut at 64 KB for storage.]\n\n"
+      body = "START" <> String.duplicate("a", 70_000) <> "END"
+      expected_start = binary_part(body, 0, 32_748)
+      expected_ending = binary_part(body, byte_size(body) - 32_749, 32_749)
+
+      cut = Comments.cut_stored_body(body)
+
+      assert cut == expected_start <> marker <> expected_ending
+      assert byte_size(cut) == 65_536
+    end
+
+    test "keeps both UTF-8 ends at three-byte boundaries" do
+      marker = "\n\n[Comment cut at 64 KB for storage.]\n\n"
+      body = "x" <> String.duplicate("€", 30_000)
+      expected_start = binary_part(body, 0, 32_746)
+      expected_ending = binary_part(body, byte_size(body) - 32_751, 32_751)
+      cut = Comments.cut_stored_body(body)
+
+      assert String.valid?(cut)
+      assert byte_size(cut) == 65_536
+      assert String.starts_with?(cut, expected_start)
+      assert String.ends_with?(cut, expected_ending)
+      assert length(:binary.matches(cut, marker)) == 1
+    end
+
+    test "keeps both UTF-8 ends at four-byte boundaries" do
+      marker = "\n\n[Comment cut at 64 KB for storage.]\n\n"
+      body = String.duplicate("😀", 20_000)
+      expected_start = binary_part(body, 0, 32_748)
+      expected_ending = binary_part(body, byte_size(body) - 32_748, 32_748)
+      cut = Comments.cut_stored_body(body)
+
+      assert String.valid?(cut)
+      assert byte_size(cut) == 65_535
+      assert String.starts_with?(cut, expected_start)
+      assert String.ends_with?(cut, expected_ending)
+      assert length(:binary.matches(cut, marker)) == 1
+    end
+
+    test "preserves all delivery fields needed by the review gate" do
+      body =
+        "[delivery]\n" <>
+          "What happened: implemented the requested change.\n" <>
+          "Files changed: the comments context and its tests.\n" <>
+          String.duplicate("Long evidence detail. ", 4_000) <>
+          "\nEvidence produced: focused tests.\n" <>
+          "Verification: the target checks pass.\n" <>
+          "Risks: none known.\n" <>
+          "Current state: ready for review.\n" <>
+          "Next decision: owner review.\n" <>
+          "Restart packet: rerun the focused checks."
+
+      assert byte_size(body) > 65_536
+
+      cut = Comments.cut_stored_body(body)
+      normalized_cut = String.downcase(cut)
+
+      assert Enum.all?(Cympho.AgentPromptContract.build(:engineer).required_fields, fn field ->
+               String.contains?(normalized_cut, String.downcase(field))
+             end)
+    end
+  end
 end
