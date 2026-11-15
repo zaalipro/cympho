@@ -1428,23 +1428,28 @@ defmodule Cympho.Agents do
   end
 
   @doc """
-  Terminates an agent by setting status to :terminated.
+  Terminates an agent: locks and sets both `status` and `governance_status` to
+  terminated, stamps `terminated_at`, revokes API keys, rehomes its queue
+  (cancelling pending wakes), and stops its heartbeat process after commit.
   """
   def terminate_agent(%Agent{} = agent) do
     result =
       case agent.status do
         :running ->
           case kill_session(agent.id) do
-            :ok -> update_agent(agent, %{status: :terminated, terminated_at: DateTime.utc_now()})
+            :ok -> mark_terminated(agent)
             error -> error
           end
 
         _ ->
-          update_agent(agent, %{status: :terminated, terminated_at: DateTime.utc_now()})
+          mark_terminated(agent)
       end
 
     # Terminating left the agent's whole queue pinned to them. Pause has always
     # rehomed; termination is the more permanent stop and needs it more.
+    # Rehome (which cancels pending wakes) runs before stopping the heartbeat
+    # so a Watchdog tick cannot spot surviving wakes while the heartbeat is
+    # already down.
     with {:ok, terminated} <- result do
       {:ok, _revoked_count} = Authentication.revoke_agent_api_keys(terminated.id)
 
@@ -1452,6 +1457,8 @@ defmodule Cympho.Agents do
         Cympho.Issues.RehomePaused.rehome_for_paused_agent(terminated,
           reason: "Agent terminated"
         )
+
+      _ = Cympho.AgentHeartbeat.stop_for_agent(terminated.id)
 
       {:ok, terminated}
     end
@@ -1461,6 +1468,46 @@ defmodule Cympho.Agents do
     case get_agent(agent_id) do
       {:ok, agent} -> terminate_agent(agent)
       error -> error
+    end
+  end
+
+  # The update changeset does not cast governance_status (agent.ex:170-202),
+  # so both termination fields are written with change/2 inside a row-locked
+  # transaction to serialize against Watchdog restart eligibility checks and
+  # company runtime pause/resume; broadcast runs only after commit.
+  defp mark_terminated(%Agent{} = agent) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    case Repo.transaction(fn ->
+           case Repo.one(from(a in Agent, where: a.id == ^agent.id, lock: "FOR UPDATE")) do
+             nil ->
+               Repo.rollback(:not_found)
+
+             %Agent{} = locked ->
+               locked
+               |> Ecto.Changeset.change(%{
+                 status: :terminated,
+                 governance_status: "terminated",
+                 terminated_at: now
+               })
+               |> Repo.update()
+               |> case do
+                 {:ok, updated} -> updated
+                 {:error, changeset} -> Repo.rollback(changeset)
+               end
+           end
+         end) do
+      {:ok, updated} ->
+        Cympho.PubSubGuard.company_broadcast(
+          updated.company_id,
+          "agents",
+          {:agent_updated, updated}
+        )
+
+        {:ok, updated}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

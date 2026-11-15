@@ -1016,6 +1016,48 @@ defmodule Cympho.AgentsTest do
     end
   end
 
+  describe "terminate_agent/1" do
+    setup [:create_company, :create_agent, :start_heartbeat_supervisor]
+
+    test "sets both termination fields and stamps terminated_at", %{agent: agent} do
+      assert {:ok, terminated} = Agents.terminate_agent(agent)
+      assert terminated.status == :terminated
+      assert terminated.governance_status == "terminated"
+      assert %DateTime{} = terminated.terminated_at
+
+      reloaded = Agents.get_agent!(agent.id)
+      assert reloaded.status == :terminated
+      assert reloaded.governance_status == "terminated"
+    end
+
+    test "stops the agent's heartbeat process after cancelling wakes and rehoming", %{
+      agent: agent
+    } do
+      assert {:ok, pid} = Cympho.AgentHeartbeat.start_for_agent(agent.id)
+      ref = Process.monitor(pid)
+
+      assert {:ok, _terminated} = Agents.terminate_agent(agent)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
+      wait_until(fn -> assert :error = Cympho.AgentHeartbeat.whereis(agent.id) end)
+    end
+
+    test "a terminated agent stays terminated after a company pause and resume", %{
+      company: company,
+      agent: agent
+    } do
+      assert {:ok, _terminated} = Agents.terminate_agent(agent)
+
+      assert {:ok, _paused} = Companies.pause_company(company, "Operator hold")
+      assert {:ok, _resumed} = Companies.resume_company(Companies.get_company!(company.id))
+
+      reloaded = Agents.get_agent!(agent.id)
+      assert reloaded.status == :terminated
+      assert reloaded.governance_status == "terminated"
+      refute Map.has_key?(reloaded.runtime_config || %{}, "company_runtime_pause")
+    end
+  end
+
   defp start_heartbeat_supervisor(_context) do
     # Start the heartbeat supervisor and registry for tests
     case start_supervised({Cympho.AgentHeartbeat.Supervisor, []}) do
