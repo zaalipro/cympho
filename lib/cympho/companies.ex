@@ -4405,6 +4405,8 @@ defmodule Cympho.Companies do
         author_type: author_type,
         author_id: author_id
       })
+      # The body is validated as it was exported, then fitted into 64 KB for storage.
+      |> Ecto.Changeset.update_change(:body, &Cympho.Comments.cut_stored_body/1)
       |> Repo.insert()
       |> import_record!("Comment")
     end)

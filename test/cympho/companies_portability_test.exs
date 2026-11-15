@@ -1014,4 +1014,69 @@ defmodule Cympho.CompaniesPortabilityTest do
     |> Enum.join()
     |> String.slice(0, 9)
   end
+
+  describe "comment size cap on import" do
+    test "cuts pre-existing comments over 64 KB instead of rolling back company import" do
+      {:ok, company} =
+        Companies.create_company(%{
+          name: "Import Cap Co",
+          slug: "import-cap-#{System.unique_integer([:positive])}"
+        })
+
+      {:ok, issue} =
+        Cympho.Issues.create_issue(%{
+          title: "Legacy long comment issue",
+          company_id: company.id
+        })
+
+      {:ok, _comment} =
+        Cympho.Comments.create_comment(%{
+          body: "Seed comment replaced in exported archive",
+          author_type: "system",
+          author_id: "owner-1",
+          issue_id: issue.id
+        })
+
+      package =
+        company.id
+        |> Companies.export_company()
+        |> Jason.encode!()
+        |> Jason.decode!()
+        |> put_in(
+          ["issues", Access.at(0), "comments", Access.at(0), "body"],
+          "START" <> String.duplicate("a", 70_000) <> "END"
+        )
+
+      assert {:ok, result} = Companies.import_company(package, slug_strategy: :suffix)
+
+      imported_issue = Repo.one!(from(i in Issue, where: i.company_id == ^result.company.id))
+      assert [imported_comment] = Cympho.Comments.list_comments(imported_issue.id)
+      marker = "\n\n[Comment cut at 64 KB for storage.]\n\n"
+
+      assert String.valid?(imported_comment.body)
+
+      assert {byte_size(imported_comment.body),
+              length(:binary.matches(imported_comment.body, marker))} ==
+               {65_536, 1}
+
+      assert String.starts_with?(imported_comment.body, "START")
+      assert String.ends_with?(imported_comment.body, "END")
+    end
+
+    test "rejects an oversized whitespace-only comment without storing the import" do
+      package =
+        valid_package(unique_slug("whitespace-comment"), unique_email())
+        |> put_in(
+          ["issues", Access.at(0), "comments", Access.at(0), "body"],
+          String.duplicate(" ", 70_000)
+        )
+
+      assert {:ok, _preview} = Companies.preview_import(package)
+      before_counts = record_counts()
+
+      assert {:error, message} = Companies.import_company(package)
+      assert message =~ "Comment import failed"
+      assert record_counts() == before_counts
+    end
+  end
 end
