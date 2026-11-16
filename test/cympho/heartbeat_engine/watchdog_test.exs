@@ -646,4 +646,403 @@ defmodule Cympho.HeartbeatEngine.WatchdogTest do
       assert log =~ "random_garbage_cast"
     end
   end
+
+  describe "terminated agent heartbeat recovery guard" do
+    setup do
+      unique = System.unique_integer([:positive])
+
+      {:ok, company} =
+        Cympho.Companies.create_company(%{
+          name: "Terminated recovery #{unique}",
+          slug: "terminated-recovery-#{unique}"
+        })
+
+      {:ok, issue} =
+        Issues.create_issue(%{title: "Terminated recovery task", company_id: company.id})
+
+      %{company: company, issue: issue}
+    end
+
+    test "does not restart a missing heartbeat when status is :terminated", %{
+      company: company,
+      issue: issue
+    } do
+      start_heartbeat_infra()
+
+      {:ok, agent} =
+        Agents.create_agent(%{
+          name: "Status Terminated Recovery",
+          role: :engineer,
+          status: :idle,
+          company_id: company.id
+        })
+
+      on_exit(fn -> _ = Cympho.AgentHeartbeat.stop_for_agent(agent.id) end)
+      enqueue_stale_running_wake!(agent.id, issue.id)
+
+      agent
+      |> Ecto.Changeset.change(status: :terminated)
+      |> Repo.update!()
+
+      assert :error = Cympho.AgentHeartbeat.whereis(agent.id)
+      assert :ok = Watchdog.check_now()
+      _ = :sys.get_state(Process.whereis(Watchdog))
+
+      assert :error = Cympho.AgentHeartbeat.whereis(agent.id)
+    end
+
+    test "does not restart a missing heartbeat when governance_status is terminated", %{
+      company: company,
+      issue: issue
+    } do
+      start_heartbeat_infra()
+
+      {:ok, agent} =
+        Agents.create_agent(%{
+          name: "Gov Terminated Recovery",
+          role: :engineer,
+          status: :idle,
+          company_id: company.id
+        })
+
+      on_exit(fn -> _ = Cympho.AgentHeartbeat.stop_for_agent(agent.id) end)
+      enqueue_stale_running_wake!(agent.id, issue.id)
+
+      agent
+      |> Ecto.Changeset.change(governance_status: "terminated")
+      |> Repo.update!()
+
+      assert :error = Cympho.AgentHeartbeat.whereis(agent.id)
+      assert :ok = Watchdog.check_now()
+      _ = :sys.get_state(Process.whereis(Watchdog))
+
+      assert :error = Cympho.AgentHeartbeat.whereis(agent.id)
+    end
+  end
+
+  defp enqueue_stale_running_wake!(agent_id, issue_id) do
+    {:ok, _wake} =
+      Cympho.HeartbeatEngine.WakeupQueue.enqueue(%{
+        agent_id: agent_id,
+        issue_id: issue_id,
+        reason: "issue_commented"
+      })
+
+    {:ok, claimed} = Cympho.HeartbeatEngine.WakeupQueue.dequeue(agent_id)
+    old_time = DateTime.utc_now() |> DateTime.add(-60, :minute)
+
+    claimed
+    |> Ecto.Changeset.change(%{claimed_at: old_time})
+    |> Repo.update!()
+  end
+
+  defp start_heartbeat_infra do
+    case start_supervised({Registry, keys: :unique, name: Cympho.AgentHeartbeat.Registry}) do
+      {:ok, _} -> :ok
+      {:error, {:already_started, _}} -> :ok
+    end
+
+    case start_supervised(
+           {DynamicSupervisor, strategy: :one_for_one, name: Cympho.AgentHeartbeat.Supervisor}
+         ) do
+      {:ok, _} -> :ok
+      {:error, {:already_started, _}} -> :ok
+    end
+  end
+end
+
+defmodule Cympho.HeartbeatEngine.WatchdogConcurrencyTest do
+  use ExUnit.Case, async: false
+
+  import Cympho.WaitHelpers
+  import Ecto.Query
+  import Mock
+  alias Cympho.{AgentHeartbeat, Agents, Companies, Issues, Repo}
+  alias Cympho.Agents.Agent
+  alias Cympho.HeartbeatEngine.{WakeupQueue, Watchdog}
+  alias Cympho.Wakes.AgentWake
+
+  setup do
+    Ecto.Adapters.SQL.Sandbox.mode(Repo, :auto)
+
+    case start_supervised({Registry, keys: :unique, name: Cympho.AgentHeartbeat.Registry}) do
+      {:ok, _} -> :ok
+      {:error, {:already_started, _}} -> :ok
+    end
+
+    case start_supervised(
+           {DynamicSupervisor, strategy: :one_for_one, name: Cympho.AgentHeartbeat.Supervisor}
+         ) do
+      {:ok, _} -> :ok
+      {:error, {:already_started, _}} -> :ok
+    end
+
+    case start_supervised(Watchdog) do
+      {:ok, _} -> :ok
+      {:error, {:already_started, _}} -> :ok
+    end
+
+    unique = System.unique_integer([:positive])
+
+    {:ok, company} =
+      Companies.create_company(%{
+        name: "Watchdog Race Co #{unique}",
+        slug: "watchdog-race-#{unique}"
+      })
+
+    {:ok, issue} = Issues.create_issue(%{title: "Watchdog race issue", company_id: company.id})
+
+    on_exit(fn ->
+      try do
+        Repo.delete_all(from(w in AgentWake, where: w.issue_id == ^issue.id))
+        Repo.delete_all(from(i in Issues.Issue, where: i.id == ^issue.id))
+        Repo.delete_all(from(a in Agent, where: a.company_id == ^company.id))
+        Repo.delete_all(from(c in Companies.Company, where: c.id == ^company.id))
+      after
+        Ecto.Adapters.SQL.Sandbox.mode(Repo, :manual)
+      end
+    end)
+
+    %{company: company, issue: issue}
+  end
+
+  test "watchdog restart_heartbeat blocks on row lock and skips terminated agents after commit",
+       %{company: company, issue: issue} do
+    {:ok, agent} =
+      Agents.create_agent(%{
+        name: "Watchdog Race Agent A",
+        role: :engineer,
+        status: :idle,
+        company_id: company.id
+      })
+
+    on_exit(fn -> _ = AgentHeartbeat.stop_for_agent(agent.id) end)
+
+    {:ok, _} =
+      WakeupQueue.enqueue(%{agent_id: agent.id, issue_id: issue.id, reason: "issue_commented"})
+
+    {:ok, claimed} = WakeupQueue.dequeue(agent.id)
+    old_time = DateTime.utc_now() |> DateTime.add(-60, :minute)
+    claimed |> Ecto.Changeset.change(%{claimed_at: old_time}) |> Repo.update!()
+
+    parent = self()
+
+    locker =
+      spawn_link(fn ->
+        Repo.transaction(fn ->
+          locked = Repo.one!(from(a in Agent, where: a.id == ^agent.id, lock: "FOR UPDATE"))
+          %{rows: [[backend_pid]]} = Repo.query!("SELECT pg_backend_pid()")
+          send(parent, {:locker_ready, backend_pid})
+
+          receive do
+            :commit_termination ->
+              now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+              locked
+              |> Ecto.Changeset.change(%{
+                status: :terminated,
+                governance_status: "terminated",
+                terminated_at: now
+              })
+              |> Repo.update!()
+          end
+        end)
+
+        send(parent, :locker_committed)
+      end)
+
+    assert_receive {:locker_ready, blocker_pid}, 5_000
+    assert :ok = Watchdog.check_now()
+
+    await_blocked_by(blocker_pid, 5_000)
+    send(locker, :commit_termination)
+    assert_receive :locker_committed, 5_000
+
+    _ = :sys.get_state(Process.whereis(Watchdog))
+    assert :error = AgentHeartbeat.whereis(agent.id)
+  end
+
+  test "concurrent terminate waits behind heartbeat start lock and stops the new child", %{
+    company: company,
+    issue: issue
+  } do
+    {:ok, agent} =
+      Agents.create_agent(%{
+        name: "Watchdog Race Agent B",
+        role: :engineer,
+        status: :idle,
+        company_id: company.id
+      })
+
+    on_exit(fn -> _ = AgentHeartbeat.stop_for_agent(agent.id) end)
+
+    {:ok, _} =
+      WakeupQueue.enqueue(%{agent_id: agent.id, issue_id: issue.id, reason: "issue_commented"})
+
+    {:ok, claimed} = WakeupQueue.dequeue(agent.id)
+    old_time = DateTime.utc_now() |> DateTime.add(-60, :minute)
+    claimed |> Ecto.Changeset.change(%{claimed_at: old_time}) |> Repo.update!()
+    parent = self()
+
+    with_mock AgentHeartbeat, [:passthrough],
+      start_for_agent: fn agent_id ->
+        result = apply(:meck_util.original_name(AgentHeartbeat), :start_for_agent, [agent_id])
+
+        if agent_id == agent.id do
+          %{rows: [[backend_pid]]} = Repo.query!("SELECT pg_backend_pid()")
+          send(parent, {:starter_ready, self(), backend_pid})
+
+          receive do
+            :release_start -> :ok
+          end
+        end
+
+        result
+      end do
+      assert :ok = Watchdog.check_now()
+      assert_receive {:starter_ready, starter, blocker_pid}, 5_000
+      assert {:ok, pid} = AgentHeartbeat.whereis(agent.id)
+      ref = Process.monitor(pid)
+
+      terminator = Task.async(fn -> Agents.terminate_agent(agent) end)
+
+      try do
+        await_blocked_by(blocker_pid, 5_000)
+      after
+        send(starter, :release_start)
+        _ = :sys.get_state(Process.whereis(Watchdog))
+      end
+
+      assert {:ok, terminated} = Task.await(terminator, 5_000)
+      assert terminated.status == :terminated
+      assert terminated.governance_status == "terminated"
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
+      wait_until(fn -> assert :error = AgentHeartbeat.whereis(agent.id) end)
+    end
+  end
+
+  test "stops a heartbeat started before a lost restart transaction", %{
+    company: company,
+    issue: issue
+  } do
+    {:ok, agent} =
+      Agents.create_agent(%{
+        name: "Watchdog Lost Transaction Agent",
+        role: :engineer,
+        status: :idle,
+        company_id: company.id
+      })
+
+    on_exit(fn -> _ = AgentHeartbeat.stop_for_agent(agent.id) end)
+
+    {:ok, _} =
+      WakeupQueue.enqueue(%{agent_id: agent.id, issue_id: issue.id, reason: "issue_commented"})
+
+    {:ok, claimed} = WakeupQueue.dequeue(agent.id)
+    old_time = DateTime.utc_now() |> DateTime.add(-60, :minute)
+    claimed |> Ecto.Changeset.change(%{claimed_at: old_time}) |> Repo.update!()
+    parent = self()
+    watchdog = Process.whereis(Watchdog)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        with_mock AgentHeartbeat, [:passthrough],
+          start_for_agent: fn agent_id ->
+            if agent_id == agent.id do
+              %{rows: [[backend_pid]]} = Repo.query!("SELECT pg_backend_pid()")
+              send(parent, {:starter_ready, self(), backend_pid})
+
+              receive do
+                :release_start -> :ok
+              end
+
+              result =
+                apply(:meck_util.original_name(AgentHeartbeat), :start_for_agent, [agent_id])
+
+              send(parent, {:heartbeat_started, result})
+
+              receive do
+                :finish_start -> result
+              end
+            else
+              apply(:meck_util.original_name(AgentHeartbeat), :start_for_agent, [agent_id])
+            end
+          end do
+          assert :ok = Watchdog.check_now()
+          assert_receive {:starter_ready, ^watchdog, blocker_pid}, 5_000
+
+          {started_pid, ref} =
+            try do
+              try do
+                assert :error = AgentHeartbeat.whereis(agent.id)
+                terminate_backend!(blocker_pid)
+                terminator = Task.async(fn -> Agents.terminate_agent(agent) end)
+                assert {:ok, terminated} = Task.await(terminator, 5_000)
+                assert terminated.status == :terminated
+                assert terminated.governance_status == "terminated"
+              after
+                send(watchdog, :release_start)
+              end
+
+              assert_receive {:heartbeat_started, {:ok, started_pid}}, 5_000
+              {started_pid, Process.monitor(started_pid)}
+            after
+              send(watchdog, :finish_start)
+              _ = :sys.get_state(watchdog)
+            end
+
+          refute Process.alive?(started_pid), "started heartbeat survived transaction failure"
+          assert_receive {:DOWN, ^ref, :process, ^started_pid, _reason}, 1_000
+          wait_until(fn -> assert :error = AgentHeartbeat.whereis(agent.id) end)
+          assert Repo.get!(Agent, agent.id).status == :terminated
+          assert Repo.get!(Agent, agent.id).governance_status == "terminated"
+          assert Process.alive?(watchdog)
+          assert :ok = Watchdog.check_now()
+          _ = :sys.get_state(watchdog)
+        end
+      end)
+
+    assert log =~ "Watchdog: failed to restart heartbeat process"
+    refute log =~ "Watchdog: check failed"
+  end
+
+  defp terminate_backend!(backend_pid) do
+    %{rows: [[true]]} = Repo.query!("SELECT pg_terminate_backend($1)", [backend_pid])
+
+    wait_until(fn ->
+      assert %{rows: [[0]]} =
+               Repo.query!("SELECT count(*) FROM pg_stat_activity WHERE pid = $1", [backend_pid])
+    end)
+  end
+
+  defp await_blocked_by(blocker_pid, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_await_blocked_by(blocker_pid, deadline)
+  end
+
+  defp do_await_blocked_by(blocker_pid, deadline) do
+    # Deliberately match the adapter's SQL: any blocked backend is not proof of this lock.
+    %{rows: [[count]]} =
+      Repo.query!(
+        """
+        SELECT count(*) FROM pg_stat_activity
+        WHERE datname = current_database() AND state = 'active'
+          AND $1 = ANY(pg_blocking_pids(pid))
+          AND query LIKE 'SELECT % FROM "agents" AS % WHERE % FOR UPDATE'
+        """,
+        [blocker_pid]
+      )
+
+    cond do
+      count > 0 ->
+        :ok
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        flunk("worker did not block on row lock")
+
+      true ->
+        Process.sleep(10)
+        do_await_blocked_by(blocker_pid, deadline)
+    end
+  end
 end

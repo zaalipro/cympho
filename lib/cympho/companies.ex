@@ -331,52 +331,81 @@ defmodule Cympho.Companies do
     from(a in Agent,
       where:
         a.company_id == ^company_id and a.governance_status != "terminated" and
-          a.governance_status != "paused" and a.status != ^:paused
+          a.governance_status != "paused" and a.status != ^:paused and
+          a.status != ^:terminated
     )
     |> Repo.all()
     |> Enum.reduce(0, fn agent, count ->
-      runtime_config =
-        agent
-        |> agent_runtime_config()
-        |> Map.put(@company_runtime_pause_key, %{
-          "source" => @company_runtime_pause_source,
-          "reason" => reason,
-          "paused_at" => paused_at,
-          "previous_status" => agent.status && Atom.to_string(agent.status),
-          "previous_governance_status" => agent.governance_status,
-          "previous_governance_reasoning" => agent.governance_reasoning,
-          "previous_pause_reason" => agent.pause_reason
-        })
+      {:ok, updated_count} =
+        Repo.transaction(fn ->
+          case Repo.one(from(a in Agent, where: a.id == ^agent.id, lock: "FOR UPDATE")) do
+            %Agent{company_id: ^company_id, status: status, governance_status: governance_status} =
+                locked
+            when status not in [:paused, :terminated] and
+                   governance_status not in ["paused", "terminated"] ->
+              runtime_config =
+                locked
+                |> agent_runtime_config()
+                |> Map.put(@company_runtime_pause_key, %{
+                  "source" => @company_runtime_pause_source,
+                  "reason" => reason,
+                  "paused_at" => paused_at,
+                  "previous_status" => locked.status && Atom.to_string(locked.status),
+                  "previous_governance_status" => locked.governance_status,
+                  "previous_governance_reasoning" => locked.governance_reasoning,
+                  "previous_pause_reason" => locked.pause_reason
+                })
 
-      agent
-      |> Ecto.Changeset.change(%{
-        governance_status: "paused",
-        status: :paused,
-        paused_at: now,
-        pause_reason: reason,
-        runtime_config: runtime_config
-      })
-      |> Repo.update()
-      |> case do
-        {:ok, _updated} -> count + 1
-        {:error, _changeset} -> count
-      end
+              locked
+              |> Ecto.Changeset.change(%{
+                governance_status: "paused",
+                status: :paused,
+                paused_at: now,
+                pause_reason: reason,
+                runtime_config: runtime_config
+              })
+              |> Repo.update()
+              |> case do
+                {:ok, _updated} -> count + 1
+                {:error, _changeset} -> count
+              end
+
+            _ ->
+              count
+          end
+        end)
+
+      updated_count
     end)
   end
 
   defp resume_company_agents(company_id) do
     from(a in Agent,
-      where: a.company_id == ^company_id and a.governance_status == "paused"
+      where:
+        a.company_id == ^company_id and a.governance_status == "paused" and
+          a.status != ^:terminated
     )
     |> Repo.all()
     |> Enum.reduce(0, fn agent, count ->
-      case company_runtime_pause_marker(agent) do
-        %{"source" => @company_runtime_pause_source} = marker ->
-          restore_company_paused_agent(agent, marker, count)
+      {:ok, updated_count} =
+        Repo.transaction(fn ->
+          case Repo.one(from(a in Agent, where: a.id == ^agent.id, lock: "FOR UPDATE")) do
+            %Agent{company_id: ^company_id, governance_status: "paused", status: status} = locked
+            when status != :terminated ->
+              case company_runtime_pause_marker(locked) do
+                %{"source" => @company_runtime_pause_source} = marker ->
+                  restore_company_paused_agent(locked, marker, count)
 
-        _ ->
-          count
-      end
+                _ ->
+                  count
+              end
+
+            _ ->
+              count
+          end
+        end)
+
+      updated_count
     end)
   end
 
@@ -421,7 +450,7 @@ defmodule Cympho.Companies do
 
   defp previous_agent_status(%{"previous_status" => "running"}), do: :idle
   defp previous_agent_status(%{"previous_status" => "paused"}), do: :idle
-  defp previous_agent_status(%{"previous_status" => "terminated"}), do: :idle
+  defp previous_agent_status(%{"previous_status" => "terminated"}), do: :terminated
 
   defp previous_agent_status(%{"previous_status" => status}) when is_binary(status) do
     Enum.find(Agent.status_options(), :idle, &(Atom.to_string(&1) == status))

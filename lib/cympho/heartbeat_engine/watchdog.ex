@@ -18,6 +18,8 @@ defmodule Cympho.HeartbeatEngine.Watchdog do
   alias Cympho.Orchestrator.Dispatcher
   alias Cympho.Recovery
   alias Cympho.Recovery.RecoveryCase
+  alias Cympho.Agents.Agent
+  alias Cympho.Repo
   require Logger
   import Ecto.Query
 
@@ -428,9 +430,43 @@ defmodule Cympho.HeartbeatEngine.Watchdog do
     end
   end
 
+  # Lock and reload the agent row before calling start_for_agent/1 so
+  # concurrent termination either wins the eligibility check or waits on the row
+  # lock and then stops the newly started child. AgentHeartbeat.init/1 performs
+  # no DB queries, so holding the lock across start_for_agent/1 creates no lock
+  # cycle. Trigger runs only after the transaction commits.
+  # Starting under lock is a deliberate, narrow exception to post-commit effects.
+  # A restart whose transaction does not commit stops exactly the child it started.
   defp restart_heartbeat(agent_id) do
-    case AgentHeartbeat.start_for_agent(agent_id) do
-      {:ok, _pid} ->
+    started_heartbeat_key = {__MODULE__, :started_heartbeat}
+
+    {start_result, started_pid} =
+      try do
+        result =
+          Repo.transaction(fn ->
+            case Repo.one(from(a in Agent, where: a.id == ^agent_id, lock: "FOR UPDATE")) do
+              %Agent{status: status, governance_status: governance_status}
+              when status != :terminated and governance_status != "terminated" ->
+                AgentHeartbeat.start_for_agent(agent_id)
+                |> tap(fn
+                  {:ok, pid} -> Process.put(started_heartbeat_key, pid)
+                  _ -> :ok
+                end)
+
+              _ ->
+                {:error, :agent_terminated}
+            end
+          end)
+
+        {result, Process.get(started_heartbeat_key)}
+      rescue
+        error -> {{:error, error}, Process.get(started_heartbeat_key)}
+      after
+        Process.delete(started_heartbeat_key)
+      end
+
+    case start_result do
+      {:ok, {:ok, _pid}} ->
         _ = AgentHeartbeat.trigger_heartbeat(agent_id)
 
         Logger.warning("Watchdog: restarted missing heartbeat process after recovery",
@@ -438,10 +474,24 @@ defmodule Cympho.HeartbeatEngine.Watchdog do
           agent_id: agent_id
         )
 
-      {:error, :already_started} ->
+      {:ok, {:error, :already_started}} ->
         _ = AgentHeartbeat.trigger_heartbeat(agent_id)
 
+      {:ok, {:error, :agent_terminated}} ->
+        :ok
+
+      {:ok, {:error, reason}} ->
+        Logger.error("Watchdog: failed to restart heartbeat process",
+          component: "watchdog",
+          agent_id: agent_id,
+          error: inspect(reason)
+        )
+
       {:error, reason} ->
+        if started_pid do
+          _ = DynamicSupervisor.terminate_child(Cympho.AgentHeartbeat.Supervisor, started_pid)
+        end
+
         Logger.error("Watchdog: failed to restart heartbeat process",
           component: "watchdog",
           agent_id: agent_id,

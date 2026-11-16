@@ -413,4 +413,375 @@ defmodule Cympho.CompanyPauseResumeTest do
       refute Companies.active?(paused)
     end
   end
+
+  describe "terminated agents" do
+    setup [:create_company_with_agents]
+
+    test "a company pause skips terminated agents and a resume does not revive them", %{
+      company: company
+    } do
+      # Terminated before both fields were set: status only (line 333).
+      {:ok, legacy} =
+        Agents.create_agent(%{name: "Legacy Terminated", role: :engineer, company_id: company.id})
+
+      legacy = legacy |> Ecto.Changeset.change(status: :terminated) |> Repo.update!()
+
+      # Caught by a company pause before this fix: paused, with a marker that
+      # remembers it was terminated (line 424).
+      {:ok, caught} =
+        Agents.create_agent(%{name: "Caught Terminated", role: :engineer, company_id: company.id})
+
+      caught =
+        caught
+        |> Ecto.Changeset.change(
+          status: :paused,
+          governance_status: "paused",
+          runtime_config: %{
+            "company_runtime_pause" => %{
+              "source" => "global_runtime_control",
+              "reason" => "Earlier hold",
+              "paused_at" => "2026-11-01T00:00:00Z",
+              "previous_status" => "terminated",
+              "previous_governance_status" => "active",
+              "previous_governance_reasoning" => nil,
+              "previous_pause_reason" => nil
+            }
+          }
+        )
+        |> Repo.update!()
+
+      {:ok, _paused} = Companies.pause_company(company, "Operator hold")
+
+      after_pause = Repo.get!(Agent, legacy.id)
+      assert after_pause.status == :terminated
+      refute Map.has_key?(after_pause.runtime_config || %{}, "company_runtime_pause")
+
+      {:ok, _resumed} = Companies.resume_company(Companies.get_company!(company.id))
+
+      assert Repo.get!(Agent, legacy.id).status == :terminated
+      assert Repo.get!(Agent, caught.id).status == :terminated
+    end
+
+    test "a paused agent terminated before resume stays terminated when the company resumes", %{
+      company: company
+    } do
+      {:ok, agent} =
+        Agents.create_agent(%{name: "Pause Then Term", role: :engineer, company_id: company.id})
+
+      assert {:ok, _paused_company} = Companies.pause_company(company, "Operator hold")
+      paused_agent = Repo.get!(Agent, agent.id)
+      assert paused_agent.status == :paused
+      assert paused_agent.governance_status == "paused"
+
+      assert {:ok, _terminated} = Agents.terminate_agent(paused_agent)
+
+      assert {:ok, _resumed} = Companies.resume_company(Companies.get_company!(company.id))
+
+      reloaded = Repo.get!(Agent, agent.id)
+      assert reloaded.status == :terminated
+      assert reloaded.governance_status == "terminated"
+    end
+  end
+end
+
+defmodule Cympho.CompanyPauseResumeConcurrencyTest do
+  use ExUnit.Case, async: false
+
+  import Ecto.Query
+  alias Cympho.{Agents, Companies, Repo}
+  alias Cympho.Agents.Agent
+  alias Cympho.GovernanceAuditLogs.GovernanceAuditLog
+
+  setup do
+    :ok = Ecto.Adapters.SQL.Sandbox.checkout(Repo, sandbox: false)
+
+    unique = System.unique_integer([:positive])
+
+    {:ok, company} =
+      Companies.create_company(%{
+        name: "Pause Race Co #{unique}",
+        slug: "pause-race-#{unique}"
+      })
+
+    on_exit(fn ->
+      Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+        Repo.delete_all(
+          from(l in GovernanceAuditLog,
+            where: l.resource_type == "company" and l.resource_id == ^company.id
+          )
+        )
+
+        Repo.delete_all(from(a in Agent, where: a.company_id == ^company.id))
+        Repo.delete_all(from(c in Companies.Company, where: c.id == ^company.id))
+      end)
+
+      Ecto.Adapters.SQL.Sandbox.checkin(Repo)
+    end)
+
+    %{company: company}
+  end
+
+  test "concurrent pause never overwrites a terminated agent after taking a stale snapshot", %{
+    company: company
+  } do
+    {:ok, agent} =
+      Agents.create_agent(%{
+        name: "Pause Barrier Agent",
+        role: :engineer,
+        status: :idle,
+        company_id: company.id
+      })
+
+    parent = self()
+
+    locker =
+      spawn_link(fn ->
+        with_unboxed_connection(fn ->
+          Repo.transaction(fn ->
+            locked = Repo.one!(from(a in Agent, where: a.id == ^agent.id, lock: "FOR UPDATE"))
+            %{rows: [[backend_pid]]} = Repo.query!("SELECT pg_backend_pid()")
+            send(parent, {:locker_ready, backend_pid})
+
+            receive do
+              :commit_termination ->
+                now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+                locked
+                |> Ecto.Changeset.change(%{
+                  status: :terminated,
+                  governance_status: "terminated",
+                  terminated_at: now
+                })
+                |> Repo.update!()
+            end
+          end)
+
+          send(parent, :locker_committed)
+        end)
+      end)
+
+    assert_receive {:locker_ready, blocker_pid}, 5_000
+
+    pauser =
+      Task.async(fn ->
+        with_unboxed_connection(fn ->
+          Companies.pause_company(company, "Race pause")
+        end)
+      end)
+
+    await_blocked_by(blocker_pid, 5_000)
+    send(locker, :commit_termination)
+    assert_receive :locker_committed, 5_000
+    assert {:ok, _paused_company} = Task.await(pauser, 5_000)
+
+    reloaded = Repo.get!(Agent, agent.id)
+    assert reloaded.status == :terminated
+    assert reloaded.governance_status == "terminated"
+    refute Map.has_key?(reloaded.runtime_config || %{}, "company_runtime_pause")
+  end
+
+  test "concurrent resume never revives a terminated agent after taking a stale snapshot", %{
+    company: company
+  } do
+    {:ok, agent} =
+      Agents.create_agent(%{
+        name: "Resume Barrier Agent",
+        role: :engineer,
+        status: :idle,
+        company_id: company.id
+      })
+
+    {:ok, paused_company} = Companies.pause_company(company, "Initial pause")
+    parent = self()
+
+    locker =
+      spawn_link(fn ->
+        with_unboxed_connection(fn ->
+          Repo.transaction(fn ->
+            locked = Repo.one!(from(a in Agent, where: a.id == ^agent.id, lock: "FOR UPDATE"))
+            %{rows: [[backend_pid]]} = Repo.query!("SELECT pg_backend_pid()")
+            send(parent, {:locker_ready, backend_pid})
+
+            receive do
+              :commit_termination ->
+                now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+                locked
+                |> Ecto.Changeset.change(%{
+                  status: :terminated,
+                  governance_status: "terminated",
+                  terminated_at: now
+                })
+                |> Repo.update!()
+            end
+          end)
+
+          send(parent, :locker_committed)
+        end)
+      end)
+
+    assert_receive {:locker_ready, blocker_pid}, 5_000
+
+    resumer =
+      Task.async(fn ->
+        with_unboxed_connection(fn ->
+          Companies.resume_company(paused_company)
+        end)
+      end)
+
+    await_blocked_by(blocker_pid, 5_000)
+    send(locker, :commit_termination)
+    assert_receive :locker_committed, 5_000
+    assert {:ok, _resumed_company} = Task.await(resumer, 5_000)
+
+    reloaded = Repo.get!(Agent, agent.id)
+    assert reloaded.status == :terminated
+    assert reloaded.governance_status == "terminated"
+  end
+
+  test "concurrent resume preserves an unrelated runtime_config change", %{company: company} do
+    {:ok, agent} =
+      Agents.create_agent(%{
+        name: "Resume Config Barrier Agent",
+        role: :engineer,
+        status: :idle,
+        company_id: company.id
+      })
+
+    {:ok, paused_company} = Companies.pause_company(company, "Initial pause")
+    parent = self()
+
+    locker =
+      spawn_link(fn ->
+        with_unboxed_connection(fn ->
+          Repo.transaction(fn ->
+            locked = Repo.one!(from(a in Agent, where: a.id == ^agent.id, lock: "FOR UPDATE"))
+            %{rows: [[backend_pid]]} = Repo.query!("SELECT pg_backend_pid()")
+            send(parent, {:locker_ready, backend_pid})
+
+            receive do
+              :commit_config ->
+                locked
+                |> Ecto.Changeset.change(
+                  runtime_config: Map.put(locked.runtime_config, "unrelated_setting", "kept")
+                )
+                |> Repo.update!()
+            end
+          end)
+
+          send(parent, :locker_committed)
+        end)
+      end)
+
+    assert_receive {:locker_ready, blocker_pid}, 5_000
+
+    resumer =
+      Task.async(fn ->
+        with_unboxed_connection(fn ->
+          Companies.resume_company(paused_company)
+        end)
+      end)
+
+    await_blocked_by(blocker_pid, 5_000)
+    send(locker, :commit_config)
+    assert_receive :locker_committed, 5_000
+    assert {:ok, _resumed_company} = Task.await(resumer, 5_000)
+
+    reloaded = Repo.get!(Agent, agent.id)
+    assert reloaded.status == :idle
+    assert reloaded.governance_status == "active"
+    assert reloaded.runtime_config["unrelated_setting"] == "kept"
+    refute Map.has_key?(reloaded.runtime_config, "company_runtime_pause")
+  end
+
+  test "concurrent pause records a running agent's newly idle status", %{company: company} do
+    {:ok, agent} =
+      Agents.create_agent(%{
+        name: "Pause Idle Barrier Agent",
+        role: :engineer,
+        status: :running,
+        company_id: company.id
+      })
+
+    parent = self()
+
+    locker =
+      spawn_link(fn ->
+        with_unboxed_connection(fn ->
+          Repo.transaction(fn ->
+            locked = Repo.one!(from(a in Agent, where: a.id == ^agent.id, lock: "FOR UPDATE"))
+            %{rows: [[backend_pid]]} = Repo.query!("SELECT pg_backend_pid()")
+            send(parent, {:locker_ready, backend_pid})
+
+            receive do
+              :commit_idle ->
+                locked |> Ecto.Changeset.change(status: :idle) |> Repo.update!()
+            end
+          end)
+
+          send(parent, :locker_committed)
+        end)
+      end)
+
+    assert_receive {:locker_ready, blocker_pid}, 5_000
+
+    pauser =
+      Task.async(fn ->
+        with_unboxed_connection(fn ->
+          Companies.pause_company(company, "Race pause")
+        end)
+      end)
+
+    await_blocked_by(blocker_pid, 5_000)
+    send(locker, :commit_idle)
+    assert_receive :locker_committed, 5_000
+    assert {:ok, _paused_company} = Task.await(pauser, 5_000)
+
+    reloaded = Repo.get!(Agent, agent.id)
+    assert reloaded.status == :paused
+    assert reloaded.governance_status == "paused"
+    assert reloaded.runtime_config["company_runtime_pause"]["previous_status"] == "idle"
+  end
+
+  defp with_unboxed_connection(fun) do
+    Process.delete(:"$callers")
+    :ok = Ecto.Adapters.SQL.Sandbox.checkout(Repo, sandbox: false)
+
+    try do
+      fun.()
+    after
+      Ecto.Adapters.SQL.Sandbox.checkin(Repo)
+    end
+  end
+
+  defp await_blocked_by(blocker_pid, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_await_blocked_by(blocker_pid, deadline)
+  end
+
+  defp do_await_blocked_by(blocker_pid, deadline) do
+    # Deliberately match the adapter's SQL: any blocked backend is not proof of this writer.
+    %{rows: [[count]]} =
+      Repo.query!(
+        """
+        SELECT count(*) FROM pg_stat_activity
+        WHERE datname = current_database() AND state = 'active'
+          AND $1 = ANY(pg_blocking_pids(pid))
+          AND query LIKE 'SELECT % FROM "agents" AS % WHERE % FOR UPDATE'
+        """,
+        [blocker_pid]
+      )
+
+    cond do
+      count > 0 ->
+        :ok
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        flunk("worker did not block on row lock")
+
+      true ->
+        Process.sleep(10)
+        do_await_blocked_by(blocker_pid, deadline)
+    end
+  end
 end
