@@ -32,7 +32,8 @@ defmodule Cympho.Agents.TerminationGuardsTest do
   end
 
   for termination_kind <- [:both, :status_only, :governance_only],
-      writer <- [:pause, :resume, :governance_pause, :governance_resume, :decision, :status] do
+      writer <- [:pause, :resume, :governance_pause, :governance_resume, :decision, :status],
+      not (writer == :status and termination_kind == :governance_only) do
     @tag writer: writer, termination_kind: termination_kind
     test "#{writer} refuses a #{termination_kind} pretermination snapshot without effects", ctx do
       stale =
@@ -105,6 +106,49 @@ defmodule Cympho.Agents.TerminationGuardsTest do
 
       refute log =~ "pause_engineer executed for agent=#{id}"
     end
+  end
+
+  test "a status write settles the runtime status of an agent terminated through governance only",
+       ctx do
+    agent =
+      ctx.agent |> change(status: :running, governance_status: "terminated") |> Repo.update!()
+
+    assert {:ok, updated} = Agents.update_agent_status(agent, %{status: :idle})
+    assert updated.status == :idle
+
+    stored = Repo.get!(Agent, agent.id)
+    assert stored.status == :idle
+    assert stored.governance_status == "terminated"
+
+    refute Enum.any?(
+             Agents.list_eligible_agents(:engineer, ctx.company.id, []),
+             &(&1.id == agent.id)
+           )
+  end
+
+  test "error recovery heals an agent terminated through governance only, once", ctx do
+    agent = ctx.agent |> change(status: :error, governance_status: "terminated") |> Repo.update!()
+
+    assert {:ok, recovered} = Agents.recover_error_status(agent)
+    assert recovered.status == :idle
+
+    stored = Repo.get!(Agent, agent.id)
+    assert stored.governance_status == "terminated"
+
+    refute Enum.any?(
+             Agents.list_eligible_agents(:engineer, ctx.company.id, []),
+             &(&1.id == agent.id)
+           )
+  end
+
+  test "the owner can terminate an agent the board terminated while it was running", ctx do
+    agent =
+      ctx.agent |> change(status: :running, governance_status: "terminated") |> Repo.update!()
+
+    assert {:ok, _updated} = Agents.update_agent_status(agent, %{status: :idle})
+    assert {:ok, terminated} = Agents.terminate_agent(Repo.get!(Agent, agent.id))
+    assert terminated.status == :terminated
+    assert terminated.governance_status == "terminated"
   end
 
   test "terminate, pause by id, resume remains terminated and ineligible", ctx do
@@ -279,6 +323,49 @@ defmodule Cympho.Agents.TerminationGuardContentionTest do
       end
     after
       send(terminator_pid, :commit)
+      stop_task(terminator)
+    end
+  end
+
+  test "eligibility excludes governance termination committed after candidate selection", %{
+    agent: agent
+  } do
+    parent = self()
+
+    terminator =
+      isolated_task(fn ->
+        Repo.transaction(fn ->
+          agent |> Ecto.Changeset.change(governance_status: "terminated") |> Repo.update!()
+          send(parent, :termination_written)
+          assert_receive :commit, 10_000
+        end)
+      end)
+
+    contender =
+      isolated_task(fn ->
+        assert_receive :select, 10_000
+        Agents.list_eligible_agents(:engineer, agent.company_id, [])
+      end)
+
+    terminator_pid = terminator.pid
+    contender_pid = contender.pid
+
+    try do
+      assert_receive {:backend, ^terminator_pid, blocker}, 5_000
+      assert_receive :termination_written, 5_000
+      assert_receive {:backend, ^contender_pid, worker}, 5_000
+      send(contender_pid, :select)
+      await_blocked(worker, blocker, System.monotonic_time(:millisecond) + 5_000)
+      send(terminator_pid, :commit)
+      assert {:ok, :commit} = Task.await(terminator, 5_000)
+      eligible = Task.await(contender, 5_000)
+      stored = Repo.get!(Agent, agent.id)
+      assert stored.status == :idle
+      assert stored.governance_status == "terminated"
+      refute Enum.any?(eligible, &(&1.id == agent.id))
+    after
+      send(terminator_pid, :commit)
+      stop_task(contender)
       stop_task(terminator)
     end
   end

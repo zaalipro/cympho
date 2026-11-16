@@ -3235,12 +3235,14 @@ defmodule Cympho.OrchestratorTest do
         {Cympho.Adapters, [], [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]}
       ]) do
         assert {:ok, pid} = Orchestrator.start_and_run(checked_out, agent_id)
-        wait_until(fn -> assert :sys.get_state(pid).session_id end)
 
-        assert %Ecto.Association.NotLoaded{} = :sys.get_state(pid).issue.comments
-
-        assert :ok = Orchestrator.stop(issue.id)
-        assert :ok = wait_until_stopped(pid)
+        try do
+          wait_until(fn -> assert :sys.get_state(pid).session_id end)
+          assert %Ecto.Association.NotLoaded{} = :sys.get_state(pid).issue.comments
+        after
+          assert :ok = Orchestrator.stop(issue.id)
+          assert :ok = wait_until_stopped(pid)
+        end
       end
     end
   end

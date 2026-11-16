@@ -764,6 +764,8 @@ defmodule Cympho.HeartbeatEngine.WatchdogConcurrencyTest do
 
   setup do
     Ecto.Adapters.SQL.Sandbox.mode(Repo, :auto)
+    # Register restore first so row cleanup runs before it in reverse on_exit order.
+    on_exit(fn -> Ecto.Adapters.SQL.Sandbox.mode(Repo, :manual) end)
 
     case start_supervised({Registry, keys: :unique, name: Cympho.AgentHeartbeat.Registry}) do
       {:ok, _} -> :ok
@@ -790,18 +792,15 @@ defmodule Cympho.HeartbeatEngine.WatchdogConcurrencyTest do
         slug: "watchdog-race-#{unique}"
       })
 
-    {:ok, issue} = Issues.create_issue(%{title: "Watchdog race issue", company_id: company.id})
-
     on_exit(fn ->
-      try do
-        Repo.delete_all(from(w in AgentWake, where: w.issue_id == ^issue.id))
-        Repo.delete_all(from(i in Issues.Issue, where: i.id == ^issue.id))
-        Repo.delete_all(from(a in Agent, where: a.company_id == ^company.id))
-        Repo.delete_all(from(c in Companies.Company, where: c.id == ^company.id))
-      after
-        Ecto.Adapters.SQL.Sandbox.mode(Repo, :manual)
-      end
+      issue_ids = from(i in Issues.Issue, where: i.company_id == ^company.id, select: i.id)
+      Repo.delete_all(from(w in AgentWake, where: w.issue_id in subquery(issue_ids)))
+      Repo.delete_all(from(i in Issues.Issue, where: i.company_id == ^company.id))
+      Repo.delete_all(from(a in Agent, where: a.company_id == ^company.id))
+      Repo.delete_all(from(c in Companies.Company, where: c.id == ^company.id))
     end)
+
+    {:ok, issue} = Issues.create_issue(%{title: "Watchdog race issue", company_id: company.id})
 
     %{company: company, issue: issue}
   end

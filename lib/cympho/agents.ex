@@ -446,7 +446,11 @@ defmodule Cympho.Agents do
   defp eligible_after_error_recovery(%Agent{} = agent) do
     case recover_error_status(agent) do
       {:ok, %{status: :idle} = recovered} ->
-        if is_agent_at_capacity?(recovered), do: [], else: [recovered]
+        # Recovery re-reads the row: a governance block that landed after the
+        # candidate query makes the agent ineligible.
+        if governance_active?(recovered) and not is_agent_at_capacity?(recovered),
+          do: [recovered],
+          else: []
 
       _ ->
         []
@@ -880,9 +884,11 @@ defmodule Cympho.Agents do
       end)
       |> Map.put("last_heartbeat_at", now)
 
-    with_nonterminated_agent(agent, fn locked ->
-      locked |> Agent.status_changeset(normalized) |> Repo.update()
-    end)
+    with_nonterminated_agent(
+      agent,
+      fn locked -> locked |> Agent.status_changeset(normalized) |> Repo.update() end,
+      governance?: false
+    )
     |> case do
       {:ok, updated} ->
         # Fail-closed tenant PubSub (never company::agents).
@@ -900,18 +906,24 @@ defmodule Cympho.Agents do
   end
 
   @doc false
-  def with_nonterminated_agent(%Agent{id: id}, write) when is_function(write, 1) do
+  def with_nonterminated_agent(%Agent{id: id}, write, opts \\ []) when is_function(write, 1) do
     # FOR NO KEY UPDATE is the row lock these non-key UPDATEs take already: it
     # conflicts with termination/company/checkout FOR UPDATE, but not with FK
     # inserts' FOR KEY SHARE (PostgreSQL §13.3.2). Paths that write keep the
     # lock mode and order they have today; no-op and refusal paths now take
     # this lock too, until the surrounding transaction ends (the helper's own,
     # or the caller's when nested).
+    # `governance?: false` is for the runtime status writer only: a row terminated
+    # through governance alone keeps a live runtime status, and that status must
+    # still be able to settle (a run ends, an error heals). Writers of the
+    # governance field never pass it.
+    governance? = Keyword.get(opts, :governance?, true)
+
     case Repo.transaction(fn ->
            case Repo.one(from(a in Agent, where: a.id == ^id, lock: "FOR NO KEY UPDATE")) do
              nil -> {:error, :not_found}
              %Agent{status: :terminated} -> {:error, :terminated}
-             %Agent{governance_status: "terminated"} -> {:error, :terminated}
+             %Agent{governance_status: "terminated"} when governance? -> {:error, :terminated}
              %Agent{} = locked -> write.(locked)
            end
          end) do
