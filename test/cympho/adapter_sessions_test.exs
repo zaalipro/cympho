@@ -484,4 +484,47 @@ defmodule Cympho.AdapterSessionsTest do
     Process.exit(worker, :kill)
     wait_until(fn -> refute AdapterSessions.registered?(session_id) end)
   end
+
+  test "overlapping restarts retain a live worker when the ledger cannot replace its keeper" do
+    session_id = make_ref()
+    worker = AdapterSessions.spawn_registered(session_id, fn -> Process.sleep(:infinity) end)
+    ledger = Process.whereis(AdapterSessions)
+
+    try do
+      # Prevent the ledger from replacing a keeper killed by the registry's exit.
+      :ok = :sys.suspend(ledger)
+      assert :ok = Supervisor.terminate_child(Cympho.Supervisor, AdapterSessions.Registry)
+      assert :ok = Supervisor.terminate_child(Cympho.Supervisor, AdapterSessions)
+
+      assert {:ok, _registry} =
+               Supervisor.restart_child(Cympho.Supervisor, AdapterSessions.Registry)
+
+      assert {:ok, _ledger} = Supervisor.restart_child(Cympho.Supervisor, AdapterSessions)
+
+      wait_until(
+        fn ->
+          assert {:ok, ^worker} = AdapterSessions.owner(session_id)
+
+          assert [{_keeper, %{worker_pid: ^worker}}] =
+                   Registry.lookup(AdapterSessions.Registry, session_id)
+        end,
+        10_000
+      )
+    after
+      Process.exit(worker, :kill)
+      if Process.alive?(ledger), do: :sys.resume(ledger)
+
+      for child <- [AdapterSessions.Registry, AdapterSessions] do
+        if is_nil(Process.whereis(child)) do
+          assert {:ok, _pid} = Supervisor.restart_child(Cympho.Supervisor, child)
+        end
+      end
+
+      wait_until(fn ->
+        refute Process.alive?(worker)
+        assert {:ok, []} = AdapterSessions.active_sessions()
+        assert [] = Registry.lookup(AdapterSessions.Registry, session_id)
+      end)
+    end
+  end
 end
