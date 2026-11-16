@@ -426,7 +426,7 @@ defmodule Cympho.AdapterSessionsTest do
 
     send(worker, :finish_cleanup)
     wait_until(fn -> refute Process.alive?(worker) end)
-    assert :ok = Cympho.RuntimeAdmission.available(:http, admission)
+    wait_until(fn -> assert :ok = Cympho.RuntimeAdmission.available(:http, admission) end)
   end
 
   test "a dead registry keeper is replaced while its worker remains authoritative" do
