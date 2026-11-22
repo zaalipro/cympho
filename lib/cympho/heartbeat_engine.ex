@@ -17,6 +17,7 @@ defmodule Cympho.HeartbeatEngine do
   alias Cympho.Adapters.Error, as: AdapterError
   alias Cympho.Budgets.Budget
   alias Cympho.Finances.{Pricing, TokenUsage}
+  alias Cympho.Goals.Goal
   alias Cympho.HeartbeatEngine.Run
   alias Cympho.Recovery.Fingerprint
   alias Cympho.{Agents, Finances, Issues, Workspace, Workspaces}
@@ -662,6 +663,31 @@ defmodule Cympho.HeartbeatEngine do
     company_id
     |> runs_since_query(since)
     |> select([r], count(r.id))
+    |> Repo.one()
+  end
+
+  @doc """
+  How many agent runs on the goal's tasks started at or after `since`, any
+  status. A run that never started (`started_at` nil) does not count. This is
+  "Most runs" of a hands-off goal run; `count_runs_since/2` counts the whole
+  company and is not used for it. Joins `Goal` so runs or tasks from another
+  company can never be counted through a historical cross-company link.
+  """
+  @spec count_goal_runs_since(String.t(), DateTime.t()) :: non_neg_integer()
+  def count_goal_runs_since(goal_id, %DateTime{} = since) when is_binary(goal_id) do
+    from(r in Run,
+      join: i in Issue,
+      on: i.id == r.issue_id,
+      join: g in Goal,
+      on: g.id == i.goal_id,
+      where:
+        g.id == ^goal_id and
+          i.company_id == g.company_id and
+          r.company_id == g.company_id and
+          not is_nil(r.started_at) and
+          r.started_at >= ^since,
+      select: count(r.id)
+    )
     |> Repo.one()
   end
 

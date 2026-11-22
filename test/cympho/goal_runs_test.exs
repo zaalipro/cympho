@@ -6,9 +6,80 @@ defmodule Cympho.GoalRunsTest do
   alias Cympho.Companies
   alias Cympho.Goals
   alias Cympho.GoalRuns.GoalRun
+  alias Cympho.HeartbeatEngine
 
   setup do
     mission_company!()
+  end
+
+  describe "lookups" do
+    test "HeartbeatEngine.count_goal_runs_since/2 counts started agent runs on the goal's tasks",
+         %{company: company, project: project, goal: goal, cto: cto} do
+      since = DateTime.add(now(), -600, :second)
+      task = goal_task!(company, goal)
+      planning = goal_task!(company, goal, %{origin_type: "backlog_planner"})
+
+      {:ok, other_goal} =
+        Goals.create_goal(%{
+          title: "Other mission",
+          company_id: company.id,
+          project_id: project.id
+        })
+
+      other_task = goal_task!(company, other_goal)
+
+      unique = System.unique_integer([:positive])
+
+      {:ok, foreign_company} =
+        Companies.create_company(%{name: "Foreign Co #{unique}", slug: "foreign-co-#{unique}"})
+
+      foreign_agent =
+        Repo.insert!(%Cympho.Agents.Agent{
+          company_id: foreign_company.id,
+          name: "Foreign Eng",
+          role: :engineer,
+          adapter: :claude_code
+        })
+
+      # Historical cross-company link bypassing Issue.changeset/2 company check
+      foreign_task =
+        Repo.insert!(%Cympho.Issues.Issue{
+          company_id: foreign_company.id,
+          goal_id: goal.id,
+          status: :todo,
+          title: "Foreign"
+        })
+
+      assert HeartbeatEngine.count_goal_runs_since(goal.id, since) == 0
+
+      agent_run!(cto, task, %{started_at: since})
+      agent_run!(cto, task, %{started_at: DateTime.add(since, 60, :second)})
+      agent_run!(cto, task, %{status: "failed", started_at: DateTime.add(since, 120, :second)})
+      agent_run!(cto, planning, %{started_at: DateTime.add(since, 180, :second)})
+
+      agent_run!(cto, task, %{
+        status: "running",
+        started_at: DateTime.add(since, 240, :second),
+        completed_at: nil
+      })
+
+      agent_run!(cto, task, %{status: "pending", started_at: nil, completed_at: nil})
+      agent_run!(cto, task, %{started_at: DateTime.add(since, -60, :second)})
+      agent_run!(cto, other_task, %{started_at: DateTime.add(since, 60, :second)})
+      agent_run!(foreign_agent, foreign_task, %{started_at: DateTime.add(since, 60, :second)})
+
+      agent_run!(foreign_agent, task, %{
+        company_id: foreign_company.id,
+        started_at: DateTime.add(since, 60, :second)
+      })
+
+      agent_run!(cto, foreign_task, %{
+        company_id: company.id,
+        started_at: DateTime.add(since, 60, :second)
+      })
+
+      assert HeartbeatEngine.count_goal_runs_since(goal.id, since) == 5
+    end
   end
 
   describe "GoalRun" do
