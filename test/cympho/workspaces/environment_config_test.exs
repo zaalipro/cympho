@@ -7,6 +7,7 @@ defmodule Cympho.Workspaces.EnvironmentConfigTest do
   use Cympho.DataCase, async: false
 
   alias Cympho.Companies
+  alias Cympho.Issues.Issue
   alias Cympho.Projects
   alias Cympho.Secrets
   alias Cympho.SshTestServer
@@ -267,6 +268,113 @@ defmodule Cympho.Workspaces.EnvironmentConfigTest do
                EnvironmentLifecycle.ensure_acquired(ew)
 
       assert is_nil(Workspaces.get_execution_workspace!(ew.id).provider_ref)
+    end
+
+    test "issue release loads stored SSH settings for both struct and ID callers", %{
+      company: company,
+      execution_workspace: ew,
+      server: server
+    } do
+      issue =
+        %Issue{}
+        |> Issue.changeset(%{
+          title: "Release configured SSH workspace",
+          company_id: company.id,
+          project_id: ew.project_id,
+          execution_workspace_id: ew.id
+        })
+        |> Repo.insert!()
+
+      opts = %{
+        reason: "Hands-off run ended: owner_stopped",
+        run_id: issue.checkout_run_id,
+        company_id: company.id
+      }
+
+      assert {:ok, _workspace} =
+               Workspaces.update_execution_workspace(ew, %{
+                 metadata: Map.put(ew.metadata, "password_secret_key", "no_such_secret")
+               })
+
+      no_ref = Workspaces.get_execution_workspace!(ew.id)
+      assert no_ref.provider_type == "ssh"
+      assert is_nil(no_ref.provider_ref)
+
+      assert {:error, {:secret_not_found, "no_such_secret"}} =
+               EnvironmentConfig.resolve(no_ref.provider_type, no_ref.company_id, no_ref.metadata)
+
+      assert :ok = Workspaces.cancel_and_release_for_issue(issue, opts)
+      assert Workspaces.get_execution_workspace!(ew.id) == no_ref
+      assert File.ls!(server.workspace_root) == []
+
+      assert {:ok, _workspace} =
+               Workspaces.update_execution_workspace(no_ref, %{metadata: ew.metadata})
+
+      for issue_or_id <- [issue, issue.id] do
+        assert {:ok, acquired} = Workspaces.ensure_provider_environment(ew)
+        path = Path.join(server.workspace_root, acquired.provider_ref)
+        assert File.dir?(path)
+
+        assert :ok = Workspaces.cancel_and_release_for_issue(issue_or_id, opts)
+        assert is_nil(Workspaces.get_execution_workspace!(ew.id).provider_ref)
+        refute File.exists?(path)
+      end
+
+      assert :ok = Workspaces.cancel_and_release_for_issue(issue, opts)
+
+      assert {:ok, acquired} = Workspaces.ensure_provider_environment(ew)
+      path = Path.join(server.workspace_root, acquired.provider_ref)
+      assert File.dir?(path)
+
+      assert {:ok, _workspace} =
+               Workspaces.update_execution_workspace(acquired, %{provider_type: nil})
+
+      assert {:error, :unknown_provider} =
+               Workspaces.cancel_and_release_for_issue(issue, opts)
+
+      assert Workspaces.get_execution_workspace!(ew.id).provider_ref == acquired.provider_ref
+      assert File.dir?(path)
+    end
+
+    test "issue release preserves a provider error and its ref for retry", %{
+      company: company,
+      execution_workspace: ew,
+      server: server
+    } do
+      issue =
+        %Issue{}
+        |> Issue.changeset(%{
+          title: "Retry failed SSH release",
+          company_id: company.id,
+          project_id: ew.project_id,
+          execution_workspace_id: ew.id
+        })
+        |> Repo.insert!()
+
+      assert {:ok, acquired} = Workspaces.ensure_provider_environment(ew)
+      path = Path.join(server.workspace_root, acquired.provider_ref)
+      assert File.dir?(path)
+      opts = %{reason: "Hands-off run ended: owner_stopped", company_id: company.id}
+
+      root_mode = Bitwise.band(File.stat!(server.workspace_root).mode, 0o777)
+      on_exit(fn -> File.chmod(server.workspace_root, root_mode) end)
+
+      try do
+        File.chmod!(server.workspace_root, 0o500)
+
+        assert {:error, {:release_failed, status}} =
+                 Workspaces.cancel_and_release_for_issue(issue, opts)
+
+        assert is_integer(status) and status != 0
+        assert Workspaces.get_execution_workspace!(ew.id).provider_ref == acquired.provider_ref
+        assert File.dir?(path)
+      after
+        File.chmod!(server.workspace_root, root_mode)
+      end
+
+      assert :ok = Workspaces.cancel_and_release_for_issue(issue, opts)
+      assert is_nil(Workspaces.get_execution_workspace!(ew.id).provider_ref)
+      refute File.exists?(path)
     end
   end
 end
