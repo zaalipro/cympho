@@ -47,9 +47,20 @@ defmodule CymphoWeb.GoalController do
   def delete(conn, %{"id" => id}) do
     company_id = conn.assigns.current_company.id
 
-    with {:ok, goal} <- Goals.get_company_goal(company_id, id),
-         {:ok, _} <- Goals.delete_goal(goal) do
-      send_resp(conn, :no_content, "")
+    with {:ok, goal} <- Goals.get_company_goal(company_id, id) do
+      case Goals.delete_goal(goal) do
+        {:ok, _} ->
+          send_resp(conn, :no_content, "")
+
+        {:error, :open_goal_run} ->
+          conn
+          |> put_status(:conflict)
+          |> put_view(json: CymphoWeb.ErrorJSON)
+          |> render(:error, message: "Stop the hands-off run before deleting this goal.")
+
+        {:error, reason} ->
+          {:error, reason}
+      end
     end
   end
 

@@ -3,8 +3,10 @@ defmodule CymphoWeb.GoalLiveTest do
 
   import Ecto.Query
   import CymphoWeb.R3PageHelpers
+  import Cympho.GoalRunsFixtures
 
   alias Cympho.Goals
+  alias Cympho.GoalRuns.GoalRun
   alias Cympho.Issues
   alias Cympho.Issues.Issue
   alias Cympho.Projects
@@ -172,6 +174,63 @@ defmodule CymphoWeb.GoalLiveTest do
       assert has_element?(view, "#goals-#{goal.id} .lr-st", "1 in review")
       refute has_element?(view, ".ui-advanced-only #goals-#{goal.id}")
       refute has_element?(view, "#goals-#{goal.id} .ui-advanced-only", "in review")
+    end
+
+    for status <- [:running, :paused] do
+      @tag membership_role: "admin"
+      test "delete_goal refuses when a #{status} run exists, flashes and keeps the goal, run and task links",
+           %{conn: conn, current_company: company} do
+        {:ok, goal} =
+          Goals.create_goal(%{
+            title: "Guarded Live Goal #{unquote(status)}",
+            company_id: company.id
+          })
+
+        task = goal_task!(company, goal, %{title: "Live linked task #{unquote(status)}"})
+        run = goal_run!(company, goal, %{status: unquote(status)})
+
+        {:ok, view, _html} = live(conn, "/goals")
+
+        view
+        |> element("#goal-menu-#{goal.id} button[phx-click='delete_goal']")
+        |> render_click()
+
+        assert has_element?(
+                 view,
+                 ".flash-msg.err",
+                 "Stop the hands-off run before deleting this goal."
+               )
+
+        assert has_element?(view, "#goals-#{goal.id}")
+        assert {:ok, _goal} = Goals.get_company_goal(company.id, goal.id)
+        assert %GoalRun{status: unquote(status)} = Repo.get!(GoalRun, run.id)
+        assert Repo.get!(Issue, task.id).goal_id == goal.id
+      end
+    end
+
+    @tag membership_role: "admin"
+    test "delete_goal succeeds when the goal's run has ended", %{
+      conn: conn,
+      current_company: company
+    } do
+      {:ok, goal} = Goals.create_goal(%{title: "Ended Live Goal", company_id: company.id})
+
+      run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          ended_at: DateTime.utc_now() |> DateTime.truncate(:second)
+        })
+
+      {:ok, view, _html} = live(conn, "/goals")
+
+      view
+      |> element("#goal-menu-#{goal.id} button[phx-click='delete_goal']")
+      |> render_click()
+
+      refute has_element?(view, "#goals-#{goal.id}")
+      assert {:error, :not_found} = Goals.get_company_goal(company.id, goal.id)
+      assert Repo.get(GoalRun, run.id) == nil
     end
   end
 

@@ -22,11 +22,13 @@ defmodule Cympho.GoalRuns do
   alias Cympho.Agents.Agent
   alias Cympho.AuditTrail
   alias Cympho.Comments.Comment
+  alias Cympho.Companies
   alias Cympho.Companies.Company
   alias Cympho.CompanyRBAC
   alias Cympho.Costs
   alias Cympho.Finances.TokenUsage
   alias Cympho.GoalRuns.GoalRun
+  alias Cympho.Goals
   alias Cympho.Goals.Goal
   alias Cympho.HeartbeatEngine
   alias Cympho.HeartbeatEngine.Run
@@ -35,6 +37,7 @@ defmodule Cympho.GoalRuns do
   alias Cympho.Orchestrator
   alias Cympho.Orchestrator.Dispatcher
   alias Cympho.OwnerAttention
+  alias Cympho.PubSubGuard
   alias Cympho.Repo
   alias Cympho.Workspaces
 
@@ -57,6 +60,65 @@ defmodule Cympho.GoalRuns do
   ]
 
   # ── Lifecycle ──
+
+  @doc """
+  The first reason a run of `goal` cannot be started by `user`, or nil, in
+  spec 5.1 order: `:not_active_mission`, `:forbidden`, `:company_paused`,
+  `{:run_open, run}` (any open run of the company, goal preloaded),
+  `:agents_off` (Watchdog or planner not running, Dispatcher disabled, or
+  heartbeats not delegating to it), `:no_ceo` (via `ceo/1`),
+  `{:ceo_paused, ceo}` (paused by a person, a budget stop or a company pause;
+  a breaker pause does not block, `start/3` lifts it).
+  """
+  def start_blocker(%Goal{} = goal, user) do
+    pre_ceo_blocker(goal, user) ||
+      case ceo_for_start(goal.company_id) do
+        {:ok, _ceo, _resume?} -> nil
+        {:error, reason} -> reason
+      end
+  end
+
+  @doc """
+  The launch form's changeset: the four limits cast and checked as `start/3`
+  checks them (seats filled today, a future stop date, positive finite numbers,
+  the company's headroom). No blockers, no write.
+  """
+  def change_start(%Goal{} = goal, attrs \\ %{}) do
+    start_changeset(
+      %GoalRun{company_id: goal.company_id, goal_id: goal.id},
+      goal,
+      attrs,
+      utc_now()
+    )
+  end
+
+  @doc """
+  Starts a hands-off run of `goal` for `user` with four limits: `"max_agents"`,
+  `"spend_limit_usd"`, `"stop_on"` (a `DateTime`, a `Date` or `"YYYY-MM-DD"`,
+  which means that day at the start's UTC time of day) and `"max_runs"`.
+
+  Checks pre-CEO blockers, then limit fields and headroom (`action: :insert`),
+  then CEO eligibility (`ceo/1`). Under the `Company` `FOR NO KEY UPDATE` lock
+  (`Company -> GoalRun -> Agent` order), rechecks mutable blockers, requires
+  `started_at` to be strictly later than every prior run's `started_at` in the
+  company (else `{:error, :start_too_soon}`), rechecks seats/headroom, inserts the
+  run, acknowledges this goal's unacknowledged ended runs, and either resumes
+  the observed breaker-paused CEO and verifies it is still selected, or confirms
+  the live CEO stayed unpaused (else rolls back with `{:error, :stale_state}`).
+  A missing company returns `{:error, :not_active_mission}`, rolling back if
+  discovered inside the transaction.
+
+  After commit (each step independently isolated via `effect/3`): publishes the
+  resumed CEO when resumed, writes audit rows, notifies the owner queue,
+  broadcasts and sends an advisory `{:plan_company, company_id}` message to the
+  planner (subject to the 15-minute cooldown).
+  """
+  def start(%Goal{} = goal, user, attrs) do
+    case pre_ceo_blocker(goal, user) do
+      nil -> do_start(goal, user, attrs)
+      blocker -> {:error, blocker}
+    end
+  end
 
   @doc "Pauses a running run: nothing new starts under the goal; runs in flight finish."
   def pause(%GoalRun{} = run, user) do
@@ -1288,4 +1350,369 @@ defmodule Cympho.GoalRuns do
         :ok
     end
   end
+
+  defp do_start(%Goal{} = goal, user, attrs) do
+    now = utc_now()
+
+    base = %GoalRun{
+      company_id: goal.company_id,
+      goal_id: goal.id,
+      started_by_user_id: user.id,
+      status: :running,
+      started_at: now,
+      idle_since: now,
+      last_ticked_at: now
+    }
+
+    changeset = start_changeset(base, goal, attrs, now)
+
+    with {:ok, _checked} <- Ecto.Changeset.apply_action(changeset, :insert),
+         {:ok, observed_ceo, resume?} <- ceo_for_start(goal.company_id),
+         {:ok, {run, acknowledged, resumed_ceo}} <-
+           insert_run(base, goal, user, attrs, now, observed_ceo, resume?) do
+      after_start(run, acknowledged, resumed_ceo, user)
+      {:ok, run}
+    end
+  end
+
+  defp pre_ceo_blocker(%Goal{} = goal, user) do
+    [
+      fn -> if active_mission?(goal), do: nil, else: :not_active_mission end,
+      fn -> if manager?(user, goal.company_id), do: nil, else: :forbidden end,
+      fn ->
+        case company_active?(goal.company_id) do
+          nil -> :not_active_mission
+          true -> nil
+          false -> :company_paused
+        end
+      end,
+      fn -> open_run_blocker(goal.company_id) end,
+      fn -> if stops_running?(), do: nil, else: :agents_off end
+    ]
+    |> Enum.find_value(& &1.())
+  end
+
+  defp ceo_for_start(company_id) do
+    case ceo(company_id) do
+      {:error, :not_found} ->
+        {:error, :no_ceo}
+
+      {:ok, ceo} ->
+        cond do
+          not is_nil(breaker_pause_kind(ceo)) -> {:ok, ceo, true}
+          paused?(ceo) -> {:error, {:ceo_paused, ceo}}
+          true -> {:ok, ceo, false}
+        end
+    end
+  end
+
+  defp start_changeset(%GoalRun{} = base, %Goal{} = goal, attrs, now) do
+    seats = seats_filled(goal.company_id)
+
+    base
+    |> GoalRun.limits_changeset(start_params(attrs, now))
+    |> Ecto.Changeset.validate_number(:max_agents,
+      greater_than_or_equal_to: seats,
+      message: "must be at least %{number}, the seats filled today"
+    )
+    |> validate_stop_on(now)
+    |> validate_headroom(goal.company_id && company_headroom(goal.company_id))
+  end
+
+  defp start_params(attrs, now) do
+    attrs
+    |> Map.new(fn {key, value} -> {to_string(key), value} end)
+    |> Map.update("stop_on", nil, &stop_on_param(&1, now))
+  end
+
+  defp stop_on_param(%Date{} = date, now),
+    do: DateTime.new!(date, DateTime.to_time(now), "Etc/UTC")
+
+  defp stop_on_param(value, now) when is_binary(value) do
+    case Date.from_iso8601(String.trim(value)) do
+      {:ok, date} -> stop_on_param(date, now)
+      {:error, _reason} -> value
+    end
+  end
+
+  defp stop_on_param(value, _now), do: value
+
+  defp validate_stop_on(changeset, now) do
+    Ecto.Changeset.validate_change(changeset, :stop_on, fn :stop_on, stop_on ->
+      if DateTime.compare(stop_on, now) == :gt, do: [], else: [stop_on: "must be in the future"]
+    end)
+  end
+
+  defp validate_headroom(changeset, nil), do: changeset
+
+  # An amount the limits check already refused is not compared: rounding an
+  # amount such as 1e400 for the message raises.
+  defp validate_headroom(changeset, %{left: left, days: days}) do
+    if Keyword.has_key?(changeset.errors, :spend_limit_usd) do
+      changeset
+    else
+      Ecto.Changeset.validate_change(changeset, :spend_limit_usd, fn :spend_limit_usd, spend ->
+        if Decimal.gt?(spend, left) do
+          [
+            spend_limit_usd:
+              "is $#{money(spend)}, more than the $#{money(left)} left of the company's own limit for #{days} days"
+          ]
+        else
+          []
+        end
+      end)
+    end
+  end
+
+  defp money(%Decimal{} = amount), do: amount |> Decimal.round(2) |> Decimal.to_string(:normal)
+
+  defp insert_run(base, %Goal{} = goal, user, attrs, now, %Agent{} = observed_ceo, resume?) do
+    Repo.transaction(fn ->
+      company =
+        Company
+        |> where([c], c.id == ^goal.company_id)
+        |> lock("FOR NO KEY UPDATE")
+        |> Repo.one()
+
+      if is_nil(company), do: Repo.rollback(:not_active_mission)
+
+      recheck_mutable_blockers!(goal, company, user)
+      ensure_later_start!(company.id, now)
+
+      locked_changeset = start_changeset(base, goal, attrs, now)
+
+      run =
+        case Ecto.Changeset.apply_action(locked_changeset, :insert) do
+          {:ok, _checked} ->
+            case Repo.insert(locked_changeset) do
+              {:ok, run} -> run
+              {:error, failed} -> Repo.rollback({:insert_failed, failed})
+            end
+
+          {:error, failed_changeset} ->
+            Repo.rollback({:changeset, failed_changeset})
+        end
+
+      acknowledged = acknowledge_older_runs(goal, run.id, now)
+      resumed_ceo = verify_or_resume_ceo!(run, observed_ceo, resume?)
+      {run, acknowledged, resumed_ceo}
+    end)
+    |> case do
+      {:ok, result} ->
+        {:ok, result}
+
+      {:error, {:changeset, %Ecto.Changeset{} = failed}} ->
+        {:error, failed}
+
+      {:error, {:insert_failed, %Ecto.Changeset{} = failed}} ->
+        lost_race(goal.company_id, failed)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp recheck_mutable_blockers!(%Goal{} = goal, %Company{} = company, user) do
+    cond do
+      not active_mission?(goal) -> Repo.rollback(:not_active_mission)
+      not manager?(user, company.id) -> Repo.rollback(:forbidden)
+      not Companies.active?(company) -> Repo.rollback(:company_paused)
+      open = open_run_blocker(company.id) -> Repo.rollback(open)
+      not stops_running?() -> Repo.rollback(:agents_off)
+      true -> :ok
+    end
+  end
+
+  defp ensure_later_start!(company_id, now) do
+    latest_started_at =
+      from(r in GoalRun,
+        where: r.company_id == ^company_id,
+        order_by: [desc: r.started_at],
+        limit: 1,
+        select: r.started_at
+      )
+      |> Repo.one()
+
+    if latest_started_at && DateTime.compare(now, latest_started_at) != :gt do
+      Repo.rollback(:start_too_soon)
+    end
+  end
+
+  defp acknowledge_older_runs(%Goal{id: goal_id, company_id: company_id}, run_id, now) do
+    {_count, runs} =
+      from(r in GoalRun,
+        where:
+          r.company_id == ^company_id and r.goal_id == ^goal_id and
+            r.id != ^run_id and r.status == ^:ended and
+            is_nil(r.acknowledged_at),
+        select: r
+      )
+      |> Repo.update_all(set: [acknowledged_at: now, updated_at: now])
+
+    runs
+  end
+
+  # Another start won the unique index between start_blocker/2 and the insert.
+  defp lost_race(company_id, %Ecto.Changeset{} = failed) do
+    with true <- Keyword.has_key?(failed.errors, :company_id),
+         %GoalRun{} = open <- active_run(company_id, preload: [:goal]) do
+      {:error, {:run_open, open}}
+    else
+      _ -> {:error, failed}
+    end
+  end
+
+  defp verify_or_resume_ceo!(%GoalRun{} = run, %Agent{} = observed_ceo, true) do
+    observed_id = observed_ceo.id
+
+    with {:ok, resumed_ceo} <- resume_breaker_agent(run, observed_ceo),
+         {:ok, %Agent{id: ^observed_id}} <- ceo(run.company_id) do
+      resumed_ceo
+    else
+      _ -> Repo.rollback(:stale_state)
+    end
+  end
+
+  defp verify_or_resume_ceo!(%GoalRun{} = run, %Agent{} = observed_ceo, false) do
+    locked =
+      Agent
+      |> where([a], a.id == ^observed_ceo.id and a.company_id == ^run.company_id)
+      |> lock("FOR UPDATE")
+      |> Repo.one()
+
+    with %Agent{} <- locked,
+         false <- paused?(locked),
+         {:ok, %Agent{id: current_id}} when current_id == observed_ceo.id <- ceo(run.company_id) do
+      nil
+    else
+      _ -> Repo.rollback(:stale_state)
+    end
+  end
+
+  # Shared inside GoalRuns (called by Start and Part 5 bounded recovery) while
+  # the caller already holds the company/goal-run transaction. Decide eligibility
+  # from the locked row, matching the observed pause's timestamp and reason;
+  # unrelated runtime config and reasoning edits do not make that pause stale.
+  defp resume_breaker_agent(%GoalRun{} = run, %Agent{} = observed) do
+    if is_nil(breaker_pause_kind(observed)) or observed.company_id != run.company_id do
+      {:error, :stale_state}
+    else
+      running? =
+        Repo.exists?(
+          from(r in GoalRun,
+            where: r.id == ^run.id and r.company_id == ^run.company_id and r.status == ^:running
+          )
+        )
+
+      if running? do
+        locked =
+          Agent
+          |> where([a], a.id == ^observed.id and a.company_id == ^run.company_id)
+          |> lock("FOR UPDATE")
+          |> Repo.one()
+
+        with %Agent{} <- locked,
+             true <- locked.company_id == run.company_id,
+             false <- is_nil(breaker_pause_kind(locked)),
+             true <- locked.paused_at == observed.paused_at,
+             true <- locked.pause_reason == observed.pause_reason do
+          now = utc_now()
+
+          Agent
+          |> where([a], a.id == ^locked.id and a.company_id == ^locked.company_id)
+          |> select([a], a)
+          |> Repo.update_all(
+            set: [
+              status: :idle,
+              governance_status: "active",
+              governance_reasoning: nil,
+              paused_at: nil,
+              pause_reason: nil,
+              paused_by_user_id: nil,
+              updated_at: now
+            ]
+          )
+          |> case do
+            {1, [agent]} -> {:ok, agent}
+            {0, []} -> {:error, :stale_state}
+          end
+        else
+          _ -> {:error, :stale_state}
+        end
+      else
+        {:error, :stale_state}
+      end
+    end
+  end
+
+  defp publish_resumed_agent(%Agent{} = agent) do
+    PubSubGuard.company_broadcast(agent.company_id, "agents", {:agent_updated, agent})
+    OwnerAttention.notify_changed(agent.company_id)
+  end
+
+  defp after_start(%GoalRun{} = run, acknowledged, resumed_ceo, user) do
+    if resumed_ceo do
+      effect(run, :publish_resumed_ceo, fn -> publish_resumed_agent(resumed_ceo) end)
+    end
+
+    Enum.each(acknowledged, fn ack ->
+      effect(ack, :audit_acknowledged, fn ->
+        audit(ack, "goal_run_acknowledged", {:user, user.id})
+      end)
+    end)
+
+    effect(run, :audit_started, fn -> audit(run, "goal_run_started", {:user, user.id}) end)
+    effect(run, :notify_changed, fn -> OwnerAttention.notify_changed(run.company_id) end)
+
+    Enum.each(acknowledged, fn ack ->
+      effect(ack, :broadcast_acknowledged, fn -> broadcast(ack) end)
+    end)
+
+    effect(run, :broadcast, fn -> broadcast(run) end)
+    effect(run, :kick_planner, fn -> kick_planner(run.company_id) end)
+
+    Logger.info("goal run started",
+      component: "goal_runs",
+      company_id: run.company_id,
+      goal_run_id: run.id
+    )
+  end
+
+  defp active_mission?(%Goal{company_id: company_id, id: id}) do
+    match?(
+      {:ok, %Goal{goal_type: :mission, status: "active"}},
+      Goals.get_company_goal(company_id, id)
+    )
+  end
+
+  defp company_active?(company_id) do
+    case Repo.get(Company, company_id) do
+      nil -> nil
+      company -> Companies.active?(company)
+    end
+  end
+
+  defp open_run_blocker(company_id) do
+    case active_run(company_id, preload: [:goal]) do
+      %GoalRun{} = run -> {:run_open, run}
+      nil -> nil
+    end
+  end
+
+  defp stops_running? do
+    Process.whereis(Cympho.HeartbeatEngine.Watchdog) != nil and
+      Process.whereis(Cympho.Orchestrator.BacklogPlanner) != nil and
+      Dispatcher.enabled?() == true and
+      delegates_to_dispatcher?()
+  end
+
+  # Same read as the private AgentHeartbeat.delegate_to_dispatcher?/0.
+  defp delegates_to_dispatcher? do
+    :cympho
+    |> Application.get_env(:agent_heartbeat, [])
+    |> Keyword.get(:delegate_to_dispatcher, true)
+  end
+
+  defp paused?(%Agent{status: status, governance_status: governance_status}),
+    do: status == :paused or governance_status == "paused"
 end

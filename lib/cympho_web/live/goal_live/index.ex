@@ -45,10 +45,18 @@ defmodule CymphoWeb.GoalLive.Index do
       %{id: company_id} ->
         case Goals.get_company_goal(company_id, id) do
           {:ok, goal} ->
-            {:ok, _} = Goals.delete_goal(goal)
+            case Goals.delete_goal(goal) do
+              {:ok, _} ->
+                socket = assign_goal_overview(socket)
+                {:noreply, reset_stream(socket, :goals, &fetch_goals(socket, &1))}
 
-            socket = assign_goal_overview(socket)
-            {:noreply, reset_stream(socket, :goals, &fetch_goals(socket, &1))}
+              {:error, :open_goal_run} ->
+                {:noreply,
+                 put_flash(socket, :error, "Stop the hands-off run before deleting this goal.")}
+
+              {:error, _reason} ->
+                {:noreply, put_flash(socket, :error, "Could not delete goal.")}
+            end
 
           {:error, :not_found} ->
             {:noreply, put_flash(socket, :error, "Goal not found")}

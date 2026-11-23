@@ -1,9 +1,13 @@
 defmodule CymphoWeb.GoalControllerTest do
   use CymphoWeb.ConnCase, async: true
+  import Cympho.GoalRunsFixtures
 
   alias Cympho.Companies
+  alias Cympho.GoalRuns.GoalRun
   alias Cympho.Goals
+  alias Cympho.Issues.Issue
   alias Cympho.Projects
+  alias Cympho.Repo
 
   setup %{conn: conn} do
     {conn, _user, company} = register_and_log_in_user(conn)
@@ -185,6 +189,52 @@ defmodule CymphoWeb.GoalControllerTest do
 
     assert Goals.get_goal!(a.id).parent_id == nil
     assert Goals.get_goal!(b.id).parent_id == a.id
+  end
+
+  describe "DELETE /api/goals/:id" do
+    for status <- [:running, :paused] do
+      test "returns 409 Conflict when a #{status} run exists and keeps the goal, run and task links",
+           %{unique: unique} do
+        {admin_conn, _admin, company} = register_and_log_in_user(build_conn(), %{role: "admin"})
+
+        {:ok, goal} =
+          Goals.create_goal(%{
+            title: "Guarded API goal #{unquote(status)} #{unique}",
+            company_id: company.id
+          })
+
+        task = goal_task!(company, goal, %{title: "API linked task #{unquote(status)}"})
+        run = goal_run!(company, goal, %{status: unquote(status)})
+
+        resp = admin_conn |> delete(~p"/api/goals/#{goal.id}") |> json_response(409)
+
+        assert resp == %{
+                 "errors" => %{"detail" => "Stop the hands-off run before deleting this goal."}
+               }
+
+        assert {:ok, _goal} = Goals.get_company_goal(company.id, goal.id)
+        assert %GoalRun{status: unquote(status)} = Repo.get!(GoalRun, run.id)
+        assert Repo.get!(Issue, task.id).goal_id == goal.id
+      end
+    end
+
+    test "deletes a goal when its run has ended and cascades the run", %{unique: unique} do
+      {admin_conn, _admin, company} = register_and_log_in_user(build_conn(), %{role: "admin"})
+
+      {:ok, goal} =
+        Goals.create_goal(%{title: "Ended API goal #{unique}", company_id: company.id})
+
+      run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          ended_at: DateTime.utc_now() |> DateTime.truncate(:second)
+        })
+
+      assert admin_conn |> delete(~p"/api/goals/#{goal.id}") |> response(204) == ""
+      assert {:error, :not_found} = Goals.get_company_goal(company.id, goal.id)
+      assert Repo.get(GoalRun, run.id) == nil
+    end
   end
 
   defp project_prefix(base, unique) do

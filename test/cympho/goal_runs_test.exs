@@ -29,6 +29,966 @@ defmodule Cympho.GoalRunsTest do
     mission_company!()
   end
 
+  describe "start/3" do
+    setup do
+      stand_in_stops!()
+      :ok
+    end
+
+    test "inserts a running run, acknowledges the goal's ended run, audits, broadcasts and kicks the planner",
+         %{company: company, project: project, goal: goal, user: user} do
+      company_id = company.id
+
+      old =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(now(), -30 * 86_400, :second),
+          ended_at: DateTime.add(now(), -86_400, :second)
+        })
+
+      {:ok, other_goal} =
+        Goals.create_goal(%{
+          title: "Other historical mission",
+          company_id: company.id,
+          project_id: project.id
+        })
+
+      other_goal_run =
+        goal_run!(company, other_goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(now(), -20 * 86_400, :second),
+          ended_at: DateTime.add(now(), -2 * 86_400, :second)
+        })
+
+      unique = System.unique_integer([:positive])
+
+      {:ok, foreign_company} =
+        Companies.create_company(%{name: "Foreign #{unique}", slug: "foreign-ack-#{unique}"})
+
+      # A historical cross-company goal link must not be acknowledged by this Start.
+      foreign =
+        goal_run!(foreign_company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          ended_at: now()
+        })
+
+      :ok = GoalRuns.subscribe(company.id)
+      :ok = OwnerAttention.subscribe(company.id)
+
+      assert GoalRuns.start_blocker(goal, user) == nil
+      assert {:ok, %GoalRun{} = run} = GoalRuns.start(goal, user, valid_attrs())
+
+      assert run.status == :running
+      assert run.company_id == company.id
+      assert run.goal_id == goal.id
+      assert run.started_by_user_id == user.id
+      assert run.max_agents == 6
+      assert run.max_runs == 100
+      assert Decimal.eq?(run.spend_limit_usd, Decimal.new("50"))
+      assert run.idle_since == run.started_at
+      assert run.last_ticked_at == run.started_at
+      assert run.cycle_count == 0
+      assert run.planning_issue_id == nil
+
+      assert %GoalRun{acknowledged_at: %DateTime{}} = Repo.get!(GoalRun, old.id)
+      assert Repo.get!(GoalRun, foreign.id).acknowledged_at == nil
+      assert Repo.get!(GoalRun, other_goal_run.id).acknowledged_at == nil
+
+      run_id = run.id
+      old_id = old.id
+      other_goal_run_id = other_goal_run.id
+      assert_receive {:plan_company, ^company_id}
+      assert_receive {:goal_run_changed, ^old_id}
+      assert_receive {:goal_run_changed, ^run_id}
+      refute_receive {:goal_run_changed, ^other_goal_run_id}
+      assert_receive {:owner_attention_changed, ^company_id}
+
+      assert {[started], 1} =
+               AuditTrail.list_company_events(company.id, event_type: "goal_run_started")
+
+      assert started.actor_type == "user"
+      assert started.actor_id == user.id
+      assert started.resource_id == goal.id
+      assert started.payload["run_id"] == run.id
+
+      assert {[acknowledged], 1} =
+               AuditTrail.list_company_events(company.id, event_type: "goal_run_acknowledged")
+
+      assert acknowledged.payload["run_id"] == old.id
+    end
+
+    test "takes YYYY-MM-DD and Date stop dates at the start's time of day",
+         %{goal: goal, user: user} do
+      date = Date.add(Date.utc_today(), 14)
+
+      assert {:ok, run} =
+               GoalRuns.start(goal, user, valid_attrs(%{"stop_on" => Date.to_iso8601(date)}))
+
+      assert DateTime.to_date(run.stop_on) == date
+      assert DateTime.to_time(run.stop_on) == DateTime.to_time(run.started_at)
+
+      Repo.delete!(run)
+
+      assert {:ok, dated} = GoalRuns.start(goal, user, valid_attrs(%{"stop_on" => date}))
+      assert DateTime.to_date(dated.stop_on) == date
+      assert DateTime.to_time(dated.stop_on) == DateTime.to_time(dated.started_at)
+    end
+
+    test "resumes a CEO paused by a circuit breaker", %{
+      company: company,
+      goal: goal,
+      user: user,
+      ceo: ceo
+    } do
+      ceo_id = ceo.id
+      :ok = Phoenix.PubSub.subscribe(Cympho.PubSub, "company:#{company.id}:agents")
+
+      pause!(
+        ceo,
+        "No-progress circuit breaker paused this agent after 3 consecutive action-contract failures."
+      )
+
+      assert {:ok, _run} = GoalRuns.start(goal, user, valid_attrs())
+
+      assert %Agent{status: :idle, governance_status: "active", pause_reason: nil} =
+               Repo.get!(Agent, ceo.id)
+
+      assert_receive {:agent_updated,
+                      %Agent{id: ^ceo_id, status: :idle, governance_status: "active"}}
+    end
+
+    test "rolls back a breaker resume if only the observed CEO's role changed",
+         %{company: company, goal: goal, user: user, ceo: ceo} do
+      old =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(now(), -600, :second),
+          ended_at: DateTime.add(now(), -300, :second)
+        })
+
+      observed = pause!(ceo, "Provider circuit breaker paused this agent after rate limits.")
+      ceo_id = ceo.id
+      company_id = company.id
+      :ok = Phoenix.PubSub.subscribe(Cympho.PubSub, "company:#{company.id}:agents")
+      :ok = GoalRuns.subscribe(company.id)
+      Process.put(:active_calls, 0)
+
+      with_mock Companies, [:passthrough],
+        active?: fn comp ->
+          call = Process.get(:active_calls, 0) + 1
+          Process.put(:active_calls, call)
+
+          if comp.id == company.id and call == 2 do
+            Repo.get!(Agent, ceo.id) |> Ecto.Changeset.change(role: :engineer) |> Repo.update!()
+            assert Repo.get!(Agent, ceo.id).role == :engineer
+          end
+
+          :meck.passthrough([comp])
+        end do
+        assert {:error, :stale_state} = GoalRuns.start(goal, user, valid_attrs())
+      end
+
+      # The role-only injection shares Start's transaction and must roll back too.
+      fields = [
+        :role,
+        :status,
+        :governance_status,
+        :governance_reasoning,
+        :paused_at,
+        :pause_reason,
+        :paused_by_user_id,
+        :runtime_config
+      ]
+
+      assert Map.take(Repo.get!(Agent, ceo.id), fields) == Map.take(observed, fields)
+      assert Repo.aggregate(GoalRun, :count) == 1
+      assert Repo.get!(GoalRun, old.id).acknowledged_at == nil
+      refute_receive {:agent_updated, %Agent{id: ^ceo_id}}
+      refute_received {:goal_run_changed, _}
+      refute_received {:plan_company, ^company_id}
+      assert {[], 0} = AuditTrail.list_company_events(company.id, event_type: "goal_run_started")
+
+      assert {[], 0} =
+               AuditTrail.list_company_events(company.id, event_type: "goal_run_acknowledged")
+    end
+
+    test "resumes the same breaker pause after unrelated config or reasoning edits",
+         %{company: company, goal: goal, user: user, ceo: ceo} do
+      ceo_id = ceo.id
+      :ok = Phoenix.PubSub.subscribe(Cympho.PubSub, "company:#{company.id}:agents")
+
+      for field <- [:runtime_config, :governance_reasoning] do
+        observed =
+          pause!(
+            Repo.get!(Agent, ceo.id),
+            "Provider circuit breaker paused this agent after rate limits."
+          )
+
+        changes =
+          case field do
+            :runtime_config ->
+              %{runtime_config: Map.put(observed.runtime_config, "unrelated_setting", "kept")}
+
+            :governance_reasoning ->
+              %{governance_reasoning: "Updated explanation of the same pause"}
+          end
+
+        Process.put(:active_calls, 0)
+
+        with_mock Companies, [:passthrough],
+          active?: fn comp ->
+            call = Process.get(:active_calls, 0) + 1
+            Process.put(:active_calls, call)
+
+            if comp.id == company.id and call == 2 do
+              Repo.get!(Agent, ceo.id) |> Ecto.Changeset.change(changes) |> Repo.update!()
+              assert Map.take(Repo.get!(Agent, ceo.id), Map.keys(changes)) == changes
+            end
+
+            :meck.passthrough([comp])
+          end do
+          assert {:ok, %GoalRun{status: :running} = run} =
+                   GoalRuns.start(goal, user, valid_attrs())
+
+          resumed = Repo.get!(Agent, ceo.id)
+          assert resumed.status == :idle
+          assert resumed.governance_status == "active"
+          assert resumed.governance_reasoning == nil
+          assert resumed.paused_at == nil
+          assert resumed.pause_reason == nil
+          assert resumed.paused_by_user_id == nil
+
+          assert resumed.runtime_config ==
+                   Map.get(changes, :runtime_config, observed.runtime_config)
+
+          assert_receive {:agent_updated, %Agent{id: ^ceo_id, status: :idle}}
+          Repo.delete!(run)
+        end
+      end
+    end
+
+    test "refuses while another goal of the company has an open run",
+         %{company: company, project: project, goal: goal, user: user} do
+      {:ok, other} =
+        Goals.create_goal(%{
+          title: "Other mission",
+          company_id: company.id,
+          project_id: project.id
+        })
+
+      open = goal_run!(company, other, %{status: :paused, paused_at: now()})
+
+      assert {:error, {:run_open, %GoalRun{id: open_id, goal: %Goal{id: other_id}}}} =
+               GoalRuns.start(goal, user, valid_attrs())
+
+      assert {:run_open, %GoalRun{id: ^open_id, goal: %Goal{id: ^other_id}}} =
+               GoalRuns.start_blocker(goal, user)
+
+      assert open_id == open.id
+      assert other_id == other.id
+    end
+
+    test "refuses Most agents below the seats filled today", %{goal: goal, user: user} do
+      assert {:error, %Ecto.Changeset{action: :insert} = changeset} =
+               GoalRuns.start(goal, user, valid_attrs(%{"max_agents" => "3"}))
+
+      assert "must be at least 4, the seats filled today" in errors_on(changeset).max_agents
+      assert Repo.aggregate(GoalRun, :count) == 0
+    end
+
+    test "refuses a stop date in the past", %{goal: goal, user: user} do
+      assert {:error, changeset} =
+               GoalRuns.start(
+                 goal,
+                 user,
+                 valid_attrs(%{"stop_on" => DateTime.add(now(), -3_600, :second)})
+               )
+
+      assert "must be in the future" in errors_on(changeset).stop_on
+    end
+
+    test "refuses zero runs and a zero spending limit", %{goal: goal, user: user} do
+      assert {:error, changeset} =
+               GoalRuns.start(
+                 goal,
+                 user,
+                 valid_attrs(%{"max_runs" => "0", "spend_limit_usd" => "0"})
+               )
+
+      assert "must be greater than 0" in errors_on(changeset).max_runs
+      assert "must be greater than 0" in errors_on(changeset).spend_limit_usd
+    end
+
+    test "refuses a spending limit above the company's headroom and names both numbers",
+         %{goal: goal, user: user} do
+      assert {:error, changeset} =
+               GoalRuns.start(goal, user, valid_attrs(%{"spend_limit_usd" => "150"}))
+
+      assert "is $150.00, more than the $100.00 left of the company's own limit for 30 days" in errors_on(
+               changeset
+             ).spend_limit_usd
+    end
+
+    test "refuses a spending limit of $1,000,000,000 or more before the headroom comparison",
+         %{goal: goal, user: user} do
+      attrs = valid_attrs(%{"spend_limit_usd" => "1e400"})
+
+      assert {:error, changeset} = GoalRuns.start(goal, user, attrs)
+      assert errors_on(changeset).spend_limit_usd == ["must be less than $1,000,000,000"]
+      assert %Ecto.Changeset{valid?: false} = GoalRuns.change_start(goal, attrs)
+      assert Repo.aggregate(GoalRun, :count) == 0
+    end
+
+    test "refuses a paused company", %{company: company, goal: goal, user: user} do
+      company |> Ecto.Changeset.change(status: "paused") |> Repo.update!()
+      assert {:error, :company_paused} = GoalRuns.start(goal, user, valid_attrs())
+      assert GoalRuns.start_blocker(goal, user) == :company_paused
+      assert %Ecto.Changeset{valid?: true} = GoalRuns.change_start(goal, valid_attrs())
+      assert Repo.aggregate(GoalRun, :count) == 0
+    end
+
+    test "refuses when the Watchdog is not running", %{goal: goal, user: user} do
+      Process.unregister(Cympho.HeartbeatEngine.Watchdog)
+      assert {:error, :agents_off} = GoalRuns.start(goal, user, valid_attrs())
+      assert GoalRuns.start_blocker(goal, user) == :agents_off
+    end
+
+    test "refuses when the planner is not running", %{goal: goal, user: user} do
+      Process.unregister(Cympho.Orchestrator.BacklogPlanner)
+      assert {:error, :agents_off} = GoalRuns.start(goal, user, valid_attrs())
+      assert GoalRuns.start_blocker(goal, user) == :agents_off
+    end
+
+    test "refuses when the Dispatcher is disabled", %{goal: goal, user: user} do
+      Application.put_env(
+        :cympho,
+        :orchestrator,
+        Keyword.put(Application.get_env(:cympho, :orchestrator, []), :enabled, false)
+      )
+
+      assert {:error, :agents_off} = GoalRuns.start(goal, user, valid_attrs())
+      assert GoalRuns.start_blocker(goal, user) == :agents_off
+    end
+
+    test "refuses when heartbeats do not delegate to the Dispatcher", %{goal: goal, user: user} do
+      previous = Application.get_env(:cympho, :agent_heartbeat)
+      Application.put_env(:cympho, :agent_heartbeat, delegate_to_dispatcher: false)
+
+      on_exit(fn ->
+        if previous,
+          do: Application.put_env(:cympho, :agent_heartbeat, previous),
+          else: Application.delete_env(:cympho, :agent_heartbeat)
+      end)
+
+      assert {:error, :agents_off} = GoalRuns.start(goal, user, valid_attrs())
+      assert GoalRuns.start_blocker(goal, user) == :agents_off
+    end
+
+    test "refuses a user who may not control runtime", %{company: company, goal: goal} do
+      member = member!(company)
+      assert {:error, :forbidden} = GoalRuns.start(goal, member, valid_attrs())
+      assert GoalRuns.start_blocker(goal, member) == :forbidden
+    end
+
+    test "refuses a goal that is not an active mission",
+         %{company: company, project: project, goal: goal, user: user} do
+      {:ok, child} =
+        Goals.create_goal(%{
+          title: "Child",
+          company_id: company.id,
+          project_id: project.id,
+          parent_id: goal.id
+        })
+
+      assert child.goal_type == :initiative
+      assert {:error, :not_active_mission} = GoalRuns.start(child, user, valid_attrs())
+      assert GoalRuns.start_blocker(child, user) == :not_active_mission
+
+      {:ok, done} = Goals.update_goal(goal, %{status: "completed"})
+      assert {:error, :not_active_mission} = GoalRuns.start(done, user, valid_attrs())
+      assert GoalRuns.start_blocker(done, user) == :not_active_mission
+    end
+
+    test "refuses when the company has no usable CEO", %{goal: goal, user: user, ceo: ceo} do
+      {1, _} =
+        Repo.update_all(from(a in Agent, where: a.id == ^ceo.id), set: [status: :terminated])
+
+      assert {:error, :no_ceo} = GoalRuns.start(goal, user, valid_attrs())
+      assert GoalRuns.start_blocker(goal, user) == :no_ceo
+
+      {1, _} =
+        Repo.update_all(
+          from(a in Agent, where: a.id == ^ceo.id),
+          set: [status: :pending_approval, governance_status: "active"]
+        )
+
+      assert {:error, :no_ceo} = GoalRuns.start(goal, user, valid_attrs())
+      assert GoalRuns.start_blocker(goal, user) == :no_ceo
+
+      {1, _} =
+        Repo.update_all(
+          from(a in Agent, where: a.id == ^ceo.id),
+          set: [status: :idle, governance_status: "pending_approval"]
+        )
+
+      assert {:error, :no_ceo} = GoalRuns.start(goal, user, valid_attrs())
+      assert GoalRuns.start_blocker(goal, user) == :no_ceo
+
+      {1, _} =
+        Repo.update_all(
+          from(a in Agent, where: a.id == ^ceo.id),
+          set: [status: :idle, governance_status: "terminated"]
+        )
+
+      assert {:error, :no_ceo} = GoalRuns.start(goal, user, valid_attrs())
+      assert GoalRuns.start_blocker(goal, user) == :no_ceo
+    end
+
+    test "refuses a CEO paused by a person, a budget stop or a company pause",
+         %{goal: goal, user: user, ceo: ceo} do
+      ceo_id = ceo.id
+      ceo = pause!(ceo, "Paused by the owner", user.id)
+
+      assert {:error, {:ceo_paused, %Agent{id: ^ceo_id}}} =
+               GoalRuns.start(goal, user, valid_attrs())
+
+      assert {:ceo_paused, %Agent{id: ^ceo_id}} = GoalRuns.start_blocker(goal, user)
+      assert %Ecto.Changeset{valid?: true} = GoalRuns.change_start(goal, valid_attrs())
+
+      # `ceo` now carries paused_by_user_id, so this change clears it.
+      ceo = pause!(ceo, "Budget hard stop abc: company spend 100 USD reached 100 USD.")
+
+      assert {:error, {:ceo_paused, %Agent{id: ^ceo_id}}} =
+               GoalRuns.start(goal, user, valid_attrs())
+
+      assert {:ceo_paused, %Agent{id: ^ceo_id}} = GoalRuns.start_blocker(goal, user)
+
+      {1, _} =
+        Repo.update_all(
+          from(a in Agent, where: a.id == ^ceo.id),
+          set: [
+            pause_reason: "Provider circuit breaker paused this agent after rate limits.",
+            runtime_config: %{"company_runtime_pause" => %{"reason" => "company paused"}}
+          ]
+        )
+
+      assert {:error, {:ceo_paused, %Agent{id: ^ceo_id}}} =
+               GoalRuns.start(goal, user, valid_attrs())
+
+      assert {:ceo_paused, %Agent{id: ^ceo_id}} = GoalRuns.start_blocker(goal, user)
+
+      assert Repo.aggregate(GoalRun, :count) == 0
+    end
+
+    test "change_start/2 checks the limits without writing", %{goal: goal} do
+      assert %Ecto.Changeset{valid?: true} = GoalRuns.change_start(goal, valid_attrs())
+
+      changeset = GoalRuns.change_start(goal, valid_attrs(%{"max_agents" => "2"}))
+      refute changeset.valid?
+      assert "must be at least 4, the seats filled today" in errors_on(changeset).max_agents
+
+      assert %Ecto.Changeset{valid?: false} = GoalRuns.change_start(goal)
+      assert Repo.aggregate(GoalRun, :count) == 0
+    end
+
+    test "checks limits before CEO so invalid limits beat a missing or paused CEO",
+         %{goal: goal, user: user, ceo: ceo} do
+      pause!(ceo, "Paused by the owner", user.id)
+      assert {:ceo_paused, _} = GoalRuns.start_blocker(goal, user)
+
+      assert {:error, %Ecto.Changeset{action: :insert} = changeset} =
+               GoalRuns.start(goal, user, valid_attrs(%{"max_agents" => "2"}))
+
+      assert "must be at least 4, the seats filled today" in errors_on(changeset).max_agents
+
+      {1, _} =
+        Repo.update_all(from(a in Agent, where: a.id == ^ceo.id), set: [status: :terminated])
+
+      assert GoalRuns.start_blocker(goal, user) == :no_ceo
+
+      assert {:error, %Ecto.Changeset{action: :insert} = past} =
+               GoalRuns.start(
+                 goal,
+                 user,
+                 valid_attrs(%{"stop_on" => DateTime.add(now(), -60, :second)})
+               )
+
+      assert "must be in the future" in errors_on(past).stop_on
+    end
+
+    test "start_blocker returns the first of simultaneous blockers in contract order",
+         %{company: company, goal: goal, user: user, ceo: ceo} do
+      member = member!(company)
+      {:ok, inactive} = Goals.update_goal(goal, %{status: "completed"})
+      paused_company = company |> Ecto.Changeset.change(status: "paused") |> Repo.update!()
+      open = goal_run!(company, goal, %{status: :paused, paused_at: now()})
+      open_id = open.id
+      ceo_id = ceo.id
+      ceo |> Ecto.Changeset.change(status: :terminated) |> Repo.update!()
+      orchestrator = Application.get_env(:cympho, :orchestrator, [])
+      on_exit(fn -> Application.put_env(:cympho, :orchestrator, orchestrator) end)
+      Application.put_env(:cympho, :orchestrator, Keyword.put(orchestrator, :enabled, false))
+
+      assert GoalRuns.start_blocker(inactive, member) == :not_active_mission
+      {:ok, active} = Goals.update_goal(inactive, %{status: "active"})
+      assert GoalRuns.start_blocker(active, member) == :forbidden
+      assert GoalRuns.start_blocker(active, user) == :company_paused
+
+      paused_company |> Ecto.Changeset.change(status: "active") |> Repo.update!()
+      assert {:run_open, %GoalRun{id: ^open_id}} = GoalRuns.start_blocker(active, user)
+      Repo.delete!(open)
+      assert GoalRuns.start_blocker(active, user) == :agents_off
+
+      Application.put_env(:cympho, :orchestrator, orchestrator)
+      assert GoalRuns.start_blocker(active, user) == :no_ceo
+      paused_ceo = pause!(Repo.get!(Agent, ceo.id), "Paused by the owner", user.id)
+      assert {:ceo_paused, %Agent{id: ^ceo_id}} = GoalRuns.start_blocker(active, user)
+
+      paused_ceo
+      |> Ecto.Changeset.change(
+        status: :idle,
+        governance_status: "active",
+        pause_reason: nil,
+        paused_at: nil,
+        paused_by_user_id: nil
+      )
+      |> Repo.update!()
+
+      assert GoalRuns.start_blocker(active, user) == nil
+      assert Repo.aggregate(GoalRun, :count) == 0
+    end
+
+    test "rejects non-finite or trailing-junk spend_limit_usd in change_start/2 and start/3",
+         %{goal: goal, user: user} do
+      for bad <- ["Infinity", "-Infinity", "NaN", "50abc", Decimal.new("Inf"), Decimal.new("NaN")] do
+        changeset = GoalRuns.change_start(goal, valid_attrs(%{"spend_limit_usd" => bad}))
+        refute changeset.valid?, "expected #{inspect(bad)} to fail change_start/2"
+        assert errors_on(changeset).spend_limit_usd != []
+
+        assert {:error, %Ecto.Changeset{action: :insert} = failed} =
+                 GoalRuns.start(goal, user, valid_attrs(%{"spend_limit_usd" => bad}))
+
+        assert errors_on(failed).spend_limit_usd != []
+      end
+
+      assert Repo.aggregate(GoalRun, :count) == 0
+    end
+
+    test "refuses non-increasing start second as :start_too_soon without acknowledging, and lets a strictly later start replace it",
+         %{company: company, goal: goal, user: user, cto: cto} do
+      t = now()
+
+      # Freeze the clock at `t`: equality must be refused, while the next second is accepted.
+      non_later =
+        goal_run!(company, goal, %{
+          id: "00000000-0000-4000-8000-000000000001",
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: t,
+          ended_at: t
+        })
+
+      with_mock DateTime, [:passthrough], utc_now: fn -> t end do
+        assert {:error, :start_too_soon} = GoalRuns.start(goal, user, valid_attrs())
+        assert GoalRuns.latest_run(goal.id).id == non_later.id
+        assert GoalRuns.seat_cap(company.id) == non_later.max_agents
+        assert goal.id in GoalRuns.closed_goal_ids()
+      end
+
+      assert %GoalRun{acknowledged_at: nil} = Repo.get!(GoalRun, non_later.id)
+
+      older_high_uuid =
+        goal_run!(company, goal, %{
+          id: "ffffffff-ffff-4fff-bfff-ffffffffffff",
+          status: :ended,
+          stop_reason: :stalled,
+          started_at: DateTime.add(t, -2, :second),
+          ended_at: DateTime.add(t, -1, :second)
+        })
+
+      with_mock DateTime, [:passthrough], utc_now: fn -> DateTime.add(t, 1, :second) end do
+        assert {:ok, %GoalRun{} = started} =
+                 GoalRuns.start(goal, user, valid_attrs(%{"max_runs" => "1"}))
+
+        assert started.started_at == DateTime.add(t, 1, :second)
+        assert GoalRuns.latest_run(goal.id).id == started.id
+        assert GoalRuns.seat_cap(company.id) == started.max_agents
+        refute goal.id in GoalRuns.closed_goal_ids()
+
+        task = goal_task!(company, goal, %{assignee_id: cto.id})
+        agent_run!(cto, task, %{started_at: started.started_at, completed_at: started.started_at})
+        assert goal.id in GoalRuns.closed_goal_ids()
+      end
+
+      assert %GoalRun{acknowledged_at: %DateTime{}} = Repo.get!(GoalRun, non_later.id)
+      assert %GoalRun{acknowledged_at: %DateTime{}} = Repo.get!(GoalRun, older_high_uuid.id)
+
+      Repo.delete_all(from(r in GoalRun, where: r.company_id == ^company.id))
+      {:ok, cross_goal} = Goals.create_goal(%{title: "Cross-goal target", company_id: company.id})
+
+      cross_goal_run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: t,
+          ended_at: t
+        })
+
+      for proposed <- [DateTime.add(t, -1, :second), t] do
+        with_mock DateTime, [:passthrough], utc_now: fn -> proposed end do
+          assert {:error, :start_too_soon} =
+                   GoalRuns.start(cross_goal, user, valid_attrs())
+        end
+      end
+
+      with_mock DateTime, [:passthrough], utc_now: fn -> DateTime.add(t, 1, :second) end do
+        assert {:ok, %GoalRun{started_at: started_at}} =
+                 GoalRuns.start(cross_goal, user, valid_attrs())
+
+        assert started_at == DateTime.add(t, 1, :second)
+      end
+
+      assert Repo.get!(GoalRun, cross_goal_run.id).acknowledged_at == nil
+    end
+
+    test "rechecks seats under the company lock and rolls back with field errors if a concurrent hire raised the floor",
+         %{company: company, goal: goal, user: user} do
+      old =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(now(), -600, :second),
+          ended_at: DateTime.add(now(), -300, :second)
+        })
+
+      Process.put(:seat_calls, 0)
+
+      queries =
+        capture_repo_queries(fn ->
+          with_mock Agents, [:passthrough],
+            list_agents_by_company: fn c_id ->
+              call = Process.get(:seat_calls, 0) + 1
+              Process.put(:seat_calls, call)
+
+              if c_id == company.id and call == 2 do
+                assert Repo.in_transaction?()
+
+                Repo.insert!(%Agent{
+                  company_id: company.id,
+                  name: "Concurrent Eng",
+                  role: :engineer,
+                  adapter: :claude_code
+                })
+              end
+
+              :meck.passthrough([c_id])
+            end do
+            assert {:error, %Ecto.Changeset{action: :insert} = changeset} =
+                     GoalRuns.start(goal, user, valid_attrs(%{"max_agents" => "4"}))
+
+            assert "must be at least 5, the seats filled today" in errors_on(changeset).max_agents
+          end
+        end)
+
+      company_lock_idx =
+        Enum.find_index(queries, fn query ->
+          String.contains?(query, ~s(FROM "companies")) and
+            String.contains?(query, "FOR NO KEY UPDATE")
+        end)
+
+      agent_list_indices =
+        queries
+        |> Enum.with_index()
+        |> Enum.filter(fn {query, _idx} ->
+          String.contains?(query, ~s(FROM "agents")) and
+            String.contains?(query, "WHEN 'ceo' THEN 0 WHEN 'cto' THEN 1 ELSE 2 END")
+        end)
+        |> Enum.map(&elem(&1, 1))
+
+      assert is_integer(company_lock_idx)
+      assert length(agent_list_indices) == 2
+      assert company_lock_idx < Enum.at(agent_list_indices, 1)
+      # This same-connection test proves ordering only; Part 3 owns separate-backend
+      # Start-versus-hire blocking coverage.
+
+      assert Repo.aggregate(GoalRun, :count) == 1
+      assert %GoalRun{acknowledged_at: nil} = Repo.get!(GoalRun, old.id)
+    end
+
+    test "rechecks CEO inside the lock and rolls back with :stale_state if a pause arrives before commit",
+         %{company: company, goal: goal, user: user, ceo: ceo} do
+      old =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(now(), -600, :second),
+          ended_at: DateTime.add(now(), -300, :second)
+        })
+
+      paused_ceo =
+        pause!(
+          ceo,
+          "No-progress circuit breaker paused this agent after 3 consecutive action-contract failures."
+        )
+
+      ceo_id = ceo.id
+      :ok = Phoenix.PubSub.subscribe(Cympho.PubSub, "company:#{company.id}:agents")
+      :ok = GoalRuns.subscribe(company.id)
+
+      # Reasoning-only and unrelated-config edits succeed in the separate resume test.
+      # This matrix changes one eligibility or observed-pause field per attempt.
+      for changes <- [
+            %{pause_reason: "Paused by the owner"},
+            %{paused_by_user_id: user.id},
+            %{paused_at: DateTime.add(paused_ceo.paused_at, 1, :second)},
+            %{pause_reason: "Provider circuit breaker paused this agent after rate limits."},
+            %{pause_reason: "Budget hard stop abc: company spend 100 USD reached 100 USD."},
+            %{
+              runtime_config:
+                Map.put(paused_ceo.runtime_config, "company_runtime_pause", %{
+                  "reason" => "company paused"
+                })
+            },
+            %{status: :terminated},
+            %{governance_status: "terminated"},
+            %{governance_status: "pending_approval"}
+          ] do
+        observed = Repo.get!(Agent, ceo.id)
+        Process.put(:active_calls, 0)
+
+        with_mock Companies, [:passthrough],
+          active?: fn comp ->
+            call = Process.get(:active_calls, 0) + 1
+            Process.put(:active_calls, call)
+
+            if comp.id == company.id and call == 2 do
+              Repo.get!(Agent, ceo.id) |> Ecto.Changeset.change(changes) |> Repo.update!()
+              assert Map.take(Repo.get!(Agent, ceo.id), Map.keys(changes)) == changes
+            end
+
+            :meck.passthrough([comp])
+          end do
+          assert {:error, :stale_state} = GoalRuns.start(goal, user, valid_attrs())
+        end
+
+        # These same-connection writes test predicates and rollback, not lock blocking.
+        fields = [
+          :status,
+          :governance_status,
+          :governance_reasoning,
+          :paused_at,
+          :pause_reason,
+          :paused_by_user_id,
+          :runtime_config
+        ]
+
+        assert Map.take(Repo.get!(Agent, ceo.id), fields) == Map.take(observed, fields)
+        assert Repo.aggregate(GoalRun, :count) == 1
+        assert %GoalRun{acknowledged_at: nil} = Repo.get!(GoalRun, old.id)
+        refute_receive {:agent_updated, %Agent{id: ^ceo_id}}
+        refute_received {:goal_run_changed, _}
+      end
+
+      {1, _} =
+        Repo.update_all(
+          from(a in Agent, where: a.id == ^ceo.id),
+          set: [
+            status: :idle,
+            governance_status: "active",
+            pause_reason: nil,
+            paused_at: nil,
+            paused_by_user_id: nil
+          ]
+        )
+
+      for changes <- [
+            %{status: :paused},
+            %{status: :terminated},
+            %{status: :pending_approval},
+            %{governance_status: "paused"},
+            %{governance_status: "terminated"},
+            %{governance_status: "pending_approval"}
+          ] do
+        observed = Repo.get!(Agent, ceo.id)
+        Process.put(:active_calls, 0)
+
+        with_mock Companies, [:passthrough],
+          active?: fn comp ->
+            call = Process.get(:active_calls, 0) + 1
+            Process.put(:active_calls, call)
+
+            if comp.id == company.id and call == 2 do
+              Repo.get!(Agent, ceo.id) |> Ecto.Changeset.change(changes) |> Repo.update!()
+              assert Map.take(Repo.get!(Agent, ceo.id), Map.keys(changes)) == changes
+            end
+
+            :meck.passthrough([comp])
+          end do
+          assert {:error, :stale_state} = GoalRuns.start(goal, user, valid_attrs())
+        end
+
+        fields = [
+          :status,
+          :governance_status,
+          :governance_reasoning,
+          :paused_at,
+          :pause_reason,
+          :paused_by_user_id,
+          :runtime_config
+        ]
+
+        assert Map.take(Repo.get!(Agent, ceo.id), fields) == Map.take(observed, fields)
+        assert Repo.aggregate(GoalRun, :count) == 1
+        assert %GoalRun{acknowledged_at: nil} = Repo.get!(GoalRun, old.id)
+        refute_receive {:agent_updated, %Agent{id: ^ceo_id}}
+        refute_received {:goal_run_changed, _}
+      end
+
+      assert {[], 0} = AuditTrail.list_company_events(company.id, event_type: "goal_run_started")
+
+      assert {[], 0} =
+               AuditTrail.list_company_events(company.id, event_type: "goal_run_acknowledged")
+    end
+
+    test "continues later start effects even if audit or owner notification raises or exits",
+         %{company: company, goal: goal, user: user} do
+      company_id = company.id
+      :ok = GoalRuns.subscribe(company_id)
+
+      for {module, function} <- [{AuditTrail, :record_event}, {OwnerAttention, :notify_changed}],
+          failure <- [:raise, :exit] do
+        fail = fn _arg ->
+          case failure do
+            :raise -> raise "effect unavailable"
+            :exit -> exit(:effect_unavailable)
+          end
+        end
+
+        log =
+          capture_log(fn ->
+            with_mocks [{module, [:passthrough], [{function, fail}]}] do
+              assert {:ok, %GoalRun{id: run_id} = run} = GoalRuns.start(goal, user, valid_attrs())
+              assert_receive {:goal_run_changed, ^run_id}
+              assert_receive {:plan_company, ^company_id}
+              assert Repo.get!(GoalRun, run_id).status == :running
+              Repo.delete!(run)
+            end
+          end)
+
+        message =
+          if failure == :raise, do: "goal run effect failed", else: "goal run effect exited"
+
+        assert log =~ message
+      end
+    end
+
+    for failure <- [:raise, :exit] do
+      test "isolates an acknowledgement audit #{failure} from every later Start effect",
+           %{company: company, goal: goal, user: user} do
+        company_id = company.id
+
+        older_runs =
+          for age <- [600, 300] do
+            goal_run!(company, goal, %{
+              status: :ended,
+              stop_reason: :deadline,
+              started_at: DateTime.add(now(), -age, :second),
+              ended_at: DateTime.add(now(), -60, :second)
+            })
+          end
+
+        :ok = GoalRuns.subscribe(company.id)
+        :ok = OwnerAttention.subscribe(company.id)
+        Process.delete(:failed_ack_id)
+
+        log =
+          capture_log(fn ->
+            with_mock AuditTrail, [:passthrough],
+              record_event: fn attrs ->
+                if attrs.event_type == "goal_run_acknowledged" and
+                     is_nil(Process.get(:failed_ack_id)) do
+                  # Fail the first acknowledgement, regardless of UPDATE RETURNING order.
+                  Process.put(:failed_ack_id, attrs.payload["run_id"])
+
+                  case unquote(failure) do
+                    :raise -> raise "acknowledgement audit unavailable"
+                    :exit -> exit(:acknowledgement_audit_unavailable)
+                  end
+                else
+                  :meck.passthrough([attrs])
+                end
+              end do
+              assert {:ok, %GoalRun{id: run_id}} = GoalRuns.start(goal, user, valid_attrs())
+              failed_ack_id = Process.get(:failed_ack_id)
+              assert failed_ack_id in Enum.map(older_runs, & &1.id)
+              other_ack = Enum.find(older_runs, &(&1.id != failed_ack_id))
+              other_ack_id = other_ack.id
+
+              assert %DateTime{} = Repo.get!(GoalRun, failed_ack_id).acknowledged_at
+              assert %DateTime{} = Repo.get!(GoalRun, other_ack.id).acknowledged_at
+              assert Repo.get!(GoalRun, run_id).status == :running
+
+              assert {[acknowledged], 1} =
+                       AuditTrail.list_company_events(company.id,
+                         event_type: "goal_run_acknowledged"
+                       )
+
+              assert acknowledged.payload["run_id"] == other_ack.id
+
+              assert {[started], 1} =
+                       AuditTrail.list_company_events(company.id, event_type: "goal_run_started")
+
+              assert started.payload["run_id"] == run_id
+              assert_receive {:goal_run_changed, ^failed_ack_id}
+              assert_receive {:goal_run_changed, ^other_ack_id}
+              assert_receive {:goal_run_changed, ^run_id}
+              assert_receive {:owner_attention_changed, ^company_id}
+              assert_receive {:plan_company, ^company_id}
+            end
+          end)
+
+        message =
+          if unquote(failure) == :raise,
+            do: "goal run effect failed",
+            else: "goal run effect exited"
+
+        assert log =~ message
+      end
+    end
+
+    test "rechecks goal inside the company lock and rolls back with :not_active_mission if deleted before commit",
+         %{company: company, goal: goal, user: user} do
+      :ok = GoalRuns.subscribe(company.id)
+      Process.put(:goal_lookup_calls, 0)
+
+      with_mock Goals, [:passthrough],
+        get_company_goal: fn c_id, g_id ->
+          call = Process.get(:goal_lookup_calls, 0) + 1
+          Process.put(:goal_lookup_calls, call)
+
+          if c_id == company.id and g_id == goal.id and call == 2 do
+            assert {:ok, _deleted} = Goals.delete_goal(goal)
+          end
+
+          # Not :meck.passthrough/1: the nested Goals call above clears meck's current-call context.
+          apply(:meck_util.original_name(Goals), :get_company_goal, [c_id, g_id])
+        end do
+        assert {:error, :not_active_mission} = GoalRuns.start(goal, user, valid_attrs())
+      end
+
+      assert Repo.aggregate(GoalRun, :count) == 0
+      refute_received {:goal_run_changed, _}
+
+      # The outer transaction's rollback also undoes the nested delete; deleting afterwards succeeds.
+      assert {:ok, _goal} = Goals.get_company_goal(company.id, goal.id)
+      assert {:ok, _deleted} = Goals.delete_goal(goal)
+    end
+  end
+
   describe "pause, resume, stop" do
     test "pause/2 pauses a running run once and audits it",
          %{company: company, goal: goal, user: user} do
@@ -2997,6 +3957,114 @@ defmodule Cympho.GoalRunsTest do
       assert {:ok, _deleted} = Companies.delete_company(company)
       assert Repo.get(GoalRun, run.id) == nil
     end
+
+    test "Goals.delete_goal/1 succeeds after a real start/3 and finish/3",
+         %{goal: goal, user: user} do
+      stand_in_stops!()
+      assert {:ok, run} = GoalRuns.start(goal, user, valid_attrs())
+      assert {:ok, _ended} = GoalRuns.finish(run, :deadline)
+      assert {:ok, _deleted} = Goals.delete_goal(goal)
+      assert Repo.get(GoalRun, run.id) == nil
+    end
+
+    for status <- [:running, :paused] do
+      test "Goals.delete_goal/1 refuses when a #{status} run exists and keeps the goal, run and task links",
+           %{company: company, goal: goal, user: user} do
+        stand_in_stops!()
+        stale_goal = goal
+        planning = goal_task!(company, goal, %{origin_type: "backlog_planner"})
+        work_task = goal_task!(company, goal, %{title: "Linked task #{unquote(status)}"})
+
+        assert {:ok, started} = GoalRuns.start(goal, user, valid_attrs())
+        assert {:ok, run} = GoalRuns.put_planning_issue(started, planning.id)
+
+        run =
+          case unquote(status) do
+            :running ->
+              run
+
+            :paused ->
+              assert {:ok, paused} = GoalRuns.pause(run, user)
+              paused
+          end
+
+        assert run.status == unquote(status)
+        assert {:error, :open_goal_run} = Goals.delete_goal(stale_goal)
+        assert {:ok, _goal} = Goals.get_company_goal(company.id, goal.id)
+        assert %GoalRun{status: unquote(status)} = Repo.get!(GoalRun, run.id)
+        assert Repo.get!(Issue, planning.id).goal_id == goal.id
+        assert Repo.get!(Issue, work_task.id).goal_id == goal.id
+      end
+    end
+
+    test "Goals.delete_goal/1 locks the company before checking open runs and skips the company lock when company_id is nil",
+         %{company: company, goal: goal, user: user} do
+      stand_in_stops!()
+      assert {:ok, _run} = GoalRuns.start(goal, user, valid_attrs())
+
+      refused_queries =
+        capture_repo_queries(fn ->
+          assert {:error, :open_goal_run} = Goals.delete_goal(goal)
+        end)
+
+      refused_company_idx =
+        Enum.find_index(refused_queries, fn q ->
+          String.contains?(q, ~s(FROM "companies")) and String.contains?(q, "FOR NO KEY UPDATE")
+        end)
+
+      refused_run_idx =
+        Enum.find_index(refused_queries, fn q ->
+          String.contains?(q, ~s(FROM "goal_runs")) and String.contains?(q, "FOR UPDATE")
+        end)
+
+      assert is_integer(refused_company_idx)
+      assert is_integer(refused_run_idx)
+      assert refused_company_idx < refused_run_idx
+      refute Enum.any?(refused_queries, &String.contains?(&1, ~s(DELETE FROM "goals")))
+
+      {:ok, plain_goal} =
+        Goals.create_goal(%{title: "Delete with no open run", company_id: company.id})
+
+      allowed_queries =
+        capture_repo_queries(fn ->
+          assert {:ok, _deleted} = Goals.delete_goal(plain_goal)
+        end)
+
+      allowed_company_idx =
+        Enum.find_index(allowed_queries, fn q ->
+          String.contains?(q, ~s(FROM "companies")) and String.contains?(q, "FOR NO KEY UPDATE")
+        end)
+
+      allowed_run_idx =
+        Enum.find_index(allowed_queries, fn q ->
+          String.contains?(q, ~s(FROM "goal_runs")) and String.contains?(q, "FOR UPDATE")
+        end)
+
+      allowed_delete_idx =
+        Enum.find_index(allowed_queries, &String.contains?(&1, ~s(DELETE FROM "goals")))
+
+      assert is_integer(allowed_company_idx)
+      assert is_integer(allowed_run_idx)
+      assert is_integer(allowed_delete_idx)
+      assert allowed_company_idx < allowed_run_idx
+      assert allowed_run_idx < allowed_delete_idx
+      assert {:error, :not_found} = Goals.get_company_goal(company.id, plain_goal.id)
+
+      {:ok, nil_company_goal} = Goals.create_goal(%{title: "Nil company goal"})
+
+      nil_queries =
+        capture_repo_queries(fn ->
+          assert {:ok, _deleted} = Goals.delete_goal(nil_company_goal)
+        end)
+
+      refute Enum.any?(nil_queries, fn q ->
+               String.contains?(q, ~s(FROM "companies")) and
+                 String.contains?(q, "FOR NO KEY UPDATE")
+             end)
+
+      assert Enum.any?(nil_queries, &String.contains?(&1, ~s(DELETE FROM "goals")))
+      assert {:error, :not_found} = Goals.get_goal(nil_company_goal.id)
+    end
   end
 
   defp now, do: DateTime.utc_now() |> DateTime.truncate(:second)
@@ -3034,6 +4102,61 @@ defmodule Cympho.GoalRunsTest do
       )
 
     user
+  end
+
+  defp valid_attrs(overrides \\ %{}) do
+    Map.merge(
+      %{
+        "max_agents" => "6",
+        "spend_limit_usd" => "50",
+        "stop_on" => DateTime.add(now(), 14 * 86_400, :second),
+        "max_runs" => "100"
+      },
+      overrides
+    )
+  end
+
+  defp pause!(agent, reason, user_id \\ nil) do
+    agent
+    |> Ecto.Changeset.change(
+      status: :paused,
+      governance_status: "paused",
+      pause_reason: reason,
+      paused_at: now(),
+      paused_by_user_id: user_id
+    )
+    |> Repo.update!()
+  end
+
+  defp capture_repo_queries(fun) do
+    parent = self()
+    ref = make_ref()
+    handler_id = "goal-delete-queries-#{System.unique_integer([:positive])}"
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:cympho, :repo, :query],
+        fn _event, _measurements, %{query: query}, {target, msg_ref} ->
+          if self() == target, do: send(target, {:repo_query, msg_ref, query})
+        end,
+        {parent, ref}
+      )
+
+    try do
+      fun.()
+      drain_repo_queries(ref, [])
+    after
+      :telemetry.detach(handler_id)
+    end
+  end
+
+  defp drain_repo_queries(ref, acc) do
+    receive do
+      {:repo_query, ^ref, query} -> drain_repo_queries(ref, [query | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
   end
 end
 
@@ -3186,5 +4309,193 @@ defmodule Cympho.GoalRunsAcknowledgementLockTest do
     end)
 
     {pid, ref}
+  end
+end
+
+defmodule Cympho.GoalRunsStartDeletionLockTest do
+  use ExUnit.Case, async: false
+
+  import Cympho.GoalRunsFixtures
+  import Cympho.WaitHelpers
+  import Ecto.Query
+
+  alias Cympho.Agents.Agent
+  alias Cympho.AuditTrail.AuditEvent
+  alias Cympho.Companies
+  alias Cympho.Companies.Company
+  alias Cympho.Companies.CompanyMembership
+  alias Cympho.GoalRuns
+  alias Cympho.GoalRuns.GoalRun
+  alias Cympho.Goals
+  alias Cympho.Goals.Goal
+  alias Cympho.Repo
+  alias Cympho.Users.User
+  alias Ecto.Adapters.SQL.Sandbox
+
+  test "deletion holds the company mutex until Start can recheck the deleted goal" do
+    company_id = Ecto.UUID.generate()
+    user_id = Ecto.UUID.generate()
+
+    on_exit(fn ->
+      Sandbox.unboxed_run(Repo, fn ->
+        assert {:ok, _} =
+                 Repo.transaction(fn ->
+                   # Transactional DDL restores the trigger even if cleanup rolls back.
+                   Repo.query!(
+                     "ALTER TABLE audit_events DISABLE TRIGGER audit_events_prevent_delete"
+                   )
+
+                   Repo.delete_all(from(e in AuditEvent, where: e.company_id == ^company_id))
+
+                   Repo.query!(
+                     "ALTER TABLE audit_events ENABLE TRIGGER audit_events_prevent_delete"
+                   )
+
+                   Repo.delete_all(from(r in GoalRun, where: r.company_id == ^company_id))
+                   Repo.delete_all(from(g in Goal, where: g.company_id == ^company_id))
+                   Repo.delete_all(from(a in Agent, where: a.company_id == ^company_id))
+
+                   Repo.delete_all(
+                     from(m in CompanyMembership, where: m.company_id == ^company_id)
+                   )
+
+                   Repo.delete_all(from(c in Company, where: c.id == ^company_id))
+                   Repo.delete_all(from(u in User, where: u.id == ^user_id))
+                 end)
+      end)
+    end)
+
+    stand_in_stops!()
+
+    Sandbox.unboxed_run(Repo, fn ->
+      company =
+        %Company{id: company_id}
+        |> Company.changeset(%{name: "Delete lock", slug: "delete-#{company_id}"})
+        |> Repo.insert!()
+
+      user =
+        %User{id: user_id}
+        |> User.changeset(%{name: "Delete owner", email: "delete-#{user_id}@example.com"})
+        |> Repo.insert!()
+
+      {:ok, _} =
+        Companies.create_membership(%{company_id: company.id, user_id: user.id, role: "owner"})
+
+      %Agent{}
+      |> Agent.changeset(%{
+        name: "CEO",
+        role: :ceo,
+        company_id: company.id,
+        adapter: :claude_code
+      })
+      |> Repo.insert!()
+
+      {:ok, goal} = Goals.create_goal(%{title: "Delete mission", company_id: company.id})
+      parent = self()
+      handler_id = "goal-start-delete-#{company_id}"
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      :ok =
+        :telemetry.attach(
+          handler_id,
+          [:cympho, :repo, :query],
+          fn _event, _measurements, metadata, target ->
+            if Process.get(:delete_goal_gate, false) do
+              query = metadata.query
+
+              if String.contains?(query, ~s(FROM "companies")) do
+                send(target, {:delete_company_query, self(), query})
+              end
+
+              if String.contains?(query, ~s(FROM "goal_runs")) do
+                send(target, {:delete_open_runs_checked, self(), metadata.result})
+
+                receive do
+                  :release_goal_delete -> :ok
+                end
+              end
+            end
+          end,
+          parent
+        )
+
+      {holder, holder_ref} =
+        spawn_connection(fn ->
+          %{rows: [[backend]]} = Repo.query!("SELECT pg_backend_pid()")
+          send(parent, {:delete_backend, self(), backend})
+          Process.put(:delete_goal_gate, true)
+          send(parent, {:delete_result, self(), Goals.delete_goal(goal)})
+        end)
+
+      try do
+        assert_receive {:delete_backend, ^holder, holder_backend}, 5_000
+        assert_receive {:delete_company_query, ^holder, query}, 5_000
+        assert String.contains?(query, "FOR NO KEY UPDATE")
+        assert_receive {:delete_open_runs_checked, ^holder, {:ok, %{num_rows: 0}}}, 5_000
+
+        {waiter, waiter_ref} =
+          spawn_connection(fn ->
+            %{rows: [[backend]]} = Repo.query!("SELECT pg_backend_pid()")
+            send(parent, {:start_backend, self(), backend})
+
+            attrs = %{
+              "max_agents" => "6",
+              "spend_limit_usd" => "50",
+              "max_runs" => "100",
+              "stop_on" =>
+                DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.add(86_400, :second)
+            }
+
+            send(parent, {:start_result, self(), GoalRuns.start(goal, user, attrs)})
+          end)
+
+        try do
+          assert_receive {:start_backend, ^waiter, waiter_backend}, 5_000
+          refute holder_backend == waiter_backend
+
+          wait_until(
+            fn ->
+              assert %{rows: [[true]]} =
+                       Repo.query!("SELECT $1 = ANY(pg_blocking_pids($2))", [
+                         holder_backend,
+                         waiter_backend
+                       ])
+            end,
+            5_000
+          )
+
+          refute_received {:start_result, ^waiter, _}
+          send(holder, :release_goal_delete)
+          goal_id = goal.id
+          assert_receive {:delete_result, ^holder, {:ok, %Goal{id: ^goal_id}}}, 5_000
+          assert_receive {:start_result, ^waiter, {:error, :not_active_mission}}, 5_000
+          assert_receive {:DOWN, ^holder_ref, :process, ^holder, :normal}, 5_000
+          assert_receive {:DOWN, ^waiter_ref, :process, ^waiter, :normal}, 5_000
+          assert Repo.get(Goal, goal.id) == nil
+          refute Repo.exists?(from(r in GoalRun, where: r.company_id == ^company_id))
+          refute Repo.exists?(from(e in AuditEvent, where: e.company_id == ^company_id))
+          refute_received {:plan_company, ^company_id}
+        after
+          send(holder, :release_goal_delete)
+          stop_connection(waiter)
+        end
+      after
+        send(holder, :release_goal_delete)
+        stop_connection(holder)
+        :telemetry.detach(handler_id)
+      end
+    end)
+  end
+
+  defp spawn_connection(fun) do
+    {pid, ref} = spawn_monitor(fn -> Sandbox.unboxed_run(Repo, fun) end)
+    on_exit(fn -> stop_connection(pid) end)
+    {pid, ref}
+  end
+
+  defp stop_connection(pid) do
+    ref = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
   end
 end
