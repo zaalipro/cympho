@@ -3,13 +3,17 @@ defmodule Cympho.GoalRunsTest do
 
   import Cympho.GoalRunsFixtures
 
+  alias Cympho.Agents
   alias Cympho.Agents.Agent
+  alias Cympho.Comments.Comment
   alias Cympho.Companies
-  alias Cympho.Goals
-  alias Cympho.Goals.Goal
+  alias Cympho.Finances.TokenUsage
   alias Cympho.GoalRuns
   alias Cympho.GoalRuns.GoalRun
+  alias Cympho.Goals
+  alias Cympho.Goals.Goal
   alias Cympho.HeartbeatEngine
+  alias Cympho.Issues.Issue
 
   setup do
     mission_company!()
@@ -403,6 +407,268 @@ defmodule Cympho.GoalRunsTest do
       assert {:ok, %Agent{id: live_id}} = GoalRuns.ceo(company.id)
       assert live_id == ceo.id
     end
+
+    test "usage/1 counts goal spend and goal agent runs since the start, and seats",
+         %{company: company, project: project, goal: goal, cto: cto} do
+      t = now()
+      run = goal_run!(company, goal, %{started_at: DateTime.add(t, -600, :second)})
+      task = goal_task!(company, goal)
+
+      {:ok, other_goal} =
+        Goals.create_goal(%{
+          title: "Other mission",
+          company_id: company.id,
+          project_id: project.id
+        })
+
+      other_task = goal_task!(company, other_goal)
+
+      spend!(task, cto, "12.50")
+      spend!(task, cto, "0.75")
+      spend!(other_task, cto, "40")
+      before = spend!(task, cto, "99")
+
+      {1, _} =
+        Repo.update_all(from(u in TokenUsage, where: u.id == ^before.id),
+          set: [inserted_at: DateTime.add(t, -3_600, :second)]
+        )
+
+      unique = System.unique_integer([:positive])
+
+      {:ok, foreign_company} =
+        Companies.create_company(%{name: "Foreign Co #{unique}", slug: "foreign-co-#{unique}"})
+
+      # Historical usage belonging to another company but linked to this goal.
+      Repo.insert!(%TokenUsage{
+        company_id: foreign_company.id,
+        goal_id: goal.id,
+        provider: "claude_code",
+        model: "unknown",
+        cost_usd: Decimal.new("99"),
+        inserted_at: DateTime.add(run.started_at, 1, :second)
+      })
+
+      agent_run!(cto, task, %{started_at: DateTime.add(t, -300, :second)})
+      agent_run!(cto, task, %{started_at: DateTime.add(t, -3_600, :second)})
+
+      usage = GoalRuns.usage(run)
+      assert Decimal.eq?(usage.spent, Decimal.new("13.25"))
+      assert usage.runs == 1
+      assert usage.seats == 4
+    end
+
+    test "usage/1 is zero for a run with nothing recorded", %{company: company, goal: goal} do
+      usage = GoalRuns.usage(goal_run!(company, goal))
+      assert Decimal.eq?(usage.spent, Decimal.new("0"))
+      assert usage.runs == 0
+    end
+
+    test "seats_filled/1 leaves out the CEO, terminated agents and temporary agents",
+         %{company: company} do
+      assert GoalRuns.seats_filled(company.id) == 4
+
+      for attrs <- [
+            %{name: "Gone", status: :terminated},
+            %{name: "Voted out", governance_status: "terminated"},
+            %{name: "Swarm worker", config: %{"temporary" => true}},
+            %{name: "Temporary worker", runtime_config: %{"temporary" => true}},
+            %{name: "One-time worker", runtime_config: %{"one_time" => true}},
+            %{name: "Second CEO", role: :ceo},
+            %{name: "New hire"}
+          ] do
+        {:ok, _agent} =
+          Agents.create_agent(Map.merge(%{role: :engineer, company_id: company.id}, attrs))
+      end
+
+      assert GoalRuns.seats_filled(company.id) == 5
+    end
+
+    test "task_counts/1 counts goal work by status and leaves out planning tasks",
+         %{company: company, project: project} do
+      {:ok, goal} =
+        Goals.create_goal(%{title: "Counted", company_id: company.id, project_id: project.id})
+
+      goal_task!(company, goal, %{status: :todo, origin_type: "agent_action"})
+
+      for status <- [:todo, :in_progress, :blocked, :done, :in_review, :backlog, :cancelled] do
+        goal_task!(company, goal, %{status: status})
+      end
+
+      goal_task!(company, goal, %{status: :todo, origin_type: "backlog_planner"})
+
+      assert GoalRuns.task_counts(goal.id) == %{
+               backlog: 1,
+               todo: 2,
+               in_progress: 1,
+               in_review: 1,
+               blocked: 1,
+               done: 1,
+               cancelled: 1,
+               open: 6
+             }
+    end
+
+    test "recent_initiatives/2 lists goal work with no parent, newest first",
+         %{company: company, project: project, cto: cto} do
+      {:ok, goal} =
+        Goals.create_goal(%{title: "Initiatives", company_id: company.id, project_id: project.id})
+
+      first =
+        company
+        |> goal_task!(goal, %{assignee_id: cto.id, origin_type: "onboarding"})
+        |> backdate!(300)
+
+      second = company |> goal_task!(goal) |> backdate!(200)
+      third = company |> goal_task!(goal) |> backdate!(100)
+      _child = goal_task!(company, goal, %{parent_id: first.id})
+      _planning = goal_task!(company, goal, %{origin_type: "backlog_planner"})
+
+      assert Enum.map(GoalRuns.recent_initiatives(goal.id, 2), & &1.id) == [third.id, second.id]
+
+      assert [_, _, %Issue{id: first_id, assignee: %Agent{id: assignee_id}}] =
+               GoalRuns.recent_initiatives(goal.id, 10)
+
+      assert first_id == first.id
+      assert assignee_id == cto.id
+    end
+
+    test "task_counts/1 and recent_initiatives/2 ignore historical issues from another company",
+         %{company: company, project: project} do
+      {:ok, goal} =
+        Goals.create_goal(%{title: "Isolated", company_id: company.id, project_id: project.id})
+
+      own_task = goal_task!(company, goal, %{status: :todo})
+      unique = System.unique_integer([:positive])
+
+      {:ok, foreign_company} =
+        Companies.create_company(%{name: "Foreign Co #{unique}", slug: "foreign-co-#{unique}"})
+
+      # Historical cross-company link bypassing Issue.changeset/2 company check
+      Repo.insert!(%Issue{
+        company_id: foreign_company.id,
+        goal_id: goal.id,
+        status: :in_progress,
+        title: "Foreign initiative"
+      })
+
+      assert GoalRuns.task_counts(goal.id).open == 1
+      assert GoalRuns.task_counts(goal.id).in_progress == 0
+      assert Enum.map(GoalRuns.recent_initiatives(goal.id, 10), & &1.id) == [own_task.id]
+    end
+
+    test "company_headroom/1 reads the company's own limit and never goes below zero",
+         %{company: company, goal: goal, cto: cto} do
+      assert %{limit: limit, spent: spent, left: left, days: 30} =
+               GoalRuns.company_headroom(company.id)
+
+      assert Decimal.eq?(limit, Decimal.new("100"))
+      assert Decimal.eq?(spent, Decimal.new("0"))
+      assert Decimal.eq?(left, Decimal.new("100"))
+
+      task = goal_task!(company, goal)
+      spend!(task, cto, "30")
+      assert Decimal.eq?(GoalRuns.company_headroom(company.id).left, Decimal.new("70"))
+
+      spend!(task, cto, "120")
+      assert Decimal.eq?(GoalRuns.company_headroom(company.id).left, Decimal.new("0"))
+    end
+
+    test "company_headroom/1 is nil when the company has no limit" do
+      unique = System.unique_integer([:positive])
+
+      {:ok, company} =
+        Companies.create_company(%{name: "No limit #{unique}", slug: "no-limit-#{unique}"})
+
+      assert GoalRuns.company_headroom(company.id) == nil
+    end
+
+    test "breaker_pause_kind/1 names the three breaker pauses and nothing else" do
+      paused = %Agent{
+        status: :paused,
+        governance_status: "paused",
+        paused_by_user_id: nil,
+        runtime_config: %{}
+      }
+
+      kind = fn reason -> GoalRuns.breaker_pause_kind(%{paused | pause_reason: reason}) end
+
+      assert kind.("Provider circuit breaker paused this agent after a rate limit.") == :provider
+
+      assert kind.(
+               "No-progress circuit breaker paused this agent after 3 consecutive action-contract failures."
+             ) == :breaker
+
+      assert kind.(
+               "Adapter circuit breaker paused this agent after 3 consecutive adapter resolution failures."
+             ) == :breaker
+
+      assert kind.("Budget hard stop abc: company spend 100 USD reached 100 USD.") == nil
+      assert kind.("3 failed attempts in a row on NW-10") == nil
+      assert kind.(nil) == nil
+
+      for bad_gov <- ["active", "terminated", "pending_approval"] do
+        assert GoalRuns.breaker_pause_kind(%{
+                 paused
+                 | governance_status: bad_gov,
+                   pause_reason: "Provider circuit breaker paused this agent."
+               }) == nil
+      end
+
+      assert GoalRuns.breaker_pause_kind(%{
+               paused
+               | pause_reason: "Provider circuit breaker paused this agent.",
+                 paused_by_user_id: Ecto.UUID.generate()
+             }) == nil
+
+      assert GoalRuns.breaker_pause_kind(%{
+               paused
+               | pause_reason: "Provider circuit breaker paused this agent.",
+                 runtime_config: %{
+                   "company_runtime_pause" => %{"source" => "global_runtime_control"}
+                 }
+             }) == nil
+
+      assert GoalRuns.breaker_pause_kind(%Agent{
+               status: :idle,
+               governance_status: "paused",
+               pause_reason: "Provider circuit breaker paused this agent."
+             }) == nil
+    end
+
+    test "latest_ceo_update/1 is the CEO's newest plain comment on the planning task, cut to 280 characters",
+         %{company: company, goal: goal, ceo: ceo, cto: cto} do
+      planning = goal_task!(company, goal, %{origin_type: "backlog_planner", assignee_id: ceo.id})
+      run = goal_run!(company, goal, %{planning_issue_id: planning.id})
+      assert GoalRuns.latest_ceo_update(run) == nil
+
+      t = DateTime.utc_now()
+      comment!(planning, ceo, "Older update", DateTime.add(t, -400, :second))
+
+      newest =
+        comment!(planning, ceo, String.duplicate("a", 300), DateTime.add(t, -300, :second))
+
+      comment!(
+        planning,
+        ceo,
+        "Seeded.\n```cympho-actions\n{\"actions\": []}\n```",
+        DateTime.add(t, -200, :second)
+      )
+
+      comment!(planning, cto, "CTO note", DateTime.add(t, -100, :second))
+
+      assert %{body: body, at: at, author: %Agent{id: author_id}} =
+               GoalRuns.latest_ceo_update(run)
+
+      assert body == String.duplicate("a", 280)
+      assert at == newest.inserted_at
+      assert author_id == ceo.id
+      assert GoalRuns.latest_ceo_update(%{run | planning_issue_id: nil}) == nil
+
+      {1, _} =
+        Repo.update_all(from(a in Agent, where: a.id == ^ceo.id), set: [status: :terminated])
+
+      assert GoalRuns.latest_ceo_update(run) == nil
+    end
   end
 
   describe "GoalRun" do
@@ -629,4 +895,21 @@ defmodule Cympho.GoalRunsTest do
   end
 
   defp now, do: DateTime.utc_now() |> DateTime.truncate(:second)
+
+  defp backdate!(%Issue{id: id} = issue, seconds) do
+    at = DateTime.add(now(), -seconds, :second)
+    {1, _} = Repo.update_all(from(i in Issue, where: i.id == ^id), set: [inserted_at: at])
+    %{issue | inserted_at: at}
+  end
+
+  defp comment!(issue, agent, body, at) do
+    Repo.insert!(%Comment{
+      issue_id: issue.id,
+      author_type: "agent",
+      author_id: agent.id,
+      body: body,
+      inserted_at: at,
+      updated_at: at
+    })
+  end
 end

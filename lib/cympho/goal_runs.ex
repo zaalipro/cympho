@@ -16,13 +16,23 @@ defmodule Cympho.GoalRuns do
 
   import Ecto.Query, warn: false
 
+  alias Cympho.Agents
   alias Cympho.Agents.Agent
+  alias Cympho.Comments.Comment
+  alias Cympho.Costs
+  alias Cympho.Finances.TokenUsage
   alias Cympho.GoalRuns.GoalRun
+  alias Cympho.Goals.Goal
+  alias Cympho.HeartbeatEngine
+  alias Cympho.Issues.Issue
   alias Cympho.Repo
 
   @open_statuses [:running, :paused]
   @checks_late_seconds 15 * 60
   @memory_denial_max_age_ms 600_000
+  @planning_origin "backlog_planner"
+  @update_max_chars 280
+  @task_statuses [:backlog, :todo, :in_progress, :in_review, :blocked, :done, :cancelled]
 
   # ── Lookups ──
 
@@ -150,8 +160,155 @@ defmodule Cympho.GoalRuns do
 
   def ceo(_company_id), do: {:error, :not_found}
 
+  @doc """
+  What the run has used: goal spend (`token_usages` of the goal since
+  `started_at`), goal agent runs since `started_at`, and seats filled now.
+  """
+  def usage(%GoalRun{} = run) do
+    spent =
+      from(tu in TokenUsage,
+        where:
+          tu.company_id == ^run.company_id and tu.goal_id == ^run.goal_id and
+            tu.inserted_at >= ^run.started_at,
+        select: sum(tu.cost_usd)
+      )
+      |> Repo.one()
+
+    %{
+      spent: spent || Decimal.new("0"),
+      runs: HeartbeatEngine.count_goal_runs_since(run.goal_id, run.started_at),
+      seats: seats_filled(run.company_id)
+    }
+  end
+
+  @doc "Agents other than the CEO that are not terminated (either field) and not temporary."
+  def seats_filled(company_id) when is_binary(company_id) do
+    company_id
+    |> Agents.list_agents_by_company()
+    |> Enum.count(&seat?/1)
+  end
+
+  def seats_filled(_company_id), do: 0
+
+  @doc "Goal work by status (the run's planning tasks left out), plus `:open`."
+  def task_counts(goal_id) when is_binary(goal_id) do
+    counts =
+      from(i in Issue,
+        join: g in Goal,
+        on: g.id == i.goal_id,
+        where: g.id == ^goal_id and i.company_id == g.company_id,
+        where: is_nil(i.origin_type) or i.origin_type != ^@planning_origin,
+        group_by: i.status,
+        select: {i.status, count(i.id)}
+      )
+      |> Repo.all()
+      |> Map.new()
+
+    by_status = Map.new(@task_statuses, &{&1, Map.get(counts, &1, 0)})
+
+    open =
+      by_status.backlog + by_status.todo + by_status.in_progress + by_status.in_review +
+        by_status.blocked
+
+    Map.put(by_status, :open, open)
+  end
+
+  @doc "The goal's initiatives (goal work with no parent), newest first, assignee preloaded."
+  def recent_initiatives(goal_id, limit)
+      when is_binary(goal_id) and is_integer(limit) and limit > 0 do
+    from(i in Issue,
+      join: g in Goal,
+      on: g.id == i.goal_id,
+      where: g.id == ^goal_id and i.company_id == g.company_id and is_nil(i.parent_id),
+      where: is_nil(i.origin_type) or i.origin_type != ^@planning_origin,
+      order_by: [desc: i.inserted_at, desc: i.id],
+      limit: ^limit,
+      preload: [:assignee]
+    )
+    |> Repo.all()
+  end
+
+  @doc """
+  The company's own spending limit over its window, read as the rail reads it
+  (`Costs.spend_period/1`, `Costs.summary/2`, `Costs.spend_posture/2`). `left`
+  is never below zero. nil when the company has no comparable limit.
+  """
+  def company_headroom(company_id) when is_binary(company_id) do
+    days = Costs.spend_period(company_id).days
+    posture = Costs.spend_posture(company_id, Costs.summary(company_id, days).total_cost)
+
+    case posture.budget_limit do
+      %Decimal{} = limit ->
+        %{
+          limit: limit,
+          spent: posture.budget_spend,
+          left: Decimal.max(posture.budget_remaining, Decimal.new("0")),
+          days: days
+        }
+
+      nil ->
+        nil
+    end
+  end
+
+  @doc """
+  `:provider` or `:breaker` for an agent paused by one of the three circuit
+  breakers and by nobody else; nil for a person's, a budget or a company pause,
+  and for an agent that is not governance-paused.
+  """
+  def breaker_pause_kind(
+        %Agent{status: :paused, governance_status: "paused", paused_by_user_id: nil} = agent
+      ) do
+    if company_paused?(agent), do: nil, else: pause_kind(agent.pause_reason)
+  end
+
+  def breaker_pause_kind(_agent), do: nil
+
+  @doc """
+  The CEO's newest comment on the run's planning task that holds no
+  `cympho-actions` block, cut to 280 characters. nil when there is none.
+  """
+  def latest_ceo_update(%GoalRun{planning_issue_id: issue_id, company_id: company_id})
+      when is_binary(issue_id) do
+    with {:ok, ceo} <- ceo(company_id),
+         %Comment{} = comment <- newest_ceo_comment(issue_id, ceo.id) do
+      %{
+        body: comment.body |> String.trim() |> String.slice(0, @update_max_chars),
+        at: comment.inserted_at,
+        author: ceo
+      }
+    else
+      _ -> nil
+    end
+  end
+
+  def latest_ceo_update(_run), do: nil
+
   # ── Helpers ──
 
   defp maybe_preload(nil, _opts), do: nil
   defp maybe_preload(run, opts), do: Repo.preload(run, Keyword.get(opts, :preload, []))
+
+  defp seat?(%Agent{} = agent) do
+    agent.role != :ceo and agent.status != :terminated and
+      agent.governance_status != "terminated" and not Agents.temporary?(agent)
+  end
+
+  defp company_paused?(%Agent{runtime_config: %{"company_runtime_pause" => _marker}}), do: true
+  defp company_paused?(_agent), do: false
+
+  defp pause_kind("Provider circuit breaker" <> _rest), do: :provider
+  defp pause_kind("No-progress circuit breaker" <> _rest), do: :breaker
+  defp pause_kind("Adapter circuit breaker" <> _rest), do: :breaker
+  defp pause_kind(_reason), do: nil
+
+  defp newest_ceo_comment(issue_id, ceo_id) do
+    from(c in Comment,
+      where: c.issue_id == ^issue_id and c.author_type == "agent" and c.author_id == ^ceo_id,
+      where: not like(c.body, "%```cympho-actions%"),
+      order_by: [desc: c.inserted_at],
+      limit: 1
+    )
+    |> Repo.one()
+  end
 end
