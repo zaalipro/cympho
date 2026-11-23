@@ -16,17 +16,25 @@ defmodule Cympho.GoalRuns do
 
   import Ecto.Query, warn: false
 
+  require Logger
+
   alias Cympho.Agents
   alias Cympho.Agents.Agent
+  alias Cympho.AuditTrail
   alias Cympho.Comments.Comment
+  alias Cympho.Companies.Company
   alias Cympho.Costs
   alias Cympho.Finances.TokenUsage
   alias Cympho.GoalRuns.GoalRun
   alias Cympho.Goals.Goal
   alias Cympho.HeartbeatEngine
   alias Cympho.HeartbeatEngine.Run
+  alias Cympho.Issues
   alias Cympho.Issues.Issue
+  alias Cympho.Orchestrator
+  alias Cympho.OwnerAttention
   alias Cympho.Repo
+  alias Cympho.Workspaces
 
   @open_statuses [:running, :paused]
   @checks_late_seconds 15 * 60
@@ -34,6 +42,76 @@ defmodule Cympho.GoalRuns do
   @planning_origin "backlog_planner"
   @update_max_chars 280
   @task_statuses [:backlog, :todo, :in_progress, :in_review, :blocked, :done, :cancelled]
+  @system_actor_id "00000000-0000-0000-0000-000000000000"
+  @summary_max_bytes 4_096
+  @redrive_window_seconds 15 * 60
+  @active_run_statuses ~w(pending queued running)
+  @expected_finish_fields [
+    :status,
+    :paused_at,
+    :idle_since,
+    :last_ticked_at,
+    :zero_progress_cycles
+  ]
+
+  # ── Lifecycle ──
+
+  @doc """
+  Ends an open run with `reason`. One statement: only a running or paused run
+  matching `expected:` changes, so the first finish wins. Zero matched rows
+  returns `{:error, :stale_state}` when `expected:` was supplied (even empty),
+  otherwise `{:error, :already_ended}`. Neither refusal runs effects.
+
+  Options: `summary:` (cut to 4 KB on a UTF-8 boundary), `actor:`
+  (`{:user, id}`, `{:agent, id}` or `:system`, the default), and `expected:`
+  (nil-safe subset of `[:status, :paused_at, :idle_since, :last_ticked_at,
+  :zero_progress_cycles]`).
+
+  Effects, after commit (standalone or in a marked transaction; otherwise at once): exact-owner
+  controllers and orphan goal work in progress are stopped without cancelling
+  goal-work wakes or successor checkouts; the captured planning task is cancelled
+  when still owned and open, including its pending/running wakes. One audit row
+  when the finish effects run and the best-effort insert succeeds; a process death
+  between commit and effects can leave the ended run without it (contract H.1).
+  Then `OwnerAttention.notify_changed/1` and the broadcast. Each effect is isolated
+  so one failure never skips later steps.
+  """
+  def finish(run_or_id, reason, opts \\ [])
+
+  def finish(%GoalRun{id: id}, reason, opts), do: finish(id, reason, opts)
+
+  def finish(id, reason, opts) when is_binary(id) do
+    if reason not in GoalRun.stop_reasons() do
+      raise ArgumentError, "unknown goal run stop reason: #{inspect(reason)}"
+    end
+
+    now = utc_now()
+    expected = Keyword.get(opts, :expected, [])
+
+    set =
+      [status: :ended, stop_reason: reason, ended_at: now, updated_at: now] ++
+        summary_set(Keyword.get(opts, :summary))
+
+    base = from(r in GoalRun, where: r.id == ^id and r.status in ^@open_statuses)
+    guarded = filter_expected(base, expected, @expected_finish_fields)
+
+    guarded
+    |> select([r], r)
+    |> Repo.update_all(set: set)
+    |> case do
+      {1, [ended]} ->
+        actor = Keyword.get(opts, :actor, :system)
+        after_commit(fn -> run_finish_effects(ended, actor) end)
+        {:ok, ended}
+
+      {0, []} ->
+        if Keyword.has_key?(opts, :expected) do
+          {:error, :stale_state}
+        else
+          {:error, :already_ended}
+        end
+    end
+  end
 
   # ── Lookups ──
 
@@ -378,5 +456,640 @@ defmodule Cympho.GoalRuns do
           tu.inserted_at >= parent_as(:goal_run).started_at,
       select: coalesce(sum(tu.cost_usd), 0)
     )
+  end
+
+  defp run_finish_effects(%GoalRun{} = run, actor) do
+    # (1), (2) Independently clean captured work and planning ownership from one snapshot.
+    stop_goal_tasks(run)
+
+    # (3) Best-effort audit after commit; a lost callback can leave no ended audit row.
+    effect(run, :audit, fn -> audit(run, "goal_run_ended", actor) end)
+
+    # (4) the end message: part 4 adds alert_ended(run) here.
+
+    # (5) Home and Inbox show the ended run; run pages refresh.
+    effect(run, :notify_changed, fn -> OwnerAttention.notify_changed(run.company_id) end)
+    effect(run, :broadcast, fn -> broadcast(run) end)
+
+    Logger.info("goal run ended",
+      component: "goal_runs",
+      company_id: run.company_id,
+      goal_run_id: run.id,
+      stop_reason: run.stop_reason
+    )
+
+    :ok
+  end
+
+  # Stops only captured goal-task ownership for the latest ended, unacknowledged
+  # run within its 15-minute re-drive window, without touching goal-work wakes or
+  # successor ownership. Part 4 calls the same helper to retry both cleanup paths.
+  defp stop_goal_tasks(%GoalRun{} = run) do
+    effect(run, :stop_goal_tasks, fn -> stop_captured_goal_tasks(run) end)
+    :ok
+  end
+
+  defp stop_captured_goal_tasks(%GoalRun{} = run) do
+    reason_text = "Hands-off run ended: " <> Atom.to_string(run.stop_reason)
+
+    case snapshot_goal_tasks_for_stop(run) do
+      {:ok, current, snapshots} ->
+        Enum.each(snapshots, fn snap ->
+          effect(current, :stop_issue_controller, fn ->
+            stop_captured_controller(snap, reason_text)
+          end)
+
+          if snap.issue.id == current.planning_issue_id do
+            effect(current, :cancel_planning_task, fn ->
+              cancel_planning_task({current, snap})
+            end)
+          else
+            effect(current, :cancel_orphan_task, fn ->
+              cancel_captured_orphan(current, snap, reason_text)
+            end)
+          end
+        end)
+
+        :ok
+
+      :ineligible ->
+        :ok
+    end
+  end
+
+  defp snapshot_goal_tasks_for_stop(%GoalRun{id: run_id, company_id: company_id}) do
+    Repo.transaction(fn ->
+      case lock_eligible_ended_run(company_id, run_id) do
+        {:ok, current} ->
+          planning_ids =
+            if is_binary(current.planning_issue_id), do: [current.planning_issue_id], else: []
+
+          issues =
+            from(i in Issue,
+              where:
+                i.company_id == ^current.company_id and
+                  i.goal_id == ^current.goal_id and
+                  (i.status == ^:in_progress or
+                     (i.id in ^planning_ids and i.status not in ^[:done, :cancelled])),
+              order_by: [asc: i.id]
+            )
+            |> Repo.all()
+
+          issue_ids = Enum.map(issues, & &1.id)
+
+          run_ids_by_issue =
+            if issue_ids == [] do
+              %{}
+            else
+              from(r in Run,
+                where:
+                  r.company_id == ^current.company_id and
+                    r.issue_id in ^issue_ids and
+                    r.status in ^@active_run_statuses,
+                order_by: [asc: r.id],
+                select: {r.issue_id, r.id}
+              )
+              |> Repo.all()
+              |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+            end
+
+          snapshots =
+            Enum.map(issues, fn issue ->
+              %{
+                issue: issue,
+                pid: Orchestrator.whereis(issue.id),
+                run_ids: Map.get(run_ids_by_issue, issue.id, [])
+              }
+            end)
+
+          {:ok, current, snapshots}
+
+        :ineligible ->
+          :ineligible
+      end
+    end)
+    |> case do
+      {:ok, result} -> result
+      {:error, _reason} -> :ineligible
+    end
+  end
+
+  defp stop_captured_controller(%{pid: nil}, _reason_text), do: :ok
+
+  defp stop_captured_controller(%{pid: pid, issue: issue, run_ids: run_ids}, reason_text)
+       when is_pid(pid) do
+    target_run_id = issue.checkout_run_id || if(length(run_ids) == 1, do: hd(run_ids), else: nil)
+
+    cond do
+      pid == self() and is_binary(issue.assignee_id) and is_binary(target_run_id) ->
+        send(
+          self(),
+          {:stop_orchestrator_if_owner, issue.assignee_id, target_run_id,
+           {:shutdown, reason_text}}
+        )
+
+        :ok
+
+      is_binary(issue.assignee_id) and is_binary(target_run_id) ->
+        case Orchestrator.stop_owned(
+               pid,
+               issue.assignee_id,
+               target_run_id,
+               {:shutdown, reason_text}
+             ) do
+          :ok -> :ok
+          {:error, :not_running} -> :ok
+          {:error, reason} -> {:error, reason}
+        end
+
+      true ->
+        :ok
+    end
+  end
+
+  defp cancel_captured_orphan(
+         %GoalRun{} = run,
+         %{issue: snap_issue, run_ids: snap_run_ids},
+         reason_text
+       ) do
+    Repo.transaction(fn ->
+      case lock_eligible_ended_run(run.company_id, run.id) do
+        {:ok, current_run} ->
+          current_issue =
+            Issue
+            |> where([i], i.id == ^snap_issue.id)
+            |> lock("FOR UPDATE")
+            |> Repo.one()
+
+          if match?(%Issue{status: :in_progress}, current_issue) and
+               same_issue_snapshot?(current_issue, snap_issue) do
+            if cleanup_execution_stopped?(current_issue) do
+              cancel_matched_issue_snapshot(current_run, current_issue, snap_run_ids, reason_text)
+            else
+              {:error, :cleanup_pending}
+            end
+          else
+            :ok
+          end
+
+        :ineligible ->
+          :ok
+      end
+    end)
+    |> case do
+      {:ok, result} -> result
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp cleanup_execution_stopped?(%Issue{id: issue_id}) do
+    controller = Orchestrator.whereis(issue_id)
+    controller_alive? = is_pid(controller) and Process.alive?(controller)
+
+    not controller_alive? and Cympho.AdapterSessions.owners_for_issue(issue_id) == {:ok, []}
+  end
+
+  defp cancel_matched_issue_snapshot(current_run, current_issue, snap_run_ids, reason_text) do
+    with {:ok, active_runs} <- captured_active_runs(current_run, current_issue, snap_run_ids) do
+      # Real heartbeat cancellation clears checkout ownership even if release fails.
+      # Release first under this matched issue lock so a failure remains retryable.
+      release_result =
+        if active_runs == [] do
+          :ok
+        else
+          Workspaces.cancel_and_release_for_issue(current_issue, %{
+            reason: reason_text,
+            run_id: current_issue.checkout_run_id,
+            company_id: current_run.company_id
+          })
+        end
+
+      with :ok <- release_result,
+           :ok <- cancel_captured_runs(current_run, current_issue, active_runs) do
+        case Repo.get(Issue, current_issue.id) do
+          %Issue{status: :in_progress} = still_in_progress ->
+            release_locked_issue(still_in_progress, active_runs == [], reason_text)
+
+          _ ->
+            :ok
+        end
+      end
+    end
+  end
+
+  defp captured_active_runs(run, issue, snap_run_ids) do
+    # The final window remains documented: a run inserted after this query and
+    # before the status clear is not seen here; heartbeat creation is unchanged.
+    active_runs =
+      from(r in Run,
+        where:
+          r.company_id == ^run.company_id and r.issue_id == ^issue.id and
+            r.status in ^@active_run_statuses,
+        order_by: [asc: r.id]
+      )
+      |> Repo.all()
+
+    if Enum.any?(active_runs, &(&1.id not in snap_run_ids)) do
+      {:error, :cleanup_pending}
+    else
+      {:ok, active_runs}
+    end
+  end
+
+  defp cancel_captured_runs(run, issue, active_runs) do
+    # Cancelling the bound run clears checkout immediately. Cancel it last,
+    # and only if every other captured heartbeat is terminal.
+    active_runs
+    |> Enum.sort_by(&{&1.id == issue.checkout_run_id, &1.id})
+    |> Enum.reduce_while(:ok, fn heartbeat, :ok ->
+      effect(run, :cancel_orphan_run, fn -> HeartbeatEngine.cancel_run(heartbeat) end)
+
+      case Repo.get(Run, heartbeat.id) do
+        %Run{status: status} when status in @active_run_statuses ->
+          {:halt, {:error, :cleanup_pending}}
+
+        _ ->
+          {:cont, :ok}
+      end
+    end)
+  end
+
+  defp release_locked_issue(
+         %Issue{checkout_run_id: run_id, assignee_id: agent_id} = issue,
+         release_env?,
+         reason_text
+       )
+       when is_binary(run_id) and is_binary(agent_id) do
+    release_result =
+      if release_env? do
+        Workspaces.cancel_and_release_for_issue(issue, %{
+          reason: reason_text,
+          run_id: run_id,
+          company_id: issue.company_id
+        })
+      else
+        :ok
+      end
+
+    with :ok <- release_result do
+      case Issues.clear_checkout_lock_for_run(issue.id, agent_id, run_id, :todo) do
+        {:ok, _cleared} -> :ok
+        {:error, :checkout_not_owned} -> :ok
+        {:error, reason} -> {:error, reason}
+      end
+    end
+  end
+
+  defp release_locked_issue(
+         %Issue{checkout_run_id: nil, checked_out_at: checked_out_at} = issue,
+         release_env?,
+         reason_text
+       )
+       when not is_nil(checked_out_at) do
+    release_result =
+      if release_env? do
+        Workspaces.cancel_and_release_for_issue(issue, %{
+          reason: reason_text,
+          company_id: issue.company_id
+        })
+      else
+        :ok
+      end
+
+    with :ok <- release_result do
+      case Issues.release_unbound_checkout(issue, :todo) do
+        {:ok, _released} -> :ok
+        {:error, :checkout_conflict} -> :ok
+      end
+    end
+  end
+
+  defp release_locked_issue(
+         %Issue{checkout_run_id: nil, checked_out_at: nil} = issue,
+         release_env?,
+         reason_text
+       ) do
+    release_result =
+      if release_env? do
+        Workspaces.cancel_and_release_for_issue(issue, %{
+          reason: reason_text,
+          company_id: issue.company_id
+        })
+      else
+        :ok
+      end
+
+    with :ok <- release_result do
+      case Issues.clear_checkout_lock(issue, :todo) do
+        {:ok, _cleared} -> :ok
+        {:error, :checkout_conflict} -> :ok
+        {:error, reason} -> {:error, reason}
+      end
+    end
+  end
+
+  defp release_locked_issue(_issue, _release_env?, _reason_text), do: :ok
+
+  defp same_issue_snapshot?(%Issue{} = cur, %Issue{} = snap) do
+    cur.company_id == snap.company_id and
+      cur.goal_id == snap.goal_id and
+      cur.status == snap.status and
+      cur.assignee_id == snap.assignee_id and
+      cur.checkout_run_id == snap.checkout_run_id and
+      cur.checked_out_at == snap.checked_out_at and
+      cur.execution_workspace_id == snap.execution_workspace_id and
+      cur.lock_version == snap.lock_version
+  end
+
+  defp cancel_planning_task({%GoalRun{} = run, %{issue: snap_issue} = snap}) do
+    Repo.transaction(fn ->
+      case lock_eligible_ended_run(run.company_id, run.id) do
+        {:ok, %GoalRun{planning_issue_id: issue_id} = current}
+        when issue_id == snap_issue.id ->
+          issue =
+            Issue
+            |> where([i], i.id == ^issue_id)
+            |> lock("FOR UPDATE")
+            |> Repo.one()
+
+          if match?(%Issue{}, issue) and issue.status not in [:done, :cancelled] and
+               same_issue_snapshot?(issue, snap_issue) do
+            do_cancel_planning_issue(current, %{snap | issue: issue}, 1)
+          else
+            :ok
+          end
+
+        _ ->
+          :ok
+      end
+    end)
+    |> case do
+      {:ok, result} -> result
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp do_cancel_planning_issue(%GoalRun{} = run, %{issue: issue} = snap, retries_left) do
+    # The caller holds company, goal-run and issue locks on every attempt.
+    if cleanup_execution_stopped?(issue) do
+      reason_text = "Hands-off run ended: " <> Atom.to_string(run.stop_reason)
+
+      # A terminal transition clears checkout and ignores cleanup errors.
+      # Prove release and captured cancellation before making this task terminal.
+      with {:ok, active_runs} <- captured_active_runs(run, issue, snap.run_ids),
+           :ok <-
+             Workspaces.cancel_and_release_for_issue(issue, %{
+               reason: reason_text,
+               company_id: run.company_id,
+               run_id: issue.checkout_run_id
+             }),
+           :ok <- cancel_captured_runs(run, issue, active_runs) do
+        fresh = Repo.get!(Issue, issue.id)
+
+        release_result =
+          if fresh.status == :in_progress do
+            release_locked_issue(fresh, false, reason_text)
+          else
+            :ok
+          end
+
+        with :ok <- release_result do
+          fresh = Repo.get!(Issue, issue.id)
+
+          if cleanup_execution_stopped?(fresh) do
+            transition_planning_issue(run, %{snap | issue: fresh}, retries_left)
+          else
+            {:error, :cleanup_pending}
+          end
+        end
+      end
+    else
+      {:error, :cleanup_pending}
+    end
+  end
+
+  defp transition_planning_issue(%GoalRun{} = run, %{issue: issue} = snap, retries_left) do
+    # Cancelling this planning issue cancels its pending/running wakes, as for any
+    # cancelled issue. Goal-work wakes are not touched by finish.
+    case Issues.transition_issue(issue, :cancelled) do
+      {:ok, _cancelled} ->
+        :ok
+
+      {:error, %Ecto.Changeset{} = changeset} when retries_left > 0 ->
+        if stale_changeset?(changeset) do
+          case Repo.get(Issue, issue.id) do
+            %Issue{company_id: c, goal_id: g, status: s} = fresh
+            when c == run.company_id and g == run.goal_id and s not in [:done, :cancelled] ->
+              if same_issue_snapshot?(fresh, issue) do
+                do_cancel_planning_issue(run, %{snap | issue: fresh}, retries_left - 1)
+              else
+                :ok
+              end
+
+            %Issue{status: s} when s in [:done, :cancelled] ->
+              :ok
+
+            _ ->
+              :ok
+          end
+        else
+          log_planning_cancel_failure(run, issue.id, changeset.errors)
+        end
+
+      {:error, reason} ->
+        log_planning_cancel_failure(run, issue.id, reason)
+    end
+  end
+
+  defp log_planning_cancel_failure(%GoalRun{} = run, issue_id, reason) do
+    Logger.warning("goal run planning task not cancelled",
+      component: "goal_runs",
+      company_id: run.company_id,
+      goal_run_id: run.id,
+      issue_id: issue_id,
+      error: inspect(reason)
+    )
+
+    :ok
+  end
+
+  defp stale_changeset?(%Ecto.Changeset{errors: errors}) do
+    Enum.any?(errors, fn
+      {_field, {_msg, opts}} -> Keyword.get(opts, :stale) == true
+      _ -> false
+    end)
+  end
+
+  defp lock_company_and_run(company_id, run_id) do
+    # Company is a mutex: FOR UPDATE also blocks FK inserts referencing it and
+    # deadlocks with an issue-lock holder inserting such a row (PostgreSQL 17.11).
+    # FOR NO KEY UPDATE still excludes another locker without blocking FK KEY SHARE.
+    company =
+      Company
+      |> where([c], c.id == ^company_id)
+      |> lock("FOR NO KEY UPDATE")
+      |> Repo.one()
+
+    run =
+      GoalRun
+      |> where([r], r.id == ^run_id and r.company_id == ^company_id)
+      |> lock("FOR UPDATE")
+      |> Repo.one()
+
+    {company, run}
+  end
+
+  defp lock_eligible_ended_run(company_id, run_id) do
+    case lock_company_and_run(company_id, run_id) do
+      {%Company{}, %GoalRun{status: :ended, acknowledged_at: nil, ended_at: ended_at} = current}
+      when not is_nil(ended_at) ->
+        if DateTime.diff(utc_now(), ended_at) <= @redrive_window_seconds and
+             not newer_run_exists?(current) do
+          {:ok, current}
+        else
+          :ineligible
+        end
+
+      _ ->
+        :ineligible
+    end
+  end
+
+  defp newer_run_exists?(%GoalRun{} = run) do
+    from(n in GoalRun,
+      where:
+        n.goal_id == ^run.goal_id and
+          (n.started_at > ^run.started_at or
+             (n.started_at == ^run.started_at and n.inserted_at > ^run.inserted_at)),
+      select: 1
+    )
+    |> Repo.exists?()
+  end
+
+  defp filter_expected(query, expected, allowed_fields) do
+    Enum.reduce(expected, query, fn {field, value}, acc ->
+      unless field in allowed_fields do
+        raise ArgumentError, "unsupported expected field: #{inspect(field)}"
+      end
+
+      filter_nullable(acc, field, value)
+    end)
+  end
+
+  defp filter_nullable(query, field, nil), do: where(query, [r], is_nil(field(r, ^field)))
+  defp filter_nullable(query, field, value), do: where(query, [r], field(r, ^field) == ^value)
+
+  # One outside effect; log a returned error, exception or exit and run the next effect.
+  defp effect(%GoalRun{} = run, step, fun) do
+    case fun.() do
+      {:error, reason} ->
+        Logger.warning("goal run effect failed",
+          component: "goal_runs",
+          company_id: run.company_id,
+          goal_run_id: run.id,
+          step: step,
+          error: inspect(reason)
+        )
+
+        :ok
+
+      _other ->
+        :ok
+    end
+  rescue
+    error ->
+      Logger.warning("goal run effect failed",
+        component: "goal_runs",
+        company_id: run.company_id,
+        goal_run_id: run.id,
+        step: step,
+        error: Exception.message(error)
+      )
+
+      :ok
+  catch
+    :exit, reason ->
+      Logger.warning("goal run effect exited",
+        component: "goal_runs",
+        company_id: run.company_id,
+        goal_run_id: run.id,
+        step: step,
+        error: inspect(reason)
+      )
+
+      :ok
+  end
+
+  # Inside the CEO's action batch, outside effects wait for the commit.
+  defp after_commit(fun) do
+    if Process.get(:cympho_agent_actions_defer_terminal_effects, false) do
+      HeartbeatEngine.defer_post_commit(fun)
+    else
+      fun.()
+    end
+
+    :ok
+  end
+
+  defp broadcast(%GoalRun{id: id, company_id: company_id}) do
+    Cympho.PubSubGuard.company_broadcast(company_id, "goal_runs", {:goal_run_changed, id})
+  end
+
+  defp audit(%GoalRun{} = run, event_type, actor) do
+    {actor_type, actor_id} = audit_actor(actor)
+
+    attrs = %{
+      company_id: run.company_id,
+      event_type: event_type,
+      actor_type: actor_type,
+      actor_id: actor_id,
+      resource_type: "goal",
+      resource_id: run.goal_id,
+      payload: audit_payload(run)
+    }
+
+    case AuditTrail.record_event(attrs) do
+      {:ok, _event} ->
+        :ok
+
+      {:error, changeset} ->
+        Logger.warning("goal run audit row not written",
+          component: "goal_runs",
+          company_id: run.company_id,
+          goal_run_id: run.id,
+          event_type: event_type,
+          error: inspect(changeset.errors)
+        )
+
+        :ok
+    end
+  end
+
+  defp audit_actor({:user, id}) when is_binary(id), do: {"user", id}
+  defp audit_actor({:agent, id}) when is_binary(id), do: {"agent", id}
+  defp audit_actor(_system), do: {"system", @system_actor_id}
+
+  defp audit_payload(%GoalRun{} = run) do
+    %{
+      "run_id" => run.id,
+      "status" => Atom.to_string(run.status),
+      "stop_reason" => run.stop_reason && Atom.to_string(run.stop_reason),
+      "max_agents" => run.max_agents,
+      "max_runs" => run.max_runs,
+      "spend_limit_usd" => Decimal.to_string(run.spend_limit_usd, :normal),
+      "stop_on" => DateTime.to_iso8601(run.stop_on)
+    }
+  end
+
+  defp summary_set(nil), do: []
+  defp summary_set(text) when is_binary(text), do: [summary: cut_bytes(text, @summary_max_bytes)]
+
+  defp cut_bytes(text, max) when byte_size(text) <= max, do: text
+  defp cut_bytes(text, max), do: text |> binary_part(0, max) |> drop_partial_char()
+
+  defp drop_partial_char(bin) do
+    if String.valid?(bin),
+      do: bin,
+      else: drop_partial_char(binary_part(bin, 0, byte_size(bin) - 1))
   end
 end

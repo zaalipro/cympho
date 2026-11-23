@@ -2,9 +2,12 @@ defmodule Cympho.GoalRunsTest do
   use Cympho.DataCase, async: false
 
   import Cympho.GoalRunsFixtures
+  import ExUnit.CaptureLog
+  import Mock
 
   alias Cympho.Agents
   alias Cympho.Agents.Agent
+  alias Cympho.AuditTrail
   alias Cympho.Comments.Comment
   alias Cympho.Companies
   alias Cympho.Finances.TokenUsage
@@ -13,10 +16,1607 @@ defmodule Cympho.GoalRunsTest do
   alias Cympho.Goals
   alias Cympho.Goals.Goal
   alias Cympho.HeartbeatEngine
+  alias Cympho.HeartbeatEngine.Run
+  alias Cympho.Issues
   alias Cympho.Issues.Issue
+  alias Cympho.OwnerAttention
+  alias Cympho.Wakes.AgentWake
+  alias Cympho.Workspaces
+  alias Cympho.Workspaces.Drivers.Fake
 
   setup do
     mission_company!()
+  end
+
+  describe "finish/3" do
+    test "the first reason wins; a second finish with another reason changes nothing",
+         %{company: company, goal: goal} do
+      run = goal_run!(company, goal)
+
+      assert {:ok, %GoalRun{status: :ended, stop_reason: :deadline, ended_at: %DateTime{}}} =
+               GoalRuns.finish(run, :deadline)
+
+      assert {:error, :already_ended} = GoalRuns.finish(run.id, :spend_limit)
+      assert %GoalRun{stop_reason: :deadline} = Repo.get!(GoalRun, run.id)
+
+      assert {[_one], 1} =
+               AuditTrail.list_company_events(company.id, event_type: "goal_run_ended")
+    end
+
+    test "ends a paused run", %{company: company, goal: goal} do
+      run = goal_run!(company, goal, %{status: :paused, paused_at: now()})
+
+      assert {:ok, %GoalRun{status: :ended, stop_reason: :owner_stopped}} =
+               GoalRuns.finish(run, :owner_stopped)
+    end
+
+    test "keeps the summary at 4 KB or less, cut on a character boundary",
+         %{company: company, goal: goal} do
+      run = goal_run!(company, goal)
+      summary = "a" <> String.duplicate("é", 3_000)
+
+      assert {:ok, ended} = GoalRuns.finish(run, :goal_met, summary: summary)
+      assert byte_size(ended.summary) == 4_095
+      assert String.valid?(ended.summary)
+      assert String.starts_with?(summary, ended.summary)
+    end
+
+    test "refuses a reason that is not a stop reason", %{company: company, goal: goal} do
+      run = goal_run!(company, goal)
+      assert_raise ArgumentError, fn -> GoalRuns.finish(run, :bored) end
+      assert Repo.get!(GoalRun, run.id).status == :running
+    end
+
+    test "expected option guards finish/3 against stale state (including nil fields)",
+         %{company: company, goal: goal} do
+      t = now()
+      paused = goal_run!(company, goal, %{status: :paused, paused_at: t, idle_since: nil})
+
+      assert {:error, :stale_state} =
+               GoalRuns.finish(paused, :stalled, expected: [status: :running])
+
+      assert Repo.get!(GoalRun, paused.id).status == :paused
+
+      Repo.delete!(paused)
+
+      for {field, captured, changed} <- [
+            {:paused_at, nil, t},
+            {:paused_at, t, nil},
+            {:last_ticked_at, nil, t},
+            {:last_ticked_at, t, nil},
+            {:zero_progress_cycles, 0, 1}
+          ] do
+        observed = goal_run!(company, goal, %{field => captured})
+
+        {1, _} =
+          Repo.update_all(from(r in GoalRun, where: r.id == ^observed.id),
+            set: [{field, changed}]
+          )
+
+        assert {:error, :stale_state} =
+                 GoalRuns.finish(observed, :stalled, expected: [{field, captured}])
+
+        assert Repo.get!(GoalRun, observed.id).status == :running
+        Repo.delete!(observed)
+      end
+
+      running =
+        goal_run!(company, goal, %{
+          status: :running,
+          idle_since: nil,
+          last_ticked_at: t,
+          zero_progress_cycles: 0
+        })
+
+      assert_raise ArgumentError, "unsupported expected field: :cycle_count", fn ->
+        GoalRuns.finish(running, :stalled, expected: [cycle_count: running.cycle_count])
+      end
+
+      assert Repo.get!(GoalRun, running.id).status == :running
+
+      {1, _} =
+        Repo.update_all(from(r in GoalRun, where: r.id == ^running.id),
+          set: [idle_since: DateTime.add(t, 10, :second)]
+        )
+
+      assert {:error, :stale_state} =
+               GoalRuns.finish(running, :stalled,
+                 expected: [
+                   status: :running,
+                   idle_since: nil,
+                   last_ticked_at: t,
+                   zero_progress_cycles: 0
+                 ]
+               )
+
+      assert {:ok, %GoalRun{status: :ended, stop_reason: :stalled}} =
+               GoalRuns.finish(running, :stalled,
+                 expected: [
+                   status: :running,
+                   idle_since: DateTime.add(t, 10, :second),
+                   last_ticked_at: t,
+                   zero_progress_cycles: 0
+                 ]
+               )
+
+      assert {:error, :stale_state} =
+               GoalRuns.finish(running, :deadline, expected: [status: :running])
+
+      assert {:error, :stale_state} = GoalRuns.finish(running, :deadline, expected: [])
+      assert {:error, :already_ended} = GoalRuns.finish(running, :deadline)
+
+      missing_id = Ecto.UUID.generate()
+      assert {:error, :stale_state} = GoalRuns.finish(missing_id, :deadline, expected: [])
+
+      assert {:error, :stale_state} =
+               GoalRuns.finish(missing_id, :deadline, expected: [status: :running])
+
+      assert {:error, :already_ended} = GoalRuns.finish(missing_id, :deadline)
+    end
+
+    test "stops goal work and planning, cancels planning wakes and keeps goal-work wakes",
+         %{company: company, user: user, goal: goal, ceo: ceo, cto: cto} do
+      planning =
+        goal_task!(company, goal, %{
+          title: "Mission Planning",
+          origin_type: "backlog_planner",
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      working = goal_task!(company, goal, %{assignee_id: cto.id})
+
+      {:ok, working} =
+        Issues.update_issue(working, %{
+          status: :in_progress,
+          checked_out_at: now(),
+          started_at: now()
+        })
+
+      live_run =
+        agent_run!(cto, working, %{status: "running", started_at: now(), completed_at: nil})
+
+      {:ok, working} = Issues.bind_checkout_run(working.id, cto.id, live_run.id)
+
+      {:ok, paused_agent} =
+        Repo.insert(%Cympho.Agents.Agent{
+          company_id: company.id,
+          name: "Human Paused Eng",
+          role: :engineer,
+          adapter: :claude_code,
+          status: :paused,
+          governance_status: "paused",
+          paused_at: now(),
+          pause_reason: "Paused by the owner",
+          paused_by_user_id: user.id
+        })
+
+      human_paused_task = goal_task!(company, goal, %{assignee_id: paused_agent.id})
+
+      {:ok, human_paused_task} =
+        Issues.update_issue(human_paused_task, %{
+          status: :in_progress,
+          checked_out_at: now(),
+          started_at: now()
+        })
+
+      paused_task_run =
+        agent_run!(paused_agent, human_paused_task, %{
+          status: "running",
+          started_at: now(),
+          completed_at: nil
+        })
+
+      {:ok, _human_paused_task} =
+        Issues.bind_checkout_run(human_paused_task.id, paused_agent.id, paused_task_run.id)
+
+      unbound = goal_task!(company, goal, %{assignee_id: cto.id})
+
+      {:ok, unbound} =
+        Issues.update_issue(unbound, %{
+          status: :in_progress,
+          checked_out_at: now(),
+          started_at: now()
+        })
+
+      outside = goal_task!(company, goal, %{goal_id: nil, assignee_id: cto.id})
+
+      {:ok, outside} =
+        Issues.update_issue(outside, %{
+          status: :in_progress,
+          checked_out_at: now(),
+          started_at: now()
+        })
+
+      parked = goal_task!(company, goal, %{status: :blocked, assignee_id: cto.id})
+
+      wake_parked =
+        Repo.insert!(%AgentWake{
+          agent_id: cto.id,
+          issue_id: parked.id,
+          reason: "issue_children_completed",
+          status: "pending"
+        })
+
+      wake_working =
+        Repo.insert!(%AgentWake{
+          agent_id: cto.id,
+          issue_id: working.id,
+          reason: "manual_dispatch",
+          status: "pending"
+        })
+
+      planning_wakes =
+        for status <- ["pending", "running"] do
+          Repo.insert!(%AgentWake{
+            agent_id: ceo.id,
+            issue_id: planning.id,
+            reason: "manual_dispatch",
+            status: status,
+            claim_token: if(status == "running", do: Ecto.UUID.generate()),
+            claimed_at: if(status == "running", do: DateTime.utc_now())
+          })
+        end
+
+      run = goal_run!(company, goal, %{planning_issue_id: planning.id})
+      run_id = run.id
+      company_id = company.id
+      :ok = GoalRuns.subscribe(company.id)
+      :ok = OwnerAttention.subscribe(company.id)
+
+      assert {:ok, %GoalRun{stop_reason: :spend_limit}} = GoalRuns.finish(run, :spend_limit)
+
+      reloaded_working = Repo.get!(Issue, working.id)
+      assert reloaded_working.status == :todo
+      assert reloaded_working.assignee_id == cto.id
+
+      reloaded_human_paused = Repo.get!(Issue, human_paused_task.id)
+      assert reloaded_human_paused.status == :todo
+      assert reloaded_human_paused.assignee_id == paused_agent.id
+
+      pause_fields = [
+        :status,
+        :governance_status,
+        :governance_reasoning,
+        :paused_at,
+        :pause_reason,
+        :paused_by_user_id,
+        :runtime_config
+      ]
+
+      assert Map.take(Repo.get!(Agent, paused_agent.id), pause_fields) ==
+               Map.take(paused_agent, pause_fields)
+
+      reloaded_unbound = Repo.get!(Issue, unbound.id)
+      assert reloaded_unbound.status == :todo
+      assert reloaded_unbound.assignee_id == nil
+
+      assert Repo.get!(Run, live_run.id).status == "cancelled"
+      assert Repo.get!(Run, paused_task_run.id).status == "cancelled"
+      assert Repo.get!(Issue, planning.id).status == :cancelled
+      assert Repo.get!(Issue, outside.id).status == :in_progress
+      assert Repo.get!(AgentWake, wake_parked.id) == wake_parked
+      assert Repo.get!(AgentWake, wake_working.id) == wake_working
+
+      for wake <- planning_wakes do
+        cancelled = Repo.get!(AgentWake, wake.id)
+        assert cancelled.status == "cancelled"
+        assert cancelled.claim_token == nil
+        assert cancelled.claimed_at == nil
+      end
+
+      assert_receive {:goal_run_changed, ^run_id}
+      assert_receive {:owner_attention_changed, ^company_id}
+
+      assert {[ended], 1} =
+               AuditTrail.list_company_events(company.id, event_type: "goal_run_ended")
+
+      assert ended.actor_type == "system"
+      assert ended.resource_type == "goal"
+      assert ended.resource_id == goal.id
+      assert ended.payload["run_id"] == run.id
+      assert ended.payload["stop_reason"] == "spend_limit"
+    end
+
+    test "stops owners, protects planning successors, and respects closed re-drive windows",
+         %{company: company, project: project, goal: goal, cto: cto} do
+      unless Process.whereis(Cympho.OrchestratorRegistry) do
+        start_supervised!({Registry, keys: :unique, name: Cympho.OrchestratorRegistry})
+      end
+
+      {:ok, pw} =
+        Workspaces.create_project_workspace(%{
+          name: "Stop Test PW #{System.unique_integer([:positive])}",
+          company_id: company.id,
+          project_id: project.id,
+          default_ref: "main",
+          is_primary: true,
+          source_type: "local"
+        })
+
+      test_pid = self()
+
+      spawn_controller = fn issue_id, reply_fun ->
+        ready = make_ref()
+
+        pid =
+          spawn(fn ->
+            {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, issue_id, nil)
+            send(test_pid, {ready, self()})
+
+            receive do
+              {:"$gen_call", from, {:stop_if_owner, agent_id, run_id, reason}} ->
+                reply_fun.(from, agent_id, run_id, reason)
+            end
+          end)
+
+        on_exit(fn ->
+          ref = Process.monitor(pid)
+          Process.exit(pid, :kill)
+
+          receive do
+            {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+          after
+            1_000 -> raise "orchestrator test controller did not stop"
+          end
+        end)
+
+        receive do
+          {^ready, ^pid} -> pid
+        after
+          1_000 -> raise "orchestrator test controller did not become ready"
+        end
+      end
+
+      # 1. Exact owning controller receives stop_if_owner and cleanly exits
+      owned_task = goal_task!(company, goal, %{assignee_id: cto.id})
+
+      owned_run =
+        agent_run!(cto, owned_task, %{status: "running", started_at: now(), completed_at: nil})
+
+      {:ok, _} = Issues.bind_checkout_run(owned_task.id, cto.id, owned_run.id)
+
+      _owned_pid =
+        spawn_controller.(owned_task.id, fn from, aid, rid, reason ->
+          send(test_pid, {:stop_if_owner_called, aid, rid, reason})
+          {:ok, _} = HeartbeatEngine.cancel_run(owned_run)
+          GenServer.reply(from, :ok)
+        end)
+
+      # 2. Orphan issue (no controller PID) releases its Fake ExecutionWorkspace under Issue lock
+      {:ok, orphan_handle} = Fake.acquire(%{company_id: company.id}, %{})
+
+      {:ok, orphan_ew} =
+        Workspaces.create_execution_workspace(%{
+          name: "Orphan EW",
+          status: "open",
+          company_id: company.id,
+          project_id: project.id,
+          project_workspace_id: pw.id,
+          provider_type: "fake",
+          provider_ref: orphan_handle.provider_ref
+        })
+
+      orphan_task =
+        goal_task!(company, goal, %{
+          assignee_id: cto.id,
+          project_id: project.id,
+          execution_workspace_id: orphan_ew.id
+        })
+
+      orphan_run =
+        agent_run!(cto, orphan_task, %{status: "running", started_at: now(), completed_at: nil})
+
+      {:ok, _} = Issues.bind_checkout_run(orphan_task.id, cto.id, orphan_run.id)
+
+      # 3. The captured planning controller exits after a successor takes its checkout/workspace.
+      {:ok, successor_handle} = Fake.acquire(%{company_id: company.id}, %{})
+
+      {:ok, successor_ew} =
+        Workspaces.create_execution_workspace(%{
+          name: "Successor EW",
+          status: "open",
+          company_id: company.id,
+          project_id: project.id,
+          project_workspace_id: pw.id,
+          provider_type: "fake",
+          provider_ref: successor_handle.provider_ref
+        })
+
+      taken_task =
+        goal_task!(company, goal, %{
+          assignee_id: cto.id,
+          project_id: project.id,
+          origin_type: "backlog_planner"
+        })
+
+      old_run =
+        agent_run!(cto, taken_task, %{status: "running", started_at: now(), completed_at: nil})
+
+      {:ok, _} = Issues.bind_checkout_run(taken_task.id, cto.id, old_run.id)
+      # Capture both IDs: an uncaptured heartbeat must not independently exclude cleanup here.
+      successor_run =
+        agent_run!(cto, taken_task, %{status: "running", started_at: now(), completed_at: nil})
+
+      assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(taken_task.id)
+
+      taken_pid =
+        spawn_controller.(taken_task.id, fn from, _aid, _rid, _reason ->
+          {1, _} =
+            Repo.update_all(from(i in Issue, where: i.id == ^taken_task.id),
+              set: [checkout_run_id: successor_run.id, execution_workspace_id: successor_ew.id],
+              inc: [lock_version: 1]
+            )
+
+          Registry.unregister(Cympho.OrchestratorRegistry, taken_task.id)
+          # stop_owned/4 waits for this captured controller to exit after an :ok reply.
+          GenServer.reply(from, :ok)
+        end)
+
+      run = goal_run!(company, goal, %{planning_issue_id: taken_task.id})
+      assert {:ok, %GoalRun{status: :ended}} = GoalRuns.finish(run, :deadline)
+
+      cto_id = cto.id
+      owned_run_id = owned_run.id
+      assert_receive {:stop_if_owner_called, ^cto_id, ^owned_run_id, {:shutdown, _}}
+      assert Repo.get!(Run, orphan_run.id).status == "cancelled"
+      assert is_nil(Workspaces.get_execution_workspace!(orphan_ew.id).provider_ref)
+      assert {:error, :released} = Fake.execute(orphan_handle, "echo x", %{})
+
+      refute Process.alive?(taken_pid)
+      successor_issue = Repo.get!(Issue, taken_task.id)
+      assert successor_issue.status == :in_progress
+      assert successor_issue.assignee_id == cto.id
+      assert successor_issue.checkout_run_id == successor_run.id
+      assert successor_issue.execution_workspace_id == successor_ew.id
+      assert Repo.get!(Run, successor_run.id).status == "running"
+
+      assert Workspaces.get_execution_workspace!(successor_ew.id).provider_ref ==
+               successor_handle.provider_ref
+
+      assert {:ok, _} = Fake.execute(successor_handle, "echo ok", %{})
+
+      # 4. Delayed finish effects skip a superseded run (acknowledgement is tested separately).
+      {1, _} =
+        Repo.update_all(from(r in GoalRun, where: r.id == ^run.id), set: [acknowledged_at: now()])
+
+      delayed_task =
+        goal_task!(company, goal, %{
+          assignee_id: cto.id,
+          project_id: project.id,
+          execution_workspace_id: successor_ew.id
+        })
+
+      {:ok, delayed_task} =
+        Issues.update_issue(delayed_task, %{
+          status: :in_progress,
+          checked_out_at: now(),
+          started_at: now()
+        })
+
+      delayed_run =
+        agent_run!(cto, delayed_task, %{status: "running", started_at: now(), completed_at: nil})
+
+      {:ok, _} = Issues.bind_checkout_run(delayed_task.id, cto.id, delayed_run.id)
+      planning = goal_task!(company, goal, %{origin_type: "backlog_planner", assignee_id: nil})
+      run2 = goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      Process.put(:cympho_agent_actions_defer_terminal_effects, true)
+
+      try do
+        assert {:ok, %GoalRun{status: :ended}} = GoalRuns.finish(run2, :deadline)
+      after
+        Process.delete(:cympho_agent_actions_defer_terminal_effects)
+      end
+
+      # Simulate replacement run starting before delayed effects flush
+      newer_run =
+        goal_run!(company, goal, %{started_at: DateTime.add(now(), 60, :second)})
+
+      HeartbeatEngine.flush_deferred_terminal_effects()
+
+      assert Repo.get!(Issue, delayed_task.id).status == :in_progress
+      assert Repo.get!(Run, delayed_run.id).status == "running"
+      assert Repo.get!(Issue, planning.id).status == :todo
+      assert {:ok, _} = Fake.execute(successor_handle, "echo still_open", %{})
+
+      # 5. Delayed finish effects also skip when ended_at falls past the 15-minute window
+      Repo.update_all(from(r in GoalRun, where: r.id == ^newer_run.id),
+        set: [status: :ended, stop_reason: :deadline, ended_at: now(), acknowledged_at: now()]
+      )
+
+      planning3 = goal_task!(company, goal, %{origin_type: "backlog_planner", assignee_id: nil})
+
+      run3 =
+        goal_run!(company, goal, %{
+          planning_issue_id: planning3.id,
+          started_at: DateTime.add(now(), 120, :second)
+        })
+
+      Process.put(:cympho_agent_actions_defer_terminal_effects, true)
+
+      try do
+        assert {:ok, %GoalRun{status: :ended}} = GoalRuns.finish(run3, :deadline)
+      after
+        Process.delete(:cympho_agent_actions_defer_terminal_effects)
+      end
+
+      {1, _} =
+        Repo.update_all(from(r in GoalRun, where: r.id == ^run3.id),
+          set: [ended_at: DateTime.add(now(), -16 * 60, :second)]
+        )
+
+      HeartbeatEngine.flush_deferred_terminal_effects()
+
+      assert Repo.get!(Issue, delayed_task.id).status == :in_progress
+      assert Repo.get!(Run, delayed_run.id).status == "running"
+      assert Repo.get!(Issue, planning3.id).status == :todo
+    end
+
+    test "an uncaptured heartbeat inserted after snapshot selection retains orphan ownership",
+         %{company: company, project: project, goal: goal, cto: cto} do
+      {:ok, pw} =
+        Workspaces.create_project_workspace(%{
+          name: "Uncaptured heartbeat PW",
+          company_id: company.id,
+          project_id: project.id,
+          default_ref: "main",
+          source_type: "local"
+        })
+
+      {:ok, handle} = Fake.acquire(%{company_id: company.id}, %{})
+
+      {:ok, workspace} =
+        Workspaces.create_execution_workspace(%{
+          name: "Uncaptured heartbeat EW",
+          status: "open",
+          company_id: company.id,
+          project_id: project.id,
+          project_workspace_id: pw.id,
+          provider_type: "fake",
+          provider_ref: handle.provider_ref
+        })
+
+      task =
+        goal_task!(company, goal, %{
+          assignee_id: cto.id,
+          project_id: project.id,
+          execution_workspace_id: workspace.id
+        })
+
+      bound = agent_run!(cto, task, %{status: "running", completed_at: nil})
+      {:ok, snapshot} = Issues.bind_checkout_run(task.id, cto.id, bound.id)
+      run = goal_run!(company, goal)
+      late_id = Ecto.UUID.generate()
+      injections = :counters.new(1, [])
+      assert Cympho.Orchestrator.whereis(task.id) == nil
+      assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(task.id)
+
+      with_mock Cympho.Orchestrator, [:passthrough],
+        whereis: fn issue_id ->
+          if issue_id == task.id and :counters.get(injections, 1) == 0 do
+            :counters.add(injections, 1, 1)
+            # Snapshot selection has read issues and heartbeat IDs before it resolves each PID.
+            # Insert only the heartbeat row: no binding, issue mutation, controller or worker.
+            agent_run!(cto, task, %{
+              id: late_id,
+              status: "pending",
+              started_at: nil,
+              completed_at: nil
+            })
+          end
+
+          :meck.passthrough([issue_id])
+        end do
+        log = capture_log(fn -> assert {:ok, _} = GoalRuns.finish(run, :deadline) end)
+        assert log =~ "goal run effect failed"
+      end
+
+      assert :counters.get(injections, 1) == 1
+
+      fields = [
+        :company_id,
+        :goal_id,
+        :status,
+        :assignee_id,
+        :checkout_run_id,
+        :checked_out_at,
+        :execution_workspace_id,
+        :lock_version
+      ]
+
+      assert Map.take(Repo.get!(Issue, task.id), fields) == Map.take(snapshot, fields)
+      assert Repo.get!(Run, bound.id).status == "running"
+      assert Repo.get!(Run, late_id).status == "pending"
+      assert Workspaces.get_execution_workspace!(workspace.id).provider_ref == handle.provider_ref
+      assert {:ok, _} = Fake.execute(handle, "echo retained", %{})
+    end
+
+    test "releases manually promoted work without checkout metadata and preserves its assignee",
+         %{company: company, project: project, goal: goal, cto: cto} do
+      {:ok, pw} =
+        Workspaces.create_project_workspace(%{
+          name: "Manual work PW",
+          company_id: company.id,
+          project_id: project.id,
+          default_ref: "main",
+          source_type: "local"
+        })
+
+      {:ok, handle} = Fake.acquire(%{company_id: company.id}, %{})
+
+      {:ok, workspace} =
+        Workspaces.create_execution_workspace(%{
+          name: "Manual work EW",
+          status: "open",
+          company_id: company.id,
+          project_id: project.id,
+          project_workspace_id: pw.id,
+          provider_type: "fake",
+          provider_ref: handle.provider_ref
+        })
+
+      task =
+        goal_task!(company, goal, %{
+          assignee_id: cto.id,
+          project_id: project.id,
+          execution_workspace_id: workspace.id
+        })
+
+      {:ok, task} = Issues.update_issue(task, %{status: :in_progress})
+      assert task.checkout_run_id == nil
+      assert task.checked_out_at == nil
+      refute Repo.exists?(from(h in Run, where: h.issue_id == ^task.id))
+      assert Cympho.Orchestrator.whereis(task.id) == nil
+      assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(task.id)
+      run = goal_run!(company, goal)
+
+      assert {:ok, %GoalRun{status: :ended}} = GoalRuns.finish(run, :deadline)
+      released = Repo.get!(Issue, task.id)
+      assert released.status == :todo
+      assert released.assignee_id == cto.id
+      assert released.checkout_run_id == nil
+      assert released.checked_out_at == nil
+      assert Workspaces.get_execution_workspace!(workspace.id).provider_ref == nil
+      assert {:error, :released} = Fake.execute(handle, "echo released", %{})
+    end
+
+    test "delayed cleanup skips an acknowledged run without a newer run or expired window",
+         %{company: company, project: project, goal: goal, ceo: ceo, cto: cto} do
+      {:ok, pw} =
+        Workspaces.create_project_workspace(%{
+          name: "Acknowledged PW",
+          company_id: company.id,
+          project_id: project.id,
+          default_ref: "main",
+          source_type: "local"
+        })
+
+      {:ok, handle} = Fake.acquire(%{company_id: company.id}, %{})
+
+      {:ok, workspace} =
+        Workspaces.create_execution_workspace(%{
+          name: "Acknowledged EW",
+          status: "open",
+          company_id: company.id,
+          project_id: project.id,
+          project_workspace_id: pw.id,
+          provider_type: "fake",
+          provider_ref: handle.provider_ref
+        })
+
+      working =
+        goal_task!(company, goal, %{
+          assignee_id: cto.id,
+          project_id: project.id,
+          execution_workspace_id: workspace.id
+        })
+
+      heartbeat = agent_run!(cto, working, %{status: "running", completed_at: nil})
+      {:ok, snapshot} = Issues.bind_checkout_run(working.id, cto.id, heartbeat.id)
+      planning = goal_task!(company, goal, %{origin_type: "backlog_planner", assignee_id: ceo.id})
+      run = goal_run!(company, goal, %{planning_issue_id: planning.id})
+      assert Cympho.Orchestrator.whereis(working.id) == nil
+      assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(working.id)
+      assert Cympho.Orchestrator.whereis(planning.id) == nil
+      assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(planning.id)
+      Process.put(:cympho_agent_actions_defer_terminal_effects, true)
+
+      try do
+        assert {:ok, ended} = GoalRuns.finish(run, :deadline)
+        assert DateTime.diff(now(), ended.ended_at) < 15 * 60
+      after
+        Process.delete(:cympho_agent_actions_defer_terminal_effects)
+      end
+
+      {1, _} =
+        Repo.update_all(from(r in GoalRun, where: r.id == ^run.id),
+          set: [acknowledged_at: now()]
+        )
+
+      assert Repo.aggregate(from(r in GoalRun, where: r.goal_id == ^goal.id), :count) == 1
+      HeartbeatEngine.flush_deferred_terminal_effects()
+
+      fields = [:status, :assignee_id, :checkout_run_id, :checked_out_at, :lock_version]
+      assert Map.take(Repo.get!(Issue, working.id), fields) == Map.take(snapshot, fields)
+      assert Repo.get!(Run, heartbeat.id).status == "running"
+      assert Repo.get!(Issue, planning.id).status == :todo
+      assert Workspaces.get_execution_workspace!(workspace.id).provider_ref == handle.provider_ref
+      assert {:ok, _} = Fake.execute(handle, "echo retained", %{})
+    end
+
+    test "planning cancellation retries once and logs failures without blocking audit or notify",
+         %{company: company, goal: goal, ceo: ceo} do
+      planning1 =
+        goal_task!(company, goal, %{
+          origin_type: "backlog_planner",
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      run1 = goal_run!(company, goal, %{planning_issue_id: planning1.id})
+      attempts = :counters.new(1, [])
+
+      with_mock Issues, [:passthrough],
+        transition_issue: fn issue, status ->
+          :counters.add(attempts, 1, 1)
+          assert :counters.get(attempts, 1) <= 2
+
+          if :counters.get(attempts, 1) == 1 do
+            stale =
+              Ecto.Changeset.add_error(Ecto.Changeset.change(issue), :lock_version, "stale",
+                stale: true
+              )
+
+            {:error, stale}
+          else
+            :meck.passthrough([issue, status])
+          end
+        end do
+        assert {:ok, %GoalRun{status: :ended}} = GoalRuns.finish(run1, :deadline)
+      end
+
+      assert :counters.get(attempts, 1) == 2
+      assert Repo.get!(Issue, planning1.id).status == :cancelled
+
+      Repo.update_all(from(r in GoalRun, where: r.id == ^run1.id), set: [acknowledged_at: now()])
+
+      planning2 =
+        goal_task!(company, goal, %{
+          origin_type: "backlog_planner",
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      run2 =
+        goal_run!(company, goal, %{
+          planning_issue_id: planning2.id,
+          started_at: DateTime.add(now(), 10, :second)
+        })
+
+      :ok = OwnerAttention.subscribe(company.id)
+      company_id = company.id
+      stale_attempts = :counters.new(1, [])
+
+      log =
+        capture_log(fn ->
+          with_mock Issues, [:passthrough],
+            transition_issue: fn issue, _status ->
+              :counters.add(stale_attempts, 1, 1)
+              assert :counters.get(stale_attempts, 1) <= 2
+
+              stale =
+                Ecto.Changeset.add_error(Ecto.Changeset.change(issue), :lock_version, "stale",
+                  stale: true
+                )
+
+              {:error, stale}
+            end do
+            assert {:ok, %GoalRun{status: :ended}} = GoalRuns.finish(run2, :stalled)
+          end
+        end)
+
+      assert log =~ "goal run planning task not cancelled"
+      assert :counters.get(stale_attempts, 1) == 2
+      assert Repo.get!(Issue, planning2.id).status == :todo
+      assert_receive {:owner_attention_changed, ^company_id}
+      assert {_, 2} = AuditTrail.list_company_events(company.id, event_type: "goal_run_ended")
+
+      planning3 =
+        goal_task!(company, goal, %{
+          origin_type: "backlog_planner",
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      run3 =
+        goal_run!(company, goal, %{
+          planning_issue_id: planning3.id,
+          started_at: DateTime.add(now(), 20, :second)
+        })
+
+      with_mock Issues, [:passthrough],
+        transition_issue: fn _issue, _status -> {:error, :cannot_transition} end do
+        log =
+          capture_log(fn ->
+            assert {:ok, %GoalRun{status: :ended}} = GoalRuns.finish(run3, :stalled)
+          end)
+
+        assert log =~ "goal run planning task not cancelled"
+      end
+
+      assert Repo.get!(Issue, planning3.id).status == :todo
+      assert_receive {:owner_attention_changed, ^company_id}
+      assert {_, 3} = AuditTrail.list_company_events(company.id, event_type: "goal_run_ended")
+    end
+
+    test "keeps failed cancellations and environment releases retryable while later effects run",
+         %{company: company, project: project, cto: cto, ceo: ceo} do
+      {:ok, pw} =
+        Workspaces.create_project_workspace(%{
+          name: "Retry PW",
+          company_id: company.id,
+          project_id: project.id,
+          default_ref: "main",
+          is_primary: true,
+          source_type: "local"
+        })
+
+      cases = [
+        :cancel_error,
+        :cancel_raise,
+        :cancel_exit,
+        :active_release,
+        :bound_release,
+        :unbound_release
+      ]
+
+      company_id = company.id
+      :ok = GoalRuns.subscribe(company_id)
+      :ok = OwnerAttention.subscribe(company_id)
+
+      for {failure, index} <- Enum.with_index(cases) do
+        {:ok, goal} =
+          Goals.create_goal(%{
+            title: "Retry #{failure}",
+            company_id: company.id,
+            project_id: project.id
+          })
+
+        {:ok, handle} = Fake.acquire(%{company_id: company.id}, %{})
+
+        {:ok, workspace} =
+          Workspaces.create_execution_workspace(%{
+            name: "Retry EW",
+            status: "open",
+            company_id: company.id,
+            project_id: project.id,
+            project_workspace_id: pw.id,
+            provider_type: "fake",
+            provider_ref: handle.provider_ref
+          })
+
+        failed =
+          Repo.insert!(%Issue{
+            id: "00000000-0000-4000-8000-00000000000#{index}",
+            title: "Failed cleanup",
+            company_id: company.id,
+            project_id: project.id,
+            goal_id: goal.id,
+            status: :todo,
+            assignee_id: cto.id,
+            execution_workspace_id: workspace.id
+          })
+
+        {:ok, failed} =
+          Issues.update_issue(failed, %{status: :in_progress, checked_out_at: now()})
+
+        heartbeat =
+          if failure != :unbound_release do
+            status = if failure == :bound_release, do: "completed", else: "running"
+            hb = agent_run!(cto, failed, %{status: status, started_at: now(), completed_at: nil})
+            {:ok, _} = Issues.bind_checkout_run(failed.id, cto.id, hb.id)
+            hb
+          end
+
+        failed = Repo.get!(Issue, failed.id)
+
+        later =
+          Repo.insert!(%Issue{
+            id: "ffffffff-ffff-4fff-bfff-fffffffffff#{index}",
+            title: "Later cleanup",
+            company_id: company.id,
+            goal_id: goal.id,
+            status: :todo,
+            assignee_id: cto.id
+          })
+
+        later_hb = agent_run!(cto, later, %{status: "running", completed_at: nil})
+        {:ok, _} = Issues.bind_checkout_run(later.id, cto.id, later_hb.id)
+
+        planning =
+          goal_task!(company, goal, %{origin_type: "backlog_planner", assignee_id: ceo.id})
+
+        run =
+          goal_run!(company, goal, %{
+            planning_issue_id: planning.id,
+            started_at: DateTime.add(now(), -100 + index, :second)
+          })
+
+        run_id = run.id
+
+        # Retain the real deferred callback to replay the shared cleanup before Part 4 exists.
+        Process.put(:cympho_agent_actions_defer_terminal_effects, true)
+
+        callback =
+          try do
+            assert {:ok, _} = GoalRuns.finish(run, :deadline)
+            [callback] = Process.get(:cympho_deferred_post_commit_callbacks)
+            callback
+          after
+            Process.delete(:cympho_agent_actions_defer_terminal_effects)
+          end
+
+        log =
+          capture_log(fn ->
+            with_mocks [
+              {HeartbeatEngine, [:passthrough],
+               [
+                 cancel_run: fn hb ->
+                   if not is_nil(heartbeat) and hb.id == heartbeat.id and
+                        failure in [:cancel_error, :cancel_raise, :cancel_exit] do
+                     case failure do
+                       :cancel_error -> {:error, :cancel_failed}
+                       :cancel_raise -> raise "cancel failed"
+                       :cancel_exit -> exit(:cancel_failed)
+                     end
+                   else
+                     :meck.passthrough([hb])
+                   end
+                 end
+               ]},
+              {Workspaces, [:passthrough],
+               [
+                 cancel_and_release_for_issue: fn issue_or_id, opts ->
+                   issue_id =
+                     case issue_or_id do
+                       %Issue{id: id} -> id
+                       id when is_binary(id) -> id
+                       _ -> nil
+                     end
+
+                   if issue_id == failed.id and
+                        failure in [:active_release, :bound_release, :unbound_release] do
+                     {:error, :release_failed}
+                   else
+                     :meck.passthrough([issue_or_id, opts])
+                   end
+                 end
+               ]}
+            ] do
+              HeartbeatEngine.flush_deferred_terminal_effects()
+            end
+          end)
+
+        assert log =~ "goal run effect"
+        ownership = [:status, :assignee_id, :checkout_run_id, :checked_out_at, :lock_version]
+        assert Map.take(Repo.get!(Issue, failed.id), ownership) == Map.take(failed, ownership)
+
+        if failure in [:cancel_error, :cancel_raise, :cancel_exit] do
+          assert Workspaces.get_execution_workspace!(workspace.id).provider_ref == nil
+          assert {:error, :released} = Fake.execute(handle, "echo x", %{})
+        else
+          assert Workspaces.get_execution_workspace!(workspace.id).provider_ref ==
+                   handle.provider_ref
+
+          assert {:ok, _} = Fake.execute(handle, "echo retryable", %{})
+        end
+
+        if heartbeat, do: assert(Repo.get!(Run, heartbeat.id).status == heartbeat.status)
+        assert Repo.get!(Issue, later.id).status == :todo
+        assert Repo.get!(Run, later_hb.id).status == "cancelled"
+        assert Repo.get!(Issue, planning.id).status == :cancelled
+
+        assert {_, index_count} =
+                 AuditTrail.list_company_events(company_id, event_type: "goal_run_ended")
+
+        assert index_count == index * 2 + 1
+        assert_receive {:owner_attention_changed, ^company_id}
+        assert_receive {:goal_run_changed, ^run_id}
+
+        # Replays cleanup under its current eligibility checks; audit also runs again here.
+        HeartbeatEngine.defer_post_commit(callback)
+        HeartbeatEngine.flush_deferred_terminal_effects()
+        released = Repo.get!(Issue, failed.id)
+        assert released.status == :todo
+        assert released.checkout_run_id == nil
+        assert released.checked_out_at == nil
+        assert released.assignee_id == if(failure == :unbound_release, do: nil, else: cto.id)
+        assert Workspaces.get_execution_workspace!(workspace.id).provider_ref == nil
+        assert {:error, :released} = Fake.execute(handle, "echo x", %{})
+
+        if not is_nil(heartbeat) and failure != :bound_release do
+          assert Repo.get!(Run, heartbeat.id).status == "cancelled"
+        end
+
+        assert_receive {:owner_attention_changed, ^company_id}
+        assert_receive {:goal_run_changed, ^run_id}
+      end
+    end
+
+    for {planning?, task_status} <- [
+          {false, :in_progress},
+          {true, :in_progress},
+          {true, :blocked}
+        ] do
+      test "retains live-worker ownership; planning=#{planning?}, status=#{task_status}",
+           %{company: company, project: project, goal: goal, cto: cto} do
+        {:ok, pw} =
+          Workspaces.create_project_workspace(%{
+            name: "Retained worker PW",
+            company_id: company.id,
+            project_id: project.id,
+            default_ref: "main",
+            source_type: "local"
+          })
+
+        {:ok, handle} = Fake.acquire(%{company_id: company.id}, %{})
+
+        {:ok, workspace} =
+          Workspaces.create_execution_workspace(%{
+            name: "Retained worker EW",
+            status: "open",
+            company_id: company.id,
+            project_id: project.id,
+            project_workspace_id: pw.id,
+            provider_type: "fake",
+            provider_ref: handle.provider_ref
+          })
+
+        task =
+          Repo.insert!(%Issue{
+            id: "00000000-0000-4000-8000-000000000001",
+            title: "Retained worker cleanup first",
+            company_id: company.id,
+            project_id: project.id,
+            goal_id: goal.id,
+            status: :todo,
+            assignee_id: cto.id,
+            execution_workspace_id: workspace.id
+          })
+
+        heartbeat = agent_run!(cto, task, %{status: "running", completed_at: nil})
+        {:ok, snapshot} = Issues.bind_checkout_run(task.id, cto.id, heartbeat.id)
+
+        snapshot =
+          if unquote(task_status) == :blocked do
+            {:ok, blocked} = Issues.transition_issue(snapshot, :blocked)
+            blocked
+          else
+            snapshot
+          end
+
+        later =
+          Repo.insert!(%Issue{
+            id: "ffffffff-ffff-4fff-bfff-ffffffffffff",
+            title: "Later cleanup",
+            company_id: company.id,
+            project_id: project.id,
+            goal_id: goal.id,
+            status: :todo,
+            assignee_id: cto.id
+          })
+
+        later_hb = agent_run!(cto, later, %{status: "running", completed_at: nil})
+        {:ok, _} = Issues.bind_checkout_run(later.id, cto.id, later_hb.id)
+        parent = self()
+        session_id = make_ref()
+
+        controller =
+          spawn(fn ->
+            {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, task.id, nil)
+
+            worker =
+              Cympho.AdapterSessions.spawn_registered(
+                session_id,
+                [runtime_issue_id: task.id],
+                fn ->
+                  receive do
+                    :finish_cleanup -> :ok
+                  end
+                end
+              )
+
+            send(parent, {:retained_worker, worker})
+
+            receive do
+              {:"$gen_call", from, {:stop_if_owner, agent_id, run_id, reason}} ->
+                send(parent, {:owned_stop, agent_id, run_id, reason})
+                GenServer.reply(from, :ok)
+            end
+          end)
+
+        on_exit(fn ->
+          controller_ref = Process.monitor(controller)
+          Process.exit(controller, :kill)
+
+          receive do
+            {:DOWN, ^controller_ref, :process, ^controller, _reason} -> :ok
+          after
+            1_000 -> raise "retained-worker controller did not stop"
+          end
+
+          case Cympho.AdapterSessions.owner(session_id) do
+            {:ok, worker} when is_pid(worker) ->
+              worker_ref = Process.monitor(worker)
+              Process.exit(worker, :kill)
+
+              receive do
+                {:DOWN, ^worker_ref, :process, ^worker, _reason} -> :ok
+              after
+                1_000 -> raise "retained worker did not stop"
+              end
+
+            {:error, :not_found} ->
+              :ok
+          end
+        end)
+
+        assert_receive {:retained_worker, worker}, 1_000
+        worker_ref = Process.monitor(worker)
+        planning? = unquote(planning?)
+        run = goal_run!(company, goal, %{planning_issue_id: if(planning?, do: task.id)})
+        Process.put(:cympho_agent_actions_defer_terminal_effects, true)
+
+        callback =
+          try do
+            assert {:ok, _} = GoalRuns.finish(run, :deadline)
+            [callback] = Process.get(:cympho_deferred_post_commit_callbacks)
+            callback
+          after
+            Process.delete(:cympho_agent_actions_defer_terminal_effects)
+          end
+
+        assert_retained = fn ->
+          ownership = [:status, :assignee_id, :checkout_run_id, :checked_out_at, :lock_version]
+          assert Map.take(Repo.get!(Issue, task.id), ownership) == Map.take(snapshot, ownership)
+          assert Repo.get!(Run, heartbeat.id).status == "running"
+
+          assert Workspaces.get_execution_workspace!(workspace.id).provider_ref ==
+                   handle.provider_ref
+
+          assert {:ok, _} = Fake.execute(handle, "echo retained", %{})
+        end
+
+        log = capture_log(fn -> HeartbeatEngine.flush_deferred_terminal_effects() end)
+        assert log =~ "goal run effect failed"
+        agent_id = cto.id
+        heartbeat_id = heartbeat.id
+
+        assert_received {:owned_stop, ^agent_id, ^heartbeat_id,
+                         {:shutdown, "Hands-off run ended: deadline"}}
+
+        refute Process.alive?(controller)
+        assert {:ok, [^worker]} = Cympho.AdapterSessions.owners_for_issue(task.id)
+        assert_retained.()
+        assert Repo.get!(Issue, later.id).status == :todo
+        assert Repo.get!(Run, later_hb.id).status == "cancelled"
+
+        # A fresh snapshot has no controller, but the worker still owns execution.
+        wait_until(fn -> assert Cympho.Orchestrator.whereis(task.id) == nil end)
+        HeartbeatEngine.defer_post_commit(callback)
+        capture_log(fn -> HeartbeatEngine.flush_deferred_terminal_effects() end)
+        assert_retained.()
+
+        send(worker, :finish_cleanup)
+        assert_receive {:DOWN, ^worker_ref, :process, ^worker, :normal}, 1_000
+        wait_until(fn -> assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(task.id) end)
+
+        # An unavailable ledger cannot prove that execution has stopped.
+        with_mock Cympho.AdapterSessions, [:passthrough],
+          owners_for_issue: fn _ -> {:error, :not_started} end do
+          HeartbeatEngine.defer_post_commit(callback)
+          capture_log(fn -> HeartbeatEngine.flush_deferred_terminal_effects() end)
+          assert_retained.()
+        end
+
+        HeartbeatEngine.defer_post_commit(callback)
+        HeartbeatEngine.flush_deferred_terminal_effects()
+        released = Repo.get!(Issue, task.id)
+        assert released.status == if(planning?, do: :cancelled, else: :todo)
+        assert released.assignee_id == cto.id
+        assert released.checkout_run_id == nil
+        assert released.checked_out_at == nil
+        assert Repo.get!(Run, heartbeat.id).status == "cancelled"
+        assert Workspaces.get_execution_workspace!(workspace.id).provider_ref == nil
+        assert {:error, :released} = Fake.execute(handle, "echo released", %{})
+      end
+    end
+
+    for planning? <- [false, true] do
+      test "keeps unbound ownership while a controller is still alive; planning=#{planning?}",
+           %{company: company, goal: goal, cto: cto} do
+        task = goal_task!(company, goal, %{assignee_id: cto.id})
+
+        {:ok, snapshot} =
+          Issues.update_issue(task, %{status: :in_progress, checked_out_at: now()})
+
+        {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, task.id, nil)
+        assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(task.id)
+        planning? = unquote(planning?)
+        run = goal_run!(company, goal, %{planning_issue_id: if(planning?, do: task.id)})
+        Process.put(:cympho_agent_actions_defer_terminal_effects, true)
+
+        callback =
+          try do
+            assert {:ok, _} = GoalRuns.finish(run, :deadline)
+            [callback] = Process.get(:cympho_deferred_post_commit_callbacks)
+            callback
+          after
+            Process.delete(:cympho_agent_actions_defer_terminal_effects)
+          end
+
+        capture_log(fn -> HeartbeatEngine.flush_deferred_terminal_effects() end)
+        refute_received {:stop_orchestrator, _reason}
+        refute_received {:stop_orchestrator_if_owner, _, _, _reason}
+        stored = Repo.get!(Issue, task.id)
+        assert stored.status == :in_progress
+        assert stored.assignee_id == snapshot.assignee_id
+        assert stored.checked_out_at == snapshot.checked_out_at
+        assert stored.lock_version == snapshot.lock_version
+
+        Registry.unregister(Cympho.OrchestratorRegistry, task.id)
+        HeartbeatEngine.defer_post_commit(callback)
+        HeartbeatEngine.flush_deferred_terminal_effects()
+        released = Repo.get!(Issue, task.id)
+        assert released.status == if(planning?, do: :cancelled, else: :todo)
+        assert released.assignee_id == nil
+        assert released.checked_out_at == nil
+      end
+    end
+
+    test "queued self-stop ignores a successor heartbeat", %{
+      company: company,
+      goal: goal,
+      cto: cto
+    } do
+      task = goal_task!(company, goal, %{assignee_id: cto.id})
+      heartbeat = agent_run!(cto, task, %{status: "running", completed_at: nil})
+      {:ok, bound} = Issues.bind_checkout_run(task.id, cto.id, heartbeat.id)
+      {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, task.id, nil)
+      run = goal_run!(company, goal)
+      capture_log(fn -> assert {:ok, _} = GoalRuns.finish(run, :deadline) end)
+      agent_id = cto.id
+      run_id = heartbeat.id
+      reason = {:shutdown, "Hands-off run ended: deadline"}
+      assert_receive {:stop_orchestrator_if_owner, ^agent_id, ^run_id, ^reason} = message
+      old_session = %Cympho.Orchestrator{issue: bound, agent_id: agent_id, run_id: run_id}
+      successor = %{old_session | run_id: Ecto.UUID.generate()}
+      assert {:noreply, ^successor} = Cympho.Orchestrator.handle_info(message, successor)
+      successor_agent = %{old_session | agent_id: Ecto.UUID.generate()}
+
+      assert {:noreply, ^successor_agent} =
+               Cympho.Orchestrator.handle_info(message, successor_agent)
+
+      assert {:stop, ^reason, ^old_session} =
+               Cympho.Orchestrator.handle_info(message, old_session)
+
+      assert Repo.get!(Run, run_id).status == "running"
+      assert Repo.get!(Issue, task.id).checkout_run_id == run_id
+    end
+
+    for failure <- [:controller, :worker, :ledger, :assignee, :lock_version] do
+      @tag failure: failure
+      test "planning stale retry rechecks execution and ownership; failure=#{failure}",
+           %{company: company, goal: goal, ceo: ceo, cto: cto, failure: failure} do
+        task = goal_task!(company, goal, %{assignee_id: ceo.id})
+        run = goal_run!(company, goal, %{planning_issue_id: task.id})
+        attempts = :counters.new(1, [])
+        parent = self()
+
+        with_mocks([
+          {Cympho.AdapterSessions, [:passthrough],
+           [
+             owners_for_issue: fn id ->
+               if failure == :ledger and id == task.id and :counters.get(attempts, 1) > 0,
+                 do: {:error, :not_started},
+                 else: :meck.passthrough([id])
+             end
+           ]},
+          {Issues, [:passthrough],
+           [
+             transition_issue: fn issue, status ->
+               :counters.add(attempts, 1, 1)
+
+               if :counters.get(attempts, 1) == 1 do
+                 case failure do
+                   :controller ->
+                     {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, task.id, nil)
+
+                   :worker ->
+                     worker =
+                       Cympho.AdapterSessions.spawn_registered(
+                         make_ref(),
+                         [runtime_issue_id: task.id],
+                         fn ->
+                           receive do
+                             :finish -> :ok
+                           end
+                         end
+                       )
+
+                     on_exit(fn ->
+                       ref = Process.monitor(worker)
+                       Process.exit(worker, :kill)
+
+                       receive do
+                         {:DOWN, ^ref, :process, ^worker, _reason} -> :ok
+                       after
+                         1_000 -> raise "stale-retry worker did not stop"
+                       end
+                     end)
+
+                     send(parent, {:stale_retry_worker, worker})
+
+                   :assignee ->
+                     {1, _} =
+                       Repo.update_all(from(i in Issue, where: i.id == ^task.id),
+                         set: [assignee_id: cto.id]
+                       )
+
+                   :lock_version ->
+                     {1, _} =
+                       Repo.update_all(from(i in Issue, where: i.id == ^task.id),
+                         inc: [lock_version: 1]
+                       )
+
+                   :ledger ->
+                     :ok
+                 end
+
+                 {:error,
+                  Ecto.Changeset.add_error(Ecto.Changeset.change(issue), :lock_version, "stale",
+                    stale: true
+                  )}
+               else
+                 :meck.passthrough([issue, status])
+               end
+             end
+           ]}
+        ]) do
+          capture_log(fn -> assert {:ok, _} = GoalRuns.finish(run, :deadline) end)
+          assert :counters.get(attempts, 1) == 1
+          assert Repo.get!(Issue, task.id).status == :todo
+          expected_agent = if failure == :assignee, do: cto.id, else: ceo.id
+          assert Repo.get!(Issue, task.id).assignee_id == expected_agent
+          expected_version = task.lock_version + if(failure == :lock_version, do: 1, else: 0)
+          assert Repo.get!(Issue, task.id).lock_version == expected_version
+        end
+
+        Registry.unregister(Cympho.OrchestratorRegistry, task.id)
+
+        if failure == :worker do
+          assert_receive {:stale_retry_worker, worker}
+          ref = Process.monitor(worker)
+          send(worker, :finish)
+          assert_receive {:DOWN, ^ref, :process, ^worker, :normal}, 1_000
+
+          wait_until(fn ->
+            assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(task.id)
+          end)
+        end
+      end
+    end
+
+    for failure <- [:release, :cancel] do
+      @tag failure: failure
+      test "planning cleanup stays open and retryable after #{failure} failure",
+           %{company: company, project: project, goal: goal, ceo: ceo, failure: failure} do
+        {:ok, pw} =
+          Workspaces.create_project_workspace(%{
+            name: "Planning retry PW",
+            company_id: company.id,
+            project_id: project.id,
+            default_ref: "main",
+            source_type: "local"
+          })
+
+        {:ok, handle} = Fake.acquire(%{company_id: company.id}, %{})
+
+        {:ok, workspace} =
+          Workspaces.create_execution_workspace(%{
+            name: "Planning retry EW",
+            status: "open",
+            company_id: company.id,
+            project_id: project.id,
+            project_workspace_id: pw.id,
+            provider_type: "fake",
+            provider_ref: handle.provider_ref
+          })
+
+        task =
+          goal_task!(company, goal, %{
+            assignee_id: ceo.id,
+            project_id: project.id,
+            execution_workspace_id: workspace.id
+          })
+
+        # A queued planning heartbeat is outside the in-progress orphan sweep.
+        heartbeat = agent_run!(ceo, task, %{status: "queued", completed_at: nil})
+        run = goal_run!(company, goal, %{planning_issue_id: task.id})
+        Process.put(:cympho_agent_actions_defer_terminal_effects, true)
+
+        callback =
+          try do
+            assert {:ok, _} = GoalRuns.finish(run, :deadline)
+            [callback] = Process.get(:cympho_deferred_post_commit_callbacks)
+            callback
+          after
+            Process.delete(:cympho_agent_actions_defer_terminal_effects)
+          end
+
+        with_mocks([
+          {Workspaces, [:passthrough],
+           [
+             cancel_and_release_for_issue: fn issue, opts ->
+               if failure == :release,
+                 do: {:error, :release_failed},
+                 else: :meck.passthrough([issue, opts])
+             end
+           ]},
+          {HeartbeatEngine, [:passthrough],
+           [
+             cancel_run: fn hb ->
+               if failure == :cancel,
+                 do: {:error, :cancel_failed},
+                 else: :meck.passthrough([hb])
+             end
+           ]}
+        ]) do
+          capture_log(fn -> HeartbeatEngine.flush_deferred_terminal_effects() end)
+          assert Repo.get!(Issue, task.id).status == :todo
+          assert Repo.get!(Run, heartbeat.id).status == "queued"
+
+          if failure == :release,
+            do: assert({:ok, _} = Fake.execute(handle, "echo retained", %{}))
+        end
+
+        HeartbeatEngine.defer_post_commit(callback)
+        HeartbeatEngine.flush_deferred_terminal_effects()
+        assert Repo.get!(Issue, task.id).status == :cancelled
+        assert Repo.get!(Run, heartbeat.id).status == "cancelled"
+        assert Workspaces.get_execution_workspace!(workspace.id).provider_ref == nil
+        assert {:error, :released} = Fake.execute(handle, "echo released", %{})
+      end
+    end
+
+    for planning? <- [false, true] do
+      test "failed extra heartbeat cancellation retains bound ownership; planning=#{planning?}",
+           %{company: company, goal: goal, cto: cto} do
+        planning? = unquote(planning?)
+        task = goal_task!(company, goal, %{assignee_id: cto.id})
+
+        bound =
+          agent_run!(cto, task, %{
+            id: "00000000-0000-4000-8000-000000000001",
+            status: "running",
+            completed_at: nil
+          })
+
+        extra =
+          agent_run!(cto, task, %{
+            id: "00000000-0000-4000-8000-000000000002",
+            status: "running",
+            completed_at: nil
+          })
+
+        {:ok, snapshot} = Issues.bind_checkout_run(task.id, cto.id, bound.id)
+        run = goal_run!(company, goal, %{planning_issue_id: if(planning?, do: task.id)})
+        Process.put(:cympho_agent_actions_defer_terminal_effects, true)
+
+        callback =
+          try do
+            assert {:ok, _} = GoalRuns.finish(run, :deadline)
+            [callback] = Process.get(:cympho_deferred_post_commit_callbacks)
+            callback
+          after
+            Process.delete(:cympho_agent_actions_defer_terminal_effects)
+          end
+
+        with_mock HeartbeatEngine, [:passthrough],
+          cancel_run: fn hb ->
+            if hb.id == extra.id, do: {:error, :cancel_failed}, else: :meck.passthrough([hb])
+          end do
+          capture_log(fn -> HeartbeatEngine.flush_deferred_terminal_effects() end)
+          fields = [:status, :assignee_id, :checkout_run_id, :checked_out_at, :lock_version]
+          assert Map.take(Repo.get!(Issue, task.id), fields) == Map.take(snapshot, fields)
+          assert Repo.get!(Run, bound.id).status == "running"
+          assert Repo.get!(Run, extra.id).status == "running"
+        end
+
+        HeartbeatEngine.defer_post_commit(callback)
+        HeartbeatEngine.flush_deferred_terminal_effects()
+        assert Repo.get!(Issue, task.id).status == if(planning?, do: :cancelled, else: :todo)
+        assert Repo.get!(Issue, task.id).checkout_run_id == nil
+        assert Repo.get!(Run, bound.id).status == "cancelled"
+        assert Repo.get!(Run, extra.id).status == "cancelled"
+      end
+    end
+
+    test "isolates post-commit effect failures and exits so later effects still run",
+         %{company: company, goal: goal, ceo: ceo} do
+      planning =
+        goal_task!(company, goal, %{
+          origin_type: "backlog_planner",
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      run1 = goal_run!(company, goal, %{planning_issue_id: planning.id})
+      run1_id = run1.id
+      :ok = GoalRuns.subscribe(company.id)
+
+      with_mock OwnerAttention, [:passthrough], notify_changed: fn _id -> raise "boom" end do
+        assert {:ok, %GoalRun{status: :ended}} = GoalRuns.finish(run1, :deadline)
+      end
+
+      assert Repo.get!(Issue, planning.id).status == :cancelled
+      assert_receive {:goal_run_changed, ^run1_id}
+
+      run2 = goal_run!(company, goal, %{started_at: DateTime.add(now(), 10, :second)})
+      run2_id = run2.id
+
+      with_mock OwnerAttention, [:passthrough], notify_changed: fn _id -> exit(:boom) end do
+        assert {:ok, %GoalRun{status: :ended}} = GoalRuns.finish(run2, :spend_limit)
+      end
+
+      assert_receive {:goal_run_changed, ^run2_id}
+      assert {_, 2} = AuditTrail.list_company_events(company.id, event_type: "goal_run_ended")
+    end
+
+    test "inside the CEO's action batch, finish/3 defers outside effects until flush",
+         %{company: company, goal: goal, cto: cto} do
+      working = goal_task!(company, goal, %{assignee_id: cto.id})
+
+      {:ok, working} =
+        Issues.update_issue(working, %{
+          status: :in_progress,
+          checked_out_at: now(),
+          started_at: now()
+        })
+
+      run = goal_run!(company, goal)
+      run_id = run.id
+      company_id = company.id
+      :ok = GoalRuns.subscribe(company.id)
+      :ok = OwnerAttention.subscribe(company.id)
+
+      Process.put(:cympho_agent_actions_defer_terminal_effects, true)
+
+      try do
+        assert {:ok, %GoalRun{status: :ended}} =
+                 GoalRuns.finish(run, :goal_met, actor: {:agent, cto.id})
+
+        assert Repo.get!(Issue, working.id).status == :in_progress
+        refute_received {:goal_run_changed, _}
+        assert {[], 0} = AuditTrail.list_company_events(company.id, event_type: "goal_run_ended")
+        refute_received {:owner_attention_changed, ^company_id}
+      after
+        Process.delete(:cympho_agent_actions_defer_terminal_effects)
+      end
+
+      HeartbeatEngine.flush_deferred_terminal_effects()
+
+      assert Repo.get!(Issue, working.id).status == :todo
+      assert_receive {:goal_run_changed, ^run_id}
+      assert_receive {:owner_attention_changed, ^company_id}
+
+      assert {[ended], 1} =
+               AuditTrail.list_company_events(company.id, event_type: "goal_run_ended")
+
+      assert ended.actor_type == "agent"
+      assert ended.actor_id == cto.id
+    end
   end
 
   describe "lookups" do

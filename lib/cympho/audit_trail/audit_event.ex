@@ -48,6 +48,11 @@ defmodule Cympho.AuditTrail.AuditEvent do
     agent_action_executed
     comment_created
     work_product_attached
+    goal_run_started
+    goal_run_paused
+    goal_run_resumed
+    goal_run_ended
+    goal_run_acknowledged
   )
 
   @valid_actor_types ~w(agent user system)

@@ -523,6 +523,14 @@ defmodule Cympho.Orchestrator do
   def handle_info(:heartbeat_tick, %__MODULE__{} = session),
     do: handle_heartbeat_tick(session, false)
 
+  def handle_info({:stop_orchestrator_if_owner, agent_id, run_id, reason}, session) do
+    if session.agent_id == agent_id and session.run_id == run_id do
+      {:stop, reason, session}
+    else
+      {:noreply, session}
+    end
+  end
+
   def handle_info({:stop_orchestrator, reason}, session) do
     {:stop, reason, session}
   end
