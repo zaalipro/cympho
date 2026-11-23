@@ -3,8 +3,11 @@ defmodule Cympho.GoalRunsTest do
 
   import Cympho.GoalRunsFixtures
 
+  alias Cympho.Agents.Agent
   alias Cympho.Companies
   alias Cympho.Goals
+  alias Cympho.Goals.Goal
+  alias Cympho.GoalRuns
   alias Cympho.GoalRuns.GoalRun
   alias Cympho.HeartbeatEngine
 
@@ -79,6 +82,326 @@ defmodule Cympho.GoalRunsTest do
       })
 
       assert HeartbeatEngine.count_goal_runs_since(goal.id, since) == 5
+    end
+
+    test "active_run/2 and running_run/1 find the company's open run",
+         %{company: company, goal: goal} do
+      assert GoalRuns.active_run(company.id) == nil
+      assert GoalRuns.active_run(nil) == nil
+
+      _ended =
+        goal_run!(company, goal, %{status: :ended, stop_reason: :deadline, ended_at: now()})
+
+      assert GoalRuns.active_run(company.id) == nil
+
+      paused = goal_run!(company, goal, %{status: :paused, paused_at: now()})
+      id = paused.id
+
+      assert %GoalRun{id: ^id, goal: %Goal{}} =
+               GoalRuns.active_run(company.id, preload: [:goal])
+
+      assert GoalRuns.running_run(company.id) == nil
+
+      {1, _} = Repo.update_all(from(r in GoalRun, where: r.id == ^id), set: [status: :running])
+      assert %GoalRun{id: ^id} = GoalRuns.running_run(company.id)
+    end
+
+    test "company-scoped lookups do not return another company's runs or CEO",
+         %{company: company, goal: goal} do
+      unique = System.unique_integer([:positive])
+
+      {:ok, other_company} =
+        Companies.create_company(%{name: "Empty Co #{unique}", slug: "empty-co-#{unique}"})
+
+      run = goal_run!(company, goal)
+
+      assert GoalRuns.active_run(other_company.id) == nil
+      assert GoalRuns.running_run(other_company.id) == nil
+      assert GoalRuns.seat_cap(other_company.id) == nil
+      assert GoalRuns.ceo(other_company.id) == {:error, :not_found}
+
+      {1, _} =
+        Repo.update_all(from(r in GoalRun, where: r.id == ^run.id),
+          set: [status: :ended, stop_reason: :deadline, ended_at: now()]
+        )
+
+      assert GoalRuns.ended_unacknowledged(other_company.id) == []
+    end
+
+    test "latest_run/2 picks the newest start even when it ended and was inserted earlier",
+         %{company: company, goal: goal} do
+      t = now()
+
+      _older =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(t, -7_200, :second),
+          ended_at: DateTime.add(t, -3_600, :second),
+          inserted_at: DateTime.add(t, -30, :second)
+        })
+
+      _acknowledged =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :stalled,
+          started_at: DateTime.add(t, -9_000, :second),
+          ended_at: DateTime.add(t, -8_000, :second),
+          acknowledged_at: DateTime.add(t, -7_000, :second),
+          inserted_at: DateTime.add(t, -45, :second)
+        })
+
+      newer =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(t, -60, :second),
+          ended_at: DateTime.add(t, -30, :second),
+          inserted_at: DateTime.add(t, -60, :second)
+        })
+
+      assert GoalRuns.latest_run(goal.id).id == newer.id
+      assert %GoalRun{goal: %Goal{}} = GoalRuns.latest_run(goal.id, preload: [:goal])
+      assert GoalRuns.latest_run(Ecto.UUID.generate()) == nil
+    end
+
+    test "latest_run/2 breaks equal start times by newest inserted_at",
+         %{company: company, goal: goal} do
+      t = now()
+
+      _older =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(t, -7_200, :second),
+          ended_at: DateTime.add(t, -60, :second),
+          inserted_at: DateTime.add(t, -3_600, :second)
+        })
+
+      newer =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(t, -7_200, :second),
+          ended_at: DateTime.add(t, -60, :second),
+          inserted_at: DateTime.add(t, -1_800, :second)
+        })
+
+      assert GoalRuns.latest_run(goal.id).id == newer.id
+    end
+
+    test "ended_unacknowledged/1 lists all matching goals by newest end, with goals preloaded",
+         %{company: company, goal: goal} do
+      t = now()
+
+      older =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(t, -7_200, :second),
+          ended_at: DateTime.add(t, -3_600, :second),
+          inserted_at: DateTime.add(t, -7_200, :second)
+        })
+
+      {:ok, other_goal} = Goals.create_goal(%{title: "Other mission", company_id: company.id})
+
+      later_ended =
+        goal_run!(company, other_goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(t, -10_800, :second),
+          ended_at: DateTime.add(t, -60, :second),
+          inserted_at: DateTime.add(t, -10_800, :second)
+        })
+
+      _acknowledged =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :stalled,
+          started_at: DateTime.add(t, -9_000, :second),
+          ended_at: DateTime.add(t, -8_000, :second),
+          acknowledged_at: DateTime.add(t, -7_000, :second)
+        })
+
+      _running = goal_run!(company, goal, %{started_at: DateTime.add(t, -60, :second)})
+
+      assert [%GoalRun{goal: %Goal{}} = first, %GoalRun{goal: %Goal{}} = second] =
+               GoalRuns.ended_unacknowledged(company.id)
+
+      assert [first.id, second.id] == [later_ended.id, older.id]
+      assert [first.goal.id, second.goal.id] == [other_goal.id, goal.id]
+    end
+
+    test "seat_cap/1 follows the newest run until it is acknowledged; running_max_agents/0 lists running runs",
+         %{company: company, goal: goal} do
+      assert GoalRuns.seat_cap(company.id) == nil
+      t = now()
+
+      {:ok, older_goal} = Goals.create_goal(%{title: "Older mission", company_id: company.id})
+
+      _older =
+        goal_run!(company, older_goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          max_agents: 9,
+          started_at: DateTime.add(t, -7_200, :second),
+          ended_at: DateTime.add(t, -3_600, :second),
+          inserted_at: DateTime.add(t, -30, :second)
+        })
+
+      run =
+        goal_run!(company, goal, %{
+          max_agents: 5,
+          started_at: DateTime.add(t, -60, :second),
+          inserted_at: DateTime.add(t, -60, :second)
+        })
+
+      assert GoalRuns.seat_cap(company.id) == 5
+      assert GoalRuns.running_max_agents()[company.id] == 5
+
+      {1, _} =
+        Repo.update_all(from(r in GoalRun, where: r.id == ^run.id),
+          set: [status: :paused, paused_at: now()]
+        )
+
+      assert GoalRuns.seat_cap(company.id) == 5
+      refute Map.has_key?(GoalRuns.running_max_agents(), company.id)
+
+      {1, _} =
+        Repo.update_all(from(r in GoalRun, where: r.id == ^run.id),
+          set: [status: :ended, stop_reason: :deadline, ended_at: now()]
+        )
+
+      assert GoalRuns.seat_cap(company.id) == 5
+
+      {1, _} =
+        Repo.update_all(from(r in GoalRun, where: r.id == ^run.id), set: [acknowledged_at: now()])
+
+      assert GoalRuns.seat_cap(company.id) == nil
+    end
+
+    test "checks_late?/2 is true for an open run whose last check is over 15 minutes old" do
+      at = ~U[2026-11-13 12:00:00Z]
+
+      run = %GoalRun{
+        status: :running,
+        started_at: ~U[2026-11-13 09:00:00Z],
+        last_ticked_at: ~U[2026-11-13 11:50:00Z]
+      }
+
+      refute GoalRuns.checks_late?(run, at)
+      assert GoalRuns.checks_late?(%{run | last_ticked_at: ~U[2026-11-13 11:44:00Z]}, at)
+      assert GoalRuns.checks_late?(%{run | last_ticked_at: nil}, at)
+
+      refute GoalRuns.checks_late?(
+               %{run | last_ticked_at: nil, started_at: DateTime.add(at, -60, :second)},
+               at
+             )
+
+      refute GoalRuns.checks_late?(%{run | last_ticked_at: DateTime.add(at, -900, :second)}, at)
+
+      assert GoalRuns.checks_late?(
+               %{run | status: :paused, last_ticked_at: ~U[2026-11-13 11:00:00Z]},
+               at
+             )
+
+      refute GoalRuns.checks_late?(
+               %{run | status: :ended, last_ticked_at: ~U[2026-11-13 11:00:00Z]},
+               at
+             )
+    end
+
+    test "memory_denied?/1 is true only for a memory denial under 10 minutes old" do
+      assert GoalRuns.memory_denied?(%{
+               last_denial_reason: :host_memory_low,
+               last_denial_age_ms: 30_000
+             })
+
+      assert GoalRuns.memory_denied?(%{
+               last_denial_reason: :host_memory_unknown,
+               last_denial_age_ms: 600_000
+             })
+
+      refute GoalRuns.memory_denied?(%{
+               last_denial_reason: :host_memory_low,
+               last_denial_age_ms: 600_001
+             })
+
+      refute GoalRuns.memory_denied?(%{
+               last_denial_reason: :local_slots_exhausted,
+               last_denial_age_ms: 1_000
+             })
+
+      refute GoalRuns.memory_denied?(%{
+               last_denial_reason: :admission_unavailable,
+               last_denial_age_ms: nil
+             })
+    end
+
+    test "subscribe/1 receives the company's goal run messages", %{company: company} do
+      assert :ok = GoalRuns.subscribe(company.id)
+      Cympho.PubSubGuard.company_broadcast(company.id, "goal_runs", {:goal_run_changed, "x"})
+      assert_receive {:goal_run_changed, "x"}
+    end
+
+    test "ceo/1 picks the oldest live CEO and ignores terminated or pending-approval CEOs",
+         %{company: company, ceo: ceo} do
+      assert GoalRuns.ceo(nil) == {:error, :not_found}
+      assert {:ok, %Agent{id: found_id}} = GoalRuns.ceo(company.id)
+      assert found_id == ceo.id
+
+      {1, _} =
+        Repo.update_all(from(a in Agent, where: a.id == ^ceo.id), set: [status: :terminated])
+
+      assert GoalRuns.ceo(company.id) == {:error, :not_found}
+
+      _pending_gov =
+        Repo.insert!(%Agent{
+          company_id: company.id,
+          name: "Pending CEO",
+          role: :ceo,
+          adapter: :claude_code,
+          status: :paused,
+          governance_status: "pending_approval"
+        })
+
+      _pending_status =
+        Repo.insert!(%Agent{
+          company_id: company.id,
+          name: "Pending Status CEO",
+          role: :ceo,
+          adapter: :claude_code,
+          status: :pending_approval,
+          governance_status: "active"
+        })
+
+      _gov_terminated =
+        Repo.insert!(%Agent{
+          company_id: company.id,
+          name: "Gov Term CEO",
+          role: :ceo,
+          adapter: :claude_code,
+          status: :idle,
+          governance_status: "terminated"
+        })
+
+      assert GoalRuns.ceo(company.id) == {:error, :not_found}
+
+      {1, _} = Repo.update_all(from(a in Agent, where: a.id == ^ceo.id), set: [status: :paused])
+
+      _backup =
+        Repo.insert!(%Agent{
+          company_id: company.id,
+          name: "Backup CEO",
+          role: :ceo,
+          adapter: :claude_code,
+          status: :idle,
+          governance_status: "active",
+          inserted_at: DateTime.add(ceo.inserted_at, 10, :second)
+        })
+
+      assert {:ok, %Agent{id: live_id}} = GoalRuns.ceo(company.id)
+      assert live_id == ceo.id
     end
   end
 
