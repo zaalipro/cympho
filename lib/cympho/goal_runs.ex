@@ -23,6 +23,7 @@ defmodule Cympho.GoalRuns do
   alias Cympho.AuditTrail
   alias Cympho.Comments.Comment
   alias Cympho.Companies.Company
+  alias Cympho.CompanyRBAC
   alias Cympho.Costs
   alias Cympho.Finances.TokenUsage
   alias Cympho.GoalRuns.GoalRun
@@ -32,6 +33,7 @@ defmodule Cympho.GoalRuns do
   alias Cympho.Issues
   alias Cympho.Issues.Issue
   alias Cympho.Orchestrator
+  alias Cympho.Orchestrator.Dispatcher
   alias Cympho.OwnerAttention
   alias Cympho.Repo
   alias Cympho.Workspaces
@@ -55,6 +57,57 @@ defmodule Cympho.GoalRuns do
   ]
 
   # ── Lifecycle ──
+
+  @doc "Pauses a running run: nothing new starts under the goal; runs in flight finish."
+  def pause(%GoalRun{} = run, user) do
+    now = utc_now()
+
+    with :ok <- authorize(user, run.company_id),
+         {:ok, paused} <-
+           write_status(
+             run.id,
+             run.company_id,
+             :running,
+             [status: :paused, paused_at: now, updated_at: now],
+             :not_running
+           ) do
+      effect(paused, :audit, fn -> audit(paused, "goal_run_paused", {:user, user.id}) end)
+      effect(paused, :broadcast, fn -> broadcast(paused) end)
+      {:ok, paused}
+    end
+  end
+
+  @doc "Resumes a paused run, restarts the stall clock and asks the planner to plan."
+  def resume(%GoalRun{} = run, user) do
+    now = utc_now()
+
+    with :ok <- authorize(user, run.company_id),
+         {:ok, resumed} <-
+           write_status(
+             run.id,
+             run.company_id,
+             :paused,
+             [status: :running, paused_at: nil, idle_since: now, updated_at: now],
+             :not_paused
+           ) do
+      effect(resumed, :audit, fn -> audit(resumed, "goal_run_resumed", {:user, user.id}) end)
+      effect(resumed, :broadcast, fn -> broadcast(resumed) end)
+      effect(resumed, :kick_planner, fn -> kick_planner(resumed.company_id) end)
+      {:ok, resumed}
+    end
+  end
+
+  @doc """
+  The owner's Stop run: finishes the run as `:owner_stopped`. Work under the goal stops now.
+  """
+  def stop(%GoalRun{} = run, user) do
+    with :ok <- authorize(user, run.company_id) do
+      case Repo.get_by(GoalRun, id: run.id, company_id: run.company_id) do
+        nil -> {:error, :already_ended}
+        current -> finish(current, :owner_stopped, actor: {:user, user.id})
+      end
+    end
+  end
 
   @doc """
   Ends an open run with `reason`. One statement: only a running or paused run
@@ -109,6 +162,90 @@ defmodule Cympho.GoalRuns do
           {:error, :stale_state}
         else
           {:error, :already_ended}
+        end
+    end
+  end
+
+  @doc """
+  The owner closes an ended run: sets `acknowledged_at` under a `Company`
+  (`FOR NO KEY UPDATE`) then `GoalRun` (`FOR UPDATE`) lock. This serializes
+  acknowledgement with cleanup eligibility/snapshot selection and database
+  cleanup. An exact-owner controller stop captured before acknowledgement may
+  still complete afterward. The goal's open tasks run again under normal rules
+  and the run's seat cap ends.
+  `{:error, :not_ended}` for a run that is open or already acknowledged.
+  """
+  def acknowledge(%GoalRun{} = run, user) do
+    now = utc_now()
+
+    with :ok <- authorize(user, run.company_id),
+         {:ok, acknowledged} <- lock_and_acknowledge(run.company_id, run.id, now) do
+      effect(acknowledged, :audit, fn ->
+        audit(acknowledged, "goal_run_acknowledged", {:user, user.id})
+      end)
+
+      effect(acknowledged, :notify_changed, fn ->
+        OwnerAttention.notify_changed(acknowledged.company_id)
+      end)
+
+      effect(acknowledged, :broadcast, fn -> broadcast(acknowledged) end)
+
+      effect(acknowledged, :poll_company, fn ->
+        Dispatcher.poll_company(acknowledged.company_id)
+      end)
+
+      {:ok, acknowledged}
+    end
+  end
+
+  @doc """
+  Counts one accepted seed of the CEO on a running run's planning task: a seed
+  with a new task adds a cycle and clears `zero_progress_cycles`; an
+  all-duplicate seed adds one to `zero_progress_cycles`. Runs inside the action
+  batch; the broadcast waits for the commit.
+  """
+  def record_seed(%GoalRun{id: id}, new_task?) when is_binary(id) and is_boolean(new_task?) do
+    now = utc_now()
+
+    updates =
+      if new_task?,
+        do: [inc: [cycle_count: 1], set: [zero_progress_cycles: 0, updated_at: now]],
+        else: [inc: [zero_progress_cycles: 1], set: [updated_at: now]]
+
+    from(r in GoalRun, where: r.id == ^id and r.status == ^:running, select: r)
+    |> Repo.update_all(updates)
+    |> case do
+      {1, [updated]} ->
+        after_commit(fn -> effect(updated, :broadcast, fn -> broadcast(updated) end) end)
+        {:ok, updated}
+
+      {0, []} ->
+        if Repo.exists?(from(r in GoalRun, where: r.id == ^id)),
+          do: {:error, :not_running},
+          else: {:error, :not_found}
+    end
+  end
+
+  @doc """
+  Stores the running run's planning task, requiring its `planning_issue_id` to
+  match the snapshot's pointer (including `nil`). Called by the planner, outside
+  any batch. No broadcast.
+  """
+  def put_planning_issue(%GoalRun{id: id, planning_issue_id: expected_issue_id}, issue_id)
+      when is_binary(id) and is_binary(issue_id) do
+    from(r in GoalRun, where: r.id == ^id and r.status == ^:running)
+    |> filter_nullable(:planning_issue_id, expected_issue_id)
+    |> select([r], r)
+    |> Repo.update_all(set: [planning_issue_id: issue_id, updated_at: utc_now()])
+    |> case do
+      {1, [updated]} ->
+        {:ok, updated}
+
+      {0, []} ->
+        case Repo.get(GoalRun, id) do
+          nil -> {:error, :not_found}
+          %GoalRun{status: status} when status != :running -> {:error, :not_running}
+          %GoalRun{} -> {:error, :stale_state}
         end
     end
   end
@@ -1091,5 +1228,64 @@ defmodule Cympho.GoalRuns do
     if String.valid?(bin),
       do: bin,
       else: drop_partial_char(binary_part(bin, 0, byte_size(bin) - 1))
+  end
+
+  defp write_status(id, company_id, expected, set, error) do
+    from(r in GoalRun,
+      where: r.id == ^id and r.company_id == ^company_id and r.status == ^expected,
+      select: r
+    )
+    |> Repo.update_all(set: set)
+    |> case do
+      {1, [run]} -> {:ok, run}
+      {0, []} -> {:error, error}
+    end
+  end
+
+  defp lock_and_acknowledge(company_id, id, now) do
+    case Repo.transaction(fn ->
+           case lock_company_and_run(company_id, id) do
+             {%Company{}, %GoalRun{status: :ended, acknowledged_at: nil} = current} ->
+               from(r in GoalRun,
+                 where:
+                   r.id == ^current.id and r.company_id == ^company_id and r.status == ^:ended and
+                     is_nil(r.acknowledged_at),
+                 select: r
+               )
+               |> Repo.update_all(set: [acknowledged_at: now, updated_at: now])
+               |> case do
+                 {1, [acknowledged]} -> {:ok, acknowledged}
+                 {0, []} -> {:error, :not_ended}
+               end
+
+             _ ->
+               {:error, :not_ended}
+           end
+         end) do
+      {:ok, result} -> result
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp authorize(user, company_id) do
+    if manager?(user, company_id), do: :ok, else: {:error, :forbidden}
+  end
+
+  defp manager?(%{id: user_id}, company_id) when is_binary(user_id) and is_binary(company_id),
+    do: CompanyRBAC.manager?(user_id, company_id)
+
+  defp manager?(_user, _company_id), do: false
+
+  # Contract C.7: part 2 adds the planner's handle_info for this message;
+  # until then the planner's catch-all drops it.
+  defp kick_planner(company_id) do
+    case Process.whereis(Cympho.Orchestrator.BacklogPlanner) do
+      nil ->
+        :ok
+
+      pid ->
+        send(pid, {:plan_company, company_id})
+        :ok
+    end
   end
 end

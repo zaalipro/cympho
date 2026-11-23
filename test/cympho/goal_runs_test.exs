@@ -20,12 +20,120 @@ defmodule Cympho.GoalRunsTest do
   alias Cympho.Issues
   alias Cympho.Issues.Issue
   alias Cympho.OwnerAttention
+  alias Cympho.Users
   alias Cympho.Wakes.AgentWake
   alias Cympho.Workspaces
   alias Cympho.Workspaces.Drivers.Fake
 
   setup do
     mission_company!()
+  end
+
+  describe "pause, resume, stop" do
+    test "pause/2 pauses a running run once and audits it",
+         %{company: company, goal: goal, user: user} do
+      run = goal_run!(company, goal)
+      run_id = run.id
+      :ok = GoalRuns.subscribe(company.id)
+
+      assert {:ok, %GoalRun{status: :paused, paused_at: %DateTime{}}} = GoalRuns.pause(run, user)
+      assert_receive {:goal_run_changed, ^run_id}
+      assert {:error, :not_running} = GoalRuns.pause(run, user)
+      refute_received {:goal_run_changed, _}
+
+      assert {[%{actor_type: "user", actor_id: actor_id}], 1} =
+               AuditTrail.list_company_events(company.id, event_type: "goal_run_paused")
+
+      assert actor_id == user.id
+    end
+
+    test "resume/2 restarts the stall clock and asks the planner to plan",
+         %{company: company, goal: goal, user: user} do
+      Process.register(self(), Cympho.Orchestrator.BacklogPlanner)
+      company_id = company.id
+      old = DateTime.add(now(), -3 * 3_600, :second)
+      run = goal_run!(company, goal, %{status: :paused, paused_at: old, idle_since: old})
+      run_id = run.id
+      :ok = GoalRuns.subscribe(company.id)
+
+      assert {:ok, resumed} = GoalRuns.resume(run, user)
+      assert resumed.status == :running
+      assert resumed.paused_at == nil
+      assert DateTime.compare(resumed.idle_since, old) == :gt
+      persisted = Repo.get!(GoalRun, run.id)
+      assert persisted.status == :running
+      assert persisted.paused_at == nil
+      assert persisted.idle_since == resumed.idle_since
+      assert_receive {:goal_run_changed, ^run_id}
+      assert_receive {:plan_company, ^company_id}
+      assert {:error, :not_paused} = GoalRuns.resume(run, user)
+      refute_received {:goal_run_changed, _}
+      refute_received {:plan_company, _}
+
+      assert {[_], 1} =
+               AuditTrail.list_company_events(company.id, event_type: "goal_run_resumed")
+    end
+
+    test "stop/2 ends the run as owner_stopped, once",
+         %{company: company, goal: goal, user: user} do
+      run = goal_run!(company, goal)
+
+      assert {:ok, %GoalRun{status: :ended, stop_reason: :owner_stopped}} =
+               GoalRuns.stop(run, user)
+
+      assert {:error, :already_ended} = GoalRuns.stop(run, user)
+
+      assert {[%{actor_type: "user", actor_id: actor_id}], 1} =
+               AuditTrail.list_company_events(company.id, event_type: "goal_run_ended")
+
+      assert actor_id == user.id
+    end
+
+    test "stop/2 refuses a run id belonging to a different company",
+         %{company: company, user: user} do
+      %{company: other_company, goal: other_goal, cto: other_cto} = mission_company!()
+      working = goal_task!(other_company, other_goal, %{assignee_id: other_cto.id})
+      heartbeat = agent_run!(other_cto, working, %{status: "running", completed_at: nil})
+      {:ok, working} = Issues.bind_checkout_run(working.id, other_cto.id, heartbeat.id)
+      planning = goal_task!(other_company, other_goal, %{origin_type: "backlog_planner"})
+      run = goal_run!(other_company, other_goal, %{planning_issue_id: planning.id})
+      :ok = GoalRuns.subscribe(other_company.id)
+      :ok = OwnerAttention.subscribe(other_company.id)
+
+      assert Cympho.CompanyRBAC.manager?(user.id, company.id)
+      refute Cympho.CompanyRBAC.manager?(user.id, other_company.id)
+      mismatched = %{run | company_id: company.id}
+      assert {:error, :already_ended} = GoalRuns.stop(mismatched, user)
+      assert Repo.get!(GoalRun, run.id).status == :running
+      ownership = [:status, :assignee_id, :checkout_run_id, :checked_out_at, :lock_version]
+      assert Map.take(Repo.get!(Issue, working.id), ownership) == Map.take(working, ownership)
+      assert Repo.get!(Issue, planning.id).status == :todo
+      assert Repo.get!(Run, heartbeat.id).status == "running"
+      refute_received {:goal_run_changed, _}
+      refute_received {:owner_attention_changed, _}
+
+      assert {[], 0} =
+               AuditTrail.list_company_events(other_company.id, event_type: "goal_run_ended")
+
+      assert {[], 0} =
+               AuditTrail.list_company_events(company.id, event_type: "goal_run_ended")
+    end
+
+    test "only an owner, an admin or a board member may control a run",
+         %{company: company, goal: goal} do
+      run = goal_run!(company, goal)
+      member = member!(company)
+
+      assert {:error, :forbidden} = GoalRuns.pause(run, member)
+      assert {:error, :forbidden} = GoalRuns.resume(run, member)
+      assert {:error, :forbidden} = GoalRuns.stop(run, member)
+      assert {:error, :forbidden} = GoalRuns.acknowledge(run, member)
+      assert {:error, :forbidden} = GoalRuns.pause(run, nil)
+      assert Repo.get!(GoalRun, run.id).status == :running
+
+      board_member = member!(company, %{is_board_member: true})
+      assert {:ok, %GoalRun{status: :paused}} = GoalRuns.pause(run, board_member)
+    end
   end
 
   describe "finish/3" do
@@ -1619,6 +1727,233 @@ defmodule Cympho.GoalRunsTest do
     end
   end
 
+  describe "acknowledge/2" do
+    test "sets acknowledged_at once and refreshes the owner's queue",
+         %{company: company, goal: goal, user: user} do
+      run = goal_run!(company, goal, %{status: :ended, stop_reason: :deadline, ended_at: now()})
+      run_id = run.id
+      company_id = company.id
+      :ok = GoalRuns.subscribe(company.id)
+      :ok = OwnerAttention.subscribe(company.id)
+
+      parent = self()
+
+      with_mock Cympho.Orchestrator.Dispatcher, [:passthrough],
+        poll_company: fn id ->
+          send(parent, {:acknowledge_poll, id})
+          :meck.passthrough([id])
+        end do
+        assert {:ok, %GoalRun{acknowledged_at: %DateTime{}}} = GoalRuns.acknowledge(run, user)
+        assert_receive {:owner_attention_changed, ^company_id}
+        assert_receive {:goal_run_changed, ^run_id}
+        assert_receive {:acknowledge_poll, ^company_id}
+        refute_received {:acknowledge_poll, _}
+        assert GoalRuns.ended_unacknowledged(company.id) == []
+        assert {:error, :not_ended} = GoalRuns.acknowledge(run, user)
+        refute_received {:owner_attention_changed, _}
+        refute_received {:goal_run_changed, _}
+        refute_received {:acknowledge_poll, _}
+
+        assert {[_], 1} =
+                 AuditTrail.list_company_events(company.id, event_type: "goal_run_acknowledged")
+      end
+    end
+
+    test "refuses a run that has not ended", %{company: company, goal: goal, user: user} do
+      run = goal_run!(company, goal)
+      :ok = GoalRuns.subscribe(company.id)
+      :ok = OwnerAttention.subscribe(company.id)
+      parent = self()
+
+      with_mock Cympho.Orchestrator.Dispatcher, [:passthrough],
+        poll_company: fn id ->
+          send(parent, {:acknowledge_poll, id})
+          :meck.passthrough([id])
+        end do
+        assert {:error, :not_ended} = GoalRuns.acknowledge(run, user)
+        assert Repo.get!(GoalRun, run.id).acknowledged_at == nil
+        refute_received {:owner_attention_changed, _}
+        refute_received {:goal_run_changed, _}
+        refute_received {:acknowledge_poll, _}
+      end
+    end
+
+    test "a captured exact-owner stop may complete after acknowledgement",
+         %{company: company, goal: goal, user: user, cto: cto} do
+      task = goal_task!(company, goal, %{assignee_id: cto.id, origin_type: "backlog_planner"})
+      heartbeat = agent_run!(cto, task, %{status: "running", completed_at: nil})
+      {:ok, bound} = Issues.bind_checkout_run(task.id, cto.id, heartbeat.id)
+      run = goal_run!(company, goal, %{planning_issue_id: task.id})
+      parent = self()
+      agent_id = cto.id
+      heartbeat_id = heartbeat.id
+      reason = {:shutdown, "Hands-off run ended: deadline"}
+      session = %Cympho.Orchestrator{issue: bound, agent_id: agent_id, run_id: heartbeat_id}
+
+      # The controller callback is the barrier after capture and before the stop completes.
+      {controller, controller_ref} =
+        spawn_monitor(fn ->
+          {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, task.id, nil)
+          send(parent, {:captured_controller_ready, self()})
+
+          receive do
+            {:"$gen_call", from, {:stop_if_owner, ^agent_id, ^heartbeat_id, ^reason} = request} ->
+              send(parent, {:captured_stop_waiting, self()})
+
+              receive do
+                :complete_captured_stop ->
+                  # Check the real ownership receiver, without the controller's terminate/2.
+                  {:stop, ^reason, :ok, ^session} =
+                    Cympho.Orchestrator.handle_call(request, from, session)
+
+                  GenServer.reply(from, :ok)
+              end
+          end
+        end)
+
+      on_exit(fn ->
+        ref = Process.monitor(controller)
+        Process.exit(controller, :kill)
+        assert_receive {:DOWN, ^ref, :process, ^controller, _}, 5_000
+      end)
+
+      assert_receive {:captured_controller_ready, ^controller}, 1_000
+
+      {cleanup, cleanup_ref} =
+        spawn_monitor(fn ->
+          send(parent, {:captured_cleanup_finished, GoalRuns.finish(run, :deadline)})
+        end)
+
+      on_exit(fn ->
+        ref = Process.monitor(cleanup)
+        Process.exit(cleanup, :kill)
+        assert_receive {:DOWN, ^ref, :process, ^cleanup, _}, 5_000
+      end)
+
+      assert_receive {:captured_stop_waiting, ^controller}, 1_000
+      assert Repo.get!(GoalRun, run.id).status == :ended
+      assert Process.alive?(controller)
+
+      assert {:ok, %GoalRun{acknowledged_at: %DateTime{} = acknowledged_at}} =
+               GoalRuns.acknowledge(run, user)
+
+      assert Repo.get!(GoalRun, run.id).acknowledged_at == acknowledged_at
+      assert Process.alive?(controller)
+      send(controller, :complete_captured_stop)
+      assert_receive {:DOWN, ^controller_ref, :process, ^controller, :normal}, 1_000
+      assert_receive {:captured_cleanup_finished, {:ok, %GoalRun{status: :ended}}}, 1_000
+      assert_receive {:DOWN, ^cleanup_ref, :process, ^cleanup, :normal}, 1_000
+
+      # The captured stop still happened, but later database cleanup rechecks eligibility.
+      assert Repo.get!(Issue, task.id).checkout_run_id == heartbeat.id
+      assert Repo.get!(Run, heartbeat.id).status == "running"
+      assert Repo.get!(Issue, task.id).status == :in_progress
+      assert Repo.get!(GoalRun, run.id).acknowledged_at == acknowledged_at
+    end
+  end
+
+  describe "record_seed/2 and put_planning_issue/2" do
+    test "record_seed/2 counts cycles and zero-progress cycles",
+         %{company: company, goal: goal} do
+      run = goal_run!(company, goal)
+      run_id = run.id
+      :ok = GoalRuns.subscribe(company.id)
+
+      assert {:ok, %GoalRun{cycle_count: 1, zero_progress_cycles: 0}} =
+               GoalRuns.record_seed(run, true)
+
+      assert_receive {:goal_run_changed, ^run_id}
+
+      assert {:ok, %GoalRun{cycle_count: 1, zero_progress_cycles: 1}} =
+               GoalRuns.record_seed(run, false)
+
+      assert {:ok, %GoalRun{cycle_count: 1, zero_progress_cycles: 2}} =
+               GoalRuns.record_seed(run, false)
+
+      assert {:ok, %GoalRun{cycle_count: 2, zero_progress_cycles: 0}} =
+               GoalRuns.record_seed(run, true)
+    end
+
+    test "record_seed/2 inside the CEO's action batch broadcasts after the commit",
+         %{company: company, goal: goal} do
+      run = goal_run!(company, goal)
+      run_id = run.id
+      :ok = GoalRuns.subscribe(company.id)
+
+      Process.put(:cympho_agent_actions_defer_terminal_effects, true)
+
+      try do
+        assert {:ok, %GoalRun{cycle_count: 1}} = GoalRuns.record_seed(run, true)
+        refute_received {:goal_run_changed, _}
+      after
+        Process.delete(:cympho_agent_actions_defer_terminal_effects)
+      end
+
+      HeartbeatEngine.flush_deferred_terminal_effects()
+      assert_receive {:goal_run_changed, ^run_id}
+    end
+
+    test "put_planning_issue/2 stores the task and does not broadcast",
+         %{company: company, goal: goal} do
+      run = goal_run!(company, goal)
+      task = goal_task!(company, goal, %{origin_type: "backlog_planner"})
+      :ok = GoalRuns.subscribe(company.id)
+
+      assert {:ok, %GoalRun{planning_issue_id: planning_issue_id}} =
+               GoalRuns.put_planning_issue(run, task.id)
+
+      assert planning_issue_id == task.id
+      refute_received {:goal_run_changed, _}
+    end
+
+    test "record_seed/2 returns :not_found when missing and :not_running when paused or ended",
+         %{company: company, goal: goal} do
+      :ok = GoalRuns.subscribe(company.id)
+      assert {:error, :not_found} = GoalRuns.record_seed(%GoalRun{id: Ecto.UUID.generate()}, true)
+
+      paused = goal_run!(company, goal, %{status: :paused, paused_at: now()})
+      assert {:error, :not_running} = GoalRuns.record_seed(paused, true)
+      assert Repo.get!(GoalRun, paused.id).cycle_count == 0
+
+      ended = goal_run!(company, goal, %{status: :ended, stop_reason: :deadline, ended_at: now()})
+      assert {:error, :not_running} = GoalRuns.record_seed(ended, false)
+      assert Repo.get!(GoalRun, ended.id).zero_progress_cycles == 0
+      refute_received {:goal_run_changed, _}
+    end
+
+    test "put_planning_issue/2 checks running status and expected planning_issue_id",
+         %{company: company, goal: goal} do
+      task1 = goal_task!(company, goal, %{origin_type: "backlog_planner"})
+      task2 = goal_task!(company, goal, %{origin_type: "backlog_planner"})
+
+      assert {:error, :not_found} =
+               GoalRuns.put_planning_issue(%GoalRun{id: Ecto.UUID.generate()}, task1.id)
+
+      paused = goal_run!(company, goal, %{status: :paused, paused_at: now()})
+      assert {:error, :not_running} = GoalRuns.put_planning_issue(paused, task1.id)
+      Repo.delete!(paused)
+
+      run = goal_run!(company, goal)
+      assert {:ok, updated} = GoalRuns.put_planning_issue(run, task1.id)
+      assert updated.planning_issue_id == task1.id
+
+      # Stale snapshot (planning_issue_id: nil) cannot overwrite an attached pointer
+      assert {:error, :stale_state} = GoalRuns.put_planning_issue(run, task2.id)
+      assert Repo.get!(GoalRun, run.id).planning_issue_id == task1.id
+
+      # Current snapshot can rotate to a replacement planning task
+      task2_id = task2.id
+
+      assert {:ok, %GoalRun{planning_issue_id: ^task2_id}} =
+               GoalRuns.put_planning_issue(updated, task2.id)
+
+      before_finish = Repo.get!(GoalRun, run.id)
+      assert {:ok, _ended} = GoalRuns.finish(before_finish, :deadline)
+      assert {:error, :not_running} = GoalRuns.put_planning_issue(before_finish, task1.id)
+      assert Repo.get!(GoalRun, run.id).planning_issue_id == task2.id
+    end
+  end
+
   describe "lookups" do
     test "HeartbeatEngine.count_goal_runs_since/2 counts started agent runs on the goal's tasks",
          %{company: company, project: project, goal: goal, cto: cto} do
@@ -2681,5 +3016,175 @@ defmodule Cympho.GoalRunsTest do
       inserted_at: at,
       updated_at: at
     })
+  end
+
+  defp member!(company, attrs \\ %{}) do
+    {:ok, user} =
+      Users.create_user(%{
+        email: "member-#{System.unique_integer([:positive])}@example.com",
+        name: "Member"
+      })
+
+    {:ok, _membership} =
+      Companies.create_membership(
+        Map.merge(
+          %{user_id: user.id, company_id: company.id, role: "member", is_board_member: false},
+          attrs
+        )
+      )
+
+    user
+  end
+end
+
+defmodule Cympho.GoalRunsAcknowledgementLockTest do
+  use ExUnit.Case, async: false
+
+  import Cympho.GoalRunsFixtures
+  import Cympho.WaitHelpers
+  import Ecto.Query
+
+  alias Cympho.AuditTrail.AuditEvent
+  alias Cympho.Companies
+  alias Cympho.Companies.Company
+  alias Cympho.Companies.CompanyMembership
+  alias Cympho.GoalRuns
+  alias Cympho.GoalRuns.GoalRun
+  alias Cympho.Goals
+  alias Cympho.Goals.Goal
+  alias Cympho.Repo
+  alias Cympho.Users.User
+  alias Ecto.Adapters.SQL.Sandbox
+
+  test "acknowledgement waits for the company mutex on another connection" do
+    company_id = Ecto.UUID.generate()
+    user_id = Ecto.UUID.generate()
+
+    on_exit(fn ->
+      Sandbox.unboxed_run(Repo, fn ->
+        # The transaction restores the trigger even if cleanup rolls back.
+        assert {:ok, _} =
+                 Repo.transaction(fn ->
+                   Repo.query!(
+                     "ALTER TABLE audit_events DISABLE TRIGGER audit_events_prevent_delete"
+                   )
+
+                   Repo.delete_all(from(e in AuditEvent, where: e.company_id == ^company_id))
+
+                   Repo.query!(
+                     "ALTER TABLE audit_events ENABLE TRIGGER audit_events_prevent_delete"
+                   )
+
+                   Repo.delete_all(from(r in GoalRun, where: r.company_id == ^company_id))
+                   Repo.delete_all(from(g in Goal, where: g.company_id == ^company_id))
+
+                   Repo.delete_all(
+                     from(m in CompanyMembership, where: m.company_id == ^company_id)
+                   )
+
+                   Repo.delete_all(from(c in Company, where: c.id == ^company_id))
+                   Repo.delete_all(from(u in User, where: u.id == ^user_id))
+                 end)
+      end)
+    end)
+
+    Sandbox.unboxed_run(Repo, fn ->
+      company =
+        %Company{id: company_id}
+        |> Company.changeset(%{name: "Ack lock", slug: "ack-#{company_id}"})
+        |> Repo.insert!()
+
+      user =
+        %User{id: user_id}
+        |> User.changeset(%{name: "Ack owner", email: "ack-#{user_id}@example.com"})
+        |> Repo.insert!()
+
+      {:ok, _} =
+        Companies.create_membership(%{
+          company_id: company.id,
+          user_id: user.id,
+          role: "owner"
+        })
+
+      {:ok, goal} = Goals.create_goal(%{title: "Ack mission", company_id: company.id})
+      ended_at = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      run =
+        goal_run!(company, goal, %{status: :ended, stop_reason: :deadline, ended_at: ended_at})
+
+      run_id = run.id
+      parent = self()
+
+      {holder, holder_ref} =
+        spawn_connection(fn ->
+          result =
+            Repo.transaction(fn ->
+              # Company is a mutex: FOR UPDATE also blocks company-referencing inserts
+              # and deadlocks with issue-lock holders inserting such rows (PG 17.11).
+              # FOR NO KEY UPDATE still excludes a second locker, without that FK conflict.
+              Company
+              |> where([c], c.id == ^company_id)
+              |> lock("FOR NO KEY UPDATE")
+              |> Repo.one!()
+
+              %{rows: [[backend]]} = Repo.query!("SELECT pg_backend_pid()")
+              send(parent, {:ack_company_locked, self(), backend})
+
+              receive do
+                :release_ack_company -> :released
+              end
+            end)
+
+          send(parent, {:ack_company_released, self(), result})
+        end)
+
+      assert_receive {:ack_company_locked, ^holder, holder_backend}, 5_000
+
+      {waiter, waiter_ref} =
+        spawn_connection(fn ->
+          %{rows: [[backend]]} = Repo.query!("SELECT pg_backend_pid()")
+          send(parent, {:ack_waiter_backend, self(), backend})
+          send(parent, {:ack_result, self(), GoalRuns.acknowledge(run, user)})
+        end)
+
+      assert_receive {:ack_waiter_backend, ^waiter, waiter_backend}, 5_000
+      refute holder_backend == waiter_backend
+
+      wait_until(
+        fn ->
+          assert %{rows: [[true]]} =
+                   Repo.query!("SELECT $1 = ANY(pg_blocking_pids($2))", [
+                     holder_backend,
+                     waiter_backend
+                   ])
+        end,
+        5_000
+      )
+
+      assert Repo.get!(GoalRun, run.id).acknowledged_at == nil
+      refute_received {:ack_result, ^waiter, _}
+      send(holder, :release_ack_company)
+      assert_receive {:ack_company_released, ^holder, {:ok, :released}}, 5_000
+
+      assert_receive {:ack_result, ^waiter,
+                      {:ok, %GoalRun{id: ^run_id, acknowledged_at: %DateTime{} = stamp}}},
+                     5_000
+
+      assert Repo.get!(GoalRun, run.id).acknowledged_at == stamp
+      assert_receive {:DOWN, ^holder_ref, :process, ^holder, :normal}, 5_000
+      assert_receive {:DOWN, ^waiter_ref, :process, ^waiter, :normal}, 5_000
+    end)
+  end
+
+  defp spawn_connection(fun) do
+    {pid, ref} = spawn_monitor(fn -> Sandbox.unboxed_run(Repo, fun) end)
+
+    on_exit(fn ->
+      monitor = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^pid, _}, 5_000
+    end)
+
+    {pid, ref}
   end
 end
