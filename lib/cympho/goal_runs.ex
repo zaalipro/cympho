@@ -24,6 +24,7 @@ defmodule Cympho.GoalRuns do
   alias Cympho.GoalRuns.GoalRun
   alias Cympho.Goals.Goal
   alias Cympho.HeartbeatEngine
+  alias Cympho.HeartbeatEngine.Run
   alias Cympho.Issues.Issue
   alias Cympho.Repo
 
@@ -284,6 +285,35 @@ defmodule Cympho.GoalRuns do
 
   def latest_ceo_update(_run), do: nil
 
+  @doc """
+  The dispatch gate (spec 5.5) as one query selecting `goal_id`. Built per call
+  because it reads the clock. A goal is closed when its newest run is paused;
+  or ended and not acknowledged; or running and past `stop_on`, at `max_runs`
+  goal agent runs, or at `spend_limit_usd` goal spend (both counted since
+  `started_at`, inside the run's company). Goals that never had a run are never
+  selected. `goal_id` is never NULL, so `not in subquery(...)` is safe.
+  """
+  def closed_goal_ids_query do
+    now = utc_now()
+
+    from(r in GoalRun,
+      as: :goal_run,
+      where: not exists(newer_run_query()),
+      where:
+        r.status == ^:paused or
+          (r.status == ^:ended and is_nil(r.acknowledged_at)) or
+          (r.status == ^:running and
+             (r.stop_on <= ^now or
+                subquery(goal_run_count_query()) >= r.max_runs or
+                subquery(goal_spend_query()) >= r.spend_limit_usd)),
+      distinct: true,
+      select: r.goal_id
+    )
+  end
+
+  @doc "The goal ids `closed_goal_ids_query/0` selects."
+  def closed_goal_ids, do: Repo.all(closed_goal_ids_query())
+
   # ── Helpers ──
 
   defp maybe_preload(nil, _opts), do: nil
@@ -310,5 +340,43 @@ defmodule Cympho.GoalRuns do
       limit: 1
     )
     |> Repo.one()
+  end
+
+  defp utc_now, do: DateTime.utc_now() |> DateTime.truncate(:second)
+
+  # A run of the same goal that is newer in the order started_at, inserted_at.
+  defp newer_run_query do
+    from(n in GoalRun,
+      where:
+        n.goal_id == parent_as(:goal_run).goal_id and
+          (n.started_at > parent_as(:goal_run).started_at or
+             (n.started_at == parent_as(:goal_run).started_at and
+                n.inserted_at > parent_as(:goal_run).inserted_at)),
+      select: 1
+    )
+  end
+
+  defp goal_run_count_query do
+    from(hr in Run,
+      join: i in Issue,
+      on: i.id == hr.issue_id,
+      where:
+        hr.company_id == parent_as(:goal_run).company_id and
+          i.company_id == parent_as(:goal_run).company_id and
+          i.goal_id == parent_as(:goal_run).goal_id and
+          not is_nil(hr.started_at) and
+          hr.started_at >= parent_as(:goal_run).started_at,
+      select: count(hr.id)
+    )
+  end
+
+  defp goal_spend_query do
+    from(tu in TokenUsage,
+      where:
+        tu.company_id == parent_as(:goal_run).company_id and
+          tu.goal_id == parent_as(:goal_run).goal_id and
+          tu.inserted_at >= parent_as(:goal_run).started_at,
+      select: coalesce(sum(tu.cost_usd), 0)
+    )
   end
 end

@@ -669,6 +669,176 @@ defmodule Cympho.GoalRunsTest do
 
       assert GoalRuns.latest_ceo_update(run) == nil
     end
+
+    test "closed_goal_ids/0 leaves out goals with no run and goals under their limits",
+         %{company: company, project: project, goal: goal} do
+      {:ok, no_run} =
+        Goals.create_goal(%{title: "No run", company_id: company.id, project_id: project.id})
+
+      goal_run!(company, goal, %{max_runs: 5, spend_limit_usd: Decimal.new("10")})
+
+      closed = GoalRuns.closed_goal_ids()
+      refute goal.id in closed
+      refute no_run.id in closed
+    end
+
+    test "closed_goal_ids/0 closes the goal of a paused run", %{company: company, goal: goal} do
+      goal_run!(company, goal, %{status: :paused, paused_at: now()})
+      assert goal.id in GoalRuns.closed_goal_ids()
+    end
+
+    test "closed_goal_ids/0 closes the goal of an ended run until it is acknowledged",
+         %{company: company, goal: goal} do
+      run = goal_run!(company, goal, %{status: :ended, stop_reason: :deadline, ended_at: now()})
+      assert goal.id in GoalRuns.closed_goal_ids()
+
+      {1, _} =
+        Repo.update_all(from(r in GoalRun, where: r.id == ^run.id), set: [acknowledged_at: now()])
+
+      refute goal.id in GoalRuns.closed_goal_ids()
+    end
+
+    test "closed_goal_ids/0 closes the goal of a running run past its stop date",
+         %{company: company, goal: goal} do
+      goal_run!(company, goal, %{stop_on: DateTime.add(now(), -60, :second)})
+      assert goal.id in GoalRuns.closed_goal_ids()
+    end
+
+    test "closed_goal_ids/0 closes the goal of a running run at its run total",
+         %{company: company, project: project, goal: goal, cto: cto} do
+      t = now()
+      goal_run!(company, goal, %{max_runs: 2, started_at: DateTime.add(t, -600, :second)})
+      task = goal_task!(company, goal)
+
+      agent_run!(cto, task, %{started_at: DateTime.add(t, -300, :second)})
+      agent_run!(cto, task, %{started_at: DateTime.add(t, -3_600, :second)})
+      refute goal.id in GoalRuns.closed_goal_ids()
+
+      {:ok, other_goal} =
+        Goals.create_goal(%{
+          title: "Other mission",
+          company_id: company.id,
+          project_id: project.id
+        })
+
+      other_task = goal_task!(company, other_goal)
+      agent_run!(cto, other_task, %{started_at: DateTime.add(t, -300, :second)})
+      refute goal.id in GoalRuns.closed_goal_ids()
+
+      unique = System.unique_integer([:positive])
+
+      {:ok, foreign_company} =
+        Companies.create_company(%{name: "Foreign Co #{unique}", slug: "foreign-co-#{unique}"})
+
+      # Only the run's company differs; the issue still belongs to this company and goal.
+      agent_run!(cto, task, %{
+        company_id: foreign_company.id,
+        started_at: DateTime.add(t, -300, :second)
+      })
+
+      refute goal.id in GoalRuns.closed_goal_ids()
+
+      # Historical cross-company link bypassing Issue.changeset/2 company check.
+      foreign_task =
+        Repo.insert!(%Issue{
+          company_id: foreign_company.id,
+          goal_id: goal.id,
+          status: :todo,
+          title: "Foreign initiative"
+        })
+
+      # Only the issue's company differs; this run still belongs to the target company.
+      agent_run!(cto, foreign_task, %{
+        company_id: company.id,
+        started_at: DateTime.add(t, -300, :second)
+      })
+
+      refute goal.id in GoalRuns.closed_goal_ids()
+
+      agent_run!(cto, task, %{status: "failed", started_at: DateTime.add(t, -200, :second)})
+      assert goal.id in GoalRuns.closed_goal_ids()
+    end
+
+    test "closed_goal_ids/0 closes the goal of a running run at its spend",
+         %{company: company, project: project, goal: goal, cto: cto} do
+      run = goal_run!(company, goal, %{spend_limit_usd: Decimal.new("10")})
+      task = goal_task!(company, goal)
+      before = spend!(task, cto, "99")
+
+      {1, _} =
+        Repo.update_all(from(u in TokenUsage, where: u.id == ^before.id),
+          set: [inserted_at: DateTime.add(run.started_at, -1, :second)]
+        )
+
+      refute goal.id in GoalRuns.closed_goal_ids()
+
+      {:ok, other_goal} =
+        Goals.create_goal(%{
+          title: "Other mission",
+          company_id: company.id,
+          project_id: project.id
+        })
+
+      other_task = goal_task!(company, other_goal)
+      spend!(other_task, cto, "99")
+      refute goal.id in GoalRuns.closed_goal_ids()
+
+      unique = System.unique_integer([:positive])
+
+      {:ok, foreign_company} =
+        Companies.create_company(%{name: "Foreign Co #{unique}", slug: "foreign-co-#{unique}"})
+
+      # Historical usage belonging to another company but linked to this goal.
+      Repo.insert!(%TokenUsage{
+        company_id: foreign_company.id,
+        goal_id: goal.id,
+        provider: "claude_code",
+        model: "unknown",
+        cost_usd: Decimal.new("99"),
+        inserted_at: DateTime.add(run.started_at, 1, :second)
+      })
+
+      refute goal.id in GoalRuns.closed_goal_ids()
+
+      spend!(task, cto, "9.99")
+      refute goal.id in GoalRuns.closed_goal_ids()
+
+      spend!(task, cto, "0.01")
+      assert goal.id in GoalRuns.closed_goal_ids()
+    end
+
+    test "closed_goal_ids/0 reads only the newest run of a goal", %{company: company, goal: goal} do
+      t = now()
+
+      goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :deadline,
+        started_at: DateTime.add(t, -7_200, :second),
+        ended_at: DateTime.add(t, -3_600, :second)
+      })
+
+      goal_run!(company, goal, %{started_at: DateTime.add(t, -60, :second)})
+
+      refute goal.id in GoalRuns.closed_goal_ids()
+    end
+
+    test "closed_goal_ids_query/0 works as a subquery of an issue query",
+         %{company: company, goal: goal} do
+      goal_run!(company, goal, %{status: :paused, paused_at: now()})
+      inside = goal_task!(company, goal)
+      outside = goal_task!(company, goal, %{goal_id: nil})
+
+      ids =
+        from(i in Issue,
+          where: i.company_id == ^company.id,
+          where: is_nil(i.goal_id) or i.goal_id not in subquery(GoalRuns.closed_goal_ids_query()),
+          select: i.id
+        )
+        |> Repo.all()
+
+      assert outside.id in ids
+      refute inside.id in ids
+    end
   end
 
   describe "GoalRun" do
