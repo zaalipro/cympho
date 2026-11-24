@@ -696,6 +696,189 @@ defmodule Cympho.Orchestrator.BacklogPlannerConcurrencyTest do
     end)
   end
 
+  test "concurrent Stop against planning-task rotation (> 200 comments) " <>
+         "blocks Stop until commit and leaves the run ended with no open planning task",
+       %{company: company, goal: goal, user: user} do
+    run = GoalRunsFixtures.goal_run!(company, goal)
+    assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+    first_id = Repo.get!(GoalRun, run.id).planning_issue_id
+    assert is_binary(first_id)
+    now = DateTime.utc_now()
+
+    rows =
+      for n <- 1..201 do
+        %{
+          id: Ecto.UUID.generate(),
+          body: "Planning note #{n}",
+          author_type: "system",
+          author_id: "00000000-0000-0000-0000-000000000000",
+          issue_id: first_id,
+          inserted_at: now,
+          updated_at: now
+        }
+      end
+
+    {201, _} = Repo.insert_all(Cympho.Comments.Comment, rows)
+
+    parent = self()
+    gate = :atomics.new(1, [])
+
+    with_mocks([
+      {Cympho.AuditTrail, [:passthrough],
+       [record_event: fn _attrs -> {:ok, %Cympho.AuditTrail.AuditEvent{}} end]},
+      {GoalRuns, [:passthrough],
+       [
+         put_planning_issue: fn target_run, issue_id ->
+           res = passthrough([target_run, issue_id])
+
+           if target_run.id == run.id and :atomics.compare_exchange(gate, 1, 0, 1) == :ok do
+             %{rows: [[backend_pid]]} = Repo.query!("SELECT pg_backend_pid()")
+             send(parent, {:db_backend, self(), backend_pid})
+             send(parent, {:put_barrier, self(), issue_id})
+
+             receive do
+               :proceed -> res
+             end
+           else
+             res
+           end
+         end
+       ]}
+    ]) do
+      with_planner_db_worker(
+        fn ->
+          result = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+          send(parent, {:planner_result, self(), result})
+        end,
+        fn {planner, planner_ref} ->
+          created_issue_id =
+            receive do
+              {:put_barrier, ^planner, issue_id} ->
+                issue_id
+
+              {:DOWN, ^planner_ref, :process, ^planner, reason} ->
+                flunk(
+                  "expected rotation GoalRuns.put_planning_issue/2 barrier; " <>
+                    "planner exited #{inspect(reason)}"
+                )
+            after
+              5_000 ->
+                flunk("timed out waiting for rotation GoalRuns.put_planning_issue/2 barrier")
+            end
+
+          refute created_issue_id == first_id
+
+          # Only database visibility is asserted; issue publications may already have escaped.
+          assert Issues.get_issue!(first_id).status == :todo
+          assert Repo.get(Issue, created_issue_id) == nil
+
+          with_planner_db_worker(
+            fn ->
+              %{rows: [[backend_pid]]} = Repo.query!("SELECT pg_backend_pid()")
+              send(parent, {:db_backend, self(), backend_pid})
+              result = GoalRuns.stop(run, user)
+              send(parent, {:stop_result, self(), result})
+            end,
+            fn {stopper, stopper_ref} ->
+              assert :ok == await_process_blocked_by(stopper, planner, 5_000)
+              send(planner, :proceed)
+
+              assert_receive {:planner_result, ^planner, rotate_result}, 5_000
+              assert_receive {:DOWN, ^planner_ref, :process, ^planner, :normal}, 5_000
+              assert_receive {:stop_result, ^stopper, stop_result}, 5_000
+              assert_receive {:DOWN, ^stopper_ref, :process, ^stopper, :normal}, 5_000
+
+              assert {:ok, %GoalRun{status: :ended}} = stop_result
+
+              # Both open: wake; ended run: skip ended; Stop between run and task reads: skip busy.
+              assert rotate_result in [
+                       %{checked: 1, waked: 1},
+                       %{checked: 1, skipped_run_ended: 1},
+                       %{checked: 1, skipped_busy: 1}
+                     ]
+
+              ended = Repo.get!(GoalRun, run.id)
+              assert ended.status == :ended
+              assert ended.planning_issue_id == created_issue_id
+              assert Issues.get_issue!(first_id).status == :cancelled
+              assert Repo.get!(Issue, created_issue_id).status == :cancelled
+
+              refute Repo.exists?(
+                       from i in Issue,
+                         where:
+                           i.company_id == ^company.id and i.origin_type == "backlog_planner" and
+                             i.status not in [:done, :cancelled]
+                     )
+            end
+          )
+        end
+      )
+    end
+  end
+
+  @tag :capture_log
+  test "rotation rolls back database changes when put_planning_issue refuses",
+       %{company: company, goal: goal, ceo: ceo} do
+    run = GoalRunsFixtures.goal_run!(company, goal)
+    assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+    first_id = Repo.get!(GoalRun, run.id).planning_issue_id
+    assert is_binary(first_id)
+
+    wake_query =
+      from w in AgentWake,
+        where: w.agent_id == ^ceo.id and w.reason == "mission_idle",
+        order_by: [asc: w.id]
+
+    wakes_before = Repo.all(wake_query)
+    assert [first_wake] = wakes_before
+    assert first_wake.issue_id == first_id
+    assert first_wake.status == "pending"
+    assert first_wake.metadata["goal_run_id"] == run.id
+    now = DateTime.utc_now()
+
+    rows =
+      for n <- 1..201 do
+        %{
+          id: Ecto.UUID.generate(),
+          body: "Planning note #{n}",
+          author_type: "system",
+          author_id: "00000000-0000-0000-0000-000000000000",
+          issue_id: first_id,
+          inserted_at: now,
+          updated_at: now
+        }
+      end
+
+    {201, _} = Repo.insert_all(Cympho.Comments.Comment, rows)
+
+    with_mocks([
+      {Cympho.AuditTrail, [:passthrough],
+       [record_event: fn _attrs -> {:ok, %Cympho.AuditTrail.AuditEvent{}} end]},
+      {GoalRuns, [:passthrough],
+       [
+         put_planning_issue: fn target_run, issue_id ->
+           if target_run.id == run.id,
+             do: {:error, :not_running},
+             else: passthrough([target_run, issue_id])
+         end
+       ]}
+    ]) do
+      assert %{checked: 1, errors: 1, error: :not_running} =
+               BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+    end
+
+    assert Repo.get!(GoalRun, run.id).planning_issue_id == first_id
+    assert Issues.get_issue!(first_id).status == :todo
+    assert Repo.all(wake_query) == wakes_before
+
+    assert Repo.aggregate(
+             from(i in Issue,
+               where: i.company_id == ^company.id and i.origin_type == "backlog_planner"
+             ),
+             :count
+           ) == 1
+  end
+
   defp await_process_blocked_by(worker, blocker, timeout_ms) do
     worker_backend = backend_pid_for(worker, timeout_ms)
     blocker_backend = backend_pid_for(blocker, timeout_ms)

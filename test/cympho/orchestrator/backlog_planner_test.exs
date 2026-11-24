@@ -681,6 +681,366 @@ defmodule Cympho.Orchestrator.BacklogPlannerTest do
                  where: i.company_id == ^company.id and i.origin_type == "backlog_planner"
              )
     end
+
+    test "a planning task past 200 comments is cancelled and replaced",
+         %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      first_id = Repo.get!(GoalRun, run.id).planning_issue_id
+      assert [first_wake] = pending_wakes(ceo.id, "mission_idle")
+      assert first_wake.issue_id == first_id
+      assert first_wake.metadata["goal_run_id"] == run.id
+
+      other = GoalRunsFixtures.goal_task!(company, goal, %{status: :backlog})
+      now = DateTime.utc_now()
+
+      rows =
+        for {issue_id, count} <- [{first_id, 200}, {other.id, 201}], n <- 1..count do
+          %{
+            id: Ecto.UUID.generate(),
+            body: "Planning note #{n}",
+            author_type: "system",
+            author_id: "00000000-0000-0000-0000-000000000000",
+            issue_id: issue_id,
+            inserted_at: now,
+            updated_at: now
+          }
+        end
+
+      {401, _} = Repo.insert_all(Cympho.Comments.Comment, rows)
+
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      assert Repo.get!(GoalRun, run.id).planning_issue_id == first_id
+      assert Issues.get_issue!(first_id).status == :todo
+      assert [reused_wake] = pending_wakes(ceo.id, "mission_idle")
+      assert reused_wake.id == first_wake.id
+
+      Repo.insert!(%Cympho.Comments.Comment{
+        body: "Planning note 201",
+        author_type: "system",
+        author_id: "00000000-0000-0000-0000-000000000000",
+        issue_id: first_id
+      })
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+               %{checked: 1, waked: 1}
+
+      second_id = Repo.get!(GoalRun, run.id).planning_issue_id
+      refute second_id == first_id
+      assert Issues.get_issue!(first_id).status == :cancelled
+
+      second = Issues.get_issue!(second_id)
+      assert second.goal_id == goal.id
+      assert second.origin_type == "backlog_planner"
+      assert second.origin_id == company.id
+      assert second.assignee_id == ceo.id
+      assert second.status == :todo
+      assert Repo.get!(AgentWake, first_wake.id).status == "cancelled"
+      assert [replacement_wake] = pending_wakes(ceo.id, "mission_idle")
+      refute replacement_wake.id == first_wake.id
+      assert replacement_wake.agent_id == ceo.id
+      assert replacement_wake.issue_id == second_id
+      assert replacement_wake.metadata["goal_run_id"] == run.id
+    end
+
+    # After a seed the planning task is parked (:blocked); rotation must work from
+    # every open status the task can be left in, not only from :todo.
+    for status <- [:blocked, :in_progress, :in_review] do
+      @tag status: status
+      test "an idle #{status} planning task past 200 comments is cancelled and replaced",
+           %{company: company, goal: goal, ceo: ceo, status: status} do
+        {run, planning} =
+          attached_run_planning_task!(company, goal, ceo, %{
+            status: status,
+            monitor_state: %{"decomposition_parked" => true, "decomposition_owner_id" => ceo.id}
+          })
+
+        assert planning.status == status
+        now = DateTime.utc_now()
+
+        rows =
+          for n <- 1..201 do
+            %{
+              id: Ecto.UUID.generate(),
+              body: "Planning note #{n}",
+              author_type: "system",
+              author_id: "00000000-0000-0000-0000-000000000000",
+              issue_id: planning.id,
+              inserted_at: now,
+              updated_at: now
+            }
+          end
+
+        {201, _} = Repo.insert_all(Cympho.Comments.Comment, rows)
+
+        assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+                 %{checked: 1, waked: 1}
+
+        new_id = Repo.get!(GoalRun, run.id).planning_issue_id
+        refute new_id == planning.id
+        assert Issues.get_issue!(planning.id).status == :cancelled
+
+        replacement = Issues.get_issue!(new_id)
+        assert replacement.status == :todo
+        assert replacement.goal_id == goal.id
+        assert replacement.assignee_id == ceo.id
+        assert replacement.monitor_state in [nil, %{}]
+
+        assert [wake] = pending_wakes(ceo.id, "mission_idle")
+        assert wake.issue_id == new_id
+      end
+    end
+
+    @tag :capture_log
+    test "rotation refuses a registered controller without changing the planning task",
+         %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      planning_id = Repo.get!(GoalRun, run.id).planning_issue_id
+      now = DateTime.utc_now()
+
+      rows =
+        for n <- 1..201 do
+          %{
+            id: Ecto.UUID.generate(),
+            body: "Planning note #{n}",
+            author_type: "system",
+            author_id: "00000000-0000-0000-0000-000000000000",
+            issue_id: planning_id,
+            inserted_at: now,
+            updated_at: now
+          }
+        end
+
+      {201, _} = Repo.insert_all(Cympho.Comments.Comment, rows)
+      planning = Repo.get!(Cympho.Issues.Issue, planning_id)
+      wakes_before = pending_wakes(ceo.id, "mission_idle")
+      assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(planning_id)
+
+      refute Repo.exists?(
+               from r in Cympho.HeartbeatEngine.Run,
+                 where:
+                   r.issue_id == ^planning_id and r.status in ["pending", "queued", "running"]
+             )
+
+      # This process stands in for the registered controller; no provider work is started.
+      {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, planning_id, nil)
+
+      try do
+        assert Cympho.Orchestrator.whereis(planning_id) == self()
+
+        assert %{checked: 1, errors: 1, error: :planning_issue_in_use} =
+                 BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+
+        assert Repo.get!(GoalRun, run.id).planning_issue_id == planning_id
+        assert Repo.get!(Cympho.Issues.Issue, planning_id) == planning
+        assert pending_wakes(ceo.id, "mission_idle") == wakes_before
+
+        assert [^planning_id] =
+                 Repo.all(
+                   from i in Cympho.Issues.Issue,
+                     where: i.company_id == ^company.id and i.origin_type == "backlog_planner",
+                     select: i.id
+                 )
+      after
+        Registry.unregister(Cympho.OrchestratorRegistry, planning_id)
+      end
+    end
+
+    @tag :capture_log
+    test "rotation propagates cancellation refusal without a replacement or pointer change",
+         %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      planning_id = Repo.get!(GoalRun, run.id).planning_issue_id
+      now = DateTime.utc_now()
+
+      rows =
+        for n <- 1..201 do
+          %{
+            id: Ecto.UUID.generate(),
+            body: "Planning note #{n}",
+            author_type: "system",
+            author_id: "00000000-0000-0000-0000-000000000000",
+            issue_id: planning_id,
+            inserted_at: now,
+            updated_at: now
+          }
+        end
+
+      {201, _} = Repo.insert_all(Cympho.Comments.Comment, rows)
+      planning = Repo.get!(Cympho.Issues.Issue, planning_id)
+      wakes_before = pending_wakes(ceo.id, "mission_idle")
+
+      with_mock Issues, [:passthrough],
+        transition_issue: fn issue, status ->
+          if issue.id == planning_id and status == :cancelled,
+            do: {:error, :invalid_transition},
+            else: passthrough([issue, status])
+        end do
+        assert %{checked: 1, errors: 1, error: :invalid_transition} =
+                 BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      end
+
+      assert Repo.get!(GoalRun, run.id).planning_issue_id == planning_id
+      assert Repo.get!(Cympho.Issues.Issue, planning_id) == planning
+      assert pending_wakes(ceo.id, "mission_idle") == wakes_before
+
+      assert [^planning_id] =
+               Repo.all(
+                 from i in Cympho.Issues.Issue,
+                   where: i.company_id == ^company.id and i.origin_type == "backlog_planner",
+                   select: i.id
+               )
+    end
+
+    @tag :capture_log
+    test "rotation refuses when a worker remains without a controller",
+         %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      planning_id = Repo.get!(GoalRun, run.id).planning_issue_id
+      planning = Issues.get_issue!(planning_id)
+      heartbeat = GoalRunsFixtures.agent_run!(ceo, planning)
+
+      {:ok, _} =
+        Issues.update_issue(planning, %{
+          status: :in_progress,
+          checkout_run_id: heartbeat.id,
+          checked_out_at: DateTime.utc_now() |> DateTime.truncate(:second)
+        })
+
+      now = DateTime.utc_now()
+
+      rows =
+        for n <- 1..201 do
+          %{
+            id: Ecto.UUID.generate(),
+            body: "Planning note #{n}",
+            author_type: "system",
+            author_id: "00000000-0000-0000-0000-000000000000",
+            issue_id: planning_id,
+            inserted_at: now,
+            updated_at: now
+          }
+        end
+
+      {201, _} = Repo.insert_all(Cympho.Comments.Comment, rows)
+      ownership_before = Repo.get!(Cympho.Issues.Issue, planning_id)
+      heartbeat_before = Repo.get!(Cympho.HeartbeatEngine.Run, heartbeat.id)
+      wakes_before = pending_wakes(ceo.id, "mission_idle")
+      session_id = make_ref()
+
+      worker =
+        Cympho.AdapterSessions.spawn_registered(
+          session_id,
+          [runtime_issue_id: planning_id],
+          fn ->
+            receive do
+              :finish_cleanup -> :ok
+            end
+          end
+        )
+
+      on_exit(fn -> stop_planner_test_worker(worker, planning_id) end)
+
+      try do
+        assert Cympho.Orchestrator.whereis(planning_id) == nil
+        assert {:ok, [^worker]} = Cympho.AdapterSessions.owners_for_issue(planning_id)
+
+        # A completed heartbeat carries checkout metadata but is not a second refusal reason.
+        refute Repo.exists?(
+                 from r in Cympho.HeartbeatEngine.Run,
+                   where:
+                     r.issue_id == ^planning_id and r.status in ["pending", "queued", "running"]
+               )
+
+        assert %{checked: 1, errors: 1, error: :planning_issue_in_use} =
+                 BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+
+        assert Repo.get!(GoalRun, run.id).planning_issue_id == planning_id
+        assert Repo.get!(Cympho.Issues.Issue, planning_id) == ownership_before
+        assert Repo.get!(Cympho.HeartbeatEngine.Run, heartbeat.id) == heartbeat_before
+        assert {:ok, [^worker]} = Cympho.AdapterSessions.owners_for_issue(planning_id)
+        assert pending_wakes(ceo.id, "mission_idle") == wakes_before
+
+        assert [^planning_id] =
+                 Repo.all(
+                   from i in Cympho.Issues.Issue,
+                     where: i.company_id == ^company.id and i.origin_type == "backlog_planner",
+                     select: i.id
+                 )
+      after
+        stop_planner_test_worker(worker, planning_id)
+      end
+    end
+
+    @tag :capture_log
+    test "rotation retains active heartbeat ownership with no controller or worker",
+         %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      planning_id = Repo.get!(GoalRun, run.id).planning_issue_id
+      now = DateTime.utc_now()
+
+      rows =
+        for n <- 1..201 do
+          %{
+            id: Ecto.UUID.generate(),
+            body: "Planning note #{n}",
+            author_type: "system",
+            author_id: "00000000-0000-0000-0000-000000000000",
+            issue_id: planning_id,
+            inserted_at: now,
+            updated_at: now
+          }
+        end
+
+      {201, _} = Repo.insert_all(Cympho.Comments.Comment, rows)
+      assert Cympho.Orchestrator.whereis(planning_id) == nil
+      assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(planning_id)
+      wakes_before = pending_wakes(ceo.id, "mission_idle")
+
+      for status <- ["pending", "queued", "running"] do
+        planning = Issues.get_issue!(planning_id)
+
+        heartbeat =
+          GoalRunsFixtures.agent_run!(ceo, planning, %{status: status, completed_at: nil})
+
+        {:ok, _} =
+          Issues.update_issue(planning, %{
+            status: :in_progress,
+            checkout_run_id: heartbeat.id,
+            checked_out_at: DateTime.utc_now() |> DateTime.truncate(:second)
+          })
+
+        ownership_before = Repo.get!(Cympho.Issues.Issue, planning_id)
+        heartbeat_before = Repo.get!(Cympho.HeartbeatEngine.Run, heartbeat.id)
+
+        assert %{checked: 1, errors: 1, error: :planning_issue_in_use} =
+                 BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+
+        assert Repo.get!(GoalRun, run.id).planning_issue_id == planning_id
+        assert Repo.get!(Cympho.Issues.Issue, planning_id) == ownership_before
+        assert Repo.get!(Cympho.HeartbeatEngine.Run, heartbeat.id) == heartbeat_before
+        assert pending_wakes(ceo.id, "mission_idle") == wakes_before
+
+        assert [^planning_id] =
+                 Repo.all(
+                   from i in Cympho.Issues.Issue,
+                     where: i.company_id == ^company.id and i.origin_type == "backlog_planner",
+                     select: i.id
+                 )
+
+        # Retire only this fixture row so each next status is the sole active heartbeat.
+        heartbeat
+        |> Ecto.Changeset.change(%{
+          status: "completed",
+          completed_at: DateTime.utc_now() |> DateTime.truncate(:second)
+        })
+        |> Repo.update!()
+      end
+    end
   end
 
   defp attached_run_planning_task!(company, goal, ceo, attrs \\ %{}) do

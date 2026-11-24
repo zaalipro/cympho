@@ -33,6 +33,7 @@ defmodule Cympho.Orchestrator.BacklogPlanner do
   alias Cympho.Agents
   alias Cympho.Companies
   alias Cympho.Companies.Company
+  alias Cympho.Comments.Comment
   alias Cympho.Goals.Goal
   alias Cympho.Issues
   alias Cympho.Issues.Issue
@@ -58,6 +59,9 @@ defmodule Cympho.Orchestrator.BacklogPlanner do
   @blocked_resume_wake_reasons ["escalation_from_subordinate", "issue_children_completed"]
 
   @planning_issue_description "Synthetic planning issue. Cympho re-uses this issue whenever the company is idle but has live mission goals — the CEO operates on it to seed the next initiatives. Do NOT close this issue manually; the planner will clear and re-use it."
+
+  # Spec section 7: the run's planning task is rotated so its history stays short.
+  @planning_issue_comment_limit 200
 
   ## Client API
 
@@ -577,9 +581,16 @@ defmodule Cympho.Orchestrator.BacklogPlanner do
   # planning cost is charged to the goal and nothing carries over between runs.
   defp ensure_run_planning_issue(%GoalRun{} = run, ceo) do
     case open_run_planning_issue(run) do
-      nil -> create_run_planning_issue(run, ceo)
-      %Issue{} = issue -> reset_run_planning_issue(issue, ceo)
-      {:error, reason} -> {:error, reason}
+      nil ->
+        create_run_planning_issue(run, ceo)
+
+      %Issue{} = issue ->
+        if planning_comment_count(issue.id) > @planning_issue_comment_limit,
+          do: rotate_run_planning_issue(run, issue, ceo),
+          else: reset_run_planning_issue(issue, ceo)
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -666,6 +677,17 @@ defmodule Cympho.Orchestrator.BacklogPlanner do
           end
       end
     end
+  end
+
+  defp rotate_run_planning_issue(%GoalRun{} = run, %Issue{} = issue, ceo) do
+    with :ok <- ensure_run_planning_issue_unused(issue),
+         {:ok, _cancelled} <- Issues.transition_issue(issue, :cancelled) do
+      create_run_planning_issue(run, ceo)
+    end
+  end
+
+  defp planning_comment_count(issue_id) do
+    Repo.one(from c in Comment, where: c.issue_id == ^issue_id, select: count(c.id)) || 0
   end
 
   ## Server callbacks
