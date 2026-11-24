@@ -7,6 +7,16 @@ defmodule Cympho.Orchestrator.BacklogPlannerTest do
   alias Cympho.Orchestrator.BacklogPlanner
   alias Cympho.Wakes.AgentWake
   import Ecto.Query
+  import Mock
+
+  alias Cympho.AdapterSessions
+  alias Cympho.Agents
+  alias Cympho.GoalRuns
+  alias Cympho.GoalRuns.GoalRun
+  alias Cympho.GoalRunsFixtures
+  alias Cympho.HeartbeatEngine.Run
+  alias Cympho.Issues.Issue
+  alias Cympho.Wakes
 
   setup do
     {:ok,
@@ -187,6 +197,586 @@ defmodule Cympho.Orchestrator.BacklogPlannerTest do
       {:ok, reset} = BacklogPlanner.ensure_planning_issue(company.id, ceo)
       assert reset.id == in_progress.id
       assert reset.status == :todo
+    end
+  end
+
+  describe "plan_one_company/2 — hands-off run" do
+    # These tests need a company with an owner and a run. The keys below
+    # replace the module setup's company, CEO and goal.
+    setup do
+      fixture = GoalRunsFixtures.mission_company!()
+      cancel_all_issues(fixture.company.id)
+      Map.take(fixture, [:company, :goal, :ceo, :user, :project])
+    end
+
+    test "a running run plans only its own goal, on a planning task that carries the goal id",
+         %{company: company, goal: goal, ceo: ceo, project: project} do
+      {:ok, second} = Goals.create_goal(%{title: "Second mission", company_id: company.id})
+      assert second.goal_type == :mission
+      _other_work = GoalRunsFixtures.goal_task!(company, second)
+      run = GoalRunsFixtures.goal_run!(company, goal)
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+               %{checked: 1, waked: 1}
+
+      %GoalRun{planning_issue_id: planning_id} = Repo.get!(GoalRun, run.id)
+      planning = Issues.get_issue!(planning_id)
+      assert planning.goal_id == goal.id
+      assert planning.title == "Mission Planning"
+      assert planning.priority == :high
+      assert planning.project_id == project.id
+      assert planning.origin_type == "backlog_planner"
+      assert planning.origin_id == company.id
+      assert planning.assignee_id == ceo.id
+      assert planning.assigned_role == "ceo"
+      assert planning.status == :todo
+
+      assert [wake] = pending_wakes(ceo.id, "mission_idle")
+      assert wake.issue_id == planning_id
+      assert wake.metadata["goal_run_id"] == run.id
+      assert wake.metadata["company_id"] == company.id
+      assert is_binary(wake.metadata["swept_at"])
+
+      refute Repo.exists?(
+               from i in Cympho.Issues.Issue,
+                 where:
+                   i.company_id == ^company.id and i.origin_type == "backlog_planner" and
+                     is_nil(i.goal_id)
+             )
+    end
+
+    test "busy means moving work under the run's goal; the planning task does not count",
+         %{company: company, goal: goal} do
+      GoalRunsFixtures.goal_run!(company, goal)
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+
+      for status <- [:todo, :in_progress, :in_review] do
+        task = GoalRunsFixtures.goal_task!(company, goal, %{status: status})
+
+        assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+                 %{checked: 1, skipped_busy: 1}
+
+        {:ok, _} = Issues.transition_issue(task, :cancelled)
+      end
+
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+    end
+
+    test "a blocked goal task counts as busy only with a pending resume wake",
+         %{company: company, goal: goal, ceo: ceo} do
+      GoalRunsFixtures.goal_run!(company, goal)
+
+      blocked =
+        GoalRunsFixtures.goal_task!(company, goal, %{status: :blocked, assignee_id: ceo.id})
+
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+
+      # The previous mission_idle wake is pending, but is not a resume wake.
+      assert [planning_wake] = pending_wakes(ceo.id, "mission_idle")
+      assert planning_wake.issue_id != blocked.id
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+
+      other = GoalRunsFixtures.goal_task!(company, goal, %{status: :backlog})
+
+      for reason <- ["issue_children_completed", "escalation_from_subordinate"] do
+        {:ok, _other_wake} =
+          Wakes.do_wake_agent(ceo.id, other.id, reason, "system", nil, %{})
+
+        assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+
+        # Same issue and pending, but the wrong reason must not count either.
+        {:ok, _comment_wake} =
+          Wakes.do_wake_agent(ceo.id, blocked.id, "issue_commented", "system", nil, %{})
+
+        assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+
+        {:ok, resume_wake} =
+          Wakes.do_wake_agent(ceo.id, blocked.id, reason, "system", nil, %{})
+
+        assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+                 %{checked: 1, skipped_busy: 1}
+
+        resume_wake
+        |> AgentWake.changeset(%{
+          status: "consumed",
+          consumed_at: DateTime.utc_now() |> DateTime.truncate(:second)
+        })
+        |> Repo.update!()
+
+        assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      end
+    end
+
+    test "each run gets its own planning task", %{company: company, goal: goal} do
+      first_run = GoalRunsFixtures.goal_run!(company, goal)
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      first_id = Repo.get!(GoalRun, first_run.id).planning_issue_id
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      Repo.update_all(from(r in GoalRun, where: r.id == ^first_run.id),
+        set: [status: :ended, stop_reason: :owner_stopped, ended_at: now, acknowledged_at: now]
+      )
+
+      second_run = GoalRunsFixtures.goal_run!(company, goal)
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      second_id = Repo.get!(GoalRun, second_run.id).planning_issue_id
+
+      assert is_binary(first_id) and is_binary(second_id)
+      refute second_id == first_id
+      assert Issues.get_issue!(second_id).goal_id == goal.id
+    end
+
+    for status <- [:cancelled, :done] do
+      @tag terminal_status: status
+      test "a #{status} planning task is replaced rather than reused",
+           %{company: company, goal: goal, ceo: ceo, terminal_status: status} do
+        {run, old} = attached_run_planning_task!(company, goal, ceo, %{status: status})
+        assert old.status == status
+
+        assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+                 %{checked: 1, waked: 1}
+
+        new_id = Repo.get!(GoalRun, run.id).planning_issue_id
+        refute new_id == old.id
+        planning = Repo.get!(Issue, new_id)
+        assert planning.status == :todo
+        assert planning.goal_id == goal.id
+        assert planning.origin_type == "backlog_planner"
+        assert planning.origin_id == company.id
+        assert planning.assignee_id == ceo.id
+        assert Repo.get!(Issue, old.id) == old
+        assert [wake] = pending_wakes(ceo.id, "mission_idle")
+        assert wake.issue_id == new_id
+      end
+    end
+
+    test "a paused CEO is skipped", %{company: company, goal: goal, ceo: ceo, user: user} do
+      {:ok, _} = Agents.pause_agent(ceo, "Paused by the owner", paused_by_user_id: user.id)
+      GoalRunsFixtures.goal_run!(company, goal)
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+               %{checked: 1, skipped_ceo_paused: 1}
+
+      assert pending_wakes(ceo.id, "mission_idle") == []
+    end
+
+    test "a runtime-only CEO pause creates no planning task or wake",
+         %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      refute ceo.governance_status == "paused"
+
+      {1, _} =
+        Repo.update_all(from(a in Cympho.Agents.Agent, where: a.id == ^ceo.id),
+          set: [status: :paused]
+        )
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+               %{checked: 1, skipped_ceo_paused: 1}
+
+      assert Repo.get!(GoalRun, run.id).planning_issue_id == nil
+      assert pending_wakes(ceo.id, "mission_idle") == []
+
+      refute Repo.exists?(
+               from i in Issue,
+                 where: i.company_id == ^company.id and i.origin_type == "backlog_planner"
+             )
+    end
+
+    test "an idle CEO paused by governance creates no planning task or wake",
+         %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+
+      {1, _} =
+        Repo.update_all(from(a in Cympho.Agents.Agent, where: a.id == ^ceo.id),
+          set: [status: :idle, governance_status: "paused"]
+        )
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+               %{checked: 1, skipped_ceo_paused: 1}
+
+      assert Repo.get!(GoalRun, run.id).planning_issue_id == nil
+      assert pending_wakes(ceo.id, "mission_idle") == []
+
+      refute Repo.exists?(
+               from i in Issue,
+                 where: i.company_id == ^company.id and i.origin_type == "backlog_planner"
+             )
+    end
+
+    test "a paused run is skipped", %{company: company, goal: goal, ceo: ceo} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      GoalRunsFixtures.goal_run!(company, goal, %{status: :paused, paused_at: now})
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+               %{checked: 1, skipped_run_paused: 1}
+
+      assert pending_wakes(ceo.id, "mission_idle") == []
+
+      refute Repo.exists?(
+               from i in Cympho.Issues.Issue,
+                 where: i.company_id == ^company.id and i.origin_type == "backlog_planner"
+             )
+    end
+
+    test "the reset clears the decomposition park", %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      planning = Issues.get_issue!(Repo.get!(GoalRun, run.id).planning_issue_id)
+
+      {:ok, _parked} =
+        Issues.update_issue(planning, %{
+          status: :blocked,
+          assignee_id: nil,
+          monitor_state: %{"decomposition_parked" => true, "decomposition_owner_id" => ceo.id}
+        })
+
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+
+      reset = Issues.get_issue!(planning.id)
+      assert reset.status == :todo
+      assert reset.assignee_id == ceo.id
+      refute Map.has_key?(reset.monitor_state, "decomposition_parked")
+      refute Map.has_key?(reset.monitor_state, "decomposition_owner_id")
+    end
+
+    @tag :capture_log
+    test "a retained worker without a controller prevents unchanged-todo reuse",
+         %{company: company, goal: goal, ceo: ceo} do
+      {run, planning} = attached_run_planning_task!(company, goal, ceo)
+      session_id = make_ref()
+
+      worker =
+        AdapterSessions.spawn_registered(session_id, [runtime_issue_id: planning.id], fn ->
+          Process.sleep(:infinity)
+        end)
+
+      on_exit(fn -> stop_planner_test_worker(worker, planning.id) end)
+
+      try do
+        assert Cympho.Orchestrator.whereis(planning.id) == nil
+        assert {:ok, [^worker]} = AdapterSessions.owners_for_issue(planning.id)
+        refute Repo.exists?(from r in Run, where: r.issue_id == ^planning.id)
+        assert_planning_refusal_unchanged(run, planning, :planning_issue_in_use)
+        assert Process.alive?(worker)
+        assert {:ok, [^worker]} = AdapterSessions.owners_for_issue(planning.id)
+      after
+        stop_planner_test_worker(worker, planning.id)
+      end
+    end
+
+    @tag :capture_log
+    test "active heartbeat ownership without a controller prevents a parked reset",
+         %{company: company, goal: goal, ceo: ceo} do
+      {run, planning} =
+        attached_run_planning_task!(company, goal, ceo, %{
+          status: :blocked,
+          monitor_state: %{"decomposition_parked" => true, "decomposition_owner_id" => ceo.id}
+        })
+
+      # One active heartbeat at a time; neither controller nor worker can mask this check.
+      for status <- ["pending", "queued", "running"] do
+        inserted =
+          GoalRunsFixtures.agent_run!(ceo, planning, %{status: status, completed_at: nil})
+
+        # The stored row, not the insert result: the two differ in Decimal scale.
+        heartbeat = Repo.get!(Run, inserted.id)
+
+        {:ok, _} =
+          Issues.update_issue(Repo.get!(Issue, planning.id), %{
+            checkout_run_id: heartbeat.id,
+            checked_out_at: DateTime.utc_now() |> DateTime.truncate(:second)
+          })
+
+        snapshot = Repo.get!(Issue, planning.id)
+        assert Cympho.Orchestrator.whereis(planning.id) == nil
+        assert {:ok, []} = AdapterSessions.owners_for_issue(planning.id)
+        assert_planning_refusal_unchanged(run, snapshot, :planning_issue_in_use)
+        assert Repo.get!(Run, heartbeat.id) == heartbeat
+        Repo.delete!(heartbeat)
+      end
+    end
+
+    for status <- ["completed", "failed", "cancelled"] do
+      @tag heartbeat_status: status
+      test "a #{status} heartbeat with stale checkout fields does not prevent planning-task reuse",
+           %{company: company, goal: goal, ceo: ceo, heartbeat_status: status} do
+        {run, planning} = attached_run_planning_task!(company, goal, ceo, %{status: :in_progress})
+        heartbeat = GoalRunsFixtures.agent_run!(ceo, planning, %{status: status})
+
+        {:ok, checked_out} =
+          Issues.update_issue(planning, %{
+            checkout_run_id: heartbeat.id,
+            checked_out_at: heartbeat.started_at
+          })
+
+        assert checked_out.checkout_run_id == heartbeat.id
+        assert checked_out.checked_out_at == heartbeat.started_at
+        assert Cympho.Orchestrator.whereis(planning.id) == nil
+        assert {:ok, []} = AdapterSessions.owners_for_issue(planning.id)
+
+        assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+                 %{checked: 1, waked: 1}
+
+        assert Repo.get!(GoalRun, run.id).planning_issue_id == planning.id
+        reused = Repo.get!(Issue, planning.id)
+        assert reused.status == :todo
+        assert reused.assignee_id == ceo.id
+        assert reused.checkout_run_id == nil
+        assert reused.checked_out_at == nil
+        assert [wake] = pending_wakes(ceo.id, "mission_idle")
+        assert wake.issue_id == planning.id
+      end
+    end
+
+    @tag :capture_log
+    test "an unavailable ownership ledger prevents unchanged-todo reuse",
+         %{company: company, goal: goal, ceo: ceo} do
+      {run, planning} = attached_run_planning_task!(company, goal, ceo)
+      assert Cympho.Orchestrator.whereis(planning.id) == nil
+      refute Repo.exists?(from r in Run, where: r.issue_id == ^planning.id)
+
+      with_mock AdapterSessions, [:passthrough],
+        owners_for_issue: fn issue_id ->
+          if issue_id == planning.id,
+            do: {:error, :not_started},
+            else: passthrough([issue_id])
+        end do
+        assert_planning_refusal_unchanged(run, planning, :planning_issue_in_use)
+      end
+    end
+
+    @tag :capture_log
+    test "a registered controller alone prevents unchanged-todo reuse",
+         %{company: company, goal: goal, ceo: ceo} do
+      {run, planning} = attached_run_planning_task!(company, goal, ceo)
+      assert {:ok, []} = AdapterSessions.owners_for_issue(planning.id)
+      refute Repo.exists?(from r in Run, where: r.issue_id == ^planning.id)
+      {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, planning.id, nil)
+
+      try do
+        assert Cympho.Orchestrator.whereis(planning.id) == self()
+        assert_planning_refusal_unchanged(run, planning, :planning_issue_in_use)
+        assert Cympho.Orchestrator.whereis(planning.id) == self()
+      after
+        Registry.unregister(Cympho.OrchestratorRegistry, planning.id)
+      end
+    end
+
+    @tag :capture_log
+    test "an attached planning task with its goal cleared is not reset or woken",
+         %{company: company, goal: goal, ceo: ceo} do
+      {run, planning} = attached_run_planning_task!(company, goal, ceo)
+      {:ok, _} = Issues.update_issue(planning, %{goal_id: nil})
+      edited = Repo.get!(Issue, planning.id)
+      assert edited.goal_id == nil
+      assert_planning_refusal_unchanged(run, edited, :planning_issue_identity_mismatch)
+    end
+
+    @tag :capture_log
+    test "an attached planning task with its origin cleared is not busy work or woken",
+         %{company: company, goal: goal, ceo: ceo} do
+      {run, planning} = attached_run_planning_task!(company, goal, ceo)
+      {:ok, _} = Issues.update_issue(planning, %{origin_type: nil})
+      edited = Repo.get!(Issue, planning.id)
+      assert edited.origin_type == nil
+      assert edited.goal_id == goal.id
+      assert_planning_refusal_unchanged(run, edited, :planning_issue_identity_mismatch)
+    end
+
+    test "planning locks company, run, CEO, issue in order without a company lock upgrade",
+         %{company: company, goal: goal} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+
+      {created, creation_locks} =
+        capture_planner_locks(fn ->
+          BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+        end)
+
+      assert created == %{checked: 1, waked: 1}
+      assert is_binary(Repo.get!(GoalRun, run.id).planning_issue_id)
+
+      assert creation_locks == [
+               {"companies", "FOR NO KEY UPDATE"},
+               {"goal_runs", "FOR UPDATE"},
+               {"agents", "FOR NO KEY UPDATE"},
+               {"companies", "FOR NO KEY UPDATE"},
+               {"agents", "FOR UPDATE"}
+             ]
+
+      {reused, reuse_locks} =
+        capture_planner_locks(fn ->
+          BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+        end)
+
+      assert reused == %{checked: 1, waked: 1}
+
+      assert reuse_locks == [
+               {"companies", "FOR NO KEY UPDATE"},
+               {"goal_runs", "FOR UPDATE"},
+               {"agents", "FOR NO KEY UPDATE"},
+               {"issues", "FOR UPDATE"},
+               {"agents", "FOR UPDATE"}
+             ]
+
+      # The final Agent lock belongs to WakeupQueue.enqueue/1, after preparation.
+    end
+
+    test "cooldown prevents a second wake inside the cooldown window",
+         %{company: company, goal: goal, ceo: ceo} do
+      GoalRunsFixtures.goal_run!(company, goal)
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 60_000) ==
+               %{checked: 1, waked: 1}
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 60_000) ==
+               %{checked: 1, skipped_cooldown: 1}
+
+      assert length(pending_wakes(ceo.id, "mission_idle")) == 1
+    end
+
+    test "an unusable CEO (pending approval or terminated) is skipped " <>
+           "without creating a planning task",
+         %{company: company, goal: goal, ceo: ceo} do
+      GoalRunsFixtures.goal_run!(company, goal)
+
+      Repo.update_all(from(a in Cympho.Agents.Agent, where: a.id == ^ceo.id),
+        set: [governance_status: "pending_approval"]
+      )
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+               %{checked: 1, skipped_no_ceo: 1}
+
+      assert pending_wakes(ceo.id, "mission_idle") == []
+
+      refute Repo.exists?(
+               from i in Cympho.Issues.Issue,
+                 where: i.company_id == ^company.id and i.origin_type == "backlog_planner"
+             )
+
+      Repo.update_all(from(a in Cympho.Agents.Agent, where: a.id == ^ceo.id),
+        set: [governance_status: "approved", status: :terminated]
+      )
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+               %{checked: 1, skipped_no_ceo: 1}
+
+      assert pending_wakes(ceo.id, "mission_idle") == []
+    end
+
+    test "a paused company is skipped cleanly", %{company: company, goal: goal, ceo: ceo} do
+      GoalRunsFixtures.goal_run!(company, goal)
+      {:ok, _paused} = Cympho.Companies.pause_company(company)
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+               %{checked: 1, skipped_company_paused: 1}
+
+      assert %{checked: 1, skipped_company_paused: 1} =
+               BacklogPlanner.sweep_companies(company_ids: [company.id], cooldown_ms: 0)
+
+      assert pending_wakes(ceo.id, "mission_idle") == []
+
+      refute Repo.exists?(
+               from i in Cympho.Issues.Issue,
+                 where: i.company_id == ^company.id and i.origin_type == "backlog_planner"
+             )
+    end
+  end
+
+  defp attached_run_planning_task!(company, goal, ceo, attrs \\ %{}) do
+    planning =
+      GoalRunsFixtures.goal_task!(
+        company,
+        goal,
+        Map.merge(
+          %{
+            title: "Mission Planning",
+            status: :todo,
+            assignee_id: ceo.id,
+            assigned_role: "ceo",
+            origin_type: "backlog_planner",
+            origin_id: company.id
+          },
+          attrs
+        )
+      )
+
+    run = GoalRunsFixtures.goal_run!(company, goal)
+    {:ok, run} = GoalRuns.put_planning_issue(run, planning.id)
+    {run, Repo.get!(Issue, planning.id)}
+  end
+
+  defp assert_planning_refusal_unchanged(run, planning, reason) do
+    with_mocks([{Wakes, [:passthrough], []}, {Issues, [:passthrough], []}]) do
+      assert BacklogPlanner.plan_one_company(run.company_id, cooldown_ms: 0) ==
+               %{checked: 1, errors: 1, error: reason}
+
+      assert_not_called(Wakes.wake_for_mission_idle(:_, :_, :_))
+      assert_not_called(Issues.transition_issue(:_, :cancelled))
+    end
+
+    assert Repo.get!(GoalRun, run.id).planning_issue_id == planning.id
+
+    assert Map.take(Repo.get!(Issue, planning.id), Issue.__schema__(:fields)) ==
+             Map.take(planning, Issue.__schema__(:fields))
+
+    refute Repo.exists?(
+             from i in Issue,
+               where: i.company_id == ^run.company_id and i.origin_type == "backlog_planner",
+               where: i.id != ^planning.id
+           )
+
+    assert pending_wakes(planning.assignee_id, "mission_idle") == []
+  end
+
+  defp stop_planner_test_worker(worker, issue_id) do
+    ref = Process.monitor(worker)
+    Process.exit(worker, :kill)
+
+    receive do
+      {:DOWN, ^ref, :process, ^worker, _reason} -> :ok
+    after
+      5_000 -> flunk("retained planner-test worker did not stop")
+    end
+
+    wait_until(fn -> assert {:ok, []} = AdapterSessions.owners_for_issue(issue_id) end)
+  end
+
+  defp capture_planner_locks(fun) do
+    tag = make_ref()
+    parent = self()
+    on_exit(fn -> :telemetry.detach(tag) end)
+
+    :ok =
+      :telemetry.attach(
+        tag,
+        [:cympho, :repo, :query],
+        fn _event, _measurements, metadata, _config ->
+          if self() == parent do
+            case Regex.run(~r/\bFOR (?:NO KEY )?UPDATE\b/, metadata.query) do
+              [mode] -> send(parent, {:planner_lock_query, tag, {metadata.source, mode}})
+              nil -> :ok
+            end
+          end
+        end,
+        nil
+      )
+
+    result =
+      try do
+        fun.()
+      after
+        :telemetry.detach(tag)
+      end
+
+    {result, collect_planner_locks(tag, [])}
+  end
+
+  defp collect_planner_locks(tag, acc) do
+    receive do
+      {:planner_lock_query, ^tag, query} -> collect_planner_locks(tag, [query | acc])
+    after
+      0 -> Enum.reverse(acc)
     end
   end
 

@@ -1480,11 +1480,12 @@ defmodule Cympho.Issues do
 
   defp create_company_scoped_issue(company_id, attrs) do
     Repo.transaction(fn ->
+      # Serialize the counter without blocking company-referencing FK inserts (D46).
       company =
         Repo.one!(
           from c in Company,
             where: c.id == ^company_id,
-            lock: "FOR UPDATE"
+            lock: "FOR NO KEY UPDATE"
         )
 
       attrs =
