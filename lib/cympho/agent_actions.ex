@@ -825,6 +825,14 @@ defmodule Cympho.AgentActions do
     )
   end
 
+  defp maybe_emit_rejection_comment(%Issue{} = issue, {:goal_not_found, goal_id}) do
+    system_comment(
+      issue,
+      "seed_mission_issues rejected: goal_id #{inspect(goal_id)} is not a goal of this company. " <>
+        "Use the id of an active mission goal."
+    )
+  end
+
   defp maybe_emit_rejection_comment(_issue, _reason), do: :ok
 
   # Actions that change the issue's persistent state. After running one of
@@ -2419,15 +2427,15 @@ defmodule Cympho.AgentActions do
         {:error, :missing_goal_id}
 
       true ->
-        case Cympho.Goals.get_goal(goal_id) do
+        # Company-scoped and cast-safe: a malformed or foreign goal id is a
+        # rejection the CEO can fix, not a raised Ecto.Query.CastError that the
+        # batch rescue turns into a non-retriable crash (global change 6).
+        case Cympho.Goals.get_company_goal(issue.company_id, goal_id) do
           {:error, :not_found} ->
             {:error, {:goal_not_found, goal_id}}
 
           {:ok, goal} ->
             cond do
-              not same_company_goal?(issue, goal) ->
-                {:error, {:goal_company_mismatch, goal_id}}
-
               goal.goal_type != :mission ->
                 {:error, {:goal_not_mission, goal.goal_type}}
 
@@ -2439,13 +2447,6 @@ defmodule Cympho.AgentActions do
         end
     end
   end
-
-  # Fail-closed: both issue and goal must share a non-nil company_id.
-  defp same_company_goal?(%Issue{company_id: cid}, %Cympho.Goals.Goal{company_id: cid})
-       when is_binary(cid),
-       do: true
-
-  defp same_company_goal?(_issue, _goal), do: false
 
   defp seed_initiatives(issue, agent, goal, initiatives) do
     base_depth = (issue.request_depth || 0) + 1

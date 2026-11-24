@@ -329,6 +329,47 @@ defmodule Cympho.AgentActions.SeedMissionIssuesTest do
       assert {:error, {:too_many_initiatives, 8}} =
                AgentActions.execute(issue, ceo, actions)
     end
+
+    test "a goal id that is not a goal of this company is a rejection, not a crash",
+         %{ceo: ceo, planning_issue: issue} do
+      {:ok, %{goal: foreign_goal}} =
+        Companies.create_autonomous_company(%{
+          name: "Foreign Co #{System.unique_integer([:positive])}",
+          issue_prefix: "FRN",
+          engineer_count: 1
+        })
+
+      for goal_id <- ["not-a-uuid", foreign_goal.id, Ecto.UUID.generate()] do
+        assert {:error, {:goal_not_found, ^goal_id}} =
+                 AgentActions.execute(issue, ceo, [
+                   %{
+                     "type" => "seed_mission_issues",
+                     "goal_id" => goal_id,
+                     "initiatives" => [
+                       %{
+                         "title" => "Build onboarding flow",
+                         "description" =>
+                           "Context: activation drops before the aha moment.\nDefinition of done: onboarding path is ready for CTO spec review.\nEvidence to inspect: activation baseline, proposed funnel, and owner-facing success signal.",
+                         "role" => "product_manager",
+                         "priority" => "high"
+                       }
+                     ]
+                   }
+                 ])
+      end
+
+      assert AgentActions.retriable_contract_error?({:goal_not_found, "not-a-uuid"})
+
+      assert Enum.any?(Cympho.Comments.list_comments(issue.id), fn comment ->
+               comment.author_type == "system" and
+                 comment.body =~ "seed_mission_issues rejected: goal_id \"not-a-uuid\""
+             end)
+
+      refute Repo.exists?(
+               from i in Issue,
+                 where: i.goal_id == ^foreign_goal.id and i.title == "Build onboarding flow"
+             )
+    end
   end
 
   describe "Wakes.wake_for_mission_idle/3" do
