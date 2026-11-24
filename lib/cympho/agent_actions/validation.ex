@@ -30,6 +30,7 @@ defmodule Cympho.AgentActions.Validation do
   @ask_mode_action_types ~w(comment ask_user_questions)
   @planning_mode_action_types ~w(comment attach_work_product ask_user_questions request_confirmation)
   @interaction_action_types ~w(ask_user_questions request_confirmation)
+  @complete_goal_companion_types ~w(complete_goal comment)
   @blocked_declaration_patterns [
     ~r/(^|\s)\[blocked\]/i,
     ~r/\b(unable|can't|cannot|can not)\s+(to\s+)?(proceed|continue|complete|finish|do|perform)\b/i,
@@ -101,6 +102,34 @@ defmodule Cympho.AgentActions.Validation do
 
       true ->
         :ok
+    end
+  end
+
+  @doc """
+  Only one `complete_goal` is accepted in a batch, beside `comment` actions
+  only (spec 5.2), so its refusal can never roll back a seed or a hire.
+  Called by the parser and again by `Cympho.AgentActions.execute/4` for callers
+  that skip the parser.
+  """
+  def ensure_complete_goal_alone(actions) when is_list(actions) do
+    case Enum.count(actions, &match?(%{"type" => "complete_goal"}, &1)) do
+      0 ->
+        :ok
+
+      1 ->
+        case Enum.find(actions, &(Map.get(&1, "type") not in @complete_goal_companion_types)) do
+          nil ->
+            :ok
+
+          %{"type" => "skip_unsupported", "original_type" => type} ->
+            {:error, {:complete_goal_not_alone, type}}
+
+          action ->
+            {:error, {:complete_goal_not_alone, Map.get(action, "type")}}
+        end
+
+      _ ->
+        {:error, {:complete_goal_not_alone, "complete_goal"}}
     end
   end
 

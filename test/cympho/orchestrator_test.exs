@@ -3385,6 +3385,134 @@ defmodule Cympho.OrchestratorTest do
     end
   end
 
+  describe "complete_goal batch rollback and commit" do
+    setup do
+      %{company: company, goal: goal, ceo: ceo, seed_issues: seed_issues} =
+        Cympho.GoalRunsFixtures.mission_company!()
+
+      for issue <- seed_issues do
+        {:ok, _} = Issues.transition_issue(issue, :cancelled)
+      end
+
+      {:ok, planning} =
+        Issues.create_issue(%{
+          title: "Mission Planning",
+          status: :todo,
+          priority: "high",
+          company_id: company.id,
+          goal_id: goal.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      run = Cympho.GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+      {:ok, planning} = Issues.checkout_issue(planning, ceo, :ceo)
+
+      done =
+        Cympho.GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Ship pricing page",
+          status: :in_progress
+        })
+
+      {:ok, done} = Issues.transition_issue(done, :done)
+
+      %{company: company, goal: goal, ceo: ceo, run: run, planning: planning, done: done}
+    end
+
+    test "a failing trailing comment rolls back complete_goal without leaking callbacks into the next batch",
+         %{company: company, goal: goal, ceo: ceo, run: run, planning: planning, done: done} do
+      run_id = run.id
+      :ok = Cympho.GoalRuns.subscribe(company.id)
+
+      # Direct execution preserves the non-binary body until the comment runs,
+      # after complete_goal. The fallback passes "" to Comments.create_comment/1,
+      # which rejects the required body; a literal "" would instead be a no-op.
+      assert {:error, %Ecto.Changeset{}} =
+               Cympho.AgentActions.execute(planning, ceo, [
+                 %{
+                   "type" => "complete_goal",
+                   "goal_id" => goal.id,
+                   "evidence" => "#{done.identifier} is live."
+                 },
+                 %{"type" => "comment", "body" => []}
+               ])
+
+      assert {:ok, %{status: "active"}} = Cympho.Goals.get_company_goal(company.id, goal.id)
+
+      assert %Cympho.GoalRuns.GoalRun{status: :running, stop_reason: nil, summary: nil} =
+               Repo.get!(Cympho.GoalRuns.GoalRun, run_id)
+
+      assert Issues.get_issue!(planning.id).status == :in_progress
+
+      refute Repo.exists?(
+               from e in Cympho.AuditTrail.AuditEvent,
+                 where: e.company_id == ^company.id and e.event_type == "goal_run_ended"
+             )
+
+      refute_receive {:goal_run_changed, ^run_id}
+
+      # Nothing of the rolled-back batch may wait in this process for a later flush.
+      assert Cympho.HeartbeatEngine.deferred_terminal_effects_snapshot()
+             |> Map.values()
+             |> Enum.all?(&(&1 == []))
+
+      # A subsequent valid batch must commit without replaying rolled-back finish callbacks.
+      assert {:ok, %{results: [%{type: "comment"}]}} =
+               Cympho.AgentActions.execute(planning, ceo, [
+                 %{
+                   "type" => "comment",
+                   "body" => "[owner_update] Retrying closure after the rejected trailing action."
+                 }
+               ])
+
+      assert %Cympho.GoalRuns.GoalRun{status: :running, stop_reason: nil} =
+               Repo.get!(Cympho.GoalRuns.GoalRun, run_id)
+
+      refute Repo.exists?(
+               from e in Cympho.AuditTrail.AuditEvent,
+                 where: e.company_id == ^company.id and e.event_type == "goal_run_ended"
+             )
+
+      refute_receive {:goal_run_changed, ^run_id}
+
+      # Now complete_goal with a valid comment commits cleanly.
+      assert {:ok,
+              %{
+                issue: returned_issue,
+                results: [%{type: "comment"}, %{type: "complete_goal"}]
+              }} =
+               Cympho.AgentActions.execute(planning, ceo, [
+                 %{"type" => "comment", "body" => "[owner_update] Goal met cleanly."},
+                 %{
+                   "type" => "complete_goal",
+                   "goal_id" => goal.id,
+                   "evidence" => "#{done.identifier} is live."
+                 }
+               ])
+
+      assert returned_issue.id == planning.id
+      assert returned_issue.status == :done
+      assert is_nil(returned_issue.assignee_id)
+      assert {:ok, %{status: "completed"}} = Cympho.Goals.get_company_goal(company.id, goal.id)
+
+      assert %Cympho.GoalRuns.GoalRun{status: :ended, stop_reason: :goal_met} =
+               Repo.get!(Cympho.GoalRuns.GoalRun, run_id)
+
+      assert Issues.get_issue!(planning.id).status == :done
+
+      assert Repo.exists?(
+               from e in Cympho.AuditTrail.AuditEvent,
+                 where:
+                   e.company_id == ^company.id and e.event_type == "goal_run_ended" and
+                     e.actor_type == "agent" and e.actor_id == ^ceo.id
+             )
+
+      assert_receive {:goal_run_changed, ^run_id}, 5_000
+    end
+  end
+
   defp registered_session(session_id, recipient_pid, opts) do
     Cympho.AdapterSessions.spawn_registered(session_id, opts, fn ->
       monitor = Process.monitor(recipient_pid)

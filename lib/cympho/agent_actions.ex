@@ -124,6 +124,7 @@ defmodule Cympho.AgentActions do
 
       true ->
         with :ok <- Validation.ensure_no_contradictory_success(actions),
+             :ok <- Validation.ensure_complete_goal_alone(actions),
              :ok <- Validation.ensure_work_mode_actions(issue, actions) do
           do_execute(issue, agent, actions, opts)
         else
@@ -896,6 +897,57 @@ defmodule Cympho.AgentActions do
     )
   end
 
+  defp maybe_emit_rejection_comment(%Issue{} = issue, {:complete_goal_not_alone, action_type}) do
+    system_comment(
+      issue,
+      "complete_goal rejected: send it alone, with only `comment` actions beside it (this batch also had `#{action_type}`). Seed new work or complete the goal, not both."
+    )
+  end
+
+  defp maybe_emit_rejection_comment(%Issue{} = issue, :complete_goal_no_running_run) do
+    system_comment(
+      issue,
+      "complete_goal rejected: this company has no running hands-off run. Report a finished goal with an `[owner_update]` comment instead."
+    )
+  end
+
+  defp maybe_emit_rejection_comment(%Issue{} = issue, :complete_goal_not_planning_task) do
+    system_comment(
+      issue,
+      "complete_goal rejected: emit it only on the hands-off run's own Mission Planning task."
+    )
+  end
+
+  defp maybe_emit_rejection_comment(%Issue{} = issue, {:complete_goal_wrong_goal, goal_id}) do
+    system_comment(
+      issue,
+      "complete_goal rejected: #{inspect(goal_id)} is not the goal of the running hands-off run. Use the goal id from the Hands-off goal block."
+    )
+  end
+
+  defp maybe_emit_rejection_comment(%Issue{} = issue, {:complete_goal_open_work, labels}) do
+    shown = labels |> Enum.take(10) |> Enum.map_join(", ", &to_string/1)
+
+    system_comment(
+      issue,
+      "complete_goal rejected: #{length(labels)} task(s) under this goal are still in todo, in progress, in review, or about to resume (#{shown}). Wait for them to finish, then complete the goal."
+    )
+  end
+
+  defp maybe_emit_rejection_comment(%Issue{} = issue, :complete_goal_no_done_work) do
+    system_comment(
+      issue,
+      "complete_goal rejected: no task under this goal was finished since the run started. Seed work toward the success criteria first."
+    )
+  end
+
+  defp maybe_emit_rejection_comment(%Issue{} = issue, :complete_goal_evidence_unmatched) do
+    system_comment(
+      issue,
+      "complete_goal rejected: `evidence` must name, by its identifier (for example ACM-12), at least one task under this goal that was finished during this run."
+    )
+  end
+
   defp maybe_emit_rejection_comment(_issue, _reason), do: :ok
 
   # Actions that change the issue's persistent state. After running one of
@@ -907,6 +959,7 @@ defmodule Cympho.AgentActions do
     seed_mission_issues delegate escalate intervene
     merge_pr force_fix_pr resolve_conflict cancel_issue
     swarm_worker_complete ask_user_questions request_confirmation
+    complete_goal
   )
   defp mutates_issue?(%{"type" => type}) when type in @mutating_action_types, do: true
   defp mutates_issue?(_), do: false
@@ -941,6 +994,12 @@ defmodule Cympho.AgentActions do
   defp authorize_action(%{"type" => "seed_mission_issues"}, %Agent{role: :ceo}), do: :ok
 
   defp authorize_action(%{"type" => "seed_mission_issues"}, _agent),
+    do: {:error, :unauthorized_action}
+
+  # Declaring a hands-off run's goal met is a CEO-only privilege (spec 5.2).
+  defp authorize_action(%{"type" => "complete_goal"}, %Agent{role: :ceo}), do: :ok
+
+  defp authorize_action(%{"type" => "complete_goal"}, _agent),
     do: {:error, :unauthorized_action}
 
   # spawn_agent, delegate, and intervene are governance-tier actions: only
@@ -1454,6 +1513,11 @@ defmodule Cympho.AgentActions do
   # CTO/PM still respects @max_request_depth.
   defp execute_action(issue, agent, %{"type" => "seed_mission_issues"} = action) do
     do_seed_mission_issues(issue, agent, action)
+  end
+
+  # The CEO declares the hands-off run's goal met (spec 5.2).
+  defp execute_action(issue, agent, %{"type" => "complete_goal"} = action) do
+    do_complete_goal(issue, agent, action)
   end
 
   # Hire a new agent into the company under the calling agent. The Agents
@@ -2617,6 +2681,139 @@ defmodule Cympho.AgentActions do
       end
     else
       {:ok, summary}
+    end
+  end
+
+  # `complete_goal` (spec 5.2) runs under the batch's Company FOR NO KEY UPDATE
+  # lock and a GoalRun FOR UPDATE lock. Refusals roll back the entire batch,
+  # including companion comments. Never cancel blocked or backlog work: refuse
+  # if closing the planning task would unblock a dependent, even under another goal.
+  # Moving work is read once. A resume wake committed after that read but before
+  # this transaction commits is not seen (wake writers lock the agent, not the company).
+  defp do_complete_goal(%Issue{} = issue, %Agent{} = agent, action) do
+    evidence = action["evidence"] |> to_string() |> String.trim()
+
+    with {:ok, run} <- complete_goal_running_run(issue),
+         :ok <- complete_goal_planning_task(run, issue),
+         :ok <- complete_goal_same_goal(run, action["goal_id"]),
+         :ok <- complete_goal_work_settled(run),
+         :ok <- complete_goal_evidence(run, evidence),
+         {:ok, goal} <- Cympho.Goals.get_company_goal(issue.company_id, run.goal_id),
+         {:ok, _goal} <- Cympho.Goals.update_goal(goal, %{status: "completed"}),
+         {:ok, done} <- Issues.transition_issue(issue, :done),
+         {:ok, _released} <- Issues.force_release_issue(done, :done),
+         {:ok, ended} <- complete_goal_finish(run, evidence, agent) do
+      {:ok, %{type: "complete_goal", goal_id: run.goal_id, goal_run_id: ended.id}}
+    end
+  end
+
+  defp complete_goal_running_run(%Issue{company_id: company_id}) when is_binary(company_id) do
+    case Repo.one(
+           from r in GoalRun,
+             where: r.company_id == ^company_id and r.status == ^:running,
+             lock: "FOR UPDATE"
+         ) do
+      %GoalRun{} = run -> {:ok, run}
+      nil -> {:error, :complete_goal_no_running_run}
+    end
+  end
+
+  defp complete_goal_running_run(_issue), do: {:error, :complete_goal_no_running_run}
+
+  defp complete_goal_planning_task(%GoalRun{planning_issue_id: planning_id}, %Issue{id: issue_id})
+       when is_binary(planning_id) and planning_id == issue_id,
+       do: :ok
+
+  defp complete_goal_planning_task(_run, _issue), do: {:error, :complete_goal_not_planning_task}
+
+  defp complete_goal_same_goal(%GoalRun{goal_id: run_goal_id}, goal_id) do
+    case Ecto.UUID.cast(goal_id) do
+      {:ok, ^run_goal_id} -> :ok
+      _ -> {:error, {:complete_goal_wrong_goal, goal_id}}
+    end
+  end
+
+  defp complete_goal_work_settled(%GoalRun{} = run) do
+    blocked_by_planning =
+      from i in Issue,
+        as: :dependent,
+        join: link in "issue_blockers",
+        on: link.blocked_issue_id == i.id,
+        where: i.company_id == ^run.company_id and i.status == :blocked,
+        where: link.blocking_issue_id == type(^run.planning_issue_id, Ecto.UUID),
+        where:
+          not exists(
+            from other in "issue_blockers",
+              join: blocker in Issue,
+              on: blocker.id == type(other.blocking_issue_id, Ecto.UUID),
+              where: other.blocked_issue_id == parent_as(:dependent).id,
+              where:
+                blocker.id != ^run.planning_issue_id and blocker.status not in [:done, :cancelled],
+              select: 1
+          ),
+        select: {i.id, i.identifier}
+
+    open =
+      run.company_id
+      |> Cympho.Orchestrator.BacklogPlanner.moving_goal_work_query(run.goal_id)
+      |> select([i], {i.id, i.identifier})
+      |> union(^blocked_by_planning)
+      |> Repo.all()
+
+    case open do
+      [] ->
+        :ok
+
+      open ->
+        {:error,
+         {:complete_goal_open_work, Enum.map(open, fn {id, identifier} -> identifier || id end)}}
+    end
+  end
+
+  # Contract H.21: goal work (planning tasks left out) that is done and was
+  # completed at or after the run's start.
+  defp complete_goal_evidence(%GoalRun{} = run, evidence) do
+    identifiers =
+      Repo.all(
+        from i in Issue,
+          where:
+            i.company_id == ^run.company_id and i.goal_id == ^run.goal_id and
+              i.status == ^:done and i.completed_at >= ^run.started_at,
+          where: is_nil(i.origin_type) or i.origin_type != "backlog_planner",
+          select: i.identifier
+      )
+
+    cond do
+      identifiers == [] -> {:error, :complete_goal_no_done_work}
+      Enum.any?(identifiers, &complete_goal_names?(evidence, &1)) -> :ok
+      true -> {:error, :complete_goal_evidence_unmatched}
+    end
+  end
+
+  # Whole-identifier match, so ACM-1 is not found inside ACM-12.
+  defp complete_goal_names?(evidence, identifier)
+       when is_binary(identifier) and identifier != "" do
+    pattern =
+      Regex.compile!("(?<![A-Za-z0-9])" <> Regex.escape(identifier) <> "(?![A-Za-z0-9])", "i")
+
+    Regex.match?(pattern, evidence)
+  end
+
+  defp complete_goal_names?(_evidence, _identifier), do: false
+
+  # Finish effects run after the batch commits through the shared deferred flush;
+  # an earlier effect that raises or exits can lose this callback (D-P1-i).
+  defp complete_goal_finish(%GoalRun{} = run, evidence, %Agent{} = agent) do
+    case GoalRuns.finish(run, :goal_met,
+           summary: evidence,
+           actor: {:agent, agent.id},
+           expected: [status: :running]
+         ) do
+      {:ok, ended} ->
+        {:ok, ended}
+
+      {:error, reason} when reason in [:already_ended, :stale_state] ->
+        {:error, :complete_goal_no_running_run}
     end
   end
 
