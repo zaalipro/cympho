@@ -196,6 +196,34 @@ defmodule Cympho.Workspaces.EnvironmentDriverTest do
   end
 
   describe "Workspaces.cancel_and_release_for_issue/2 stop paths" do
+    test "an unknown stored provider warns once and keeps the workspace reference" do
+      %{company: company, project: project, project_workspace: pw, issue: issue} =
+        seed_workspace_graph()
+
+      {:ok, ew} =
+        Workspaces.create_execution_workspace(%{
+          name: "Unknown provider",
+          company_id: company.id,
+          project_id: project.id,
+          project_workspace_id: pw.id,
+          source_issue_id: issue.id,
+          provider_type: "e2b",
+          provider_ref: "sandbox-123"
+        })
+
+      log =
+        ExUnit.CaptureLog.capture_log(
+          [format: "[$level] $message $metadata\n", metadata: [:company_id]],
+          fn ->
+            assert {:error, :unknown_provider} = Workspaces.cancel_and_release_for_issue(issue)
+          end
+        )
+
+      assert Workspaces.get_execution_workspace!(ew.id).provider_ref == "sandbox-123"
+      warning = "Workspaces: cannot cancel/release unknown environment provider"
+      assert String.count(log, "[warning] #{warning} company_id=#{company.id}") == 1
+    end
+
     test "releases env bound via issue.execution_workspace_id" do
       %{company: company, project: project, project_workspace: pw, issue: issue} =
         seed_workspace_graph()

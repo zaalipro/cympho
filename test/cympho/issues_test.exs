@@ -781,6 +781,101 @@ defmodule Cympho.IssuesTest do
         Issues.get_issue!(issue.id)
       end
     end
+
+    import Cympho.GoalRunsFixtures
+    alias Cympho.Approvals
+    alias Cympho.GoalRuns.GoalRun
+
+    for state <- [:running, :paused, :ended, :acknowledged] do
+      @tag run_state: state
+      test "refuses planning task deletion without side effects: #{state}", %{run_state: state} do
+        %{company: company, goal: goal, ceo: ceo} = mission_company!()
+        planning = goal_task!(company, goal)
+        id = planning.id
+        now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+        attrs =
+          case state do
+            :running ->
+              %{status: :running}
+
+            :paused ->
+              %{status: :paused, paused_at: now}
+
+            :ended ->
+              %{status: :ended, stop_reason: :deadline, ended_at: now}
+
+            :acknowledged ->
+              %{status: :ended, stop_reason: :deadline, ended_at: now, acknowledged_at: now}
+          end
+
+        run = goal_run!(company, goal, Map.put(attrs, :planning_issue_id, id))
+
+        {:ok, approval} =
+          Approvals.create_approval(%{
+            type: "request_board_approval",
+            requested_by_agent_id: ceo.id,
+            issue_ids: [id]
+          })
+
+        :ok = Issues.subscribe(company.id)
+        {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, id, nil)
+
+        assert {:error, :goal_run_planning_task} = Issues.delete_issue(planning)
+        assert Repo.get!(Issue, id).id == id
+        assert Repo.get!(GoalRun, run.id).planning_issue_id == id
+        assert Approvals.get_approval!(approval.id).status == :pending
+        refute_received {:stop_orchestrator, :issue_deleted}
+        refute_receive {:issue_deleted, ^id}
+      end
+    end
+
+    test "protects an old acknowledged run's planning task and its successor's task" do
+      %{company: company, goal: goal} = mission_company!()
+      old_task = goal_task!(company, goal)
+      new_task = goal_task!(company, goal)
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      ended_at = DateTime.add(now, -3, :day)
+
+      old_run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(ended_at, -1, :day),
+          ended_at: ended_at,
+          acknowledged_at: ended_at,
+          planning_issue_id: old_task.id
+        })
+
+      new_run = goal_run!(company, goal, %{started_at: now, planning_issue_id: new_task.id})
+
+      assert {:error, :goal_run_planning_task} = Issues.delete_issue(old_task)
+      assert {:error, :goal_run_planning_task} = Issues.delete_issue(new_task)
+
+      for {run, task} <- [{old_run, old_task}, {new_run, new_task}] do
+        assert Repo.get!(Issue, task.id).id == task.id
+        assert Repo.get!(GoalRun, run.id).planning_issue_id == task.id
+      end
+    end
+
+    test "deletes ordinary goal tasks and permits deleting the planning task once its goal is gone" do
+      %{company: company, goal: goal} = mission_company!()
+      planning = goal_task!(company, goal, %{origin_type: "backlog_planner"})
+      ordinary = goal_task!(company, goal)
+
+      goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :deadline,
+        ended_at: DateTime.utc_now() |> DateTime.truncate(:second),
+        planning_issue_id: planning.id
+      })
+
+      assert :ok = Issues.delete_issue(ordinary)
+      refute Repo.get(Issue, ordinary.id)
+      assert {:ok, _} = Cympho.Goals.delete_goal(goal)
+      assert :ok = Issues.delete_issue(planning)
+      refute Repo.get(Issue, planning.id)
+    end
   end
 
   describe "list_issues_by_project/1" do

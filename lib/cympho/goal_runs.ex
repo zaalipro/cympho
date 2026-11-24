@@ -97,12 +97,14 @@ defmodule Cympho.GoalRuns do
   `"spend_limit_usd"`, `"stop_on"` (a `DateTime`, a `Date` or `"YYYY-MM-DD"`,
   which means that day at the start's UTC time of day) and `"max_runs"`.
 
-  Checks pre-CEO blockers, then limit fields and headroom (`action: :insert`),
-  then CEO eligibility (`ceo/1`). Under the `Company` `FOR NO KEY UPDATE` lock
-  (`Company -> GoalRun -> Agent` order), rechecks mutable blockers, requires
-  `started_at` to be strictly later than every prior run's `started_at` in the
-  company (else `{:error, :start_too_soon}`), rechecks seats/headroom, inserts the
-  run, acknowledges this goal's unacknowledged ended runs, and either resumes
+  Checks pre-CEO blockers, then limit fields and headroom (`action: :insert`)
+  using a preflight clock, then CEO eligibility (`ceo/1`). Under the `Company`
+  `FOR NO KEY UPDATE` lock (`Company -> GoalRun -> Agent` order), rechecks mutable
+  blockers before reading the run's second. It must be strictly later than every
+  start in the company and every end of this goal in the company (else
+  `{:error, :start_too_soon}`). Uses that second for the run's clocks, stop-date
+  conversion and validation, and automatic acknowledgement. Rechecks seats/headroom,
+  inserts the run, acknowledges this goal's unacknowledged ended runs, and either resumes
   the observed breaker-paused CEO and verifies it is still selected, or confirms
   the live CEO stayed unpaused (else rolls back with `{:error, :stale_state}`).
   A missing company returns `{:error, :not_active_mission}`, rolling back if
@@ -591,6 +593,25 @@ defmodule Cympho.GoalRuns do
   @doc "The goal ids `closed_goal_ids_query/0` selects."
   def closed_goal_ids, do: Repo.all(closed_goal_ids_query())
 
+  @doc """
+  The planning tasks of ended runs, as one query selecting `planning_issue_id`.
+  Such a task is never started automatically, whether or not the run's report
+  was acknowledged and whether or not a newer run exists (part 3 leaves these
+  ids out of dispatch). Runs without a planning task are left out, so no id is
+  NULL and `not in subquery(...)` is safe.
+  """
+  def ended_planning_issue_ids_query do
+    from(r in GoalRun,
+      where: r.status == ^:ended and not is_nil(r.planning_issue_id),
+      select: r.planning_issue_id
+    )
+  end
+
+  @doc "True when any run, open or ended, points at this task as its planning task."
+  def planning_issue?(issue_id) when is_binary(issue_id) do
+    Repo.exists?(from(r in GoalRun, where: r.planning_issue_id == ^issue_id))
+  end
+
   # ── Helpers ──
 
   defp maybe_preload(nil, _opts), do: nil
@@ -1000,6 +1021,24 @@ defmodule Cympho.GoalRuns do
       cur.lock_version == snap.lock_version
   end
 
+  # Stopping the captured controller releases its bound checkout in one write
+  # (Issues.clear_checkout_lock_for_run/4): in progress -> to do, both checkout
+  # fields cleared, lock version + 1. Planning cleanup accepts exactly that
+  # release of its snapshot; any other change is skipped and left to a re-drive.
+  defp released_planning_snapshot?(
+         %Issue{} = cur,
+         %Issue{status: :in_progress, checkout_run_id: bound} = snap
+       )
+       when is_binary(bound) do
+    cur.status == :todo and is_nil(cur.checkout_run_id) and is_nil(cur.checked_out_at) and
+      cur.lock_version == snap.lock_version + 1 and
+      cur.company_id == snap.company_id and cur.goal_id == snap.goal_id and
+      cur.assignee_id == snap.assignee_id and
+      cur.execution_workspace_id == snap.execution_workspace_id
+  end
+
+  defp released_planning_snapshot?(_cur, _snap), do: false
+
   defp cancel_planning_task({%GoalRun{} = run, %{issue: snap_issue} = snap}) do
     Repo.transaction(fn ->
       case lock_eligible_ended_run(run.company_id, run.id) do
@@ -1012,7 +1051,8 @@ defmodule Cympho.GoalRuns do
             |> Repo.one()
 
           if match?(%Issue{}, issue) and issue.status not in [:done, :cancelled] and
-               same_issue_snapshot?(issue, snap_issue) do
+               (same_issue_snapshot?(issue, snap_issue) or
+                  released_planning_snapshot?(issue, snap_issue)) do
             do_cancel_planning_issue(current, %{snap | issue: issue}, 1)
           else
             :ok
@@ -1369,7 +1409,7 @@ defmodule Cympho.GoalRuns do
     with {:ok, _checked} <- Ecto.Changeset.apply_action(changeset, :insert),
          {:ok, observed_ceo, resume?} <- ceo_for_start(goal.company_id),
          {:ok, {run, acknowledged, resumed_ceo}} <-
-           insert_run(base, goal, user, attrs, now, observed_ceo, resume?) do
+           insert_run(base, goal, user, attrs, observed_ceo, resume?) do
       after_start(run, acknowledged, resumed_ceo, user)
       {:ok, run}
     end
@@ -1466,7 +1506,7 @@ defmodule Cympho.GoalRuns do
 
   defp money(%Decimal{} = amount), do: amount |> Decimal.round(2) |> Decimal.to_string(:normal)
 
-  defp insert_run(base, %Goal{} = goal, user, attrs, now, %Agent{} = observed_ceo, resume?) do
+  defp insert_run(base, %Goal{} = goal, user, attrs, %Agent{} = observed_ceo, resume?) do
     Repo.transaction(fn ->
       company =
         Company
@@ -1477,9 +1517,14 @@ defmodule Cympho.GoalRuns do
       if is_nil(company), do: Repo.rollback(:not_active_mission)
 
       recheck_mutable_blockers!(goal, company, user)
-      ensure_later_start!(company.id, now)
 
-      locked_changeset = start_changeset(base, goal, attrs, now)
+      # The run's clock: read under the company lock, after the recheck saw no
+      # open run, so no start of this company and no end of this goal is later.
+      now = utc_now()
+      ensure_later_start!(goal, now)
+
+      locked_base = %{base | started_at: now, idle_since: now, last_ticked_at: now}
+      locked_changeset = start_changeset(locked_base, goal, attrs, now)
 
       run =
         case Ecto.Changeset.apply_action(locked_changeset, :insert) do
@@ -1523,19 +1568,16 @@ defmodule Cympho.GoalRuns do
     end
   end
 
-  defp ensure_later_start!(company_id, now) do
-    latest_started_at =
+  defp ensure_later_start!(%Goal{id: goal_id, company_id: company_id}, now) do
+    not_later =
       from(r in GoalRun,
-        where: r.company_id == ^company_id,
-        order_by: [desc: r.started_at],
-        limit: 1,
-        select: r.started_at
+        where:
+          r.company_id == ^company_id and
+            (r.started_at >= ^now or
+               (r.goal_id == ^goal_id and r.status == ^:ended and r.ended_at >= ^now))
       )
-      |> Repo.one()
 
-    if latest_started_at && DateTime.compare(now, latest_started_at) != :gt do
-      Repo.rollback(:start_too_soon)
-    end
+    if Repo.exists?(not_later), do: Repo.rollback(:start_too_soon)
   end
 
   defp acknowledge_older_runs(%Goal{id: goal_id, company_id: company_id}, run_id, now) do

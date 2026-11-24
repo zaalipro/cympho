@@ -462,8 +462,16 @@ defmodule Cympho.Workspaces do
               {:ok, %{}}
             end
 
-          with {:ok, settings} <- settings_result do
-            cancel_and_release_environment(ew, Map.merge(settings, release_opts))
+          case settings_result do
+            {:ok, settings} ->
+              cancel_and_release_environment(ew, Map.merge(settings, release_opts))
+
+            {:error, :unknown_provider} ->
+              # The release path logs the unknown-provider warning and returns this error.
+              cancel_and_release_environment(ew, release_opts)
+
+            {:error, _reason} = error ->
+              error
           end
         end
 

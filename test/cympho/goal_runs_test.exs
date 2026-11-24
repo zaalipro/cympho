@@ -120,6 +120,35 @@ defmodule Cympho.GoalRunsTest do
       assert acknowledged.payload["run_id"] == old.id
     end
 
+    test "acknowledges all unseen ends of this goal and preserves an earlier acknowledgement",
+         %{company: company, goal: goal, user: user} do
+      t = now()
+      seen_at = DateTime.add(t, -9_000, :second)
+
+      seen =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(t, -10_000, :second),
+          ended_at: seen_at,
+          acknowledged_at: seen_at
+        })
+
+      unseen =
+        for start_offset <- [-8_000, -6_000] do
+          goal_run!(company, goal, %{
+            status: :ended,
+            stop_reason: :deadline,
+            started_at: DateTime.add(t, start_offset, :second),
+            ended_at: DateTime.add(t, start_offset + 1_000, :second)
+          })
+        end
+
+      assert {:ok, run} = GoalRuns.start(goal, user, valid_attrs())
+      assert Repo.reload!(seen).acknowledged_at == seen_at
+      for older <- unseen, do: assert(Repo.reload!(older).acknowledged_at == run.started_at)
+    end
+
     test "takes YYYY-MM-DD and Date stop dates at the start's time of day",
          %{goal: goal, user: user} do
       date = Date.add(Date.utc_today(), 14)
@@ -158,6 +187,64 @@ defmodule Cympho.GoalRunsTest do
 
       assert_receive {:agent_updated,
                       %Agent{id: ^ceo_id, status: :idle, governance_status: "active"}}
+    end
+
+    test "locks the company before the open-run recheck and the CEO before resuming it",
+         %{goal: goal, user: user, ceo: ceo} do
+      pause!(ceo, "Provider circuit breaker paused this agent after rate limits.")
+
+      queries =
+        capture_repo_queries(
+          fn ->
+            assert {:ok, %GoalRun{status: :running}} = GoalRuns.start(goal, user, valid_attrs())
+          end,
+          fn sql -> {sql, Repo.in_transaction?()} end
+        )
+
+      assert %Agent{status: :idle, governance_status: "active", pause_reason: nil} =
+               Repo.reload!(ceo)
+
+      # Group before filtering: a commit between the lock and resume would split the steps.
+      phases =
+        for phase <- Enum.chunk_by(queries, &elem(&1, 1)) do
+          Enum.flat_map(phase, fn {sql, in_transaction?} ->
+            cond do
+              sql =~ ~s(FROM "companies") and sql =~ "FOR NO KEY UPDATE" ->
+                [company_lock: in_transaction?]
+
+              sql =~ ~s(FROM "goal_runs") and sql =~ ~s("status" = ANY) ->
+                [open_run: in_transaction?]
+
+              sql =~ ~s(FROM "agents") and sql =~ "FOR UPDATE" ->
+                [agent_lock: in_transaction?]
+
+              sql =~ ~s(UPDATE "agents") and sql =~ ~s("pause_reason" =) ->
+                [resume: in_transaction?]
+
+              true ->
+                []
+            end
+          end)
+        end
+
+      # The first open-run read is the unlocked preflight; the second is the recheck.
+      assert Enum.reject(phases, &(&1 == [])) == [
+               [open_run: false],
+               [company_lock: true, open_run: true, agent_lock: true, resume: true]
+             ]
+    end
+
+    test "start_blocker/2 does not resume a CEO paused by a circuit breaker",
+         %{goal: goal, user: user, ceo: ceo} do
+      paused =
+        pause!(
+          ceo,
+          "No-progress circuit breaker paused this agent after 3 consecutive action-contract failures."
+        )
+
+      assert GoalRuns.start_blocker(goal, user) == nil
+      assert %Agent{status: :paused} = persisted = Repo.reload!(ceo)
+      assert persisted == paused
     end
 
     test "rolls back a breaker resume if only the observed CEO's role changed",
@@ -205,7 +292,7 @@ defmodule Cympho.GoalRunsTest do
       ]
 
       assert Map.take(Repo.get!(Agent, ceo.id), fields) == Map.take(observed, fields)
-      assert Repo.aggregate(GoalRun, :count) == 1
+      assert company_run_count(goal.company_id) == 1
       assert Repo.get!(GoalRun, old.id).acknowledged_at == nil
       refute_receive {:agent_updated, %Agent{id: ^ceo_id}}
       refute_received {:goal_run_changed, _}
@@ -292,12 +379,28 @@ defmodule Cympho.GoalRunsTest do
       assert other_id == other.id
     end
 
+    test "a running run of another goal blocks Start and identifies that goal",
+         %{company: company, goal: goal, user: user} do
+      {:ok, other} = Goals.create_goal(%{title: "Other mission", company_id: company.id})
+      open = goal_run!(company, other, %{status: :running})
+      open_id = open.id
+      other_id = other.id
+
+      assert {:run_open, %GoalRun{id: ^open_id, goal: %Goal{id: ^other_id}}} =
+               GoalRuns.start_blocker(goal, user)
+
+      assert {:error, {:run_open, %GoalRun{id: ^open_id}}} =
+               GoalRuns.start(goal, user, valid_attrs())
+
+      assert company_run_count(company.id) == 1
+    end
+
     test "refuses Most agents below the seats filled today", %{goal: goal, user: user} do
       assert {:error, %Ecto.Changeset{action: :insert} = changeset} =
                GoalRuns.start(goal, user, valid_attrs(%{"max_agents" => "3"}))
 
       assert "must be at least 4, the seats filled today" in errors_on(changeset).max_agents
-      assert Repo.aggregate(GoalRun, :count) == 0
+      assert company_run_count(goal.company_id) == 0
     end
 
     test "refuses a stop date in the past", %{goal: goal, user: user} do
@@ -340,7 +443,7 @@ defmodule Cympho.GoalRunsTest do
       assert {:error, changeset} = GoalRuns.start(goal, user, attrs)
       assert errors_on(changeset).spend_limit_usd == ["must be less than $1,000,000,000"]
       assert %Ecto.Changeset{valid?: false} = GoalRuns.change_start(goal, attrs)
-      assert Repo.aggregate(GoalRun, :count) == 0
+      assert company_run_count(goal.company_id) == 0
     end
 
     test "refuses a paused company", %{company: company, goal: goal, user: user} do
@@ -348,7 +451,7 @@ defmodule Cympho.GoalRunsTest do
       assert {:error, :company_paused} = GoalRuns.start(goal, user, valid_attrs())
       assert GoalRuns.start_blocker(goal, user) == :company_paused
       assert %Ecto.Changeset{valid?: true} = GoalRuns.change_start(goal, valid_attrs())
-      assert Repo.aggregate(GoalRun, :count) == 0
+      assert company_run_count(goal.company_id) == 0
     end
 
     test "refuses when the Watchdog is not running", %{goal: goal, user: user} do
@@ -411,6 +514,48 @@ defmodule Cympho.GoalRunsTest do
       {:ok, done} = Goals.update_goal(goal, %{status: "completed"})
       assert {:error, :not_active_mission} = GoalRuns.start(done, user, valid_attrs())
       assert GoalRuns.start_blocker(done, user) == :not_active_mission
+    end
+
+    test "a stale active goal cannot start a run once the mission is completed",
+         %{goal: goal, user: user} do
+      {:ok, _completed} = Goals.update_goal(goal, %{status: "completed"})
+      assert goal.status == "active"
+      assert GoalRuns.start_blocker(goal, user) == :not_active_mission
+      assert {:error, :not_active_mission} = GoalRuns.start(goal, user, valid_attrs())
+      assert company_run_count(goal.company_id) == 0
+    end
+
+    test "a goal can be stored without a company" do
+      assert {:ok, goal} = Goals.create_goal(%{title: "No company"})
+      assert Repo.reload!(goal).company_id == nil
+    end
+
+    test "company_headroom/1 requires a company id" do
+      assert_raise FunctionClauseError, fn -> GoalRuns.company_headroom(nil) end
+    end
+
+    test "change_start/2 validates limits without a company" do
+      {:ok, goal} = Goals.create_goal(%{title: "No company"})
+      attrs = valid_attrs(%{"stop_on" => Date.add(Date.utc_today(), 7)})
+      assert %Ecto.Changeset{valid?: true, errors: []} = GoalRuns.change_start(goal, attrs)
+
+      assert %Ecto.Changeset{valid?: false} =
+               GoalRuns.change_start(goal, Map.put(attrs, "max_agents", 0))
+    end
+
+    test "start_blocker/2 and start/3 refuse a goal without a company and write no run",
+         %{company: company, user: user} do
+      {:ok, goal} = Goals.create_goal(%{title: "No company"})
+      assert GoalRuns.start_blocker(goal, user) == :not_active_mission
+      assert {:error, :not_active_mission} = GoalRuns.start(goal, user, valid_attrs())
+      refute Repo.exists?(from(r in GoalRun, where: r.goal_id == ^goal.id))
+      assert company_run_count(company.id) == 0
+    end
+
+    test "change_start/2 still checks headroom when the goal has a company", %{goal: goal} do
+      changeset = GoalRuns.change_start(goal, valid_attrs(%{"spend_limit_usd" => "150"}))
+      assert [message] = errors_on(changeset).spend_limit_usd
+      assert message =~ "more than the $100.00 left"
     end
 
     test "refuses when the company has no usable CEO", %{goal: goal, user: user, ceo: ceo} do
@@ -481,7 +626,7 @@ defmodule Cympho.GoalRunsTest do
 
       assert {:ceo_paused, %Agent{id: ^ceo_id}} = GoalRuns.start_blocker(goal, user)
 
-      assert Repo.aggregate(GoalRun, :count) == 0
+      assert company_run_count(goal.company_id) == 0
     end
 
     test "change_start/2 checks the limits without writing", %{goal: goal} do
@@ -492,7 +637,7 @@ defmodule Cympho.GoalRunsTest do
       assert "must be at least 4, the seats filled today" in errors_on(changeset).max_agents
 
       assert %Ecto.Changeset{valid?: false} = GoalRuns.change_start(goal)
-      assert Repo.aggregate(GoalRun, :count) == 0
+      assert company_run_count(goal.company_id) == 0
     end
 
     test "checks limits before CEO so invalid limits beat a missing or paused CEO",
@@ -559,7 +704,7 @@ defmodule Cympho.GoalRunsTest do
       |> Repo.update!()
 
       assert GoalRuns.start_blocker(active, user) == nil
-      assert Repo.aggregate(GoalRun, :count) == 0
+      assert company_run_count(goal.company_id) == 0
     end
 
     test "rejects non-finite or trailing-junk spend_limit_usd in change_start/2 and start/3",
@@ -575,7 +720,7 @@ defmodule Cympho.GoalRunsTest do
         assert errors_on(failed).spend_limit_usd != []
       end
 
-      assert Repo.aggregate(GoalRun, :count) == 0
+      assert company_run_count(goal.company_id) == 0
     end
 
     test "refuses non-increasing start second as :start_too_soon without acknowledging, and lets a strictly later start replace it",
@@ -655,6 +800,104 @@ defmodule Cympho.GoalRunsTest do
       assert Repo.get!(GoalRun, cross_goal_run.id).acknowledged_at == nil
     end
 
+    test "uses the second after the locked recheck for the run, its limits and its acknowledgement",
+         %{company: company, goal: goal, user: user, cto: cto} do
+      early = ~U[2026-11-23 12:00:00Z]
+      ended_at = DateTime.add(early, 2, :second)
+      locked = DateTime.add(early, 5, :second)
+
+      old =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: early,
+          ended_at: ended_at
+        })
+
+      task = goal_task!(company, goal)
+      agent_run!(cto, task, %{started_at: ended_at, completed_at: ended_at})
+      charge = spend!(task, cto, "1")
+      Repo.update!(Ecto.Changeset.change(charge, inserted_at: ended_at))
+      attrs = valid_attrs(%{"stop_on" => ~D[2026-11-24], "max_runs" => "1"})
+
+      with_recheck_clock(early, locked, fn ->
+        assert {:ok, run} = GoalRuns.start(goal, user, attrs)
+
+        assert %GoalRun{
+                 started_at: ^locked,
+                 idle_since: ^locked,
+                 last_ticked_at: ^locked,
+                 stop_on: ~U[2026-11-24 12:00:05Z]
+               } = Repo.reload!(run)
+
+        assert %GoalRun{acknowledged_at: ^locked, updated_at: ^locked} = Repo.reload!(old)
+        assert %{runs: 0, spent: spent} = GoalRuns.usage(run)
+        assert Decimal.eq?(spent, 0)
+        refute goal.id in GoalRuns.closed_goal_ids()
+      end)
+    end
+
+    test "rejects a stop date that expires between preflight and the locked recheck without acknowledging",
+         %{company: company, goal: goal, user: user} do
+      early = ~U[2026-11-23 23:59:58Z]
+      locked = ~U[2026-11-24 00:00:03Z]
+
+      old =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(early, -60, :second),
+          ended_at: DateTime.add(early, -1, :second)
+        })
+
+      for stop_on <- [locked, ~D[2026-11-24]] do
+        attrs = valid_attrs(%{"stop_on" => stop_on})
+
+        with_recheck_clock(early, locked, fn ->
+          assert {:error, %Ecto.Changeset{action: :insert} = changeset} =
+                   GoalRuns.start(goal, user, attrs)
+
+          assert errors_on(changeset).stop_on == ["must be in the future"]
+        end)
+
+        assert company_run_count(company.id) == 1
+        assert Repo.reload!(old).acknowledged_at == nil
+      end
+    end
+
+    test "only this goal's end second blocks Start, even after acknowledgement",
+         %{company: company, goal: goal, user: user} do
+      t = ~U[2026-11-23 12:00:00Z]
+
+      old =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(t, -60, :second),
+          ended_at: t
+        })
+
+      {:ok, other_goal} = Goals.create_goal(%{title: "Other mission", company_id: company.id})
+
+      with_mock DateTime, [:passthrough], utc_now: fn -> t end do
+        assert {:error, :start_too_soon} = GoalRuns.start(goal, user, valid_attrs())
+        assert Repo.reload!(old).acknowledged_at == nil
+
+        {1, _} =
+          Repo.update_all(from(r in GoalRun, where: r.id == ^old.id), set: [acknowledged_at: t])
+
+        assert {:error, :start_too_soon} = GoalRuns.start(goal, user, valid_attrs())
+        assert company_run_count(company.id) == 1
+        refute_received {:plan_company, _}
+
+        {1, _} =
+          Repo.update_all(from(r in GoalRun, where: r.id == ^old.id), set: [acknowledged_at: nil])
+
+        assert {:ok, %GoalRun{started_at: ^t}} = GoalRuns.start(other_goal, user, valid_attrs())
+        assert Repo.reload!(old).acknowledged_at == nil
+      end
+    end
+
     test "rechecks seats under the company lock and rolls back with field errors if a concurrent hire raised the floor",
          %{company: company, goal: goal, user: user} do
       old =
@@ -715,7 +958,7 @@ defmodule Cympho.GoalRunsTest do
       # This same-connection test proves ordering only; Part 3 owns separate-backend
       # Start-versus-hire blocking coverage.
 
-      assert Repo.aggregate(GoalRun, :count) == 1
+      assert company_run_count(goal.company_id) == 1
       assert %GoalRun{acknowledged_at: nil} = Repo.get!(GoalRun, old.id)
     end
 
@@ -787,7 +1030,7 @@ defmodule Cympho.GoalRunsTest do
         ]
 
         assert Map.take(Repo.get!(Agent, ceo.id), fields) == Map.take(observed, fields)
-        assert Repo.aggregate(GoalRun, :count) == 1
+        assert company_run_count(goal.company_id) == 1
         assert %GoalRun{acknowledged_at: nil} = Repo.get!(GoalRun, old.id)
         refute_receive {:agent_updated, %Agent{id: ^ceo_id}}
         refute_received {:goal_run_changed, _}
@@ -842,7 +1085,7 @@ defmodule Cympho.GoalRunsTest do
         ]
 
         assert Map.take(Repo.get!(Agent, ceo.id), fields) == Map.take(observed, fields)
-        assert Repo.aggregate(GoalRun, :count) == 1
+        assert company_run_count(goal.company_id) == 1
         assert %GoalRun{acknowledged_at: nil} = Repo.get!(GoalRun, old.id)
         refute_receive {:agent_updated, %Agent{id: ^ceo_id}}
         refute_received {:goal_run_changed, _}
@@ -980,7 +1223,7 @@ defmodule Cympho.GoalRunsTest do
         assert {:error, :not_active_mission} = GoalRuns.start(goal, user, valid_attrs())
       end
 
-      assert Repo.aggregate(GoalRun, :count) == 0
+      assert company_run_count(goal.company_id) == 0
       refute_received {:goal_run_changed, _}
 
       # The outer transaction's rollback also undoes the nested delete; deleting afterwards succeeds.
@@ -1384,6 +1627,129 @@ defmodule Cympho.GoalRunsTest do
       assert ended.resource_id == goal.id
       assert ended.payload["run_id"] == run.id
       assert ended.payload["stop_reason"] == "spend_limit"
+    end
+
+    for {release, final_status} <- [
+          exact: :cancelled,
+          extra_heartbeat: :cancelled,
+          second_write: :todo,
+          unassigned: :todo,
+          blocked: :blocked,
+          workspace_changed: :todo,
+          ordinary_task: :todo
+        ] do
+      @tag release: release, final_status: final_status
+      test "only the planning task's exact controller release is cancelled: #{release}", %{
+        company: company,
+        goal: goal,
+        ceo: ceo,
+        release: release,
+        final_status: final_status
+      } do
+        planning? = release != :ordinary_task
+
+        task =
+          goal_task!(company, goal, %{
+            assignee_id: ceo.id,
+            project_id: goal.project_id,
+            origin_type: if(planning?, do: "backlog_planner")
+          })
+
+        heartbeat = agent_run!(ceo, task, %{status: "running", completed_at: nil})
+
+        extra =
+          if release == :extra_heartbeat do
+            agent_run!(ceo, task, %{status: "running", completed_at: nil})
+          end
+
+        replacement_workspace_id =
+          if release == :workspace_changed do
+            attrs = %{company_id: company.id, project_id: goal.project_id, name: "Successor"}
+            {:ok, pw} = Workspaces.create_project_workspace(attrs)
+
+            {:ok, ew} =
+              Workspaces.create_execution_workspace(Map.put(attrs, :project_workspace_id, pw.id))
+
+            ew.id
+          end
+
+        {:ok, bound} = Issues.bind_checkout_run(task.id, ceo.id, heartbeat.id)
+        assert bound.status == :in_progress
+        run = goal_run!(company, goal, %{planning_issue_id: if(planning?, do: task.id)})
+        parent = self()
+        agent_id = ceo.id
+        run_id = heartbeat.id
+
+        controller =
+          spawn(fn ->
+            {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, task.id, nil)
+            send(parent, {:registered, self()})
+
+            receive do
+              {:"$gen_call", from, {:stop_if_owner, ^agent_id, ^run_id, _reason}} ->
+                GenServer.reply(from, :ok)
+
+                # In these controls the release differs in one field, not in the version increment.
+                case release do
+                  :unassigned ->
+                    {:ok, _} = Issues.release_issue(bound)
+
+                  :blocked ->
+                    {:ok, _} =
+                      Issues.clear_checkout_lock_for_run(task.id, agent_id, run_id, :blocked)
+
+                  :workspace_changed ->
+                    {1, _} =
+                      Repo.update_all(from(i in Issue, where: i.id == ^task.id),
+                        set: [
+                          status: :todo,
+                          checkout_run_id: nil,
+                          checked_out_at: nil,
+                          execution_workspace_id: replacement_workspace_id
+                        ],
+                        inc: [lock_version: 1]
+                      )
+
+                  _ ->
+                    :ok
+                end
+
+                {:ok, _} = HeartbeatEngine.cancel_run(heartbeat)
+
+                if release == :second_write do
+                  {:ok, _} =
+                    Issues.update_issue(Repo.get!(Issue, task.id), %{
+                      title: "Edited after release"
+                    })
+                end
+
+                send(parent, {:released, self(), Repo.get!(Issue, task.id)})
+            end
+          end)
+
+        on_exit(fn -> Process.exit(controller, :kill) end)
+        assert_receive {:registered, ^controller}, 1_000
+
+        log = capture_log(fn -> assert {:ok, _} = GoalRuns.finish(run, :deadline) end)
+        assert_received {:released, ^controller, released}
+        assert released.status == if(release == :blocked, do: :blocked, else: :todo)
+        assert released.assignee_id == if(release == :unassigned, do: nil, else: agent_id)
+
+        assert released.lock_version ==
+                 bound.lock_version + if(release == :second_write, do: 2, else: 1)
+
+        assert is_nil(released.checkout_run_id) and is_nil(released.checked_out_at)
+
+        if release == :workspace_changed,
+          do: assert(released.execution_workspace_id != bound.execution_workspace_id)
+
+        current = Repo.get!(Issue, task.id)
+        assert current.status == final_status
+        if final_status != :cancelled, do: assert(current == released)
+        assert Repo.get!(Run, heartbeat.id).status == "cancelled"
+        if extra, do: assert(Repo.reload!(extra).status == "cancelled")
+        refute log =~ "goal run effect"
+      end
     end
 
     test "stops owners, protects planning successors, and respects closed re-drive windows",
@@ -2623,21 +2989,30 @@ defmodule Cympho.GoalRunsTest do
       run1 = goal_run!(company, goal, %{planning_issue_id: planning.id})
       run1_id = run1.id
       :ok = GoalRuns.subscribe(company.id)
+      log_opts = [format: "[$level] $message $metadata\n", metadata: [:step]]
 
-      with_mock OwnerAttention, [:passthrough], notify_changed: fn _id -> raise "boom" end do
-        assert {:ok, %GoalRun{status: :ended}} = GoalRuns.finish(run1, :deadline)
-      end
+      log =
+        capture_log(log_opts, fn ->
+          with_mock OwnerAttention, [:passthrough], notify_changed: fn _id -> raise "boom" end do
+            assert {:ok, %GoalRun{status: :ended}} = GoalRuns.finish(run1, :deadline)
+          end
+        end)
 
+      assert log =~ "[warning] goal run effect failed step=notify_changed"
       assert Repo.get!(Issue, planning.id).status == :cancelled
       assert_receive {:goal_run_changed, ^run1_id}
 
       run2 = goal_run!(company, goal, %{started_at: DateTime.add(now(), 10, :second)})
       run2_id = run2.id
 
-      with_mock OwnerAttention, [:passthrough], notify_changed: fn _id -> exit(:boom) end do
-        assert {:ok, %GoalRun{status: :ended}} = GoalRuns.finish(run2, :spend_limit)
-      end
+      log =
+        capture_log(log_opts, fn ->
+          with_mock OwnerAttention, [:passthrough], notify_changed: fn _id -> exit(:boom) end do
+            assert {:ok, %GoalRun{status: :ended}} = GoalRuns.finish(run2, :spend_limit)
+          end
+        end)
 
+      assert log =~ "[warning] goal run effect exited step=notify_changed"
       assert_receive {:goal_run_changed, ^run2_id}
       assert {_, 2} = AuditTrail.list_company_events(company.id, event_type: "goal_run_ended")
     end
@@ -2827,11 +3202,17 @@ defmodule Cympho.GoalRunsTest do
       assert {:ok, %GoalRun{cycle_count: 1, zero_progress_cycles: 1}} =
                GoalRuns.record_seed(run, false)
 
+      assert_receive {:goal_run_changed, ^run_id}
+
       assert {:ok, %GoalRun{cycle_count: 1, zero_progress_cycles: 2}} =
                GoalRuns.record_seed(run, false)
 
+      assert_receive {:goal_run_changed, ^run_id}
+
       assert {:ok, %GoalRun{cycle_count: 2, zero_progress_cycles: 0}} =
                GoalRuns.record_seed(run, true)
+
+      assert_receive {:goal_run_changed, ^run_id}
     end
 
     test "record_seed/2 inside the CEO's action batch broadcasts after the commit",
@@ -2908,6 +3289,12 @@ defmodule Cympho.GoalRunsTest do
                GoalRuns.put_planning_issue(updated, task2.id)
 
       before_finish = Repo.get!(GoalRun, run.id)
+
+      # The snapshot still points at task1; it cannot replace task2.
+      task3 = goal_task!(company, goal, %{origin_type: "backlog_planner"})
+      assert {:error, :stale_state} = GoalRuns.put_planning_issue(updated, task3.id)
+      assert Repo.reload!(before_finish) == before_finish
+
       assert {:ok, _ended} = GoalRuns.finish(before_finish, :deadline)
       assert {:error, :not_running} = GoalRuns.put_planning_issue(before_finish, task1.id)
       assert Repo.get!(GoalRun, run.id).planning_issue_id == task2.id
@@ -2915,6 +3302,79 @@ defmodule Cympho.GoalRunsTest do
   end
 
   describe "lookups" do
+    test "ended_planning_issue_ids_query/0 keeps ended planning tasks after acknowledgement and replacement",
+         %{company: company, goal: goal} do
+      t = now()
+      older_planning = goal_task!(company, goal)
+
+      goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :deadline,
+        started_at: DateTime.add(t, -3_600, :second),
+        ended_at: DateTime.add(t, -1_800, :second),
+        planning_issue_id: older_planning.id
+      })
+
+      planning = goal_task!(company, goal)
+
+      ended =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          ended_at: DateTime.add(t, -2, :second),
+          planning_issue_id: planning.id
+        })
+
+      query = GoalRuns.ended_planning_issue_ids_query()
+      selected = Repo.all(query)
+      assert planning.id in selected
+      assert older_planning.id in selected
+
+      {1, _} =
+        Repo.update_all(from(r in GoalRun, where: r.id == ^ended.id),
+          set: [acknowledged_at: DateTime.add(t, -1, :second)]
+        )
+
+      assert planning.id in Repo.all(query)
+
+      current = goal_task!(company, goal)
+      open = goal_run!(company, goal, %{started_at: t, planning_issue_id: current.id})
+      selected = Repo.all(query)
+      assert planning.id in selected
+      assert older_planning.id in selected
+      refute current.id in selected
+
+      {1, _} =
+        Repo.update_all(from(r in GoalRun, where: r.id == ^open.id),
+          set: [status: :paused, paused_at: t]
+        )
+
+      refute current.id in Repo.all(query)
+    end
+
+    test "ended_planning_issue_ids_query/0 leaves a NOT IN filter safe when an ended run has no planning task",
+         %{company: company, goal: goal} do
+      goal_run!(company, goal, %{status: :ended, stop_reason: :deadline, ended_at: now()})
+      ordinary = goal_task!(company, goal)
+
+      remaining =
+        Repo.all(
+          from i in Issue,
+            where:
+              i.company_id == ^company.id and
+                i.id not in subquery(GoalRuns.ended_planning_issue_ids_query()),
+            select: i.id
+        )
+
+      assert ordinary.id in remaining
+
+      assert Repo.all(
+               from(r in GoalRuns.ended_planning_issue_ids_query(),
+                 where: r.company_id == ^company.id
+               )
+             ) == []
+    end
+
     test "HeartbeatEngine.count_goal_runs_since/2 counts started agent runs on the goal's tasks",
          %{company: company, project: project, goal: goal, cto: cto} do
       since = DateTime.add(now(), -600, :second)
@@ -3319,7 +3779,8 @@ defmodule Cympho.GoalRunsTest do
       other_task = goal_task!(company, other_goal)
 
       spend!(task, cto, "12.50")
-      spend!(task, cto, "0.75")
+      boundary = spend!(task, cto, "0.75")
+      Repo.update!(Ecto.Changeset.change(boundary, inserted_at: run.started_at))
       spend!(other_task, cto, "40")
       before = spend!(task, cto, "99")
 
@@ -3345,11 +3806,15 @@ defmodule Cympho.GoalRunsTest do
 
       agent_run!(cto, task, %{started_at: DateTime.add(t, -300, :second)})
       agent_run!(cto, task, %{started_at: DateTime.add(t, -3_600, :second)})
+      agent_run!(cto, other_task, %{started_at: DateTime.add(t, -300, :second)})
 
       usage = GoalRuns.usage(run)
       assert Decimal.eq?(usage.spent, Decimal.new("13.25"))
       assert usage.runs == 1
       assert usage.seats == 4
+
+      agent_run!(cto, task, %{started_at: run.started_at})
+      assert GoalRuns.usage(run).runs == 2
     end
 
     test "usage/1 is zero for a run with nothing recorded", %{company: company, goal: goal} do
@@ -3360,6 +3825,8 @@ defmodule Cympho.GoalRunsTest do
 
     test "seats_filled/1 leaves out the CEO, terminated agents and temporary agents",
          %{company: company} do
+      %{company: other} = mission_company!(engineer_count: 2)
+      assert GoalRuns.seats_filled(other.id) == 5
       assert GoalRuns.seats_filled(company.id) == 4
 
       for attrs <- [
@@ -3462,10 +3929,14 @@ defmodule Cympho.GoalRunsTest do
 
       task = goal_task!(company, goal)
       spend!(task, cto, "30")
-      assert Decimal.eq?(GoalRuns.company_headroom(company.id).left, Decimal.new("70"))
+      first = GoalRuns.company_headroom(company.id)
+      assert Decimal.eq?(first.spent, Decimal.new("30"))
+      assert Decimal.eq?(first.left, Decimal.new("70"))
 
       spend!(task, cto, "120")
-      assert Decimal.eq?(GoalRuns.company_headroom(company.id).left, Decimal.new("0"))
+      over_limit = GoalRuns.company_headroom(company.id)
+      assert Decimal.eq?(over_limit.spent, Decimal.new("150"))
+      assert Decimal.eq?(over_limit.left, Decimal.new("0"))
     end
 
     test "company_headroom/1 is nil when the company has no limit" do
@@ -3537,7 +4008,10 @@ defmodule Cympho.GoalRunsTest do
       assert GoalRuns.latest_ceo_update(run) == nil
 
       t = DateTime.utc_now()
-      comment!(planning, ceo, "Older update", DateTime.add(t, -400, :second))
+      comment!(planning, ceo, "  Older update \n", DateTime.add(t, -400, :second))
+      other_task = goal_task!(company, goal)
+      comment!(other_task, ceo, "Newer note on another task", t)
+      assert %{body: "Older update"} = GoalRuns.latest_ceo_update(run)
 
       newest =
         comment!(planning, ceo, String.duplicate("a", 300), DateTime.add(t, -300, :second))
@@ -3715,6 +4189,124 @@ defmodule Cympho.GoalRunsTest do
       goal_run!(company, goal, %{started_at: DateTime.add(t, -60, :second)})
 
       refute goal.id in GoalRuns.closed_goal_ids()
+    end
+
+    test "closed_goal_ids/0 keeps a closed goal when a different goal has a newer run",
+         %{company: company, goal: goal} do
+      t = now()
+      {:ok, other} = Goals.create_goal(%{title: "Other mission", company_id: company.id})
+
+      goal_run!(company, other, %{
+        status: :ended,
+        stop_reason: :deadline,
+        started_at: DateTime.add(t, -7_200, :second),
+        ended_at: DateTime.add(t, -3_600, :second)
+      })
+
+      goal_run!(company, goal, %{started_at: DateTime.add(t, -60, :second)})
+      closed = GoalRuns.closed_goal_ids()
+      assert other.id in closed
+      refute goal.id in closed
+    end
+
+    test "closed_goal_ids/0 uses the later insertion when starts tie, whether it opens or closes the goal",
+         %{company: company, goal: goal} do
+      t = now()
+      start = DateTime.add(t, -7_200, :second)
+      earlier = DateTime.add(t, -3_600, :second)
+      later = DateTime.add(t, -1_800, :second)
+      ended = %{status: :ended, stop_reason: :deadline, started_at: start, ended_at: t}
+
+      goal_run!(
+        company,
+        goal,
+        Map.merge(ended, %{id: "ffffffff-ffff-4fff-bfff-ffffffffffff", inserted_at: earlier})
+      )
+
+      goal_run!(company, goal, %{
+        id: "00000000-0000-4000-8000-000000000001",
+        started_at: start,
+        inserted_at: later
+      })
+
+      refute goal.id in GoalRuns.closed_goal_ids()
+
+      {:ok, unseen} = Goals.create_goal(%{title: "Unseen latest end", company_id: company.id})
+      goal_run!(company, unseen, Map.merge(ended, %{acknowledged_at: t, inserted_at: earlier}))
+      goal_run!(company, unseen, Map.put(ended, :inserted_at, later))
+      assert unseen.id in GoalRuns.closed_goal_ids()
+
+      {:ok, seen} = Goals.create_goal(%{title: "Seen latest end", company_id: company.id})
+      goal_run!(company, seen, Map.put(ended, :inserted_at, earlier))
+      goal_run!(company, seen, Map.merge(ended, %{acknowledged_at: t, inserted_at: later}))
+      refute seen.id in GoalRuns.closed_goal_ids()
+    end
+
+    test "closed_goal_ids/0 counts runs and spend at started_at but not a never-started run",
+         %{company: company, goal: goal, cto: cto} do
+      t = now()
+      start = DateTime.add(t, -600, :second)
+
+      run =
+        goal_run!(company, goal, %{
+          max_runs: 2,
+          spend_limit_usd: Decimal.new("10"),
+          started_at: start
+        })
+
+      task = goal_task!(company, goal)
+      agent_run!(cto, task, %{started_at: start})
+      agent_run!(cto, task, %{status: "pending", started_at: nil, completed_at: nil})
+      refute goal.id in GoalRuns.closed_goal_ids()
+      assert GoalRuns.usage(run).runs == 1
+
+      agent_run!(cto, task, %{started_at: DateTime.add(start, 1, :second)})
+      assert goal.id in GoalRuns.closed_goal_ids()
+      assert GoalRuns.usage(run).runs == 2
+
+      Repo.update!(
+        Ecto.Changeset.change(run,
+          status: :ended,
+          stop_reason: :run_limit,
+          ended_at: t,
+          acknowledged_at: t
+        )
+      )
+
+      {:ok, other} = Goals.create_goal(%{title: "Spend edge", company_id: company.id})
+
+      budget =
+        goal_run!(company, other, %{
+          spend_limit_usd: Decimal.new("10"),
+          started_at: DateTime.add(t, -300, :second)
+        })
+
+      other_task = goal_task!(company, other)
+      charge = spend!(other_task, cto, "10")
+      refute Decimal.lt?(GoalRuns.usage(budget).spent, Decimal.new("10"))
+      at_start = Repo.update!(Ecto.Changeset.change(charge, inserted_at: budget.started_at))
+      assert Decimal.eq?(GoalRuns.usage(budget).spent, Decimal.new("10"))
+      assert other.id in GoalRuns.closed_goal_ids()
+
+      Repo.update!(
+        Ecto.Changeset.change(at_start, inserted_at: DateTime.add(budget.started_at, -1, :second))
+      )
+
+      refute other.id in GoalRuns.closed_goal_ids()
+    end
+
+    test "closed_goal_ids/0 closes at the stop second, not a second before",
+         %{company: company, goal: goal} do
+      t = now()
+      run = goal_run!(company, goal, %{stop_on: DateTime.add(t, -1, :second)})
+
+      with_mock DateTime, [:passthrough], utc_now: fn -> t end do
+        assert goal.id in GoalRuns.closed_goal_ids()
+        at_stop = Repo.update!(Ecto.Changeset.change(run, stop_on: t))
+        assert goal.id in GoalRuns.closed_goal_ids()
+        Repo.update!(Ecto.Changeset.change(at_stop, stop_on: DateTime.add(t, 1, :second)))
+        refute goal.id in GoalRuns.closed_goal_ids()
+      end
     end
 
     test "closed_goal_ids_query/0 works as a subquery of an issue query",
@@ -4069,6 +4661,31 @@ defmodule Cympho.GoalRunsTest do
 
   defp now, do: DateTime.utc_now() |> DateTime.truncate(:second)
 
+  defp company_run_count(company_id) do
+    Repo.aggregate(from(r in GoalRun, where: r.company_id == ^company_id), :count)
+  end
+
+  defp with_recheck_clock(early, locked, fun) do
+    Process.put(:start_clock, early)
+
+    # The locked service check follows the no-open-run query. A sample just after
+    # taking the lock is still too early, even though it is inside the transaction.
+    with_mocks [
+      {DateTime, [:passthrough], [utc_now: fn -> Process.get(:start_clock, early) end]},
+      {Cympho.Orchestrator.Dispatcher, [:passthrough],
+       [
+         enabled?: fn ->
+           if Repo.in_transaction?(), do: Process.put(:start_clock, locked)
+           :meck.passthrough([])
+         end
+       ]}
+    ] do
+      fun.()
+    end
+  after
+    Process.delete(:start_clock)
+  end
+
   defp backdate!(%Issue{id: id} = issue, seconds) do
     at = DateTime.add(now(), -seconds, :second)
     {1, _} = Repo.update_all(from(i in Issue, where: i.id == ^id), set: [inserted_at: at])
@@ -4128,7 +4745,7 @@ defmodule Cympho.GoalRunsTest do
     |> Repo.update!()
   end
 
-  defp capture_repo_queries(fun) do
+  defp capture_repo_queries(fun, record \\ &Function.identity/1) do
     parent = self()
     ref = make_ref()
     handler_id = "goal-delete-queries-#{System.unique_integer([:positive])}"
@@ -4138,7 +4755,7 @@ defmodule Cympho.GoalRunsTest do
         handler_id,
         [:cympho, :repo, :query],
         fn _event, _measurements, %{query: query}, {target, msg_ref} ->
-          if self() == target, do: send(target, {:repo_query, msg_ref, query})
+          if self() == target, do: send(target, {:repo_query, msg_ref, record.(query)})
         end,
         {parent, ref}
       )
@@ -4331,6 +4948,86 @@ defmodule Cympho.GoalRunsStartDeletionLockTest do
   alias Cympho.Repo
   alias Cympho.Users.User
   alias Ecto.Adapters.SQL.Sandbox
+
+  test "deleting a planning task refuses without waiting for the cleanup's company and run locks" do
+    alias Cympho.Issues
+    alias Cympho.Issues.Issue
+
+    company_id = Ecto.UUID.generate()
+
+    on_exit(fn ->
+      Sandbox.unboxed_run(Repo, fn ->
+        Repo.transaction(fn ->
+          Repo.delete_all(from(r in GoalRun, where: r.company_id == ^company_id))
+          Repo.delete_all(from(i in Issue, where: i.company_id == ^company_id))
+          Repo.delete_all(from(g in Goal, where: g.company_id == ^company_id))
+          Repo.delete_all(from(c in Company, where: c.id == ^company_id))
+        end)
+      end)
+    end)
+
+    Sandbox.unboxed_run(Repo, fn ->
+      company =
+        %Company{id: company_id}
+        |> Company.changeset(%{name: "Cleanup lock", slug: "cleanup-#{company_id}"})
+        |> Repo.insert!()
+
+      {:ok, goal} = Goals.create_goal(%{title: "Planning mission", company_id: company.id})
+
+      planning =
+        Repo.insert!(%Issue{
+          company_id: company.id,
+          goal_id: goal.id,
+          title: "Planning task",
+          status: :todo
+        })
+
+      run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          ended_at: DateTime.utc_now() |> DateTime.truncate(:second),
+          planning_issue_id: planning.id
+        })
+
+      parent = self()
+
+      {holder, ref} =
+        spawn_connection(fn ->
+          {:ok, :released} =
+            Repo.transaction(fn ->
+              Repo.one!(from(c in Company, where: c.id == ^company_id, lock: "FOR NO KEY UPDATE"))
+
+              Repo.one!(
+                from(r in GoalRun,
+                  where: r.id == ^run.id and r.company_id == ^company_id,
+                  lock: "FOR UPDATE"
+                )
+              )
+
+              Repo.one!(from(i in Issue, where: i.id == ^planning.id, lock: "FOR UPDATE"))
+              send(parent, {:cleanup_locked, self()})
+
+              receive do
+                :release_cleanup -> :released
+              end
+            end)
+        end)
+
+      try do
+        assert_receive {:cleanup_locked, ^holder}, 5_000
+        # Bound the real delete on this second connection; the holder releases only in `after`.
+        assert {:ok, {:error, :goal_run_planning_task}} =
+                 Repo.transaction(fn ->
+                   Repo.query!("SET LOCAL lock_timeout = '1000ms'")
+                   Issues.delete_issue(planning)
+                 end)
+      after
+        send(holder, :release_cleanup)
+        assert_receive {:DOWN, ^ref, :process, ^holder, :normal}, 5_000
+      end
+    end)
+  end
 
   test "deletion holds the company mutex until Start can recheck the deleted goal" do
     company_id = Ecto.UUID.generate()
