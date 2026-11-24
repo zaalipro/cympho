@@ -15,6 +15,7 @@ defmodule Cympho.AgentActions do
     Comments,
     Decisions,
     Documents,
+    GoalRuns,
     IssueDigest,
     IssueThreadInteractions,
     Issues,
@@ -34,6 +35,8 @@ defmodule Cympho.AgentActions do
   alias Cympho.Projects.Project
   alias Cympho.WorkProducts.IssueWorkProduct
   alias Cympho.AuditTrail.Instrumenter
+  alias Cympho.Companies.Company
+  alias Cympho.GoalRuns.GoalRun
 
   require Logger
 
@@ -55,6 +58,13 @@ defmodule Cympho.AgentActions do
   @repo_delivery_roles Agent.pr_delivery_roles()
   @text_only_delivery_adapters [:openai_chat]
   @planning_document_key "work-mode-plan"
+
+  # Actions that read or mutate company-wide run state (or seat caps in part 3),
+  # and `create_issue`, whose insert takes this lock anyway, acquire the Company
+  # FOR NO KEY UPDATE lock at transaction entry, so earlier issue writes in the
+  # same batch never take Issue before Company (contract B.2). The GoalRun lock
+  # comes later, at the seed, before any initiative is written.
+  @company_locked_action_types ~w(seed_mission_issues complete_goal spawn_agent create_issue)
 
   # Actions that change governance state require the agent's role to be in this
   # set. Lower-privileged agents that emit them are rejected with
@@ -205,6 +215,12 @@ defmodule Cympho.AgentActions do
 
   defp maybe_mark_paired_submit_review(action, _comment_body), do: action
 
+  defp action_type(%{"type" => type}) when is_binary(type), do: type
+  defp action_type(%{"type" => type}) when is_atom(type), do: Atom.to_string(type)
+  defp action_type(%{type: type}) when is_binary(type), do: type
+  defp action_type(%{type: type}) when is_atom(type), do: Atom.to_string(type)
+  defp action_type(_), do: nil
+
   defp do_execute(%Issue{} = issue, %Agent{} = agent, actions, opts) do
     # Terminal run callbacks are deliberately deferred while this batch owns
     # the outer transaction.  A later action may roll the batch back, so
@@ -227,6 +243,17 @@ defmodule Cympho.AgentActions do
     try do
       result =
         Repo.transaction(fn ->
+          if issue.company_id &&
+               Enum.any?(actions, &(action_type(&1) in @company_locked_action_types)) do
+            # This mutex must not block inserts that reference Company.
+            _ =
+              Repo.one(
+                from c in Company,
+                  where: c.id == ^issue.company_id,
+                  lock: "FOR NO KEY UPDATE"
+              )
+          end
+
           # Thread a fresh issue through the action loop. Earlier actions can
           # mutate status (e.g. submit_review → :in_review, approve_issue → :done)
           # and later actions in the same batch must see the new state — using a
@@ -276,7 +303,29 @@ defmodule Cympho.AgentActions do
             end)
 
           results = Enum.reverse(results)
+
+          must_park_run_seed? =
+            final_issue.status == :in_progress and final_issue.assignee_id == agent.id and
+              Enum.any?(results, fn
+                %{type: "seed_mission_issues", run_seed: true} = result ->
+                  create_issue_result?(result)
+
+                _ ->
+                  false
+              end)
+
           final_issue = maybe_auto_block_after_decomposition(final_issue, agent, results)
+
+          parked? =
+            final_issue.status == :blocked and is_nil(final_issue.assignee_id) and
+              is_nil(final_issue.checkout_run_id) and is_nil(final_issue.checked_out_at) and
+              final_issue.monitor_state["decomposition_parked"] == true and
+              final_issue.monitor_state["decomposition_owner_id"] == agent.id
+
+          if must_park_run_seed? and not parked? do
+            # Roll back batch rows; Issues.create_issue already broadcast {:issue_created, issue}.
+            Repo.rollback(:seed_planning_issue_not_parked)
+          end
 
           %{issue: final_issue, results: results}
         end)
@@ -830,6 +879,20 @@ defmodule Cympho.AgentActions do
       issue,
       "seed_mission_issues rejected: goal_id #{inspect(goal_id)} is not a goal of this company. " <>
         "Use the id of an active mission goal."
+    )
+  end
+
+  defp maybe_emit_rejection_comment(%Issue{} = issue, {:seed_goal_run_not_running, :paused}) do
+    system_comment(
+      issue,
+      "seed_mission_issues rejected: this goal's hands-off run is paused, so no new work can be seeded under it. Resume this run to seed again."
+    )
+  end
+
+  defp maybe_emit_rejection_comment(%Issue{} = issue, {:seed_goal_run_not_running, _status}) do
+    system_comment(
+      issue,
+      "seed_mission_issues rejected: this goal's hands-off run has ended, so no new work can be seeded under it. Start a new run to seed again."
     )
   end
 
@@ -2082,6 +2145,13 @@ defmodule Cympho.AgentActions do
   end
 
   defp create_issue_result?(%{type: "create_issue"}), do: true
+
+  # A seed on the running run's own planning task parks it, but only when it
+  # created at least one new task: an all-duplicate seed would otherwise park
+  # and loop every 15 minutes with no strike (spec 5.3).
+  defp create_issue_result?(%{type: "seed_mission_issues", run_seed: true, created: created}),
+    do: Enum.any?(created, &(&1[:duplicate] != true))
+
   defp create_issue_result?(_), do: false
 
   defp delegated_issue_labels(results) do
@@ -2440,15 +2510,16 @@ defmodule Cympho.AgentActions do
                 {:error, {:goal_not_mission, goal.goal_type}}
 
               true ->
-                with :ok <- ensure_mission_initiatives_ready(initiatives) do
-                  seed_initiatives(issue, agent, goal, initiatives)
+                with {:ok, locked_run} <- lock_seed_goal_run(issue.company_id, goal.id),
+                     :ok <- ensure_mission_initiatives_ready(initiatives) do
+                  seed_initiatives(issue, agent, goal, initiatives, locked_run)
                 end
             end
         end
     end
   end
 
-  defp seed_initiatives(issue, agent, goal, initiatives) do
+  defp seed_initiatives(issue, agent, goal, initiatives, locked_run) do
     base_depth = (issue.request_depth || 0) + 1
     max_depth = company_limit(issue, "max_request_depth", @max_request_depth)
 
@@ -2486,7 +2557,7 @@ defmodule Cympho.AgentActions do
                 if(errors == [], do: "", else: " #{length(errors)} skipped.")
             )
 
-          {:ok, summary}
+          run_seed_record(summary, issue, goal, locked_run)
       end
     end
   end
@@ -2503,9 +2574,55 @@ defmodule Cympho.AgentActions do
     end)
   end
 
+  # Spec 5.3: lock the goal's latest run FOR UPDATE under the outer Company lock
+  # (`company -> goal_run`) before writing initiatives. A paused or ended run
+  # (whether acknowledged or not) refuses the seed; a goal that never had a run
+  # returns `{:ok, nil}` and is unaffected.
+  defp lock_seed_goal_run(company_id, goal_id) do
+    case Repo.one(
+           from r in GoalRun,
+             where: r.company_id == ^company_id and r.goal_id == ^goal_id,
+             order_by: [desc: r.started_at, desc: r.inserted_at],
+             limit: 1,
+             lock: "FOR UPDATE"
+         ) do
+      nil -> {:ok, nil}
+      %GoalRun{status: :running} = run -> {:ok, run}
+      %GoalRun{status: status} -> {:error, {:seed_goal_run_not_running, status}}
+    end
+  end
+
+  # Spec 5.3: on the running run's own planning task, under the run's goal,
+  # mark the seed so the planning task parks (create_issue_result?/1) and
+  # count the cycle in the same transaction. Propagates any `record_seed/2`
+  # error so `do_execute/4` rolls back the created initiatives. Any other seed
+  # (including seeding another goal without a run) returns `{:ok, summary}`
+  # unmarked and uncounted.
+  defp run_seed_record(summary, _issue, _goal, nil), do: {:ok, summary}
+
+  defp run_seed_record(summary, %Issue{} = issue, goal, %GoalRun{status: :running} = run) do
+    if run.goal_id == goal.id and run.planning_issue_id == issue.id do
+      new_task? = Enum.any?(summary.created, &(&1[:duplicate] != true))
+
+      with {:ok, _updated_run} <- GoalRuns.record_seed(run, new_task?) do
+        if not new_task? do
+          _ =
+            system_comment(
+              issue,
+              "Nothing new was seeded: every initiative already exists under this goal. Propose new work, or complete the goal."
+            )
+        end
+
+        {:ok, Map.put(summary, :run_seed, true)}
+      end
+    else
+      {:ok, summary}
+    end
+  end
+
   defp pick_cto_agent(company_id) when is_binary(company_id) do
     Agents.list_agents_by_role(:cto, company_id)
-    |> Enum.reject(&(&1.governance_status == "terminated"))
+    |> Enum.reject(&(&1.status == :terminated or &1.governance_status == "terminated"))
     |> Enum.sort_by(fn agent ->
       {agent.status != :idle, agent.inserted_at || ~U[1970-01-01 00:00:00Z], agent.id}
     end)

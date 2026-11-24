@@ -3247,6 +3247,144 @@ defmodule Cympho.OrchestratorTest do
     end
   end
 
+  describe "seed parking under a running run" do
+    setup do
+      %{company: company, goal: goal, ceo: ceo} = Cympho.GoalRunsFixtures.mission_company!()
+
+      # The launch roster's $100 block policy refuses runtimes that report no
+      # cost; the scripted adapter reports none, so bill the CEO flat-rate (as
+      # orchestrator_prompt_budget_test.exs does).
+      {:ok, ceo} =
+        Agents.update_agent(ceo, %{
+          config: Map.put(ceo.config || %{}, "billing_mode", "flat_rate")
+        })
+
+      MockAdapter.clear()
+      on_exit(fn -> MockAdapter.clear() end)
+
+      seed_text =
+        "Seeding the next slice of the goal.\n\n```cympho-actions\n" <>
+          Jason.encode!(%{
+            "actions" => [
+              %{
+                "type" => "comment",
+                "body" =>
+                  "[owner_update] What happened: seeded the referral program as the next slice."
+              },
+              %{
+                "type" => "seed_mission_issues",
+                "goal_id" => goal.id,
+                "initiatives" => [
+                  %{
+                    "title" => "Launch the referral program",
+                    "description" =>
+                      "Context: activation drops before the aha moment.\nDefinition of done: the referral flow is ready for CTO spec review.\nEvidence to inspect: activation baseline, proposed funnel, and owner-facing success signal.",
+                    "role" => "product_manager",
+                    "priority" => "high"
+                  }
+                ]
+              }
+            ]
+          }) <> "\n```\n"
+
+      %{
+        run_company: company,
+        run_goal: goal,
+        run_ceo: ceo,
+        seed_result: %{"content" => [%{"type" => "text", "text" => seed_text}]}
+      }
+    end
+
+    test "a seed with one new task completes the run, keeps the strike count at 0 and parks the planning task",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, seed_result: seed_result} do
+      {:ok, planning} =
+        Issues.create_issue(%{
+          title: "Mission Planning",
+          status: :todo,
+          priority: "high",
+          company_id: company.id,
+          goal_id: goal.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      goal_run =
+        Cympho.GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      {:ok, checked_out} = Issues.checkout_issue(planning, ceo, :ceo)
+      MockAdapter.script(ceo.id, planning.id, [%{result: seed_result}])
+
+      with_mocks([
+        {Cympho.Adapters, [], [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]}
+      ]) do
+        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, ceo.id)
+        ref = Process.monitor(pid)
+
+        try do
+          assert :ok = wait_until_stopped(pid)
+        after
+          if Process.alive?(pid), do: Process.exit(pid, :kill)
+          assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 5_000
+        end
+      end
+
+      assert {:ok, _run} = wait_for_latest_run_status(planning.id, "completed")
+      assert Repo.get!(Agent, ceo.id).no_progress_failure_count == 0
+
+      parked = Issues.get_issue!(planning.id)
+      assert parked.status == :blocked
+      assert parked.monitor_state["decomposition_parked"] == true
+
+      goal_run = Repo.get!(Cympho.GoalRuns.GoalRun, goal_run.id)
+      assert goal_run.cycle_count == 1
+      assert goal_run.zero_progress_cycles == 0
+    end
+
+    test "the same seed in a company with no run stays unresolved, as today",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, seed_result: seed_result} do
+      {:ok, planning} = Cympho.Orchestrator.BacklogPlanner.ensure_planning_issue(company.id, ceo)
+      {:ok, checked_out} = Issues.checkout_issue(planning, ceo, :ceo)
+      MockAdapter.script(ceo.id, planning.id, [%{result: seed_result}])
+
+      with_mocks([
+        {Cympho.Adapters, [], [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]}
+      ]) do
+        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, ceo.id)
+        ref = Process.monitor(pid)
+
+        try do
+          assert :ok = wait_until_stopped(pid)
+        after
+          if Process.alive?(pid), do: Process.exit(pid, :kill)
+          assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 5_000
+        end
+      end
+
+      assert {:ok, _run} = wait_for_latest_run_status(planning.id, "failed")
+      assert Repo.get!(Agent, ceo.id).no_progress_failure_count == 1
+
+      assert Repo.exists?(
+               from i in Cympho.Issues.Issue,
+                 where: i.goal_id == ^goal.id and i.title == "Launch the referral program"
+             )
+
+      assert Enum.any?(Comments.list_comments(planning.id), fn comment ->
+               comment.author_type == "system" and
+                 String.starts_with?(
+                   comment.body,
+                   "Agent actions did not resolve the current issue."
+                 )
+             end)
+
+      reloaded = Issues.get_issue!(planning.id)
+      refute reloaded.status == :blocked
+      assert reloaded.assignee_id == ceo.id
+      refute Map.has_key?(reloaded.monitor_state || %{}, "decomposition_parked")
+    end
+  end
+
   defp registered_session(session_id, recipient_pid, opts) do
     Cympho.AdapterSessions.spawn_registered(session_id, opts, fn ->
       monitor = Process.monitor(recipient_pid)
