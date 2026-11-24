@@ -1183,6 +1183,189 @@ defmodule Cympho.Orchestrator.BacklogPlannerTest do
     end
   end
 
+  describe "{:plan_company, id} kick" do
+    setup do
+      %{company: company, goal: goal, ceo: ceo} = GoalRunsFixtures.mission_company!()
+      cancel_all_issues(company.id)
+      %{company: company, goal: goal, ceo: ceo}
+    end
+
+    test "plans that company in the planner process without running a sweep",
+         %{company: company, goal: goal, ceo: ceo} do
+      %{company: other_company, goal: other_goal, ceo: other_ceo} =
+        GoalRunsFixtures.mission_company!()
+
+      cancel_all_issues(other_company.id)
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      other_run = GoalRunsFixtures.goal_run!(other_company, other_goal)
+      {:ok, recent_wake} = Wakes.wake_for_mission_idle(ceo.id)
+
+      one_minute_ago =
+        DateTime.utc_now()
+        |> DateTime.truncate(:second)
+        |> DateTime.add(-60, :second)
+
+      Repo.update_all(
+        from(w in AgentWake, where: w.id == ^recent_wake.id),
+        set: [status: "consumed", consumed_at: one_minute_ago, inserted_at: one_minute_ago]
+      )
+
+      pid =
+        start_supervised!({BacklogPlanner, check_interval_ms: :timer.hours(1), cooldown_ms: 0})
+
+      send(pid, {:plan_company, company.id})
+      state = :sys.get_state(pid)
+
+      assert state.last_swept_at == nil
+      %GoalRun{planning_issue_id: planning_id} = Repo.get!(GoalRun, run.id)
+      assert is_binary(planning_id)
+      assert [%{issue_id: ^planning_id}] = pending_wakes(ceo.id, "mission_idle")
+      assert Repo.get!(GoalRun, other_run.id).planning_issue_id == nil
+      assert pending_wakes(other_ceo.id, "mission_idle") == []
+    end
+
+    test "plans a fresh kick with the default server options",
+         %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+
+      pid = start_supervised!({BacklogPlanner, []})
+
+      send(pid, {:plan_company, company.id})
+      _ = :sys.get_state(pid)
+
+      %GoalRun{planning_issue_id: planning_id} = Repo.get!(GoalRun, run.id)
+      assert is_binary(planning_id)
+      assert [%{issue_id: ^planning_id}] = pending_wakes(ceo.id, "mission_idle")
+    end
+
+    test "the kick callback leaves the sweep timer and state unchanged",
+         %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      state = %{opts: [check_interval_ms: 0], last_swept_at: nil}
+
+      assert {:noreply, ^state} = BacklogPlanner.handle_info({:plan_company, company.id}, state)
+      refute_receive :sweep, 100
+
+      %GoalRun{planning_issue_id: planning_id} = Repo.get!(GoalRun, run.id)
+      assert is_binary(planning_id)
+      assert [%{issue_id: ^planning_id}] = pending_wakes(ceo.id, "mission_idle")
+    end
+
+    test "keeps the 15-minute cooldown on a kick and wakes once cooldown clears",
+         %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      {:ok, wake} = Wakes.wake_for_mission_idle(ceo.id)
+
+      # One minute inside the 15-minute cooldown: a shorter default would wake here.
+      fourteen_minutes_ago =
+        DateTime.utc_now()
+        |> DateTime.truncate(:second)
+        |> DateTime.add(-14 * 60, :second)
+
+      Repo.update_all(
+        from(w in AgentWake, where: w.id == ^wake.id),
+        set: [
+          status: "consumed",
+          consumed_at: fourteen_minutes_ago,
+          inserted_at: fourteen_minutes_ago
+        ]
+      )
+
+      pid = start_supervised!({BacklogPlanner, check_interval_ms: :timer.hours(1)})
+
+      send(pid, {:plan_company, company.id})
+      _ = :sys.get_state(pid)
+
+      assert Repo.get!(GoalRun, run.id).planning_issue_id == nil
+      assert pending_wakes(ceo.id, "mission_idle") == []
+
+      sixteen_minutes_ago =
+        DateTime.utc_now()
+        |> DateTime.truncate(:second)
+        |> DateTime.add(-16 * 60, :second)
+
+      Repo.update_all(
+        from(w in AgentWake, where: w.id == ^wake.id),
+        set: [inserted_at: sixteen_minutes_ago]
+      )
+
+      # One minute past it: a longer default would still skip this kick.
+      send(pid, {:plan_company, company.id})
+      _ = :sys.get_state(pid)
+
+      assert is_binary(Repo.get!(GoalRun, run.id).planning_issue_id)
+      assert length(pending_wakes(ceo.id, "mission_idle")) == 1
+    end
+
+    test "skips a paused company without creating a planning task",
+         %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      {:ok, _paused} = Companies.execute_company_update(company, %{status: "paused"})
+      ceo = Agents.get_agent!(ceo.id)
+      refute ceo.status == :paused
+      refute ceo.governance_status == "paused"
+
+      pid =
+        start_supervised!({BacklogPlanner, check_interval_ms: :timer.hours(1), cooldown_ms: 0})
+
+      send(pid, {:plan_company, company.id})
+      _ = :sys.get_state(pid)
+
+      assert Repo.get!(GoalRun, run.id).planning_issue_id == nil
+      assert pending_wakes(ceo.id, "mission_idle") == []
+
+      refute Repo.exists?(
+               from i in Cympho.Issues.Issue,
+                 where: i.company_id == ^company.id and i.origin_type == "backlog_planner"
+             )
+    end
+
+    test "skips a paused company without a run", %{company: company, ceo: ceo} do
+      {:ok, _paused} = Companies.execute_company_update(company, %{status: "paused"})
+      ceo = Agents.get_agent!(ceo.id)
+      refute ceo.status == :paused
+      refute ceo.governance_status == "paused"
+
+      pid =
+        start_supervised!({BacklogPlanner, check_interval_ms: :timer.hours(1), cooldown_ms: 0})
+
+      send(pid, {:plan_company, company.id})
+      _ = :sys.get_state(pid)
+
+      refute Repo.exists?(
+               from i in Issue,
+                 where: i.company_id == ^company.id and i.origin_type == "backlog_planner"
+             )
+
+      assert pending_wakes(ceo.id, "mission_idle") == []
+    end
+
+    test "a bad company id does not crash the planner" do
+      pid = start_supervised!({BacklogPlanner, check_interval_ms: :timer.hours(1)})
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          send(pid, {:plan_company, "not-a-uuid"})
+          _ = :sys.get_state(pid)
+        end)
+
+      assert Process.alive?(pid)
+      assert log =~ "hands-off planning kick failed"
+      assert log =~ "component=goal_runs"
+      assert log =~ "company_id=not-a-uuid"
+
+      # An id that is not a string is not a kick: it is dropped without a warning.
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          send(pid, {:plan_company, nil})
+          _ = :sys.get_state(pid)
+        end)
+
+      assert Process.alive?(pid)
+      refute log =~ "hands-off planning kick failed"
+    end
+  end
+
   defp attached_run_planning_task!(company, goal, ceo, attrs \\ %{}) do
     planning =
       GoalRunsFixtures.goal_task!(

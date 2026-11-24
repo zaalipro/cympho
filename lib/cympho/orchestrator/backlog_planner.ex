@@ -710,6 +710,34 @@ defmodule Cympho.Orchestrator.BacklogPlanner do
     {:noreply, %{state | last_swept_at: DateTime.utc_now()}}
   end
 
+  # Kick from GoalRuns.start/3 and resume/2 after their commit (spec 5.1,
+  # contract C.7). It plans one company in this process and leaves the sweep
+  # timer alone: the :sweep clause re-arms it, so routing the kick through
+  # sweep_now/0 would start a second timer chain.
+  def handle_info({:plan_company, company_id}, state) when is_binary(company_id) do
+    try do
+      if company_active?(company_id) do
+        counters = plan_one_company(company_id, state.opts)
+
+        if Map.get(counters, :waked, 0) > 0 do
+          Logger.info("hands-off planning kick woke the CEO",
+            company_id: company_id,
+            component: "goal_runs"
+          )
+        end
+      end
+    rescue
+      e ->
+        Logger.warning("hands-off planning kick failed",
+          company_id: company_id,
+          component: "goal_runs",
+          reason: Exception.message(e)
+        )
+    end
+
+    {:noreply, state}
+  end
+
   def handle_info(_msg, state), do: {:noreply, state}
 
   ## Internal
