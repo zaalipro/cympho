@@ -43,6 +43,7 @@ defmodule Cympho.AgentActions.Parser do
     swarm_worker_complete
     ask_user_questions
     request_confirmation
+    complete_goal
   )
   @roles Agent.role_strings()
   @priorities ~w(low medium high critical)
@@ -337,6 +338,7 @@ defmodule Cympho.AgentActions.Parser do
         |> Enum.map(&validate_action/1)
         |> skip_unsupported_among_valid()
         |> collect_validated()
+        |> ensure_complete_goal_alone()
     end
   end
 
@@ -595,6 +597,13 @@ defmodule Cympho.AgentActions.Parser do
              :ok <- validate_optional_uuid(action, "target_document_id") do
           {:ok, action}
         end
+
+      "complete_goal" ->
+        with :ok <- require_string(action, "goal_id"),
+             :ok <- validate_uuid_text(action["goal_id"], "goal_id"),
+             :ok <- require_string(action, "evidence") do
+          {:ok, action}
+        end
     end
   end
 
@@ -771,6 +780,14 @@ defmodule Cympho.AgentActions.Parser do
     end
   end
 
+  # `complete_goal` stands alone in its batch, beside `comment` actions only
+  # (spec 5.2): the parser rejects, for example, a seed and complete_goal together.
+  defp ensure_complete_goal_alone({:ok, actions}) do
+    with :ok <- Validation.ensure_complete_goal_alone(actions), do: {:ok, actions}
+  end
+
+  defp ensure_complete_goal_alone(error), do: error
+
   @doc "Modes accepted by the `intervene` action."
   def intervene_modes, do: @intervene_modes
 
@@ -817,6 +834,12 @@ defmodule Cympho.AgentActions.Parser do
   end
 
   def validate_uuid_string(_value, field), do: {:error, {:invalid_uuid, field}}
+
+  # Ecto.UUID.cast/1 also accepts arbitrary 16-byte binaries, which are not UUID text.
+  defp validate_uuid_text(<<_::binary-size(36)>> = value, field),
+    do: validate_uuid_string(value, field)
+
+  defp validate_uuid_text(_value, field), do: {:error, {:invalid_uuid, field}}
 
   defp validate_role(role) when role in @roles, do: :ok
   defp validate_role(_role), do: {:error, {:invalid_role, @roles}}

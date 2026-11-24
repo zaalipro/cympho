@@ -552,6 +552,195 @@ defmodule Cympho.AgentActions.CompleteGoalTest do
     end
   end
 
+  describe "parse/1" do
+    test "includes complete_goal in supported_types/0 and keeps legacy batches unchanged" do
+      assert "complete_goal" in Cympho.AgentActions.Parser.supported_types()
+
+      goal_id = Ecto.UUID.generate()
+
+      legacy_actions = [
+        %{"type" => "comment", "body" => "[owner_update] Seeding next slice."},
+        %{
+          "type" => "seed_mission_issues",
+          "goal_id" => goal_id,
+          "initiatives" => [
+            %{
+              "title" => "Launch the referral program",
+              "description" =>
+                "Context: activation drops before the aha moment.\nDefinition of done: the referral flow is ready for CTO spec review.\nEvidence to inspect: activation baseline, proposed funnel, and owner-facing success signal.",
+              "role" => "product_manager",
+              "priority" => "high"
+            }
+          ]
+        }
+      ]
+
+      assert {:ok, [%{"type" => "comment"}, %{"type" => "seed_mission_issues"}]} =
+               parse_actions(legacy_actions)
+    end
+
+    test "accepts complete_goal alone or beside a comment" do
+      goal_id = Ecto.UUID.generate()
+      action = %{"type" => "complete_goal", "goal_id" => goal_id, "evidence" => "ACM-12 is live."}
+
+      assert {:ok, [%{"type" => "complete_goal", "goal_id" => ^goal_id}]} =
+               parse_actions([action])
+
+      assert {:ok, [%{"type" => "comment"}, %{"type" => "complete_goal"}]} =
+               parse_actions([%{"type" => "comment", "body" => "[owner_update] Done."}, action])
+
+      # The action reaches the executor as it was sent, on either side of a comment,
+      # and an upper-case goal id is the same id.
+      comment = %{"type" => "comment", "body" => "[owner_update] Done."}
+      assert {:ok, [^comment, ^action]} = parse_actions([comment, action])
+      assert {:ok, [^action, ^comment]} = parse_actions([action, comment])
+
+      upper = %{action | "goal_id" => String.upcase(goal_id)}
+      assert {:ok, [^upper]} = parse_actions([upper])
+
+      assert {:ok, [^action]} = parse_payload(action)
+    end
+
+    test "rejects more than one complete_goal, adjacent or comment-separated" do
+      goal_id = Ecto.UUID.generate()
+      action = %{"type" => "complete_goal", "goal_id" => goal_id, "evidence" => "ACM-12 is live."}
+
+      assert {:error, {:complete_goal_not_alone, "complete_goal"}} =
+               parse_actions([action, action])
+
+      assert {:error, {:complete_goal_not_alone, "complete_goal"}} =
+               parse_actions([
+                 action,
+                 %{"type" => "comment", "body" => "[owner_update] Still working."},
+                 action
+               ])
+    end
+
+    test "rejects complete_goal beside a seed" do
+      goal_id = Ecto.UUID.generate()
+
+      seed = %{
+        "type" => "seed_mission_issues",
+        "goal_id" => goal_id,
+        "initiatives" => [
+          %{
+            "title" => "Launch the referral program",
+            "description" =>
+              "Context: activation drops before the aha moment.\nDefinition of done: the referral flow is ready for CTO spec review.\nEvidence to inspect: activation baseline, proposed funnel, and owner-facing success signal.",
+            "role" => "product_manager",
+            "priority" => "high"
+          }
+        ]
+      }
+
+      actions = [
+        seed,
+        %{"type" => "complete_goal", "goal_id" => goal_id, "evidence" => "ACM-12."}
+      ]
+
+      assert {:error, {:complete_goal_not_alone, "seed_mission_issues"}} = parse_actions(actions)
+      assert {:error, {:complete_goal_not_alone, "seed_mission_issues"}} = parse_payload(actions)
+    end
+
+    test "reports an unknown companion by its original type" do
+      goal_id = Ecto.UUID.generate()
+      action = %{"type" => "complete_goal", "goal_id" => goal_id, "evidence" => "ACM-12 is live."}
+
+      assert {:error, {:complete_goal_not_alone, "frobnicate"}} =
+               parse_actions([action, %{"type" => "frobnicate"}])
+    end
+
+    test "preserves a validation error from an invalid comment beside complete_goal" do
+      goal_id = Ecto.UUID.generate()
+      action = %{"type" => "complete_goal", "goal_id" => goal_id, "evidence" => "ACM-12 is live."}
+
+      assert {:error, {:required, "body"}} = parse_actions([action, %{"type" => "comment"}])
+    end
+
+    test "without any run, lone complete_goal parses and execution refuses with :complete_goal_no_running_run" do
+      %{company: company, goal: goal, ceo: ceo} = GoalRunsFixtures.mission_company!()
+
+      task =
+        GoalRunsFixtures.goal_task!(company, goal, %{assignee_id: ceo.id, assigned_role: "ceo"})
+
+      {:ok, task} = Issues.checkout_issue(task, ceo, :ceo)
+
+      assert {:ok, [action]} =
+               parse_actions([
+                 %{"type" => "complete_goal", "goal_id" => goal.id, "evidence" => "ACM-12."}
+               ])
+
+      assert {:error, :complete_goal_no_running_run} = AgentActions.execute(task, ceo, [action])
+    end
+
+    test "requires a goal UUID and evidence" do
+      assert {:error, {:invalid_uuid, "goal_id"}} =
+               parse_actions([
+                 %{"type" => "complete_goal", "goal_id" => "ACM", "evidence" => "ACM-12."}
+               ])
+
+      assert {:error, {:invalid_uuid, "goal_id"}} =
+               parse_actions([
+                 %{
+                   "type" => "complete_goal",
+                   "goal_id" => "00000000-0000-0000-0000-00000000000g",
+                   "evidence" => "ACM-12."
+                 }
+               ])
+
+      assert {:error, {:invalid_uuid, "goal_id"}} =
+               parse_actions([
+                 %{
+                   "type" => "complete_goal",
+                   "goal_id" => "abcdefghijklmnop",
+                   "evidence" => "ACM-12."
+                 }
+               ])
+
+      assert {:error, {:required, "goal_id"}} =
+               parse_actions([%{"type" => "complete_goal", "evidence" => "ACM-12."}])
+
+      assert {:error, {:required, "goal_id"}} =
+               parse_actions([
+                 %{"type" => "complete_goal", "goal_id" => " ", "evidence" => "ACM-12."}
+               ])
+
+      assert {:error, {:required, "evidence"}} =
+               parse_actions([
+                 %{
+                   "type" => "complete_goal",
+                   "goal_id" => Ecto.UUID.generate(),
+                   "evidence" => " "
+                 }
+               ])
+
+      assert {:error, {:required, "evidence"}} =
+               parse_actions([%{"type" => "complete_goal", "goal_id" => Ecto.UUID.generate()}])
+
+      # Evidence is text: a number or an object never reaches the executor.
+      for not_text <- [123, %{"id" => "ACM-12"}, ["ACM-12"]] do
+        assert {:error, {:required, "evidence"}} =
+                 parse_actions([
+                   %{
+                     "type" => "complete_goal",
+                     "goal_id" => Ecto.UUID.generate(),
+                     "evidence" => not_text
+                   }
+                 ])
+      end
+    end
+  end
+
+  defp parse_actions(actions), do: parse_payload(%{"actions" => actions})
+
+  defp parse_payload(payload) do
+    AgentActions.parse("""
+    ```cympho-actions
+    #{Jason.encode!(payload)}
+    ```
+    """)
+  end
+
   defp complete_goal(goal, evidence) do
     %{"type" => "complete_goal", "goal_id" => goal.id, "evidence" => evidence}
   end
