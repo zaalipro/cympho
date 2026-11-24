@@ -745,21 +745,30 @@ defmodule Cympho.Orchestrator.BacklogPlanner do
   defp active_mission_count(company_id) do
     Repo.one(
       from g in Goal,
+        as: :goal,
         where:
           g.company_id == ^company_id and
             g.goal_type == ^:mission and
             g.status == "active",
+        # A goal that ever had a hands-off run is planned only by the run path
+        # (spec 5.1, risk 9).
+        where: not exists(from r in GoalRun, where: r.goal_id == parent_as(:goal).id),
         select: count(g.id)
     ) || 0
   end
 
+  # Legacy planning tasks carry no goal id (see ensure_planning_issue/2).
+  # A task still pointed at by a run is never reused, even if its goal id was cleared.
   defp fetch_planning_issue(company_id) do
     Repo.one(
       from i in Issue,
+        as: :issue,
         where:
           i.company_id == ^company_id and
             i.origin_type == ^@planning_issue_origin and
-            i.status != :cancelled,
+            i.status != :cancelled and
+            is_nil(i.goal_id),
+        where: not exists(from r in GoalRun, where: r.planning_issue_id == parent_as(:issue).id),
         order_by: [desc: i.inserted_at],
         limit: 1
     )

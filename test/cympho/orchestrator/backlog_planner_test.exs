@@ -117,6 +117,20 @@ defmodule Cympho.Orchestrator.BacklogPlannerTest do
       Process.exit(holder, :kill)
       wait_until_unregistered(issue.id)
     end
+
+    test "a company with no run returns exactly today's counters",
+         %{company: company, ceo: ceo} do
+      cancel_all_issues(company.id)
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+               %{checked: 1, waked: 1}
+
+      {:ok, planning} = BacklogPlanner.ensure_planning_issue(company.id, ceo)
+      assert is_nil(planning.goal_id)
+
+      assert [wake] = pending_wakes(ceo.id, "mission_idle")
+      assert wake.issue_id == planning.id
+    end
   end
 
   describe "sweep_companies/1" do
@@ -1040,6 +1054,132 @@ defmodule Cympho.Orchestrator.BacklogPlannerTest do
         })
         |> Repo.update!()
       end
+    end
+
+    test "a goal that had a run is never planned by the legacy path",
+         %{company: company, goal: goal, ceo: ceo} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      GoalRunsFixtures.goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :deadline,
+        ended_at: now,
+        acknowledged_at: now
+      })
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+               %{checked: 1, skipped_no_mission: 1}
+
+      assert pending_wakes(ceo.id, "mission_idle") == []
+
+      {:ok, second} = Goals.create_goal(%{title: "Never-run mission", company_id: company.id})
+      assert second.goal_type == :mission
+      assert second.status == "active"
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+               %{checked: 1, waked: 1}
+
+      assert [wake] = pending_wakes(ceo.id, "mission_idle")
+      assert wake.metadata["active_missions"] == 1
+      assert is_nil(Issues.get_issue!(wake.issue_id).goal_id)
+    end
+
+    test "the legacy planning task lookup ignores planning tasks with a goal id",
+         %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      run_planning_id = Repo.get!(GoalRun, run.id).planning_issue_id
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      # Clear the pointer so only the goal id can exclude this planning task.
+      Repo.update_all(from(r in GoalRun, where: r.id == ^run.id),
+        set: [
+          status: :ended,
+          stop_reason: :owner_stopped,
+          ended_at: now,
+          acknowledged_at: now,
+          planning_issue_id: nil
+        ]
+      )
+
+      {:ok, legacy} = BacklogPlanner.ensure_planning_issue(company.id, ceo)
+      refute legacy.id == run_planning_id
+      assert is_nil(legacy.goal_id)
+
+      # A run row in the company does not hide the legacy task: it is found again.
+      assert {:ok, %Issue{id: again_id}} = BacklogPlanner.ensure_planning_issue(company.id, ceo)
+      assert again_id == legacy.id
+      assert Issues.get_issue!(run_planning_id).goal_id == goal.id
+    end
+
+    test "the legacy planning task lookup ignores a cleared-goal task still pointed at by an ended run",
+         %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      run_planning_id = Repo.get!(GoalRun, run.id).planning_issue_id
+      planning = Issues.get_issue!(run_planning_id)
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      Repo.update_all(from(r in GoalRun, where: r.id == ^run.id),
+        set: [status: :ended, stop_reason: :owner_stopped, ended_at: now, acknowledged_at: now]
+      )
+
+      assert {:ok, %Issue{status: :todo, goal_id: nil}} =
+               Issues.update_issue(planning, %{goal_id: nil})
+
+      {:ok, legacy} = BacklogPlanner.ensure_planning_issue(company.id, ceo)
+      refute legacy.id == run_planning_id
+      assert is_nil(legacy.goal_id)
+      assert %Issue{status: :todo, goal_id: nil} = Issues.get_issue!(run_planning_id)
+
+      assert %GoalRun{status: :ended, planning_issue_id: ^run_planning_id} =
+               Repo.get!(GoalRun, run.id)
+    end
+
+    # The pointer alone decides, whatever the run's state: open, or ended and
+    # not yet acknowledged by the owner.
+    for status <- [:running, :paused, :ended] do
+      @tag run_status: status
+      test "the legacy lookup ignores a cleared-goal task pointed at by a #{status} run",
+           %{company: company, goal: goal, ceo: ceo, run_status: run_status} do
+        run = GoalRunsFixtures.goal_run!(company, goal)
+        assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+        run_planning_id = Repo.get!(GoalRun, run.id).planning_issue_id
+
+        fields =
+          case run_status do
+            :ended ->
+              now = DateTime.utc_now() |> DateTime.truncate(:second)
+              [status: :ended, stop_reason: :owner_stopped, ended_at: now, acknowledged_at: nil]
+
+            open ->
+              [status: open]
+          end
+
+        {1, _} = Repo.update_all(from(r in GoalRun, where: r.id == ^run.id), set: fields)
+        {:ok, _} = Issues.update_issue(Issues.get_issue!(run_planning_id), %{goal_id: nil})
+
+        {:ok, legacy} = BacklogPlanner.ensure_planning_issue(company.id, ceo)
+        refute legacy.id == run_planning_id
+        assert Repo.get!(GoalRun, run.id).planning_issue_id == run_planning_id
+      end
+    end
+
+    test "a goal whose run ended is not planned by the legacy path before the owner acknowledges it",
+         %{company: company, goal: goal, ceo: ceo} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      GoalRunsFixtures.goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :deadline,
+        ended_at: now
+      })
+
+      assert BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0) ==
+               %{checked: 1, skipped_no_mission: 1}
+
+      assert pending_wakes(ceo.id, "mission_idle") == []
     end
   end
 
