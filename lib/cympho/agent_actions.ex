@@ -948,6 +948,14 @@ defmodule Cympho.AgentActions do
     )
   end
 
+  defp maybe_emit_rejection_comment(%Issue{} = issue, {:hands_off_owner_wait, action_type}) do
+    system_comment(
+      issue,
+      "#{action_type} rejected: this task is under a hands-off run, so no owner will answer. " <>
+        "Decide from the goal and the evidence you have, or use an allowed exit; if you are not the CEO, pass the decision up to the CEO."
+    )
+  end
+
   defp maybe_emit_rejection_comment(_issue, _reason), do: :ok
 
   # Actions that change the issue's persistent state. After running one of

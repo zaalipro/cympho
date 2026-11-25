@@ -10,6 +10,7 @@ defmodule Cympho.AgentActions.Validation do
     AgentPromptContract,
     Agents,
     DeliveryBriefReadiness,
+    GoalRuns,
     HeartbeatEngine,
     IssueBriefReadiness,
     IssueDigest,
@@ -56,7 +57,43 @@ defmodule Cympho.AgentActions.Validation do
     end
   end
 
-  def ensure_work_mode_actions(%Issue{}, _actions), do: :ok
+  # Spec 1.12 / contract H.19: on a standard goal task of a running hands-off
+  # run nothing waits for the owner, so questions, confirmations and
+  # owner-input blocks are contract mistakes. Ask me first and Plan first
+  # tasks keep the two clauses above. The run is read only when the batch
+  # holds one of those actions.
+  def ensure_work_mode_actions(%Issue{} = issue, actions) do
+    case owner_wait_action_type(actions) do
+      nil ->
+        :ok
+
+      action_type ->
+        if hands_off_goal_task?(issue),
+          do: {:error, {:hands_off_owner_wait, action_type}},
+          else: :ok
+    end
+  end
+
+  defp owner_wait_action_type(actions) do
+    Enum.find_value(actions, fn
+      %{"type" => type} when type in @interaction_action_types ->
+        type
+
+      %{"type" => "block_issue"} = action ->
+        if canonicalize_blocker_kind(action)["blocker_kind"] == "owner_input_needed",
+          do: "block_issue"
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp hands_off_goal_task?(%Issue{company_id: company_id, goal_id: goal_id})
+       when is_binary(company_id) and is_binary(goal_id) do
+    match?(%{goal_id: ^goal_id}, GoalRuns.running_run(company_id))
+  end
+
+  defp hands_off_goal_task?(_issue), do: false
 
   defp ensure_mode_action_types(actions, mode, allowed_types) do
     case Enum.find(actions, fn action -> Map.get(action, "type") not in allowed_types end) do
