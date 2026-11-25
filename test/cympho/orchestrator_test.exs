@@ -2241,6 +2241,51 @@ defmodule Cympho.OrchestratorTest do
       end
     end
 
+    for status <- [:cancelled, :done] do
+      @tag terminal_status: status
+      test "third contract failure leaves an issue that became #{status} during the turn closed",
+           %{agent: agent, issue: issue, terminal_status: status} do
+        MockAdapter.clear()
+        on_exit(fn -> MockAdapter.clear() end)
+
+        {:ok, _agent} = Agents.update_agent(agent, %{no_progress_failure_count: 2})
+        {:ok, checked_out} = Issues.checkout_issue(issue, agent)
+        MockAdapter.script(agent.id, issue.id, [%{result: %{"result" => "No action block."}}])
+
+        with_mocks([
+          {Cympho.Adapters, [],
+           [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]},
+          {Cympho.HeartbeatEngine, [:passthrough],
+           [
+             fail_run: fn run, reason, usage ->
+               result = :meck.passthrough([run, reason, usage])
+
+               if run.issue_id == issue.id do
+                 {:ok, _} = Issues.update_issue(Issues.get_issue!(issue.id), %{status: status})
+               end
+
+               result
+             end
+           ]}
+        ]) do
+          assert {:ok, pid} = Orchestrator.start_and_run(checked_out, agent.id)
+          assert :ok = wait_until_stopped(pid)
+        end
+
+        assert [%Run{status: "failed"}] = Cympho.HeartbeatEngine.list_runs_for_issue(issue.id)
+        assert Repo.get!(Agent, agent.id).status == :paused
+
+        assert Enum.any?(Comments.list_comments(issue.id), fn comment ->
+                 comment.author_type == "system" and
+                   comment.body =~ "No-progress circuit breaker paused this agent"
+               end)
+
+        reloaded = Issues.get_issue!(issue.id)
+        assert reloaded.status == status
+        refute Map.has_key?(reloaded.monitor_state || %{}, "blocker_packet")
+      end
+    end
+
     test "invalid blocker_kind is retriable: keeps assignment, fails run, lists allowed kinds", %{
       company: company
     } do

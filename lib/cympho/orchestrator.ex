@@ -2407,6 +2407,9 @@ defmodule Cympho.Orchestrator do
     }
 
     case Issues.get_issue(issue.id) do
+      {:ok, latest} when latest.status in [:done, :cancelled] ->
+        :ok
+
       {:ok, latest} ->
         monitor =
           (latest.monitor_state || %{})
