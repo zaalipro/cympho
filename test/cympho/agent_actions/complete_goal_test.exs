@@ -550,6 +550,69 @@ defmodule Cympho.AgentActions.CompleteGoalTest do
 
       assert_untouched(goal, run, planning)
     end
+
+    test "the run's selected CEO follows runtime termination",
+         %{goal: goal, ceo: ceo, planning: planning, done: done} do
+      other =
+        Repo.insert!(%Cympho.Agents.Agent{
+          company_id: ceo.company_id,
+          name: "Backup CEO",
+          role: :ceo,
+          adapter: :claude_code,
+          status: :idle,
+          governance_status: "active",
+          inserted_at: DateTime.add(ceo.inserted_at, 10, :second)
+        })
+
+      {1, _} =
+        Repo.update_all(
+          from(a in Cympho.Agents.Agent, where: a.id == ^ceo.id),
+          set: [status: :terminated]
+        )
+
+      {:ok, released} = Issues.force_release_issue(planning, :todo)
+      {:ok, planning} = Issues.checkout_issue(released, other, :ceo)
+
+      assert {:ok, %{results: [%{type: "complete_goal"}]}} =
+               AgentActions.execute(planning, other, [
+                 complete_goal(goal, "#{done.identifier} is live.")
+               ])
+    end
+
+    test "assigning Mission Planning to a newer CEO does not authorize completion",
+         %{goal: goal, ceo: ceo, planning: planning, run: run, done: done} do
+      other =
+        Repo.insert!(%Cympho.Agents.Agent{
+          company_id: ceo.company_id,
+          name: "Backup CEO",
+          role: :ceo,
+          adapter: :claude_code,
+          status: :idle,
+          governance_status: "active",
+          inserted_at: DateTime.add(ceo.inserted_at, 10, :second)
+        })
+
+      {:ok, released} = Issues.force_release_issue(planning, :todo)
+      {:ok, planning} = Issues.checkout_issue(released, other, :ceo)
+      action = complete_goal(goal, "#{done.identifier} is live.")
+      body = "[owner_update] Wrapping up the goal now."
+
+      assert {:error, :unauthorized_action} =
+               AgentActions.execute(planning, other, [
+                 %{"type" => "comment", "body" => body},
+                 action
+               ])
+
+      assert_untouched(goal, run, planning)
+      assert Issues.get_issue!(planning.id).assignee_id == other.id
+      refute Enum.any?(Comments.list_comments(planning.id), &(&1.body == body))
+
+      {:ok, released} = Issues.force_release_issue(planning, :todo)
+      {:ok, planning} = Issues.checkout_issue(released, ceo, :ceo)
+
+      assert {:ok, %{results: [%{type: "complete_goal"}]}} =
+               AgentActions.execute(planning, ceo, [action])
+    end
   end
 
   describe "parse/1" do

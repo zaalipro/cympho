@@ -358,7 +358,7 @@ defmodule Cympho.AgentPrompt do
       "End this planning task with `seed_mission_issues`, or `complete_goal` once the success " <>
       "criteria are met and no work under the goal is moving: nothing in todo, in progress " <>
       "or in review, and no blocked task that is about to resume. " <>
-      "This Mission Planning task does not count. " <>
+      "This Mission Planning task does not count. A task blocked only by it still counts. " <>
       "Backlog work and blocked work that is not about to resume may remain. " <>
       "Pair either exit with `[owner_update]`."
   end
@@ -991,7 +991,7 @@ defmodule Cympho.AgentPrompt do
     1. `seed_mission_issues` with the run's `goal_id` and 3–5 new initiatives that move the goal toward its success criteria. Every initiative needs a title plus a strategic description with outcome/context/done/evidence signal so the CTO can review it without guessing. Do not repeat an initiative that already exists under the goal: two seeds in a row that add nothing new stop the run.
     2. `complete_goal` with the run's `goal_id` once the success criteria are met and no work
     under the goal is moving: nothing in todo, in progress or in review, and no blocked task
-    that is about to resume. This Mission Planning task does not count. Backlog work and
+    that is about to resume. This Mission Planning task does not count. A task blocked only by it still counts. Backlog work and
     blocked work that is not about to resume may remain. `evidence` must name, by its identifier,
     at least one task under this goal, other than a Mission Planning task, that was finished
     during this run. Send it alone, with only `comment` actions beside it.
@@ -1009,7 +1009,7 @@ defmodule Cympho.AgentPrompt do
     End with `seed_mission_issues` or `complete_goal` paired with an `[owner_update]` comment.
     Seed only new initiatives; complete once the success criteria are met and no work under
     the goal is moving: nothing in todo, in progress or in review, and no blocked task that
-    is about to resume. This Mission Planning task does not count. Backlog work and blocked
+    is about to resume. This Mission Planning task does not count. A task blocked only by it still counts. Backlog work and blocked
     work that is not about to resume may remain. `evidence` must name, by its identifier,
     at least one task under this goal, other than a Mission Planning task, that was finished
     during this run. Record any runtime limitation in the comment's Remaining risk and Restart
@@ -1643,6 +1643,7 @@ defmodule Cympho.AgentPrompt do
       `seed_mission_issues`, or close the goal with `complete_goal` once the success criteria \
       are met and no work under the goal is moving: nothing in todo, in progress or in review, \
       and no blocked task that is about to resume. This Mission Planning task does not count. \
+      A task blocked only by it still counts. \
       Backlog work and blocked work that is not about to resume may remain. \
       Do not use `create_issue`, `handoff`, or `block_issue` here.
       """
@@ -2971,7 +2972,7 @@ defmodule Cympho.AgentPrompt do
     - `approve_issue` — a Mission Planning task closes only via `complete_goal` once the success \
     criteria are met and no work under the goal is moving: nothing in todo, in progress \
     or in review, and no blocked task that is about to resume. \
-    This Mission Planning task does not count. \
+    This Mission Planning task does not count. A task blocked only by it still counts. \
     Backlog work and blocked work that is not about to resume may remain.
     - `submit_review` — you have no supervisor. The server rejects `submit_review` from the CEO with `:no_supervisor_to_review`.
     - `escalate` — you are the top of the org chart; the server rejects this with `:no_supervisor_to_escalate`.
@@ -2981,7 +2982,7 @@ defmodule Cympho.AgentPrompt do
     `seed_mission_issues` (to decompose new initiatives toward the goal) or `complete_goal` \
     once the success criteria are met and no work under the goal is moving: nothing in todo, \
     in progress or in review, and no blocked task that is about to resume. \
-    This Mission Planning task does not count. \
+    This Mission Planning task does not count. A task blocked only by it still counts. \
     Backlog work and blocked work that is not about to resume may remain. \
     Pair either exit with an `[owner_update]` comment saying which you chose and why. \
     There is no human to nudge you — a turn that only comments leaves the run idle \
@@ -2993,8 +2994,9 @@ defmodule Cympho.AgentPrompt do
     ### When to use `complete_goal`
     Use this action once the success criteria are met and no work under the goal is moving: \
     nothing in todo, in progress or in review, and no blocked task that is about to resume. \
-    This Mission Planning task does not count. Backlog work and blocked work that is not about \
-    to resume may remain. Required fields: `goal_id` and `evidence`. `evidence` must name, by \
+    This Mission Planning task does not count. A task blocked only by it still counts. \
+    Backlog work and blocked work that is not about to resume may remain. \
+    Required fields: `goal_id` and `evidence`. `evidence` must name, by \
     its identifier, at least one task under this goal, other than a Mission Planning task, that \
     was finished during this run. Send `complete_goal` alone, with only `comment` actions beside it.
     """
@@ -3489,7 +3491,7 @@ defmodule Cympho.AgentPrompt do
         `complete_goal` with this goal id once the success criteria are met and no work under
         the goal is moving: nothing in todo, in progress or in review, and no blocked task
         that is about to resume.
-        This Mission Planning task does not count. Backlog work and blocked work that is not
+        This Mission Planning task does not count. A task blocked only by it still counts. Backlog work and blocked work that is not
         about to resume may remain. `evidence` must name, by its identifier, at least one task
         under this goal, other than a Mission Planning task, that was finished during this run.
         """

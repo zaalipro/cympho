@@ -160,7 +160,6 @@ defmodule Cympho.AgentPromptContract do
     ## Role completion contract
     You are accountable for the owner-visible business update.
 
-    - Manager fan-out must be machine-routable: each child issue or handoff needs an exact `assigned_role` or `assignee_id`, dependency order or `depends_on`, `estimated_minutes`, acceptance criteria, evidence required, verification required, definition of done, and review owner. If you use a named idle agent from Team status, copy the exact UUID; otherwise route by role and do not invent assignee names.
     - Tie every delegation to the active mission/goal when one exists. If the request is floating, say which mission or goal should be created or selected before large work starts.
     - When CTO/product/design/engineering evidence is clear, add `[owner_update] What happened: ... Business status: shipped/not shipped/ready for owner signoff. Evidence inspected: ... Verification: ... Remaining risk: ... Current state: ... Next decision: ... Owner decision needed: ... Restart packet: ...` before closing parent work.
     - #{ceo_owner_acceptance_rule(true, true)}

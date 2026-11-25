@@ -883,6 +883,13 @@ defmodule Cympho.AgentActions do
     )
   end
 
+  defp maybe_emit_rejection_comment(%Issue{} = issue, :seed_planning_task_closed_or_replaced) do
+    system_comment(
+      issue,
+      "seed_mission_issues rejected: this Mission Planning task was closed or replaced. Planning continues on the run's current planning task."
+    )
+  end
+
   defp maybe_emit_rejection_comment(%Issue{} = issue, {:seed_goal_run_not_running, :paused}) do
     system_comment(
       issue,
@@ -953,6 +960,14 @@ defmodule Cympho.AgentActions do
       issue,
       "#{action_type} rejected: this task is under a hands-off run, so no owner will answer. " <>
         "Decide from the goal and the evidence you have, or use an allowed exit; if you are not the CEO, pass the decision up to the CEO."
+    )
+  end
+
+  defp maybe_emit_rejection_comment(%Issue{} = issue, {:hands_off_planning_move, type}) do
+    system_comment(
+      issue,
+      "`#{type}` rejected: this is the hands-off run's Mission Planning task. " <>
+        "End the turn with `seed_mission_issues` or `complete_goal`; only `comment` may go with `complete_goal`."
     )
   end
 
@@ -2179,13 +2194,20 @@ defmodule Cympho.AgentActions do
   # governance roles (CEO/CTO).
   defp maybe_auto_block_after_decomposition(%Issue{} = issue, %Agent{} = agent, results) do
     if decomposition_left_parent_checked_out?(issue, agent, results) do
+      next_decision =
+        if Enum.any?(results, &(&1[:run_seed] == true and create_issue_result?(&1))) do
+          "read the seeded tasks' evidence, then seed further work or complete the goal."
+        else
+          "inspect the delegated issue evidence and approve, request changes, or split follow-up work."
+        end
+
       note =
         tagged_blocked_note(
           "Waiting for delegated work: #{delegated_issue_labels(results)}. " <>
             "Attempted fix: decomposed the work into issue(s) above. " <>
             "Needs: delegated evidence, verification notes, and remaining risk from the child owner. " <>
             "Current state: parent is paused while delegated work runs. " <>
-            "Next decision: inspect the delegated issue evidence and approve, request changes, or split follow-up work. " <>
+            "Next decision: #{next_decision} " <>
             "Restart packet: read the delegated issue(s), their latest delivery comments, work products, and verification before deciding."
         )
 
@@ -2583,6 +2605,7 @@ defmodule Cympho.AgentActions do
 
               true ->
                 with {:ok, locked_run} <- lock_seed_goal_run(issue.company_id, goal.id),
+                     :ok <- authorize_run_seed(locked_run, issue, agent),
                      :ok <- ensure_mission_initiatives_ready(initiatives) do
                   seed_initiatives(issue, agent, goal, initiatives, locked_run)
                 end
@@ -2664,6 +2687,26 @@ defmodule Cympho.AgentActions do
     end
   end
 
+  defp authorize_run_seed(
+         %GoalRun{status: :running, goal_id: goal_id, planning_issue_id: current_id},
+         %Issue{origin_type: "backlog_planner", goal_id: goal_id, id: id, status: status},
+         _agent
+       )
+       when id != current_id or status in [:done, :cancelled],
+       do: {:error, :seed_planning_task_closed_or_replaced}
+
+  defp authorize_run_seed(%GoalRun{planning_issue_id: id} = run, %Issue{id: id}, agent),
+    do: authorize_run_ceo(run.company_id, agent)
+
+  defp authorize_run_seed(_run, _issue, _agent), do: :ok
+
+  defp authorize_run_ceo(company_id, %Agent{id: agent_id}) do
+    case GoalRuns.ceo(company_id) do
+      {:ok, %Agent{id: ^agent_id}} -> :ok
+      _ -> {:error, :unauthorized_action}
+    end
+  end
+
   # Spec 5.3: on the running run's own planning task, under the run's goal,
   # mark the seed so the planning task parks (create_issue_result?/1) and
   # count the cycle in the same transaction. Propagates any `record_seed/2`
@@ -2704,6 +2747,7 @@ defmodule Cympho.AgentActions do
     with {:ok, run} <- complete_goal_running_run(issue),
          :ok <- complete_goal_planning_task(run, issue),
          :ok <- complete_goal_same_goal(run, action["goal_id"]),
+         :ok <- authorize_run_ceo(run.company_id, agent),
          :ok <- complete_goal_work_settled(run),
          :ok <- complete_goal_evidence(run, evidence),
          {:ok, goal} <- Cympho.Goals.get_company_goal(issue.company_id, run.goal_id),

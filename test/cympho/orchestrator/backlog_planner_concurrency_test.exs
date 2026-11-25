@@ -157,6 +157,16 @@ defmodule Cympho.Orchestrator.BacklogPlannerConcurrencyTest do
     ]) do
       assert %{checked: 1, errors: 1, error: :not_running} =
                BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+
+      :meck.expect(GoalRuns, :put_planning_issue, fn target_run, issue_id ->
+        if target_run.id == run.id,
+          do: Repo.query!("SELECT 1 / 0"),
+          else: passthrough([target_run, issue_id])
+      end)
+
+      assert_raise Postgrex.Error, ~r/\(division_by_zero\)/, fn ->
+        BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      end
     end
 
     assert Repo.get!(GoalRun, run.id).planning_issue_id == nil
@@ -372,6 +382,59 @@ defmodule Cympho.Orchestrator.BacklogPlannerConcurrencyTest do
     end
   end
 
+  test "a locked planning task skips promptly and a later sweep resets and wakes the same task",
+       %{company: company, goal: goal, ceo: ceo} do
+    planning =
+      GoalRunsFixtures.goal_task!(company, goal, %{
+        title: "Mission Planning",
+        status: :blocked,
+        assignee_id: ceo.id,
+        assigned_role: "ceo",
+        origin_type: "backlog_planner",
+        origin_id: company.id,
+        monitor_state: %{"decomposition_parked" => true, "decomposition_owner_id" => ceo.id}
+      })
+
+    run = GoalRunsFixtures.goal_run!(company, goal)
+    {:ok, _} = GoalRuns.put_planning_issue(run, planning.id)
+    parent = self()
+
+    {:ok, :ok} =
+      Repo.transaction(fn ->
+        locked = Repo.one!(from i in Issue, where: i.id == ^planning.id, lock: "FOR UPDATE")
+        assert locked.status == :blocked
+
+        with_planner_db_worker(
+          fn ->
+            result = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+            send(parent, {:planner_result, self(), result})
+          end,
+          fn {planner, ref} ->
+            assert_receive {:planner_result, ^planner, result}, 5_000
+            assert result == %{checked: 1, skipped_busy: 1}
+            assert_receive {:DOWN, ^ref, :process, ^planner, :normal}, 5_000
+          end
+        )
+
+        assert Repo.get!(Issue, planning.id) == locked
+        assert Repo.get!(GoalRun, run.id).planning_issue_id == planning.id
+
+        refute Repo.exists?(
+                 from w in AgentWake,
+                   where: w.agent_id == ^ceo.id and w.reason == "mission_idle"
+               )
+
+        :ok
+      end)
+
+    assert %{checked: 1, waked: 1, errors: 0} =
+             BacklogPlanner.sweep_companies(company_ids: [company.id], cooldown_ms: 0)
+
+    assert Repo.get!(GoalRun, run.id).planning_issue_id == planning.id
+    assert Repo.get!(Issue, planning.id).status == :todo
+    assert_only_planning_task_and_wake(company.id, ceo.id, planning.id)
+  end
+
   for {kind, fields} <- [
         runtime: [status: :paused],
         governance: [status: :idle, governance_status: "paused"]
@@ -469,6 +532,34 @@ defmodule Cympho.Orchestrator.BacklogPlannerConcurrencyTest do
     assert_post_commit_skip(fixture, %{checked: 1, skipped_busy: 1}, fn _run ->
       GoalRunsFixtures.goal_task!(fixture.company, fixture.goal, %{status: :todo})
     end)
+  end
+
+  test "a same-task wake recorded during preparation prevents a second wake",
+       %{company: company, goal: goal, ceo: ceo} do
+    run = GoalRunsFixtures.goal_run!(company, goal)
+
+    with_mocks([
+      {GoalRuns, [:passthrough],
+       [
+         put_planning_issue: fn target_run, issue_id ->
+           if target_run.id == run.id do
+             Repo.insert!(%AgentWake{
+               agent_id: ceo.id,
+               issue_id: issue_id,
+               reason: "mission_idle",
+               status: "consumed",
+               consumed_at: DateTime.utc_now() |> DateTime.truncate(:second)
+             })
+           end
+
+           passthrough([target_run, issue_id])
+         end
+       ]},
+      {Wakes, [:passthrough], []}
+    ]) do
+      assert BacklogPlanner.plan_one_company(company.id) == %{checked: 1, skipped_cooldown: 1}
+      assert_not_called(Wakes.wake_for_mission_idle(:_, :_, :_))
+    end
   end
 
   for field <- [:goal_id, :origin_type] do

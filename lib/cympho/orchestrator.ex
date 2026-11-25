@@ -2330,11 +2330,27 @@ defmodule Cympho.Orchestrator do
           # Comment-only / non-resolving batches are retriable contract failures.
           # Do not force-park or clear assignee — only N consecutive failures
           # (or a true block_issue wait) park with a structured blocker_packet.
-          create_system_comment(
-            issue,
-            "Agent actions did not resolve the current issue. Emit a resolving action: handoff, block_issue, submit_review, approve_issue, or swarm_worker_complete. " <>
-              "Assignment is kept so you can self-correct on the next turn."
-          )
+          empty_run_seed? =
+            Enum.any?(result.results, &match?(%{type: "seed_mission_issues", run_seed: true}, &1))
+
+          unless empty_run_seed? do
+            run =
+              if result.issue.work_mode == :standard,
+                do: Cympho.GoalRuns.running_run(issue.company_id)
+
+            instruction =
+              if run && is_binary(run.planning_issue_id) && run.planning_issue_id == issue.id do
+                "End the turn with `seed_mission_issues` or `complete_goal`."
+              else
+                "Emit a resolving action: handoff, block_issue, submit_review, approve_issue, or swarm_worker_complete."
+              end
+
+            create_system_comment(
+              issue,
+              "Agent actions did not resolve the current issue. #{instruction} " <>
+                "Assignment is kept so you can self-correct on the next turn."
+            )
+          end
 
           {:error, :unresolved_current_issue}
         else

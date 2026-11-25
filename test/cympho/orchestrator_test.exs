@@ -3342,6 +3342,177 @@ defmodule Cympho.OrchestratorTest do
       assert goal_run.zero_progress_cycles == 0
     end
 
+    test "an empty run seed gives one retry instruction and still counts one failed turn",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, seed_result: seed_result} do
+      Cympho.GoalRunsFixtures.goal_task!(company, goal, %{title: "Launch the referral program"})
+
+      planning =
+        Cympho.GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Mission Planning",
+          priority: "high",
+          assigned_role: "ceo",
+          assignee_id: ceo.id,
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      run = Cympho.GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+      {:ok, checked_out} = Issues.checkout_issue(planning, ceo, :ceo)
+      MockAdapter.script(ceo.id, planning.id, [%{result: seed_result}])
+
+      with_mocks([
+        {Cympho.Adapters, [], [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]}
+      ]) do
+        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, ceo.id)
+        ref = Process.monitor(pid)
+
+        try do
+          assert :ok = wait_until_stopped(pid)
+        after
+          if Process.alive?(pid), do: Process.exit(pid, :kill)
+          assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 5_000
+        end
+      end
+
+      assert {:ok, turn} = wait_for_latest_run_status(planning.id, "failed")
+      assert turn.log_excerpt == ":unresolved_current_issue"
+      assert Repo.get!(Agent, ceo.id).no_progress_failure_count == 1
+
+      assert %{cycle_count: 0, zero_progress_cycles: 1} =
+               Repo.get!(Cympho.GoalRuns.GoalRun, run.id)
+
+      latest = Issues.get_issue!(planning.id)
+      assert latest.status == :todo
+      assert latest.assignee_id == ceo.id
+      refute latest.monitor_state["decomposition_parked"]
+
+      notes = for c <- Comments.list_comments(planning.id), c.author_type == "system", do: c.body
+
+      advice =
+        "Nothing new was seeded: every initiative already exists under this goal. Propose new work, or complete the goal."
+
+      assert Enum.count(notes, &(&1 == advice)) == 1
+
+      refute Enum.any?(
+               notes,
+               &String.starts_with?(&1, "Agent actions did not resolve the current issue.")
+             )
+
+      refute Enum.any?(
+               notes,
+               &String.contains?(&1, "handoff, block_issue, submit_review, approve_issue")
+             )
+    end
+
+    test "a comment-only planning turn names the two planning exits",
+         %{run_company: company, run_goal: goal, run_ceo: ceo} do
+      planning =
+        Cympho.GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Mission Planning",
+          assigned_role: "ceo",
+          assignee_id: ceo.id,
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      Cympho.GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+      {:ok, checked_out} = Issues.checkout_issue(planning, ceo, :ceo)
+
+      text =
+        "```cympho-actions\n" <>
+          Jason.encode!(%{
+            "actions" => [
+              %{"type" => "comment", "body" => "[owner_update] I read the seeded tasks."}
+            ]
+          }) <> "\n```"
+
+      MockAdapter.script(ceo.id, planning.id, [%{result: %{"result" => text}}])
+
+      with_mocks([
+        {Cympho.Adapters, [], [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]}
+      ]) do
+        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, ceo.id)
+        ref = Process.monitor(pid)
+
+        try do
+          assert :ok = wait_until_stopped(pid)
+        after
+          if Process.alive?(pid), do: Process.exit(pid, :kill)
+          assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 5_000
+        end
+      end
+
+      assert {:ok, turn} = wait_for_latest_run_status(planning.id, "failed")
+      assert turn.log_excerpt == ":unresolved_current_issue"
+
+      notes =
+        for c <- Comments.list_comments(planning.id),
+            c.author_type == "system",
+            String.starts_with?(c.body, "Agent actions did not resolve"),
+            do: c.body
+
+      assert notes == [
+               "Agent actions did not resolve the current issue. End the turn with `seed_mission_issues` or `complete_goal`. Assignment is kept so you can self-correct on the next turn."
+             ]
+    end
+
+    test "a comment-only ordinary goal turn keeps the regular exit instruction",
+         %{run_company: company, run_goal: goal, run_ceo: ceo} do
+      planning =
+        Cympho.GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Mission Planning",
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      Cympho.GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      ordinary =
+        Cympho.GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Ordinary goal task",
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      {:ok, checked_out} = Issues.checkout_issue(ordinary, ceo, :ceo)
+
+      text =
+        "```cympho-actions\n" <>
+          Jason.encode!(%{
+            "actions" => [
+              %{"type" => "comment", "body" => "[owner_update] I read the seeded tasks."}
+            ]
+          }) <> "\n```"
+
+      MockAdapter.script(ceo.id, ordinary.id, [%{result: %{"result" => text}}])
+
+      with_mocks([
+        {Cympho.Adapters, [], [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]}
+      ]) do
+        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, ceo.id)
+
+        try do
+          assert :ok = wait_until_stopped(pid)
+        after
+          if Process.alive?(pid), do: Process.exit(pid, :kill)
+        end
+      end
+
+      assert {:ok, turn} = wait_for_latest_run_status(ordinary.id, "failed")
+      assert turn.log_excerpt == ":unresolved_current_issue"
+
+      notes =
+        for c <- Comments.list_comments(ordinary.id),
+            c.author_type == "system",
+            String.starts_with?(c.body, "Agent actions did not resolve"),
+            do: c.body
+
+      assert notes == [
+               "Agent actions did not resolve the current issue. Emit a resolving action: handoff, block_issue, submit_review, approve_issue, or swarm_worker_complete. Assignment is kept so you can self-correct on the next turn."
+             ]
+    end
+
     test "the same seed in a company with no run stays unresolved, as today",
          %{run_company: company, run_goal: goal, run_ceo: ceo, seed_result: seed_result} do
       {:ok, planning} = Cympho.Orchestrator.BacklogPlanner.ensure_planning_issue(company.id, ceo)

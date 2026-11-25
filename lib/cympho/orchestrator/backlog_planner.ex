@@ -20,7 +20,8 @@ defmodule Cympho.Orchestrator.BacklogPlanner do
   The planner intentionally does not wake more than once per company per
   `@cooldown_ms` window — the wake queue will coalesce duplicates anyway,
   but this keeps log noise down and avoids re-creating planning issues if
-  someone deletes one out from under us.
+  someone deletes one out from under us. A hands-off run counts only the
+  CEO's wakes on the run's current planning task.
 
   Disabled in tests via the `:start_backlog_planner?` app env flag (mirrors
   the watchdog/executor pattern in `Cympho.Application`).
@@ -359,7 +360,7 @@ defmodule Cympho.Orchestrator.BacklogPlanner do
   defp wake_ceo_for_run(%GoalRun{} = run, ceo, opts) do
     cooldown_ms = Keyword.get(opts, :cooldown_ms, @default_cooldown_ms)
 
-    if recently_waked?(ceo.id, cooldown_ms) do
+    if recently_waked?(ceo.id, cooldown_ms, run.planning_issue_id) do
       :skip
     else
       case ensure_run_planning_issue_tx(run) do
@@ -456,6 +457,12 @@ defmodule Cympho.Orchestrator.BacklogPlanner do
       {:error, {:skip, key}} -> {:skip, key}
       {:error, reason} -> {:error, reason}
     end
+  rescue
+    error in Postgrex.Error ->
+      case error.postgres do
+        %{code: :lock_not_available} -> {:skip, :skipped_busy}
+        _ -> reraise error, __STACKTRACE__
+      end
   end
 
   defp enqueue_run_planning_wake(%GoalRun{} = run, %Issue{} = planning_issue, ceo, cooldown_ms) do
@@ -511,7 +518,7 @@ defmodule Cympho.Orchestrator.BacklogPlanner do
       not company_active?(company_id) ->
         {:skip, :skipped_company_paused}
 
-      recently_waked?(ceo_id, cooldown_ms) ->
+      recently_waked?(ceo_id, cooldown_ms, planning_id) ->
         :skip
 
       moving_goal_work_query(company_id, goal_id)
@@ -597,7 +604,7 @@ defmodule Cympho.Orchestrator.BacklogPlanner do
   defp open_run_planning_issue(%GoalRun{planning_issue_id: nil}), do: nil
 
   defp open_run_planning_issue(%GoalRun{planning_issue_id: issue_id} = run) do
-    case Repo.one(from i in Issue, where: i.id == ^issue_id, lock: "FOR UPDATE") do
+    case Repo.one(from i in Issue, where: i.id == ^issue_id, lock: "FOR UPDATE NOWAIT") do
       %Issue{} = issue ->
         with :ok <- validate_run_planning_identity(run, issue) do
           if issue.status in [:done, :cancelled], do: nil, else: issue
@@ -849,6 +856,19 @@ defmodule Cympho.Orchestrator.BacklogPlanner do
           w.agent_id == ^ceo_agent_id and
             w.reason == "mission_idle" and
             w.inserted_at > ^cutoff
+    )
+  end
+
+  defp recently_waked?(_ceo_agent_id, _cooldown_ms, nil), do: false
+
+  defp recently_waked?(ceo_agent_id, cooldown_ms, planning_id) do
+    cutoff = DateTime.add(DateTime.utc_now(), -div(cooldown_ms, 1000), :second)
+
+    Repo.exists?(
+      from w in Cympho.Wakes.AgentWake,
+        where:
+          w.agent_id == ^ceo_agent_id and w.issue_id == ^planning_id and
+            w.reason == "mission_idle" and w.inserted_at > ^cutoff
     )
   end
 

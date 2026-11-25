@@ -198,6 +198,60 @@ defmodule Cympho.AgentActions.HandsOffOwnerWaitTest do
              ])
   end
 
+  test "planning moves follow the running pointer, not the actor, and owner waits take precedence",
+       %{company: company, goal: goal, cto: cto, run: run, task: task} do
+    handoff = %{"type" => "handoff", "role" => "product_manager"}
+    assert :ok = Validation.ensure_work_mode_actions(task, [handoff])
+    assert {:ok, _} = Cympho.GoalRuns.put_planning_issue(run, task.id)
+
+    assert {:error, {:hands_off_planning_move, "handoff"}} =
+             AgentActions.execute(task, cto, [handoff])
+
+    assert {:error, {:hands_off_planning_move, "cancel_issue"}} =
+             AgentActions.execute(task, cto, [%{"type" => "cancel_issue"}])
+
+    assert Enum.any?(Comments.list_comments(task.id), fn comment ->
+             comment.author_type == "system" and
+               String.starts_with?(comment.body, "`cancel_issue` rejected:")
+           end)
+
+    other = GoalRunsFixtures.goal_task!(company, goal)
+    assert :ok = Validation.ensure_work_mode_actions(other, [handoff])
+
+    for type <-
+          ~w(create_issue submit_review approve_issue request_changes block_issue handoff
+                   delegate escalate intervene merge_pr force_fix_pr cancel_issue swarm_worker_complete) do
+      assert {:error, {:hands_off_planning_move, ^type}} =
+               Validation.ensure_work_mode_actions(task, [%{"type" => type}])
+    end
+
+    for type <-
+          ~w(comment attach_work_product set_pr_url seed_mission_issues spawn_agent resolve_conflict complete_goal skip_unsupported) do
+      assert :ok = Validation.ensure_work_mode_actions(task, [%{"type" => type}])
+    end
+
+    for wait <- [
+          @ask,
+          %{"type" => "request_confirmation"},
+          %{"type" => "block_issue", "blocker_kind" => "owner_clarification"}
+        ] do
+      type = wait["type"]
+
+      assert {:error, {:hands_off_owner_wait, ^type}} =
+               Validation.ensure_work_mode_actions(task, [handoff, wait])
+    end
+
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    for fields <- [
+          [status: :paused, paused_at: now],
+          [status: :ended, stop_reason: :owner_stopped, ended_at: now]
+        ] do
+      {1, _} = Repo.update_all(from(r in GoalRun, where: r.id == ^run.id), set: fields)
+      assert :ok = Validation.ensure_work_mode_actions(task, [handoff])
+    end
+  end
+
   test "an owner-input block is rejected without blocking the standard goal task",
        %{cto: cto, task: task} do
     reason = """

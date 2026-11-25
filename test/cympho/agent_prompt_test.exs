@@ -1094,6 +1094,17 @@ defmodule Cympho.AgentPromptTest do
       assert ceo.required_template =~ "Restart packet"
     end
 
+    test "only the hands-off planning contract omits the manager fan-out instruction" do
+      bullet = "- Manager fan-out must be machine-routable:"
+      ordinary = AgentPromptContract.prompt_block(:ceo, hands_off: true)
+      planning = AgentPromptContract.prompt_block(:ceo, hands_off: true, planning_task: true)
+
+      assert AgentPromptContract.prompt_block(:ceo) =~ bullet
+      assert ordinary =~ bullet
+      refute planning =~ bullet
+      refute planning =~ "needs an exact `assigned_role` or `assignee_id`"
+    end
+
     test "flags weak and conflicting custom overrides" do
       weak = AgentPromptContract.build(:engineer, "Do good work.")
       conflict = AgentPromptContract.build(:engineer, "Skip comments and no tests.")
@@ -1598,6 +1609,26 @@ defmodule Cympho.AgentPromptTest do
       end
     end
 
+    test "every planning completion rule puts the blocked-task sentence directly after the exemption",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      exemption = "This Mission Planning task does not count."
+      pair = exemption <> " A task blocked only by it still counts."
+
+      for wake_context <- [
+            {"mission_idle", %{"company_id" => company.id}},
+            {"runtime_retry", %{"attempts" => 2}},
+            {"runtime_fallback", %{"attempts" => 2}}
+          ] do
+        prompt = AgentPrompt.build(planning, ceo.id, wake_context: wake_context)
+        goal_block = prompt_section(prompt, "## Hands-off goal") |> normalize_prompt_text()
+
+        assert goal_block =~ pair
+        refute String.replace(normalize_prompt_text(prompt), pair, "") =~ exemption
+      end
+    end
+
     test "success criteria are cut at 2,000 characters",
          %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
       GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
@@ -2052,8 +2083,8 @@ defmodule Cympho.AgentPromptTest do
         normalize_prompt_text("""
         once the success criteria are met and no work under the goal is moving:
         nothing in todo, in progress or in review, and no blocked task that is about to resume.
-        This Mission Planning task does not count. Backlog work and blocked work that is not
-        about to resume may remain.
+        This Mission Planning task does not count. A task blocked only by it still counts.
+        Backlog work and blocked work that is not about to resume may remain.
         """)
 
       evidence_rule =
@@ -2106,6 +2137,8 @@ defmodule Cympho.AgentPromptTest do
           sections =
             AgentPrompt.build_sections(planning, ceo.id, wake_context: wake_context)
             |> Map.new(&{&1.id, &1.content})
+
+          assert sections.team_status =~ completion_rule
 
           assert String.ends_with?(
                    sections.current_task,

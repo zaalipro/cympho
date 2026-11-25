@@ -649,6 +649,34 @@ defmodule Cympho.Orchestrator.BacklogPlannerTest do
       assert length(pending_wakes(ceo.id, "mission_idle")) == 1
     end
 
+    test "a recent legacy planning wake does not delay a run's first planning wake",
+         %{company: company, goal: goal, ceo: ceo} do
+      assert %{checked: 1, waked: 1} = BacklogPlanner.plan_one_company(company.id)
+      assert [legacy] = pending_wakes(ceo.id, "mission_idle")
+
+      one_minute_ago =
+        DateTime.utc_now()
+        |> DateTime.truncate(:second)
+        |> DateTime.add(-60, :second)
+
+      {1, _} =
+        Repo.update_all(from(w in AgentWake, where: w.id == ^legacy.id),
+          set: [status: "consumed", consumed_at: one_minute_ago, inserted_at: one_minute_ago]
+        )
+
+      run = GoalRunsFixtures.goal_run!(company, goal)
+
+      assert BacklogPlanner.plan_one_company(company.id) == %{checked: 1, waked: 1}
+
+      planning_id = Repo.get!(GoalRun, run.id).planning_issue_id
+      assert is_binary(planning_id)
+      refute planning_id == legacy.issue_id
+      assert [%{issue_id: ^planning_id}] = pending_wakes(ceo.id, "mission_idle")
+
+      {1, _} = Repo.delete_all(where(AgentWake, issue_id: ^planning_id, reason: "mission_idle"))
+      assert BacklogPlanner.plan_one_company(company.id) == %{checked: 1, waked: 1}
+    end
+
     test "an unusable CEO (pending approval or terminated) is skipped " <>
            "without creating a planning task",
          %{company: company, goal: goal, ceo: ceo} do
@@ -1196,9 +1224,9 @@ defmodule Cympho.Orchestrator.BacklogPlannerTest do
         GoalRunsFixtures.mission_company!()
 
       cancel_all_issues(other_company.id)
-      run = GoalRunsFixtures.goal_run!(company, goal)
+      {run, planning} = attached_run_planning_task!(company, goal, ceo)
       other_run = GoalRunsFixtures.goal_run!(other_company, other_goal)
-      {:ok, recent_wake} = Wakes.wake_for_mission_idle(ceo.id)
+      {:ok, recent_wake} = Wakes.wake_for_mission_idle(ceo.id, planning.id)
 
       one_minute_ago =
         DateTime.utc_now()
@@ -1253,8 +1281,8 @@ defmodule Cympho.Orchestrator.BacklogPlannerTest do
 
     test "keeps the 15-minute cooldown on a kick and wakes once cooldown clears",
          %{company: company, goal: goal, ceo: ceo} do
-      run = GoalRunsFixtures.goal_run!(company, goal)
-      {:ok, wake} = Wakes.wake_for_mission_idle(ceo.id)
+      {run, planning} = attached_run_planning_task!(company, goal, ceo)
+      {:ok, wake} = Wakes.wake_for_mission_idle(ceo.id, planning.id)
 
       # One minute inside the 15-minute cooldown: a shorter default would wake here.
       fourteen_minutes_ago =
@@ -1276,7 +1304,7 @@ defmodule Cympho.Orchestrator.BacklogPlannerTest do
       send(pid, {:plan_company, company.id})
       _ = :sys.get_state(pid)
 
-      assert Repo.get!(GoalRun, run.id).planning_issue_id == nil
+      assert Repo.get!(GoalRun, run.id).planning_issue_id == planning.id
       assert pending_wakes(ceo.id, "mission_idle") == []
 
       sixteen_minutes_ago =
@@ -1293,8 +1321,9 @@ defmodule Cympho.Orchestrator.BacklogPlannerTest do
       send(pid, {:plan_company, company.id})
       _ = :sys.get_state(pid)
 
-      assert is_binary(Repo.get!(GoalRun, run.id).planning_issue_id)
-      assert length(pending_wakes(ceo.id, "mission_idle")) == 1
+      assert Repo.get!(GoalRun, run.id).planning_issue_id == planning.id
+      assert [next_wake] = pending_wakes(ceo.id, "mission_idle")
+      assert next_wake.issue_id == planning.id
     end
 
     test "skips a paused company without creating a planning task",

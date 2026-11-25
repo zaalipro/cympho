@@ -444,10 +444,130 @@ defmodule Cympho.AgentActions.SeedMissionIssuesTest do
                String.starts_with?(comment.body, "Nothing new was seeded:")
              end)
 
+      assert Enum.any?(Cympho.Comments.list_comments(planning.id), fn comment ->
+               comment.author_type == "agent" and
+                 String.contains?(
+                   comment.body,
+                   "Next decision: read the seeded tasks' evidence, then seed further work or complete the goal."
+                 )
+             end)
+
       run = Repo.get!(GoalRun, run.id)
       assert run.cycle_count == 1
       assert run.zero_progress_cycles == 0
       assert Repo.get!(GoalRun, historical.id) == historical
+    end
+
+    test "only a productive run seed changes the next decision in the parking note",
+         %{
+           run_planning: planning,
+           run_goal: goal,
+           run_ceo: ceo,
+           planning_issue: legacy,
+           ceo: legacy_ceo
+         } do
+      assert {:ok, %{issue: %{status: :blocked}}} =
+               AgentActions.execute(planning, ceo, [
+                 run_seed_action(goal.id, "Verify referral evidence")
+               ])
+
+      {:ok, legacy} = Issues.checkout_issue(legacy, legacy_ceo, :ceo)
+
+      assert {:ok, %{issue: %{status: :blocked}, results: [%{identifier: child_ref}]}} =
+               AgentActions.execute(legacy, legacy_ceo, [
+                 %{
+                   "type" => "create_issue",
+                   "role" => "product_manager",
+                   "title" => "Inspect referral evidence",
+                   "description" => "Read the referral evidence."
+                 }
+               ])
+
+      for {task, actor, label, decision} <- [
+            {planning, ceo, "delegated issue",
+             "read the seeded tasks' evidence, then seed further work or complete the goal."},
+            {legacy, legacy_ceo, child_ref,
+             "inspect the delegated issue evidence and approve, request changes, or split follow-up work."}
+          ] do
+        expected =
+          "[blocked] Waiting for delegated work: #{label}. " <>
+            "Attempted fix: decomposed the work into issue(s) above. " <>
+            "Needs: delegated evidence, verification notes, and remaining risk from the child owner. " <>
+            "Current state: parent is paused while delegated work runs. " <>
+            "Next decision: #{decision} " <>
+            "Restart packet: read the delegated issue(s), their latest delivery comments, work products, and verification before deciding."
+
+        assert Enum.any?(Cympho.Comments.list_comments(task.id), fn c ->
+                 c.author_type == "agent" and c.author_id == actor.id and c.body == expected
+               end)
+      end
+    end
+
+    test "a counted seed is refused when no CEO is eligible",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      Repo.update_all(
+        from(a in Cympho.Agents.Agent,
+          where: a.company_id == ^company.id and a.role == :ceo
+        ),
+        set: [status: :pending_approval]
+      )
+
+      assert {:error, :unauthorized_action} =
+               AgentActions.execute(
+                 planning,
+                 ceo,
+                 [run_seed_action(goal.id, "Launch the referral program")]
+               )
+    end
+
+    test "only the selected CEO can seed on the run's planning task",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run: run, run_planning: planning} do
+      other =
+        Repo.insert!(%Cympho.Agents.Agent{
+          company_id: ceo.company_id,
+          name: "Backup CEO",
+          role: :ceo,
+          adapter: :claude_code,
+          status: :idle,
+          governance_status: "active",
+          inserted_at: DateTime.add(ceo.inserted_at, 10, :second)
+        })
+
+      {:ok, released} = Issues.force_release_issue(planning, :todo)
+      {:ok, planning} = Issues.checkout_issue(released, other, :ceo)
+      title = "Launch the referral program"
+      action = run_seed_action(goal.id, title)
+      :ok = Issues.subscribe(company.id)
+
+      assert {:error, :unauthorized_action} =
+               AgentActions.execute(planning, other, [action])
+
+      refute_received {:issue_created, %Issue{title: ^title}}
+      refute Repo.exists?(from i in Issue, where: i.goal_id == ^goal.id and i.title == ^title)
+      unchanged = Repo.get!(GoalRun, run.id)
+      assert unchanged.cycle_count == run.cycle_count
+      assert unchanged.zero_progress_cycles == run.zero_progress_cycles
+
+      {:ok, released} = Issues.force_release_issue(planning, :todo)
+      {:ok, planning} = Issues.checkout_issue(released, ceo, :ceo)
+
+      assert {:ok, %{results: [%{run_seed: true}]}} =
+               AgentActions.execute(planning, ceo, [action])
+
+      ordinary =
+        GoalRunsFixtures.goal_task!(company, goal, %{assignee_id: other.id, assigned_role: "ceo"})
+
+      {:ok, ordinary} = Issues.checkout_issue(ordinary, other, :ceo)
+
+      assert {:ok, %{results: [%{created: [_]} = result]}} =
+               AgentActions.execute(ordinary, other, [
+                 run_seed_action(goal.id, "Plan the subscription launch")
+               ])
+
+      refute Map.has_key?(result, :run_seed)
+      updated = Repo.get!(GoalRun, run.id)
+      assert updated.cycle_count == run.cycle_count + 1
+      assert updated.zero_progress_cycles == 0
     end
 
     test "an all-duplicate seed does not park, counts a zero-progress cycle and says so",
@@ -473,6 +593,55 @@ defmodule Cympho.AgentActions.SeedMissionIssuesTest do
              end)
     end
 
+    test "handoff is refused alone and on either side of a seed; a hire can accompany a seed",
+         %{run_planning: planning, run_goal: goal, run_ceo: ceo, run: run, planning_issue: legacy} do
+      seed = run_seed_action(goal.id, "Check the planning boundary")
+      handoff = %{"type" => "handoff", "role" => "cto"}
+      assert :ok = Cympho.AgentActions.Validation.ensure_work_mode_actions(legacy, [handoff])
+
+      expected =
+        "`handoff` rejected: this is the hands-off run's Mission Planning task. End the turn with `seed_mission_issues` or `complete_goal`; only `comment` may go with `complete_goal`."
+
+      for batch <- [[seed, handoff], [handoff, seed], [handoff]] do
+        before = Cympho.Comments.list_comments(planning.id)
+
+        assert {:error, {:hands_off_planning_move, "handoff"} = reason} =
+                 AgentActions.execute(planning, ceo, batch)
+
+        assert AgentActions.retriable_contract_error?(reason)
+
+        assert [%{author_type: "system", body: ^expected}] =
+                 Cympho.Comments.list_comments(planning.id) -- before
+
+        latest = Issues.get_issue!(planning.id)
+        assert latest.status == :in_progress and latest.assignee_id == ceo.id
+        assert %{cycle_count: 0, zero_progress_cycles: 0} = Repo.get!(GoalRun, run.id)
+
+        refute Repo.exists?(
+                 from i in Issue,
+                   where: i.goal_id == ^goal.id and i.title == "Check the planning boundary"
+               )
+      end
+
+      approval = Ecto.UUID.generate()
+      hire = %{"type" => "spawn_agent", "name" => "Planning Marketer", "role" => "marketer"}
+
+      with_mock Cympho.Agents, [:passthrough],
+        spawn_agent: fn _attrs, _parent -> {:error, :pending_board_approval, approval} end do
+        assert {:ok,
+                %{
+                  issue: %{status: :blocked},
+                  results: [
+                    %{type: "spawn_agent", pending_approval: true, approval_id: ^approval},
+                    %{type: "seed_mission_issues", run_seed: true}
+                  ]
+                }} =
+                 AgentActions.execute(planning, ceo, [hire, seed])
+      end
+
+      assert Repo.get!(GoalRun, run.id).cycle_count == 1
+    end
+
     test "a seed from another task under the running run neither parks nor counts",
          %{run_company: company, run_goal: goal, run_ceo: ceo, run: run, run_planning: planning} do
       {:ok, _released} = Issues.force_release_issue(planning, :blocked)
@@ -493,6 +662,78 @@ defmodule Cympho.AgentActions.SeedMissionIssuesTest do
       run = Repo.get!(GoalRun, run.id)
       assert run.cycle_count == 0
       assert run.zero_progress_cycles == 0
+    end
+
+    test "a done planning task cannot seed while still pointed to",
+         %{run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      {:ok, _done} = Issues.transition_issue(planning, :done)
+
+      assert {:error, :seed_planning_task_closed_or_replaced} =
+               AgentActions.execute(
+                 planning,
+                 ceo,
+                 [run_seed_action(goal.id, "Launch the referral program")]
+               )
+    end
+
+    test "a closed or replaced planning task cannot seed, but its replacement can",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run: run, run_planning: planning} do
+      {:ok, _closed} = Issues.transition_issue(planning, :cancelled)
+
+      replacement =
+        GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Mission Planning",
+          assignee_id: ceo.id,
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      title = "Launch the referral program"
+      action = run_seed_action(goal.id, title)
+      :ok = Issues.subscribe(company.id)
+
+      assert_refused = fn source ->
+        before = Cympho.Comments.list_comments(source.id)
+
+        assert {:error, :seed_planning_task_closed_or_replaced} =
+                 AgentActions.execute(source, ceo, [action])
+
+        refute_received {:issue_created, %Issue{title: ^title}}
+        refute Repo.exists?(from i in Issue, where: i.goal_id == ^goal.id and i.title == ^title)
+        unchanged = Repo.get!(GoalRun, run.id)
+        assert unchanged.cycle_count == run.cycle_count
+        assert unchanged.zero_progress_cycles == run.zero_progress_cycles
+
+        expected =
+          "seed_mission_issues rejected: this Mission Planning task was closed or replaced. Planning continues on the run's current planning task."
+
+        assert [%{author_type: "system", body: ^expected}] =
+                 Cympho.Comments.list_comments(source.id) -- before
+      end
+
+      assert_refused.(planning)
+
+      thin = put_in(action, ["initiatives", Access.at(0), "description"], "thin")
+
+      assert {:error, :seed_planning_task_closed_or_replaced} =
+               AgentActions.execute(planning, ceo, [thin])
+
+      assert_refused.(replacement)
+      {:ok, _updated} = Cympho.GoalRuns.put_planning_issue(run, replacement.id)
+      assert_refused.(planning)
+      assert AgentActions.retriable_contract_error?(:seed_planning_task_closed_or_replaced)
+
+      {:ok, replacement} = Issues.checkout_issue(replacement, ceo, :ceo)
+
+      assert {:ok, %{results: [%{run_seed: true, created: [%{issue_id: id}]}]}} =
+               AgentActions.execute(replacement, ceo, [action])
+
+      assert Issues.get_issue!(id).title == title
+      updated = Repo.get!(GoalRun, run.id)
+      assert updated.planning_issue_id == replacement.id
+      assert updated.cycle_count == run.cycle_count + 1
+      assert updated.zero_progress_cycles == 0
     end
 
     test "a seed from the run's planning task into another mission goal neither parks nor counts",

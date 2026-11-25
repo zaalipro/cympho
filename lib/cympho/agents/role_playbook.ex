@@ -948,7 +948,7 @@ defmodule Cympho.Agents.RolePlaybook do
     - Seeding work: queueing 3-5 new initiatives toward the goal via `seed_mission_issues`.
     - Completing the goal: closing the goal and run via `complete_goal` once the success criteria
       are met and no work under the goal is moving: nothing in todo, in progress or in review,
-      and no blocked task that is about to resume. This Mission Planning task does not count.
+      and no blocked task that is about to resume. This Mission Planning task does not count. A task blocked only by it still counts.
       Backlog work and blocked work that is not about to resume may remain. `evidence` must
       name, by its identifier, at least one task under this goal, other than a Mission Planning
       task, that was finished during this run.
@@ -1043,7 +1043,7 @@ defmodule Cympho.Agents.RolePlaybook do
     4. Verify: ensure proposed initiatives do not repeat existing goal work, or confirm
        `complete_goal` is allowed once the success criteria are met and no work under the goal
        is moving: nothing in todo, in progress or in review, and no blocked task that is about
-       to resume. This Mission Planning task does not count. Backlog work and blocked work
+       to resume. This Mission Planning task does not count. A task blocked only by it still counts. Backlog work and blocked work
        that is not about to resume may remain. `evidence` must name, by its identifier, at
        least one task under this goal, other than a Mission Planning task, that was finished
        during this run.
@@ -1219,8 +1219,9 @@ defmodule Cympho.Agents.RolePlaybook do
         "Goal closure",
         "Use `complete_goal` once the success criteria are met and no work under the goal " <>
           "is moving: nothing in todo, in progress or in review, and no blocked task that is " <>
-          "about to resume. This Mission Planning task does not count. Backlog work and " <>
-          "blocked work that is not about to resume may remain.",
+          "about to resume. This Mission Planning task does not count. " <>
+          "A task blocked only by it still counts. Backlog work and blocked work that is not " <>
+          "about to resume may remain.",
         "`evidence` must name, by its identifier, at least one task under this goal, other " <>
           "than a Mission Planning task, that was finished during this run"
       )
@@ -1706,7 +1707,7 @@ defmodule Cympho.Agents.RolePlaybook do
     - `seed_mission_issues` with 3-5 non-duplicate initiatives when new work is needed.
     - `complete_goal` once the success criteria are met and no work under the goal is moving:
       nothing in todo, in progress or in review, and no blocked task that is about to resume.
-      This Mission Planning task does not count. Backlog work and blocked work that is not
+      This Mission Planning task does not count. A task blocked only by it still counts. Backlog work and blocked work that is not
       about to resume may remain. `evidence` must name, by its identifier, at least one task
       under this goal, other than a Mission Planning task, that was finished during this run.
 
@@ -1816,7 +1817,7 @@ defmodule Cympho.Agents.RolePlaybook do
     When you call `complete_goal`:
     - Call `complete_goal` once the success criteria are met and no work under the goal is moving:
       nothing in todo, in progress or in review, and no blocked task that is about to resume.
-      This Mission Planning task does not count. Backlog work and blocked work that is not
+      This Mission Planning task does not count. A task blocked only by it still counts. Backlog work and blocked work that is not
       about to resume may remain.
     - `evidence` must name, by its identifier, at least one task under this goal, other than
       a Mission Planning task, that was finished during this run. Show how that work met the
@@ -2022,7 +2023,7 @@ defmodule Cympho.Agents.RolePlaybook do
     - `seed_mission_issues`: your primary planning action. Queue 3-5 new initiatives toward the goal for CTO spec review.
     - `complete_goal`: close the goal and hands-off run once the success criteria are met and
       no work under the goal is moving: nothing in todo, in progress or in review, and no
-      blocked task that is about to resume. This Mission Planning task does not count.
+      blocked task that is about to resume. This Mission Planning task does not count. A task blocked only by it still counts.
       Backlog work and blocked work that is not about to resume may remain. `evidence` must
       name, by its identifier, at least one task under this goal, other than a Mission Planning
       task, that was finished during this run.
@@ -2116,7 +2117,7 @@ defmodule Cympho.Agents.RolePlaybook do
     - Don't combine `complete_goal` with `seed_mission_issues`. Call `complete_goal` only once
       the success criteria are met and no work under the goal is moving: nothing in todo,
       in progress or in review, and no blocked task that is about to resume. This Mission
-      Planning task does not count. Backlog work and blocked work that is not about to resume
+      Planning task does not count. A task blocked only by it still counts. Backlog work and blocked work that is not about to resume
       may remain. `evidence` must name, by its identifier, at least one task under this goal,
       other than a Mission Planning task, that was finished during this run.
     - Don't end with a `comment`-only turn without seeding or completing the goal.
