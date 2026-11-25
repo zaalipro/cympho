@@ -31,6 +31,8 @@ defmodule Cympho.AgentPrompt do
   alias Cympho.HeartbeatEngine.Run
   alias Cympho.Issues.Issue
   alias Cympho.WorkProducts.IssueWorkProduct
+  alias Cympho.GoalRuns
+  alias Cympho.GoalRuns.GoalRun
 
   defmodule InputBudgetOverflowError do
     defexception [:message, :budget_bytes, :required_bytes, :excess_bytes]
@@ -80,6 +82,13 @@ defmodule Cympho.AgentPrompt do
   @business_delivery_roles Agent.business_delivery_roles()
   @pr_role_pool Agent.pr_delivery_roles()
 
+  # Goal block limits (spec 5.1, contract A.4): counts and graphemes, not bytes.
+  # Rebuilt each time; protected overflow is refused by the existing prompt budget check.
+  @goal_run_criteria_char_limit 2_000
+  @goal_run_initiative_limit 8
+  @goal_run_blocked_limit 5
+  @goal_run_title_char_limit 100
+
   @doc """
   Builds a prompt for an issue and optional agent.
   Applies prompt input budgeting according to the configured or default budget.
@@ -114,6 +123,8 @@ defmodule Cympho.AgentPrompt do
     history = load_history(issue, current_run_id(opts))
     wake_context = Keyword.get(opts, :wake_context)
     role = role_of(agent)
+    hands_off_run = hands_off_run(issue, agent)
+    planning_run = planning_goal_run(issue, hands_off_run)
 
     {older_feedback, latest_feedback} = build_review_feedback_sections(issue, role)
 
@@ -130,11 +141,12 @@ defmodule Cympho.AgentPrompt do
         category: "work_mode",
         content: work_mode_block(issue)
       },
+      goal_run_section(issue, planning_run),
       %{
         id: :wake_context,
         type: :optional,
         category: "wake_context",
-        content: wake_context_block(wake_context, agent)
+        content: wake_context_block(wake_context, agent, planning_run)
       },
       %{
         id: :triggering_comment,
@@ -516,13 +528,18 @@ defmodule Cympho.AgentPrompt do
   # which fails for synthetic wakes like `mission_idle` where the issue is a
   # placeholder. `wake_context` is `{reason :: String.t(), metadata :: map()}`
   # or nil when the agent runs without a wake (e.g. first dispatch).
-  defp wake_context_block(nil, _agent), do: nil
+  defp wake_context_block(nil, _agent, _planning_run), do: nil
 
-  defp wake_context_block(%Cympho.Wakes.AgentWake{reason: reason, metadata: metadata}, agent),
-    do: wake_context_block({reason, metadata || %{}}, agent)
+  defp wake_context_block(
+         %Cympho.Wakes.AgentWake{reason: reason, metadata: metadata},
+         agent,
+         planning_run
+       ),
+       do: wake_context_block({reason, metadata || %{}}, agent, planning_run)
 
-  defp wake_context_block({reason, metadata}, agent) when is_binary(reason) do
-    case wake_preamble(reason, metadata, role_of(agent)) do
+  defp wake_context_block({reason, metadata}, agent, planning_run) when is_binary(reason) do
+    case hands_off_wake_preamble(reason, role_of(agent), planning_run) ||
+           wake_preamble(reason, metadata, role_of(agent)) do
       nil ->
         nil
 
@@ -537,7 +554,7 @@ defmodule Cympho.AgentPrompt do
     end
   end
 
-  defp wake_context_block(_other, _agent), do: nil
+  defp wake_context_block(_other, _agent, _planning_run), do: nil
 
   defp metadata_value(metadata, key) when is_map(metadata) and is_binary(key) do
     Map.get(metadata, key) || Map.get(metadata, String.to_existing_atom(key))
@@ -916,6 +933,46 @@ defmodule Cympho.AgentPrompt do
   end
 
   defp wake_preamble(_other, _metadata, _role), do: nil
+
+  # Run variants of planning wakes (spec 5.1): name the two exits without
+  # the legacy goals API or runtime blocker instructions.
+  # Only on the running run's own planning task.
+  defp hands_off_wake_preamble("mission_idle", :ceo, %GoalRun{}) do
+    """
+    This company runs one goal hands-off (see "## Hands-off goal" above) and no work under it is moving. You are on the run's own Mission Planning task.
+
+    Required this turn: exactly one of two exits.
+    1. `seed_mission_issues` with the run's `goal_id` and 3–5 new initiatives that move the goal toward its success criteria. Every initiative needs a title plus a strategic description with outcome/context/done/evidence signal so the CTO can review it without guessing. Do not repeat an initiative that already exists under the goal: two seeds in a row that add nothing new stop the run.
+    2. `complete_goal` with the run's `goal_id` once the success criteria are met and no work
+    under the goal is moving: nothing in todo, in progress or in review, and no blocked task
+    that is about to resume. This Mission Planning task does not count. Backlog work and
+    blocked work that is not about to resume may remain. `evidence` must name, by its identifier,
+    at least one task under this goal, other than a Mission Planning task, that was finished
+    during this run. Send it alone, with only `comment` actions beside it.
+
+    Pair either exit with an `[owner_update]` comment saying which you chose and why.
+    """
+    |> String.trim()
+  end
+
+  defp hands_off_wake_preamble(reason, :ceo, %GoalRun{})
+       when reason in ["runtime_retry", "runtime_fallback"] do
+    """
+    This is a runtime recovery attempt on the run's Mission Planning task. Re-read the current task, comments, and Hands-off goal block before acting; an earlier attempt may already have seeded work.
+
+    End with `seed_mission_issues` or `complete_goal` paired with an `[owner_update]` comment.
+    Seed only new initiatives; complete once the success criteria are met and no work under
+    the goal is moving: nothing in todo, in progress or in review, and no blocked task that
+    is about to resume. This Mission Planning task does not count. Backlog work and blocked
+    work that is not about to resume may remain. `evidence` must name, by its identifier,
+    at least one task under this goal, other than a Mission Planning task, that was finished
+    during this run. Record any runtime limitation in the comment's Remaining risk and Restart
+    packet fields without inventing evidence or another exit.
+    """
+    |> String.trim()
+  end
+
+  defp hands_off_wake_preamble(_reason, _role, _planning_run), do: nil
 
   defp current_task_block(issue, agent) do
     role = role_of(agent) || field(issue, :assigned_role) || "unassigned"
@@ -2968,6 +3025,139 @@ defmodule Cympho.AgentPrompt do
     #{Enum.join(skill_fragments, "\n")}
     """
     |> String.trim()
+  end
+
+  ## ── hands-off goal run ─────────────────────────────────────────
+
+  # The running hands-off run whose goal is this task's goal, only when the
+  # acting agent is the company's usable CEO returned by `GoalRuns.ceo/1`
+  # on a standard task (Ask me first and Plan first tasks keep asking the owner).
+  # Nil everywhere else, so every other prompt is unchanged.
+  defp hands_off_run(issue, %Agent{id: agent_id, role: :ceo}) when is_binary(agent_id) do
+    with company_id when is_binary(company_id) <- field(issue, :company_id),
+         goal_id when is_binary(goal_id) <- field(issue, :goal_id),
+         true <- field(issue, :work_mode) in [nil, :standard, "standard"],
+         {:ok, company_id} <- Ecto.UUID.cast(company_id),
+         {:ok, %Agent{id: ^agent_id}} <- GoalRuns.ceo(company_id),
+         %GoalRun{goal_id: ^goal_id} = run <- GoalRuns.running_run(company_id) do
+      run
+    else
+      _ -> nil
+    end
+  end
+
+  defp hands_off_run(_issue, _agent), do: nil
+
+  defp planning_goal_run(issue, %GoalRun{planning_issue_id: planning_issue_id} = run)
+       when is_binary(planning_issue_id) do
+    if field(issue, :id) == planning_issue_id, do: run
+  end
+
+  defp planning_goal_run(_issue, _run), do: nil
+
+  # Spec 5.1: one block for the run's planning task, built from the run row at
+  # prompt time and never stored in the wake.
+  defp goal_run_section(_issue, nil), do: nil
+
+  defp goal_run_section(issue, %GoalRun{} = run) do
+    case goal_run_block(field(issue, :company_id), run) do
+      nil -> nil
+      content -> %{id: :goal_run, type: :protected, category: "goal_run", content: content}
+    end
+  end
+
+  defp goal_run_block(company_id, %GoalRun{} = run) do
+    case Cympho.Goals.get_company_goal(company_id, run.goal_id) do
+      {:ok, goal} ->
+        """
+        ## Hands-off goal
+        This company runs one goal hands-off. Standard tasks under this goal must not wait for owner review, answers or approval. The run stops at the first limit, or when you complete the goal.
+
+        Goal id: #{goal.id}
+        Goal: #{goal.title}
+        Success criteria:
+        #{goal_run_criteria(goal.description)}
+
+        Stops on: #{Calendar.strftime(run.stop_on, "%a %d %b %Y, %H:%M UTC")}, or earlier at the spending limit or the run limit.
+        Planning cycles so far: #{run.cycle_count}
+        Agents: #{GoalRuns.seats_filled(company_id)} of #{run.max_agents} seats filled (the CEO takes no seat).
+        Work under this goal: #{goal_run_counts(GoalRuns.task_counts(goal.id))}
+
+        Newest initiatives:
+        #{goal_run_initiatives(GoalRuns.recent_initiatives(goal.id, @goal_run_initiative_limit))}
+
+        Blocked:
+        #{goal_run_blocked(company_id, goal.id)}
+
+        Exits on this task: `seed_mission_issues` with this goal id for new work, or
+        `complete_goal` with this goal id once the success criteria are met and no work under
+        the goal is moving: nothing in todo, in progress or in review, and no blocked task
+        that is about to resume.
+        This Mission Planning task does not count. Backlog work and blocked work that is not
+        about to resume may remain. `evidence` must name, by its identifier, at least one task
+        under this goal, other than a Mission Planning task, that was finished during this run.
+        """
+        |> String.trim()
+
+      {:error, :not_found} ->
+        nil
+    end
+  end
+
+  defp goal_run_criteria(description) do
+    text = description |> to_string() |> String.trim()
+
+    cond do
+      text == "" ->
+        "(none written)"
+
+      String.length(text) > @goal_run_criteria_char_limit ->
+        String.slice(text, 0, @goal_run_criteria_char_limit) <> "\n...[cut]"
+
+      true ->
+        text
+    end
+  end
+
+  defp goal_run_counts(counts) do
+    "#{counts.todo} todo · #{counts.in_progress} in progress · #{counts.in_review} in review · " <>
+      "#{counts.blocked} blocked · #{counts.backlog} backlog · #{counts.done} done · " <>
+      "#{counts.cancelled} cancelled"
+  end
+
+  defp goal_run_initiatives([]), do: "- none yet"
+
+  defp goal_run_initiatives(issues) do
+    Enum.map_join(issues, "\n", fn issue ->
+      owner =
+        case issue.assignee do
+          %Agent{name: name} when is_binary(name) -> name
+          _ -> "unassigned"
+        end
+
+      title = String.slice(issue.title || "", 0, @goal_run_title_char_limit)
+      "- #{issue.identifier || issue.id} · #{title} · #{issue.status} · #{owner}"
+    end)
+  end
+
+  defp goal_run_blocked(company_id, goal_id) do
+    Repo.all(
+      from i in Issue,
+        where: i.company_id == ^company_id and i.goal_id == ^goal_id and i.status == ^:blocked,
+        where: is_nil(i.origin_type) or i.origin_type != "backlog_planner",
+        order_by: [desc: i.updated_at, desc: i.id],
+        limit: @goal_run_blocked_limit,
+        select: {i.identifier, i.title}
+    )
+    |> case do
+      [] ->
+        "- none"
+
+      rows ->
+        Enum.map_join(rows, "\n", fn {identifier, title} ->
+          "- #{identifier || "unnumbered"} · #{String.slice(title || "", 0, @goal_run_title_char_limit)}"
+        end)
+    end
   end
 
   ## ── helpers ───────────────────────────────────────────────────

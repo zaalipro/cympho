@@ -18,6 +18,12 @@ defmodule Cympho.AgentPromptTest do
   alias Cympho.Comments
   alias Cympho.Comments.Comment
   alias Cympho.HeartbeatEngine.Run
+  alias Cympho.Agents.Agent
+  alias Cympho.GoalRuns
+  alias Cympho.GoalRunsFixtures
+  alias Cympho.Goals
+  alias Cympho.Issues.Issue
+  alias Cympho.Orchestrator.BacklogPlanner
 
   setup do
     {:ok,
@@ -1381,6 +1387,446 @@ defmodule Cympho.AgentPromptTest do
       refute prompt =~ "Your role:"
       assert prompt =~ "Issue ID:"
       assert prompt =~ issue.title
+    end
+  end
+
+  describe "build/3 — hands-off planning task" do
+    setup do
+      %{company: company, goal: goal, ceo: ceo} = GoalRunsFixtures.mission_company!()
+
+      {:ok, planning} =
+        Issues.create_issue(%{
+          title: "Mission Planning",
+          description: "Hands-off planning task.",
+          status: :todo,
+          priority: "high",
+          company_id: company.id,
+          goal_id: goal.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning}
+    end
+
+    test "the run's planning task gets the goal block and the run variant of the mission_idle preamble",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      run =
+        GoalRunsFixtures.goal_run!(company, goal, %{
+          planning_issue_id: planning.id,
+          cycle_count: 3,
+          max_agents: 6
+        })
+
+      initiative =
+        GoalRunsFixtures.goal_task!(company, goal, %{title: "Launch the referral program"})
+
+      blocked =
+        GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Wire the billing webhooks",
+          status: :blocked
+        })
+
+      _old_blocked_planning =
+        GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Old blocked planning task",
+          status: :blocked,
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      previous_run_work =
+        GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Finished before this run",
+          status: :done,
+          completed_at: DateTime.add(run.started_at, -1, :second)
+        })
+
+      {:ok, other_goal} = Goals.create_goal(%{company_id: company.id, title: "Another goal"})
+
+      GoalRunsFixtures.goal_task!(company, other_goal, %{
+        title: "Blocked under another goal",
+        status: :blocked
+      })
+
+      sections =
+        AgentPrompt.build_sections(planning, ceo.id,
+          wake_context: {"mission_idle", %{"company_id" => company.id}}
+        )
+
+      assert [:work_mode, :goal_run, :wake_context] ==
+               Enum.filter(
+                 Enum.map(sections, & &1.id),
+                 &(&1 in [:work_mode, :goal_run, :wake_context])
+               )
+
+      assert %{id: :goal_run, type: :protected, category: "goal_run"} =
+               goal_section = Enum.find(sections, &(&1.id == :goal_run))
+
+      wake_section = Enum.find(sections, &(&1.id == :wake_context))
+
+      assert String.starts_with?(goal_section.content, "## Hands-off goal\n")
+
+      assert goal_section.content =~
+               "\nGoal id: #{goal.id}\nGoal: #{goal.title}\nSuccess criteria:\n"
+
+      assert goal_section.content =~
+               "#{previous_run_work.identifier} · Finished before this run · done"
+
+      refute goal_section.content =~ "Old blocked planning task"
+      refute goal_section.content =~ "Blocked under another goal"
+
+      # A wake passed as the stored struct gets the same run preamble as the tuple form.
+      stored_wake = %Cympho.Wakes.AgentWake{
+        reason: "mission_idle",
+        metadata: %{"company_id" => company.id}
+      }
+
+      assert Enum.find(
+               AgentPrompt.build_sections(planning, ceo.id, wake_context: stored_wake),
+               &(&1.id == :wake_context)
+             ).content == wake_section.content
+
+      for content <- [goal_section.content, wake_section.content] do
+        text = String.replace(content, ~r/\s+/, " ")
+        assert text =~ "once the success criteria are met and no work under the goal is moving:"
+        assert text =~ "nothing in todo, in progress or in review,"
+        assert text =~ "and no blocked task that is about to resume."
+        assert text =~ "This Mission Planning task does not count."
+        assert text =~ "Backlog work and blocked work that is not about to resume may remain."
+
+        assert text =~
+                 "`evidence` must name, by its identifier, at least one task under this goal,"
+
+        assert text =~ "other than a Mission Planning task, that was finished during this run."
+      end
+
+      assert String.replace(goal_section.content, ~r/\s+/, " ") =~
+               "Exits on this task: `seed_mission_issues` with this goal id for new work, or `complete_goal` with this goal id"
+
+      assert wake_section.content =~ "1. `seed_mission_issues` with the run's `goal_id`"
+      assert wake_section.content =~ "2. `complete_goal` with the run's `goal_id`"
+      assert wake_section.content =~ "Pair either exit with an `[owner_update]` comment"
+      assert wake_section.content =~ "Send it alone, with only `comment` actions beside it."
+      refute wake_section.content =~ "at most a `comment`"
+      refute goal_section.content =~ "`block_issue`"
+      refute wake_section.content =~ "`block_issue`"
+
+      prompt =
+        AgentPrompt.build(planning, ceo.id,
+          wake_context: {"mission_idle", %{"company_id" => company.id}}
+        )
+
+      assert prompt =~ "## Hands-off goal"
+
+      assert prompt =~
+               "This company runs one goal hands-off. Standard tasks under this goal must not wait for owner review, answers or approval. The run stops at the first limit, or when you complete the goal."
+
+      refute prompt =~ "No owner reviews, answers or approves anything under it."
+      assert prompt =~ "Goal id: #{goal.id}"
+      assert prompt =~ "Goal: #{goal.title}"
+      assert prompt =~ "Stops on: #{Calendar.strftime(run.stop_on, "%a %d %b %Y, %H:%M UTC")}"
+      assert prompt =~ "Planning cycles so far: 3"
+      assert prompt =~ "Agents: #{GoalRuns.seats_filled(company.id)} of 6 seats filled"
+
+      # mission_company! creates 5 onboarding :todo issues under goal; this test adds
+      # 1 :todo (initiative), 1 :blocked (blocked), 1 :done (previous_run_work).
+      # Planning tasks (origin_type: "backlog_planner") are excluded from the counts.
+      assert prompt =~
+               "Work under this goal: 6 todo · 0 in progress · 0 in review · 1 blocked · 0 backlog · 1 done · 0 cancelled"
+
+      assert prompt =~
+               "\n- #{initiative.identifier} · Launch the referral program · todo · unassigned\n"
+
+      assert prompt =~
+               "Blocked:\n- #{blocked.identifier} · Wire the billing webhooks\n\nExits on this task:"
+
+      assert prompt =~ "exactly one of two exits"
+      assert prompt =~ "`complete_goal` with the run's `goal_id`"
+      refute prompt =~ "via the goals API the company UI surfaces"
+    end
+
+    test "runtime retry and fallback keep the planning exits and ordinary wake guidance",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      task =
+        GoalRunsFixtures.goal_task!(company, goal, %{assignee_id: ceo.id, assigned_role: "ceo"})
+
+      wake_block = fn issue, reason ->
+        AgentPrompt.build_sections(issue, ceo.id, wake_context: {reason, %{"attempts" => 2}})
+        |> Enum.find(&(&1.id == :wake_context))
+        |> Map.fetch!(:content)
+      end
+
+      baseline =
+        Map.new(["runtime_retry", "runtime_fallback"], fn reason ->
+          {reason, wake_block.(task, reason)}
+        end)
+
+      planning_commented_baseline = wake_block.(planning, "issue_commented")
+
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      assert wake_block.(planning, "issue_commented") == planning_commented_baseline
+      assert planning_commented_baseline =~ "A new comment was added to this issue"
+
+      for reason <- ["runtime_retry", "runtime_fallback"] do
+        preamble = wake_block.(planning, reason)
+        assert preamble =~ "Wake reason: `#{reason}`."
+        assert preamble =~ "runtime recovery attempt"
+        assert preamble =~ "an earlier attempt may already have seeded work"
+        assert preamble =~ "`seed_mission_issues` or `complete_goal`"
+        refute preamble =~ "`block_issue`"
+
+        text = String.replace(preamble, ~r/\s+/, " ")
+        assert text =~ "once the success criteria are met and no work under the goal is moving:"
+        assert text =~ "nothing in todo, in progress or in review,"
+        assert text =~ "and no blocked task that is about to resume."
+        assert text =~ "This Mission Planning task does not count."
+        assert text =~ "Backlog work and blocked work that is not about to resume may remain."
+
+        assert text =~
+                 "`evidence` must name, by its identifier, at least one task under this goal,"
+
+        assert text =~ "other than a Mission Planning task, that was finished during this run."
+
+        assert wake_block.(task, reason) == baseline[reason]
+        assert baseline[reason] =~ "emit `block_issue`"
+      end
+    end
+
+    test "success criteria are cut at 2,000 characters",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      {:ok, goal} = Goals.update_goal(goal, %{description: nil})
+      assert AgentPrompt.build(planning, ceo.id) =~ "Success criteria:\n(none written)"
+
+      {:ok, _goal} = Goals.update_goal(goal, %{description: String.duplicate("x", 2_500)})
+
+      prompt = AgentPrompt.build(planning, ceo.id)
+
+      assert prompt =~ String.duplicate("x", 2_000) <> "\n...[cut]"
+      refute prompt =~ String.duplicate("x", 2_001)
+    end
+
+    test "caps recent initiatives at 8 and blocked tasks at 5",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+      base = DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.add(-60, :second)
+
+      for j <- 1..6 do
+        blocked =
+          GoalRunsFixtures.goal_task!(company, goal, %{title: "Blocked #{j}", status: :blocked})
+
+        ts = DateTime.add(base, j, :second)
+
+        Repo.update_all(from(iss in Issue, where: iss.id == ^blocked.id),
+          set: [inserted_at: DateTime.add(base, -j, :second), updated_at: ts]
+        )
+      end
+
+      for i <- 1..9 do
+        init = GoalRunsFixtures.goal_task!(company, goal, %{title: "Initiative #{i}"})
+        ts = DateTime.add(base, 10 + i, :second)
+
+        Repo.update_all(from(iss in Issue, where: iss.id == ^init.id),
+          set: [inserted_at: ts, updated_at: DateTime.add(base, 30 - i, :second)]
+        )
+      end
+
+      prompt = AgentPrompt.build(planning, ceo.id)
+
+      [_, rest] = String.split(prompt, "\nNewest initiatives:\n", parts: 2)
+      [initiatives_section, rest] = String.split(rest, "\n\nBlocked:\n", parts: 2)
+      [blocked_section, _] = String.split(rest, "\n\nExits on this task:", parts: 2)
+
+      assert length(String.split(initiatives_section, "\n", trim: true)) == 8
+      assert initiatives_section =~ "Initiative 9"
+      refute initiatives_section =~ "Initiative 1"
+
+      assert length(String.split(blocked_section, "\n", trim: true)) == 5
+      assert blocked_section =~ "Blocked 6"
+      refute blocked_section =~ "Blocked 1"
+
+      long_init =
+        GoalRunsFixtures.goal_task!(company, goal, %{title: String.duplicate("a", 150)})
+
+      long_blocked =
+        GoalRunsFixtures.goal_task!(company, goal, %{
+          title: String.duplicate("b", 150),
+          status: :blocked
+        })
+
+      long_prompt = AgentPrompt.build(planning, ceo.id)
+
+      assert long_prompt =~ "- #{long_init.identifier} · #{String.duplicate("a", 100)} · "
+      refute long_prompt =~ String.duplicate("a", 101)
+      assert long_prompt =~ "- #{long_blocked.identifier} · #{String.duplicate("b", 100)}\n"
+      refute long_prompt =~ String.duplicate("b", 101)
+    end
+
+    test "a legacy planning task keeps today's mission_idle preamble while a run is running",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+      {:ok, legacy} = BacklogPlanner.ensure_planning_issue(company.id, ceo)
+      assert is_nil(legacy.goal_id)
+
+      prompt =
+        AgentPrompt.build(legacy, ceo.id,
+          wake_context: {"mission_idle", %{"active_missions" => 1}}
+        )
+
+      assert prompt =~ "via the goals API the company UI surfaces"
+      refute prompt =~ "## Hands-off goal"
+    end
+
+    test "other goal tasks carry no goal block",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      run = GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      task =
+        GoalRunsFixtures.goal_task!(company, goal, %{assignee_id: ceo.id, assigned_role: "ceo"})
+
+      decoy =
+        GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Old Mission Planning",
+          work_mode: :standard,
+          assignee_id: ceo.id,
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      refute decoy.id == run.planning_issue_id
+      opts = [wake_context: {"mission_idle", %{"company_id" => company.id}}]
+
+      for issue <- [task, decoy] do
+        sections = AgentPrompt.build_sections(issue, ceo.id, opts)
+        refute Enum.any?(sections, &(&1.id == :goal_run))
+        preamble = Enum.find(sections, &(&1.id == :wake_context)).content
+        refute preamble =~ "exactly one of two exits"
+        refute AgentPrompt.build(issue, ceo.id, opts) =~ "## Hands-off goal"
+      end
+
+      pointed_prompt = AgentPrompt.build(planning, ceo.id, opts)
+      assert pointed_prompt =~ "## Hands-off goal"
+      assert pointed_prompt =~ "exactly one of two exits"
+      assert pointed_prompt =~ "\n- #{task.identifier} · #{task.title} · todo · #{ceo.name}\n"
+    end
+
+    test "a running run with no planning task yet gives no goal block",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      assert is_nil(run.planning_issue_id)
+
+      sections =
+        AgentPrompt.build_sections(planning, ceo.id,
+          wake_context: {"mission_idle", %{"company_id" => company.id}}
+        )
+
+      refute Enum.any?(sections, &(&1.id == :goal_run))
+      refute Enum.find(sections, &(&1.id == :wake_context)).content =~ "exactly one of two exits"
+    end
+
+    test "the run's planning task in ask or planning work mode gets no goal block or run preamble",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+      opts = [wake_context: {"mission_idle", %{"company_id" => company.id}}]
+
+      Enum.reduce([:ask, :planning], planning, fn mode, current ->
+        {:ok, updated} = Issues.set_work_mode(current, mode)
+        sections = AgentPrompt.build_sections(updated, ceo.id, opts)
+        refute Enum.any?(sections, &(&1.id == :goal_run))
+        preamble = Enum.find(sections, &(&1.id == :wake_context)).content
+        refute preamble =~ "exactly one of two exits"
+        updated
+      end)
+    end
+
+    test "a paused run gives no goal block and keeps the legacy mission_idle preamble",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      GoalRunsFixtures.goal_run!(company, goal, %{
+        planning_issue_id: planning.id,
+        status: :paused,
+        paused_at: now
+      })
+
+      opts = [wake_context: {"mission_idle", %{"company_id" => company.id}}]
+      sections = AgentPrompt.build_sections(planning, ceo.id, opts)
+      refute Enum.any?(sections, &(&1.id == :goal_run))
+      preamble = Enum.find(sections, &(&1.id == :wake_context)).content
+      assert preamble =~ "via the goals API the company UI surfaces"
+      refute preamble =~ "exactly one of two exits"
+    end
+
+    test "an unusable CEO (pending approval or terminated) gets neither goal block nor run preamble",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+      ceo_id = ceo.id
+      assert {:ok, %Agent{id: ^ceo_id}} = GoalRuns.ceo(company.id)
+
+      for {status, governance_status} <- [
+            {:idle, "pending_approval"},
+            {:terminated, "approved"},
+            {:idle, "terminated"},
+            {:pending_approval, "active"}
+          ] do
+        Repo.update_all(from(a in Agent, where: a.id == ^ceo.id),
+          set: [status: status, governance_status: governance_status]
+        )
+
+        assert {:error, :not_found} = GoalRuns.ceo(company.id)
+
+        prompt =
+          AgentPrompt.build(planning, ceo.id,
+            wake_context: {"mission_idle", %{"company_id" => company.id}}
+          )
+
+        refute prompt =~ "## Hands-off goal"
+        refute prompt =~ "exactly one of two exits"
+      end
+    end
+
+    test "only the selected usable CEO gets the goal block and run preamble",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      second_ceo =
+        %Agent{}
+        |> Agent.changeset(%{
+          name: "Second CEO",
+          role: :ceo,
+          status: :idle,
+          governance_status: "active",
+          company_id: company.id
+        })
+        |> Repo.insert!()
+
+      base = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      Repo.update_all(from(a in Agent, where: a.id == ^ceo.id),
+        set: [inserted_at: DateTime.add(base, -10, :second)]
+      )
+
+      Repo.update_all(from(a in Agent, where: a.id == ^second_ceo.id),
+        set: [inserted_at: base]
+      )
+
+      ceo_id = ceo.id
+      assert {:ok, %Agent{id: ^ceo_id}} = GoalRuns.ceo(company.id)
+      opts = [wake_context: {"mission_idle", %{"company_id" => company.id}}]
+
+      selected_prompt = AgentPrompt.build(planning, ceo.id, opts)
+      assert selected_prompt =~ "## Hands-off goal"
+      assert selected_prompt =~ "exactly one of two exits"
+
+      second_prompt = AgentPrompt.build(planning, second_ceo.id, opts)
+      refute second_prompt =~ "## Hands-off goal"
+      refute second_prompt =~ "exactly one of two exits"
     end
   end
 
