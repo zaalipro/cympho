@@ -20,19 +20,28 @@ defmodule Cympho.Agents.RolePlaybook do
   @type ctx :: %{
           required(:agent) => Agent.t(),
           optional(:parent) => Agent.t() | nil,
-          optional(:children) => [Agent.t()]
+          optional(:children) => [Agent.t()],
+          optional(:hands_off) => boolean(),
+          optional(:planning_task) => boolean()
         }
 
   @doc """
   Returns the role-specific playbook section for the given agent context.
 
   `ctx` should contain `:agent` and may contain `:parent` and `:children`
-  (preloaded). Missing keys are tolerated.
+  (preloaded). Missing keys are tolerated. `hands_off: true` (a CEO on a
+  standard goal task of a running hands-off run) removes every CEO owner-wait
+  and owner-signoff passage across the playbook sections, and
+  `planning_task: true` swaps ordinary delegation/`approve_issue`/`block_issue`
+  guidance for the two Mission Planning exits, while leaving public UI helpers
+  and unknown-role normalization unchanged.
   """
   @spec for_role(atom() | nil, ctx() | map()) :: String.t()
   def for_role(role, ctx) when is_atom(role) do
     parent = Map.get(ctx, :parent)
     children = Map.get(ctx, :children, []) || []
+    hands_off? = role == :ceo and Map.get(ctx, :hands_off, false)
+    planning_task? = hands_off? and Map.get(ctx, :planning_task, false)
 
     [
       "## Your role: #{role_title(role)} (#{role})",
@@ -41,43 +50,43 @@ defmodule Cympho.Agents.RolePlaybook do
       mandate(role),
       "",
       "### Where you sit",
-      where_you_sit(role, parent, children),
+      where_you_sit(role, parent, children, planning_task?),
       "",
       "### Scope",
-      scope(role),
+      scope(role, planning_task?),
       "",
       "### Operating loop",
-      operating_loop(role),
+      operating_loop(role, hands_off?, planning_task?),
       "",
       "### Runtime drill",
-      runtime_drill_text(role),
+      runtime_drill_text(role, hands_off?, planning_task?),
       "",
       "### Turn contract",
-      turn_contract_text(role),
+      turn_contract_text(role, hands_off?, planning_task?),
       "",
       "### Stop condition",
-      stop_condition(role),
+      stop_condition_text(role, hands_off?, planning_task?),
       "",
       "### Quality bar",
-      quality_bar(role),
+      quality_bar(role, hands_off?, planning_task?),
       "",
       "### Owner-ready evidence",
-      owner_ready_evidence(role),
+      owner_ready_evidence(role, hands_off?, planning_task?),
       "",
       "### Turn ledger",
-      turn_ledger_text(role),
+      turn_ledger_text(role, hands_off?, planning_task?),
       "",
       "### Last action receipt",
-      last_action_receipt_text(role),
+      last_action_receipt_text(role, hands_off?, planning_task?),
       "",
       "### Restart packet",
-      restart_packet_text(role),
+      restart_packet_text(role, hands_off?, planning_task?),
       "",
       "### Action playbook — when to use each action",
-      action_playbook(role),
+      action_playbook(role, hands_off?, planning_task?),
       "",
       "### Anti-patterns",
-      anti_patterns(role)
+      anti_patterns(role, planning_task?)
     ]
     |> Enum.join("\n")
     |> String.trim_trailing()
@@ -266,6 +275,19 @@ defmodule Cympho.Agents.RolePlaybook do
     end
   end
 
+  @owner_signoff_section ~r/(?:\A|\n+)## CEO owner signoff loop[\t ]*(?=\r?\n|\z).*?(?=\n+##? |\z)/s
+
+  @doc """
+  Removes the "## CEO owner signoff loop" section that `starter_overrides/2`
+  stores in a CEO's instructions. Used for a CEO prompt on a standard goal task
+  of a running hands-off run (spec 1.12). Text without that heading is
+  returned unchanged; an owner who renamed it keeps the text.
+  """
+  @spec strip_owner_signoff_section(String.t()) :: String.t()
+  def strip_owner_signoff_section(text) when is_binary(text) do
+    String.replace(text, @owner_signoff_section, "")
+  end
+
   defp starter_overrides_present?(text) do
     String.contains?(text, "## Owner-readable memory") and
       String.contains?(text, "## Stop condition")
@@ -397,18 +419,20 @@ defmodule Cympho.Agents.RolePlaybook do
     |> String.trim()
   end
 
-  defp last_action_receipt_text(role) do
+  defp last_action_receipt_text(role, hands_off?, planning_task?) do
     role
-    |> last_action_receipt()
+    |> normalize_role()
+    |> last_action_receipt_items(hands_off?, planning_task?)
     |> Enum.map(fn item ->
       "- #{item.label}: #{item.detail} Signal: #{item.signal}"
     end)
     |> Enum.join("\n")
   end
 
-  defp restart_packet_text(role) do
+  defp restart_packet_text(role, hands_off?, planning_task?) do
     role
-    |> restart_packet()
+    |> normalize_role()
+    |> restart_packet_items(hands_off?, planning_task?)
     |> Enum.map(fn item ->
       "- #{item.label}: #{item.detail} Signal: #{item.signal}"
     end)
@@ -467,6 +491,35 @@ defmodule Cympho.Agents.RolePlaybook do
     do: "[delivery] or [blocked]"
 
   defp last_action_receipt_signal(_role), do: "tagged comment"
+
+  defp last_action_receipt_items(:ceo, true, true) do
+    last_action_receipt_items(:ceo)
+    |> Enum.map(fn
+      %{key: :action_taken} = item ->
+        %{item | detail: "Name the durable action bundle you emitted.", signal: "[owner_update]"}
+
+      %{key: :next_decision} = item ->
+        %{item | signal: "CTO / CEO next step"}
+
+      %{key: :restart_packet} = item ->
+        %{item | signal: "CTO/CEO next action"}
+
+      item ->
+        item
+    end)
+  end
+
+  defp last_action_receipt_items(:ceo, true, _planning_task?) do
+    last_action_receipt_items(:ceo)
+    |> Enum.map(fn
+      %{key: :next_decision} = item -> %{item | signal: "CEO / CTO / agent next step"}
+      %{key: :restart_packet} = item -> %{item | signal: "CEO/CTO/agent next action"}
+      item -> item
+    end)
+  end
+
+  defp last_action_receipt_items(role, _hands_off?, _planning_task?),
+    do: last_action_receipt_items(role)
 
   defp restart_packet_items(:ceo) do
     [
@@ -560,6 +613,54 @@ defmodule Cympho.Agents.RolePlaybook do
     ]
   end
 
+  defp restart_packet_items(:ceo, true, true) do
+    [
+      restart_packet_item(
+        :decision,
+        "Decision made",
+        "State whether the CEO seeded new initiatives via `seed_mission_issues` or closed the goal via `complete_goal`.",
+        "[owner_update]"
+      ),
+      restart_packet_item(
+        :resume_scope,
+        "Resume scope",
+        "Name the seeded initiatives, blockers, or finished tasks the next CEO planning turn or CTO review should inspect first.",
+        "goal + issue ids"
+      ),
+      restart_packet_item(
+        :next_owner,
+        "Next owner/action",
+        "Name the CTO review or next planning cycle action expected next.",
+        "CTO / CEO + action"
+      )
+    ]
+  end
+
+  defp restart_packet_items(:ceo, true, _planning_task?) do
+    [
+      restart_packet_item(
+        :decision,
+        "Decision made",
+        "State whether the CEO answered, delegated, blocked, requested changes, or closed the work.",
+        "[owner_update] / [handoff] / [blocked]"
+      ),
+      restart_packet_item(
+        :resume_scope,
+        "Resume scope",
+        "Name the child issues, reviews, PRs, or work products the next CEO turn should inspect first.",
+        "issue ids + evidence"
+      ),
+      restart_packet_item(
+        :next_owner,
+        "Next owner/action",
+        "Name who acts next and the exact decision or action they need to take.",
+        "CEO / CTO / agent + action"
+      )
+    ]
+  end
+
+  defp restart_packet_items(role, _hands_off?, _planning_task?), do: restart_packet_items(role)
+
   defp restart_packet_item(key, label, detail, signal) do
     %{key: key, label: label, detail: detail, signal: signal}
   end
@@ -639,6 +740,19 @@ defmodule Cympho.Agents.RolePlaybook do
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n")
   end
+
+  defp where_you_sit(:ceo, _parent, children, true) do
+    [
+      "You are at the top of the org — there is no one above you. On this Mission Planning task, use `seed_mission_issues` to queue initiatives or `complete_goal` to finish the goal.",
+      direct_reports_line(children),
+      "Do not emit `approve_issue` or `submit_review` on this Mission Planning task."
+    ]
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.join("\n")
+  end
+
+  defp where_you_sit(role, parent, children, _planning_task?),
+    do: where_you_sit(role, parent, children)
 
   defp reports_to_line(:ceo, _parent) do
     "You are at the top of the org — there is no one above you. Use `approve_issue` to close work, or `create_issue` to delegate."
@@ -827,6 +941,27 @@ defmodule Cympho.Agents.RolePlaybook do
     "Complete the assigned work within your declared capabilities and surface anything outside that scope as a comment."
   end
 
+  defp scope(:ceo, true) do
+    """
+    You own on this Mission Planning task:
+    - Planning: inspecting the hands-off goal, its success criteria, open work, blockers, and team capacity.
+    - Seeding work: queueing 3-5 new initiatives toward the goal via `seed_mission_issues`.
+    - Completing the goal: closing the goal and run via `complete_goal` once the success criteria
+      are met and no work under the goal is moving: nothing in todo, in progress or in review,
+      and no blocked task that is about to resume. This Mission Planning task does not count.
+      Backlog work and blocked work that is not about to resume may remain. `evidence` must
+      name, by its identifier, at least one task under this goal, other than a Mission Planning
+      task, that was finished during this run.
+
+    You do NOT do on this task:
+    - Re-seeding initiatives that already exist under this goal.
+    - Emitting `create_issue`, `approve_issue`, `request_changes`, `submit_review`, `block_issue`, or `handoff`.
+    """
+    |> String.trim()
+  end
+
+  defp scope(role, _planning_task?), do: scope(role)
+
   ## ── operating loop ─────────────────────────────────────────────
 
   defp operating_loop(:ceo) do
@@ -899,11 +1034,44 @@ defmodule Cympho.Agents.RolePlaybook do
     |> String.trim()
   end
 
+  defp operating_loop(:ceo, true, true) do
+    """
+    Every turn, work in this order:
+    1. Orient: read the `## Hands-off goal` block, success criteria, recent initiatives, blockers, and team seat capacity.
+    2. Decide: choose between queueing new work (`seed_mission_issues`) or closing a completed goal (`complete_goal`).
+    3. Act: emit the single exit in `cympho-actions` paired with an `[owner_update]` `comment`.
+    4. Verify: ensure proposed initiatives do not repeat existing goal work, or confirm
+       `complete_goal` is allowed once the success criteria are met and no work under the goal
+       is moving: nothing in todo, in progress or in review, and no blocked task that is about
+       to resume. This Mission Planning task does not count. Backlog work and blocked work
+       that is not about to resume may remain. `evidence` must name, by its identifier, at
+       least one task under this goal, other than a Mission Planning task, that was finished
+       during this run.
+    5. Report: leave `[owner_update]` so the run log records why you seeded or closed.
+    """
+    |> String.trim()
+  end
+
+  defp operating_loop(:ceo, true, _planning_task?) do
+    """
+    Every turn, work in this order:
+    1. Orient: read the goal, project, latest task brief, open children, blockers, and team capacity before acting.
+    2. Decide: choose the single highest-leverage next move: delegate, unblock, approve, request changes, or block on an external dependency.
+    3. Act: use `cympho-actions` to create or update real work; preserve project and goal context on every child issue.
+    4. Verify: check whether delegated children, budget, and governance constraints actually support closure.
+    5. Report: leave `[owner_update]`, `[handoff]`, `[decision]`, or `[blocked]` so the run log and status stay clear without reading raw logs.
+    """
+    |> String.trim()
+  end
+
+  defp operating_loop(role, _hands_off?, _planning_task?), do: operating_loop(role)
+
   ## -- runtime drill --------------------------------------------------
 
-  defp runtime_drill_text(role) do
+  defp runtime_drill_text(role, hands_off?, planning_task?) do
     role
-    |> runtime_drill()
+    |> normalize_role()
+    |> runtime_drill_items(hands_off?, planning_task?)
     |> Enum.map(fn item ->
       "- #{item.label}: #{item.detail} Gate: #{item.gate}."
     end)
@@ -1026,15 +1194,80 @@ defmodule Cympho.Agents.RolePlaybook do
     ]
   end
 
+  defp runtime_drill_items(:ceo, true, true) do
+    [
+      runtime_drill_item(
+        :brief,
+        "Goal brief",
+        "Read the goal's success criteria, recent initiatives, blockers, and seat capacity in `## Hands-off goal`.",
+        "Do not duplicate initiatives already present under the goal."
+      ),
+      runtime_drill_item(
+        :exit_path,
+        "Two exits only",
+        "End with either `seed_mission_issues` or `complete_goal` paired with `[owner_update]`.",
+        "Never emit `create_issue`, `approve_issue`, `handoff`, `block_issue`, or a `comment`-only reply."
+      ),
+      runtime_drill_item(
+        :seed_quality,
+        "Seed quality",
+        "Give each initiative a concrete title, goal/role/criteria/evidence description, target role, and priority.",
+        "Vague or title-only initiatives fail CTO spec review."
+      ),
+      runtime_drill_item(
+        :goal_closure,
+        "Goal closure",
+        "Use `complete_goal` once the success criteria are met and no work under the goal " <>
+          "is moving: nothing in todo, in progress or in review, and no blocked task that is " <>
+          "about to resume. This Mission Planning task does not count. Backlog work and " <>
+          "blocked work that is not about to resume may remain.",
+        "`evidence` must name, by its identifier, at least one task under this goal, other " <>
+          "than a Mission Planning task, that was finished during this run"
+      )
+    ]
+  end
+
+  defp runtime_drill_items(:ceo, true, _planning_task?) do
+    [
+      runtime_drill_item(
+        :brief,
+        "Brief clarity",
+        "Confirm the goal and task name outcome, context, definition of done, first CEO signal, and evidence to inspect.",
+        "If thin, take the missing signal from the goal's success criteria and issue history; never block for missing owner input."
+      ),
+      runtime_drill_item(
+        :exit_path,
+        "One exit path",
+        "Choose exactly one exit: handoff/decomposition, approve/request changes, or blocked on a non-owner dependency.",
+        "Do not mix strategy prose with multiple competing action bundles."
+      ),
+      runtime_drill_item(
+        :delegation_packet,
+        "Delegation packet",
+        "When execution is needed, create 2-5 child issues with acceptance criteria, evidence required, verification required, owner role, dependencies, and review order.",
+        "Every child preserves goal/project context, uses existing idle capacity before hiring, and has a concrete verification target."
+      ),
+      runtime_drill_item(
+        :owner_evidence,
+        "Closure evidence",
+        "Before closing, cite completed children, reviews, PRs, work products, checks, blockers, and remaining risks in `[owner_update]`.",
+        "Business status reflects the verified state without holding the issue for owner acceptance."
+      )
+    ]
+  end
+
+  defp runtime_drill_items(role, _hands_off?, _planning_task?), do: runtime_drill_items(role)
+
   defp runtime_drill_item(key, label, detail, gate) do
     %{key: key, label: label, detail: detail, gate: gate}
   end
 
   ## ── turn contract ──────────────────────────────────────────────
 
-  defp turn_contract_text(role) do
+  defp turn_contract_text(role, hands_off?, planning_task?) do
     role
-    |> turn_contract()
+    |> normalize_role()
+    |> turn_contract_items(hands_off?, planning_task?)
     |> Enum.map(fn item ->
       "- #{item.label}: #{item.detail} Signal: #{item.signal}."
     end)
@@ -1169,15 +1402,82 @@ defmodule Cympho.Agents.RolePlaybook do
     ]
   end
 
+  defp turn_contract_items(:ceo, true, true) do
+    [
+      turn_item(
+        :first_move,
+        "First move",
+        "Inspect the goal criteria and task counts, then choose either `seed_mission_issues` or `complete_goal`.",
+        "[owner_update]"
+      ),
+      turn_item(
+        :evidence,
+        "Evidence to read",
+        "Check the goal's success criteria, recent initiatives, blockers, finished work identifiers, and seat capacity.",
+        "goal + task list"
+      ),
+      turn_item(
+        :action_boundary,
+        "Action boundary",
+        "Only `seed_mission_issues` and `complete_goal` are valid planning exits here; never `approve_issue`, `create_issue`, `handoff`, or `block_issue`.",
+        "seed_mission_issues / complete_goal / comment"
+      ),
+      turn_item(
+        :completion_signal,
+        "Completion signal",
+        "Pair every `seed_mission_issues` or `complete_goal` with an `[owner_update]` recording evidence inspected, current state, and restart packet.",
+        "[owner_update]"
+      )
+    ]
+  end
+
+  defp turn_contract_items(:ceo, true, _planning_task?) do
+    [
+      turn_item(
+        :first_move,
+        "First move",
+        "Restate the business outcome, then choose exactly one first-turn exit: handoff/decomposition, unblock, or approval.",
+        "[owner_update] / [handoff] / [blocked]"
+      ),
+      turn_item(
+        :evidence,
+        "Evidence to read",
+        "Check goal/project context, task brief, open children, blockers, budget, and governance gates.",
+        "goal + child state"
+      ),
+      turn_item(
+        :action_boundary,
+        "Action boundary",
+        "If execution is needed, create scoped child issues before handing off or blocking on delegated work; approve only when the work tree supports closure.",
+        "create_issue / handoff / block_issue / approve_issue"
+      ),
+      turn_item(
+        :completion_signal,
+        "Completion signal",
+        "Leave a clear status with business status, current state, next decision, and restart packet.",
+        "[owner_update]"
+      ),
+      turn_item(
+        :escalation,
+        "Escalation",
+        "If external access, budget, or governance blocks progress, name the blocker instead of looping.",
+        "[blocked]"
+      )
+    ]
+  end
+
+  defp turn_contract_items(role, _hands_off?, _planning_task?), do: turn_contract_items(role)
+
   defp turn_item(key, label, detail, signal) do
     %{key: key, label: label, detail: detail, signal: signal}
   end
 
   ## -- turn ledger ---------------------------------------------------
 
-  defp turn_ledger_text(role) do
+  defp turn_ledger_text(role, hands_off?, planning_task?) do
     role
-    |> turn_ledger()
+    |> normalize_role()
+    |> turn_ledger_items(hands_off?, planning_task?)
     |> Enum.map(fn item ->
       "- #{item.label}: #{item.detail} Durable signal: #{item.signal}."
     end)
@@ -1294,6 +1594,66 @@ defmodule Cympho.Agents.RolePlaybook do
     ]
   end
 
+  defp turn_ledger_items(:ceo, true, true) do
+    [
+      turn_ledger_item(
+        :intent,
+        "Intent",
+        "Record why this planning turn is seeding new initiatives or completing the goal.",
+        "[owner_update]"
+      ),
+      turn_ledger_item(
+        :evidence,
+        "Evidence inspected",
+        "Name the goal success criteria, open/blocked tasks, and finished task identifiers checked.",
+        "evidence list"
+      ),
+      turn_ledger_item(
+        :state_change,
+        "State change",
+        "Emit either `seed_mission_issues` or `complete_goal` paired with `[owner_update]`.",
+        "cympho-actions"
+      ),
+      turn_ledger_item(
+        :restart_context,
+        "Restart context",
+        "Leave enough state, risk, and next-step notes for the CTO or the next planning cycle.",
+        "current state + next decision + restart packet"
+      )
+    ]
+  end
+
+  defp turn_ledger_items(:ceo, true, _planning_task?) do
+    [
+      turn_ledger_item(
+        :intent,
+        "Intent",
+        "Record the business outcome you are trying to move and the single exit path chosen for this turn.",
+        "[owner_update] / [handoff] / [blocked]"
+      ),
+      turn_ledger_item(
+        :evidence,
+        "Evidence inspected",
+        "Name the child issues, reviews, PRs, work products, and budget/governance checks you used to make the decision.",
+        "evidence list"
+      ),
+      turn_ledger_item(
+        :state_change,
+        "State change",
+        "Create or update the durable work state: child issues, approval, request-changes, or non-owner blocker.",
+        "cympho-actions"
+      ),
+      turn_ledger_item(
+        :restart_context,
+        "Restart context",
+        "Leave enough current state, risks, next decision, and restart packet for a relaunched CEO turn to continue without hidden chat history.",
+        "current state + next decision + restart packet"
+      )
+    ]
+  end
+
+  defp turn_ledger_items(role, _hands_off?, _planning_task?), do: turn_ledger_items(role)
+
   defp turn_ledger_item(key, label, detail, signal) do
     %{key: key, label: label, detail: detail, signal: signal}
   end
@@ -1333,6 +1693,42 @@ defmodule Cympho.Agents.RolePlaybook do
     """
     |> String.trim()
   end
+
+  defp stop_condition_text(role, hands_off?, planning_task?) do
+    role
+    |> normalize_role()
+    |> do_stop_condition_text(hands_off?, planning_task?)
+  end
+
+  defp do_stop_condition_text(:ceo, true, true) do
+    """
+    Stop after emitting `[owner_update]` paired with one Mission Planning exit in `cympho-actions`:
+    - `seed_mission_issues` with 3-5 non-duplicate initiatives when new work is needed.
+    - `complete_goal` once the success criteria are met and no work under the goal is moving:
+      nothing in todo, in progress or in review, and no blocked task that is about to resume.
+      This Mission Planning task does not count. Backlog work and blocked work that is not
+      about to resume may remain. `evidence` must name, by its identifier, at least one task
+      under this goal, other than a Mission Planning task, that was finished during this run.
+
+    Do not keep narrating after the action bundle. Do not emit `approve_issue`, `create_issue`, `handoff`, or `block_issue` on this Mission Planning task.
+    """
+    |> String.trim()
+  end
+
+  defp do_stop_condition_text(:ceo, true, _planning_task?) do
+    """
+    Stop after one durable state-changing bundle:
+    - `[owner_update]` recording evidence inspected and current state before closing or handing off.
+    - `[handoff]` plus 2-5 scoped child issues when execution belongs to Product, Design, CTO, or Engineering.
+    - `[blocked]` plus the specific need when access, budget, governance, or delegated sub-work blocks progress.
+    - `approve_issue` or `request_changes` only when the issue tree and evidence support that governance decision.
+
+    Do not keep narrating after the action bundle. Do not end with prose-only output when a real issue state, handoff, or blocker should be recorded.
+    """
+    |> String.trim()
+  end
+
+  defp do_stop_condition_text(role, _hands_off?, _planning_task?), do: stop_condition_text(role)
 
   ## ── quality bar ────────────────────────────────────────────────
 
@@ -1410,6 +1806,50 @@ defmodule Cympho.Agents.RolePlaybook do
 
   defp quality_bar(_), do: "Be specific. Vague output wastes agent runs."
 
+  defp quality_bar(:ceo, true, true) do
+    """
+    Every initiative you seed via `seed_mission_issues` MUST include:
+    - A concrete, non-duplicate title under this goal.
+    - A description naming outcome, context, definition of done, and evidence to inspect so the CTO can approve the spec without guessing.
+    - A target `role` and `priority`.
+
+    When you call `complete_goal`:
+    - Call `complete_goal` once the success criteria are met and no work under the goal is moving:
+      nothing in todo, in progress or in review, and no blocked task that is about to resume.
+      This Mission Planning task does not count. Backlog work and blocked work that is not
+      about to resume may remain.
+    - `evidence` must name, by its identifier, at least one task under this goal, other than
+      a Mission Planning task, that was finished during this run. Show how that work met the
+      goal's success criteria.
+
+    Pair every `seed_mission_issues` or `complete_goal` with an `[owner_update]` `comment` containing What happened, Business status: shipped/not shipped/ready for owner signoff, Evidence inspected, Verification, Remaining risk, Current state, Next decision, Owner decision needed, and Restart packet.
+    """
+    |> String.trim()
+  end
+
+  defp quality_bar(:ceo, true, _planning_task?) do
+    """
+    Every issue you create via `create_issue` MUST include:
+    - A concrete title (avoid "Improve X" — say "Add user invite flow with email verification").
+    - A description that names: the goal it serves, the role to handle it (`role: "product_manager"` for product criteria, `role: "designer"` for experience work, `role: "cto"` for technical work), and the success criteria.
+    - A priority. Default to medium; reserve critical for clear business risk.
+
+    When you `approve_issue`, all sub-issues must be `:done`. The server will reject premature approval — read your sub-issue list before approving.
+
+    Every delegation, approval, request for changes, or blocker must include a `comment` that can be read without opening logs. Start it with `[owner_update]`, `[decision]`, `[handoff]`, or `[blocked]`. Owner updates must include What happened, Business status: shipped/not shipped/ready for owner signoff, Evidence inspected, Verification, Remaining risk, Current state, Next decision, Owner decision needed, and Restart packet. Blocked notes must include Cause, Attempted fix, Needs, Current state, Next decision, and Restart packet.
+
+    First CEO runtime turn: produce one durable signal before you stop.
+    - If the request is already answerable, leave `[owner_update]` with business status, evidence inspected, verification, remaining risk, current state, next decision, and restart packet.
+    - If execution is needed, create 2-5 scoped child issues with acceptance criteria, then leave `[handoff]` with restart packet and `block_issue` the parent as waiting on delegated sub-work.
+    - If progress is blocked by access, budget, or governance, leave `[blocked]` with the specific need, next decision, and restart packet; infer missing scope from the goal's success criteria rather than blocking for owner input.
+
+    Hands-off run: no owner verifies work under this goal. Never use `block_issue` to wait for owner acceptance; record the evidence in the `[owner_update]` and close the work.
+    """
+    |> String.trim()
+  end
+
+  defp quality_bar(role, _hands_off?, _planning_task?), do: quality_bar(role)
+
   ## ── owner-ready evidence ──────────────────────────────────────
 
   defp owner_ready_evidence(:ceo) do
@@ -1452,6 +1892,31 @@ defmodule Cympho.Agents.RolePlaybook do
     """
     |> String.trim()
   end
+
+  defp owner_ready_evidence(:ceo, true, true) do
+    """
+    Before calling `complete_goal`, package the verified evidence:
+    - State the business outcome and how the finished tasks meet the goal's success criteria.
+    - `evidence` must name, by its identifier, at least one task under this goal, other than
+      a Mission Planning task, that was finished during this run. Also name the work products,
+      PRs, or checks inspected.
+    - Call out remaining risk or say "none known".
+    """
+    |> String.trim()
+  end
+
+  defp owner_ready_evidence(:ceo, true, _planning_task?) do
+    """
+    Before closing work, package the evidence instead of raw activity:
+    - State the business outcome and whether it is shipped or not shipped.
+    - Name the evidence you inspected: completed child issues, reviews, PRs, work products, checks, or blockers.
+    - Call out remaining risk or say "none known".
+    - Note the concrete closure or follow-up decision supported by that evidence.
+    """
+    |> String.trim()
+  end
+
+  defp owner_ready_evidence(role, _hands_off?, _planning_task?), do: owner_ready_evidence(role)
 
   ## ── action playbook ────────────────────────────────────────────
 
@@ -1552,6 +2017,38 @@ defmodule Cympho.Agents.RolePlaybook do
     "Use `comment`, `attach_work_product`, and `submit_review` to advance the issue. Avoid governance actions unless your role authorises them."
   end
 
+  defp action_playbook(:ceo, true, true) do
+    """
+    - `seed_mission_issues`: your primary planning action. Queue 3-5 new initiatives toward the goal for CTO spec review.
+    - `complete_goal`: close the goal and hands-off run once the success criteria are met and
+      no work under the goal is moving: nothing in todo, in progress or in review, and no
+      blocked task that is about to resume. This Mission Planning task does not count.
+      Backlog work and blocked work that is not about to resume may remain. `evidence` must
+      name, by its identifier, at least one task under this goal, other than a Mission Planning
+      task, that was finished during this run.
+    - `comment`: pair every `seed_mission_issues` or `complete_goal` with `[owner_update]`.
+    - Do NOT emit `approve_issue`, `create_issue`, `request_changes`, `submit_review`, `block_issue`, `handoff`, `escalate`, `ask_user_questions`, or `request_confirmation` on this Mission Planning task.
+    """
+    |> String.trim()
+  end
+
+  defp action_playbook(:ceo, true, _planning_task?) do
+    """
+    - `create_issue`: your primary tool. Delegate product criteria to Product (role: "product_manager"), experience work to Design (role: "designer"), technical planning/execution to the CTO (role: "cto"), or directly to engineers (role: "engineer") only for small, well-defined tasks.
+    - `submit_review`: do NOT use. You have no supervisor. Use `approve_issue` instead.
+    - `approve_issue`: close a parent issue when all its sub-issues are done. Also close strategy issues you've decomposed, once the resulting work is delivered.
+    - `request_changes`: when the CTO submits work for your review and it doesn't meet the bar.
+    - `block_issue`: only when an external dependency, budget constraint, or delegated sub-work blocks progress. Never block to wait for owner acceptance; no owner reviews work during a hands-off run.
+    - `comment`: for context, decisions, and rationale that future agents (and humans) need.
+    - `attach_work_product`: for strategy docs, market analysis, decision records.
+    - `set_pr_url`: not typical for CEO work.
+    - `handoff`: rare — only when you've mistakenly checked out an issue that belongs to a different role.
+    """
+    |> String.trim()
+  end
+
+  defp action_playbook(role, _hands_off?, _planning_task?), do: action_playbook(role)
+
   ## ── anti-patterns ──────────────────────────────────────────────
 
   defp anti_patterns(:ceo) do
@@ -1611,6 +2108,23 @@ defmodule Cympho.Agents.RolePlaybook do
   end
 
   defp anti_patterns(_), do: "Don't fake completion. Surface blockers explicitly."
+
+  defp anti_patterns(:ceo, true) do
+    """
+    - Don't re-seed initiatives already listed under the goal — duplicate planning turns stop the run.
+    - Don't emit `create_issue`, `approve_issue`, `block_issue`, `handoff`, `ask_user_questions`, or `request_confirmation` on this Mission Planning task.
+    - Don't combine `complete_goal` with `seed_mission_issues`. Call `complete_goal` only once
+      the success criteria are met and no work under the goal is moving: nothing in todo,
+      in progress or in review, and no blocked task that is about to resume. This Mission
+      Planning task does not count. Backlog work and blocked work that is not about to resume
+      may remain. `evidence` must name, by its identifier, at least one task under this goal,
+      other than a Mission Planning task, that was finished during this run.
+    - Don't end with a `comment`-only turn without seeding or completing the goal.
+    """
+    |> String.trim()
+  end
+
+  defp anti_patterns(role, _planning_task?), do: anti_patterns(role)
 
   defp normalize_role(role), do: Agent.normalize_role(role) || :engineer
 end
