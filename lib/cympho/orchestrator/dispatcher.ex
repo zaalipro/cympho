@@ -1681,8 +1681,12 @@ defmodule Cympho.Orchestrator.Dispatcher do
       # company, then drop candidates whose company has hit its
       # `max_concurrent_runs` limit. The count is updated as dispatches
       # succeed within this poll so a single poll cannot burst a company past
-      # its cap.
+      # its cap. A company with a running hands-off run is capped at its seats
+      # plus the CEO instead, read once per poll from the run rows (spec 5.4).
+      # Nothing is written to governance_config; the override is refreshed
+      # on the next poll.
       running_by_company = running_issues_by_company(state.running_issue_ids)
+      run_caps = GoalRuns.running_max_agents()
 
       ready_candidates =
         Enum.reject(candidates, fn issue ->
@@ -1699,7 +1703,7 @@ defmodule Cympho.Orchestrator.Dispatcher do
               {:halt, {state, by_co, 0, local_slots}}
 
             issue, {state, by_co, total_slots, local_slots} ->
-              if company_at_capacity?(issue, by_co) do
+              if company_at_capacity?(issue, by_co, run_caps) do
                 {:cont, {state, by_co, total_slots, local_slots}}
               else
                 case preview_agent_for_issue(issue) do
@@ -1829,10 +1833,18 @@ defmodule Cympho.Orchestrator.Dispatcher do
     end
   end
 
-  defp company_at_capacity?(%Cympho.Issues.Issue{company_id: nil}, _by_co), do: false
+  defp company_at_capacity?(%Cympho.Issues.Issue{company_id: nil}, _by_co, _run_caps), do: false
 
-  defp company_at_capacity?(%Cympho.Issues.Issue{company_id: company_id}, by_co) do
-    cap = Cympho.Companies.runtime_limit(company_id, "max_concurrent_runs", default_company_cap())
+  defp company_at_capacity?(%Cympho.Issues.Issue{company_id: company_id}, by_co, run_caps) do
+    cap =
+      case Map.fetch(run_caps, company_id) do
+        {:ok, max_agents} ->
+          max_agents + 1
+
+        :error ->
+          Cympho.Companies.runtime_limit(company_id, "max_concurrent_runs", default_company_cap())
+      end
+
     Map.get(by_co, company_id, 0) >= cap
   end
 

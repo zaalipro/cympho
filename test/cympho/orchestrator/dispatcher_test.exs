@@ -2173,6 +2173,150 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
       refute planner.id in ids
       assert issue.id in ids
     end
+
+    test "a running run of 2 seats caps its company at 3 concurrent runs; after it ends the default cap applies",
+         %{company: company, goal: goal} do
+      goal_run_suspend_app_dispatcher!()
+
+      # Room for 10 runs on the node, so the company cap is what binds.
+      # The module setup's on_exit restores the original orchestrator env.
+      orchestrator_env = Application.get_env(:cympho, :orchestrator, [])
+
+      Application.put_env(
+        :cympho,
+        :orchestrator,
+        Keyword.put(orchestrator_env, :max_concurrent_agents, 10)
+      )
+
+      run = goal_run!(company, goal, %{max_agents: 2})
+      # Five more dispatchable tasks, each with its own idle agent. With the
+      # setup issue that makes six; none of them is under the goal.
+      for n <- 1..5, do: goal_run_cap_work!(company, n)
+      mocks = goal_run_cap_mocks(self())
+
+      state =
+        with_mocks(mocks) do
+          assert {:noreply, %State{} = state} =
+                   Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+          assert length(collect_dispatched([])) == 3
+          assert MapSet.size(state.running_issue_ids) == 3
+
+          # While the run still runs, a later global poll admits nothing more:
+          # the three running sessions count against the cap on every poll.
+          assert {:noreply, %State{} = state} = Dispatcher.handle_info(:demand_poll, state)
+          assert collect_dispatched([]) == []
+          assert MapSet.size(state.running_issue_ids) == 3
+          state
+        end
+
+      # Spec 5.4: the run never mutates governance_config.
+      assert Cympho.Repo.reload!(company).governance_config == company.governance_config
+
+      # Outside the mocks, so finish/2 runs with the real modules.
+      assert {:ok, _ended} = GoalRuns.finish(run, :owner_stopped)
+
+      with_mocks(mocks) do
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, company.id}, state)
+
+        # Today's default company cap: half of max_concurrent_agents (10).
+        assert length(collect_dispatched([])) == 2
+        assert MapSet.size(state.running_issue_ids) == 5
+      end
+    end
+
+    test "a company without a run keeps its cap while another company has a running run", %{
+      company: company,
+      goal: goal
+    } do
+      goal_run_suspend_app_dispatcher!()
+
+      orchestrator_env = Application.get_env(:cympho, :orchestrator, [])
+
+      Application.put_env(
+        :cympho,
+        :orchestrator,
+        Keyword.put(orchestrator_env, :max_concurrent_agents, 10)
+      )
+
+      _run = goal_run!(company, goal, %{max_agents: 2})
+      for n <- 1..5, do: goal_run_cap_work!(company, n)
+      unique = System.unique_integer([:positive])
+
+      {:ok, other_company} =
+        Companies.create_company(%{
+          name: "No-run cap company #{unique}",
+          slug: "no-run-cap-#{unique}"
+        })
+
+      other_ids =
+        for n <- 1..6, do: goal_run_cap_work!(other_company, n).id
+
+      with_mocks(goal_run_cap_mocks(self())) do
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, other_company.id}, State.new())
+
+        dispatched = collect_dispatched([])
+        assert length(dispatched) == 5
+        assert Enum.all?(dispatched, &(&1 in other_ids))
+        assert MapSet.size(state.running_issue_ids) == 5
+
+        # Five node slots remain, so only this company's run cap can bind at three.
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, company.id}, state)
+
+        dispatched = collect_dispatched([])
+        assert length(dispatched) == 3
+        refute Enum.any?(dispatched, &(&1 in other_ids))
+        assert MapSet.size(state.running_issue_ids) == 8
+      end
+    end
+
+    test "a running cap replaces a lower company cap; a paused run keeps the configured cap" do
+      goal_run_suspend_app_dispatcher!()
+
+      orchestrator_env = Application.get_env(:cympho, :orchestrator, [])
+
+      Application.put_env(
+        :cympho,
+        :orchestrator,
+        Keyword.put(orchestrator_env, :max_concurrent_agents, 10)
+      )
+
+      # Separate companies and fresh States isolate the running and paused cases.
+      for {status, expected} <- [{:running, 2}, {:paused, 1}] do
+        unique = System.unique_integer([:positive])
+
+        {:ok, company} =
+          Companies.create_company(%{
+            name: "Lower cap company #{unique}",
+            slug: "lower-cap-#{unique}",
+            governance_config: %{"limits" => %{"max_concurrent_runs" => 1}}
+          })
+
+        {:ok, goal} =
+          Cympho.Goals.create_goal(%{title: "Lower cap goal", company_id: company.id})
+
+        _run =
+          goal_run!(company, goal, %{
+            status: status,
+            paused_at: if(status == :paused, do: goal_run_now()),
+            max_agents: 1
+          })
+
+        # All tasks are outside the goal; the closed-goal gate cannot hide them.
+        for n <- 1..4, do: goal_run_cap_work!(company, n)
+
+        with_mocks(goal_run_cap_mocks(self())) do
+          assert {:noreply, %State{} = state} =
+                   Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+          assert length(collect_dispatched([])) == expected
+          assert MapSet.size(state.running_issue_ids) == expected
+        end
+      end
+    end
   end
 
   defp collect_dispatched(acc) do
@@ -2261,5 +2405,96 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
       Companies.create_membership(%{company_id: company.id, user_id: user.id, role: "owner"})
 
     user
+  end
+
+  defp goal_run_cap_work!(company, n) do
+    {:ok, agent} =
+      Agents.create_agent(%{
+        name: "Cap agent #{n}",
+        role: "engineer",
+        status: :idle,
+        company_id: company.id,
+        adapter: :claude_code
+      })
+
+    {:ok, issue} =
+      Issues.create_issue(%{
+        title: "Cap work #{n}",
+        status: :todo,
+        company_id: company.id,
+        assignee_id: agent.id,
+        assigned_role: "engineer"
+      })
+
+    issue
+  end
+
+  defp goal_run_cap_mocks(test_pid) do
+    # Stand-in controllers are children of this test's own supervisor: ExUnit stops
+    # them when the test ends, whichever process the mocked start runs in.
+    {:ok, supervisor} = ExUnit.fetch_test_supervisor()
+
+    [
+      {Runtime, [], [dispatchable?: fn _issue, _agent -> :ok end]},
+      {Cympho.RuntimeAdmission, [:passthrough],
+       [snapshot: fn _server -> goal_run_open_admission() end]},
+      {Orchestrator, [],
+       [
+         start_and_run: fn checked_out, _agent_id ->
+           refute Cympho.Repo.in_transaction?()
+
+           {:ok, pid} =
+             Supervisor.start_child(supervisor, %{
+               id: make_ref(),
+               start: {Task, :start_link, [fn -> Process.sleep(:infinity) end]},
+               restart: :temporary
+             })
+
+           send(test_pid, {:dispatched, checked_out.id})
+           {:ok, pid}
+         end,
+         whereis: fn _issue_id -> nil end,
+         stop: fn _issue_id, _reason -> :ok end
+       ]}
+    ]
+  end
+
+  # The application's own Dispatcher shares the sandbox and sees the global mocks.
+  # A test that polls inline and counts dispatches suspends it first, so no other
+  # poll can check out its fixtures or write to its mailbox.
+  defp goal_run_suspend_app_dispatcher! do
+    case Process.whereis(Dispatcher) do
+      nil ->
+        :ok
+
+      dispatcher ->
+        :ok = :sys.suspend(dispatcher)
+
+        on_exit(fn ->
+          # Polls queued meanwhile are handled now, while dispatch is off;
+          # the module setup's own on_exit then restores the original settings.
+          env = Application.get_env(:cympho, :orchestrator, [])
+          Application.put_env(:cympho, :orchestrator, Keyword.put(env, :enabled, false))
+
+          if Process.alive?(dispatcher) do
+            :sys.resume(dispatcher)
+            _ = GenServer.call(dispatcher, :state)
+          end
+        end)
+    end
+  end
+
+  # The test config pins admission at 3 total and 3 local runs, which would
+  # bind before the company cap. This snapshot leaves room for 10 of each.
+  defp goal_run_open_admission do
+    %{
+      status: :available,
+      reason: nil,
+      total_running: 0,
+      max_total_runs: 10,
+      local_running: 0,
+      max_local_runs: 10,
+      recovery_status: :ok
+    }
   end
 end
