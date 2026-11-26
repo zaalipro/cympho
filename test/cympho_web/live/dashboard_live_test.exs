@@ -1090,9 +1090,12 @@ defmodule CymphoWeb.DashboardLiveTest do
       assert hrefs(Floki.find(day, ".cf a")) == ["/activity", "/costs"]
     end
 
-    test "the phone team block shows the team and what Theo is doing", %{conn: conn} do
+    test "the phone team block shows the team and what Theo is doing", %{conn: conn, nw: nw} do
+      started_at = nw.runs[14].started_at
+      min_minutes = DateTime.diff(DateTime.utc_now(), started_at, :minute)
       {:ok, view, _html} = live(conn, "/")
       [team] = Floki.find(main_doc(view), "section.team-m")
+      max_minutes = DateTime.diff(DateTime.utc_now(), started_at, :minute)
 
       assert length(Floki.find(team, ".roster li")) == 7
 
@@ -1102,7 +1105,8 @@ defmodule CymphoWeb.DashboardLiveTest do
         |> Enum.find(&(text(&1, ".m-name") == "Theo"))
 
       assert text(theo, ".m-word") =~ "reviewing NW-9"
-      assert text(theo, ".m-word") =~ "28 min"
+      assert [_, minutes] = Regex.run(~r/ · (\d+) min$/, text(theo, ".m-word"))
+      assert String.to_integer(minutes) in min_minutes..max_minutes
       assert hrefs(Floki.find(team, ".card-h a")) == ["/agents"]
     end
 

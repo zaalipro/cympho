@@ -576,7 +576,7 @@ defmodule Cympho.Adapters.UnitTest do
         assert is_reference(ref)
         assert_receive {:session_started, ^ref}, 2_000
         assert_receive {:turn_ended_with_error, ^ref, {:exit_code, 2}}, 2_000
-        refute Cympho.AdapterSessions.registered?(ref)
+        assert eventually(fn -> not Cympho.AdapterSessions.registered?(ref) end, 100)
       end)
     end
 
@@ -610,7 +610,7 @@ defmodule Cympho.Adapters.UnitTest do
 
         assert :ok = Cympho.AdapterSessions.cancel(ref, :test_cancellation)
         assert_receive {:turn_ended_with_error, ^ref, {:cancelled, :test_cancellation}}, 2_000
-        refute Cympho.AdapterSessions.registered?(ref)
+        assert eventually(fn -> not Cympho.AdapterSessions.registered?(ref) end, 100)
 
         assert eventually(fn -> not os_process_alive?(os_pid) end, 100)
       end)

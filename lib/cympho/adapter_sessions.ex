@@ -676,6 +676,7 @@ defmodule Cympho.AdapterSessions do
   end
 
   defp registry_keeper(worker, session_id, metadata, ready_ref) do
+    Process.flag(:trap_exit, true)
     worker_monitor = Process.monitor(worker)
     register_keeper(worker, worker_monitor, session_id, metadata, ready_ref, true)
   end
@@ -765,6 +766,9 @@ defmodule Cympho.AdapterSessions do
       {:DOWN, ^worker_monitor, :process, ^worker, _reason} ->
         :ok
 
+      {:EXIT, _partition, _reason} ->
+        wait_for_registry(worker, worker_monitor, session_id, metadata, ready_ref, notify?)
+
       {__MODULE__, :update_metadata, new_metadata, caller, ref} ->
         send(caller, {ref, :ok})
         wait_for_registry(worker, worker_monitor, session_id, new_metadata, ready_ref, notify?)
@@ -779,6 +783,10 @@ defmodule Cympho.AdapterSessions do
         :ok
 
       {:DOWN, ^registry_monitor, :process, ^registry, _reason} ->
+        register_keeper(worker, worker_monitor, session_id, metadata, nil, false)
+
+      {:EXIT, _partition, _reason} ->
+        Process.demonitor(registry_monitor, [:flush])
         register_keeper(worker, worker_monitor, session_id, metadata, nil, false)
 
       {__MODULE__, :update_metadata, new_metadata, caller, ref} ->
