@@ -565,8 +565,10 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
 
   import Mock
   import Cympho.WaitHelpers
+  import Cympho.GoalRunsFixtures
 
   alias Cympho.{Agents, Companies, Issues, Orchestrator, Runtime}
+  alias Cympho.GoalRuns
   alias Cympho.Orchestrator.Dispatcher
   alias Cympho.Orchestrator.Dispatcher.State
 
@@ -1885,6 +1887,294 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
     end
   end
 
+  describe "goal runs" do
+    setup %{company: company} do
+      {:ok, goal} = Cympho.Goals.create_goal(%{title: "Hands-off goal", company_id: company.id})
+
+      %{goal: goal}
+    end
+
+    test "candidate_ids/1 keeps goal tasks of a running run inside its limits", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      goal_task = goal_task!(company, goal)
+      _run = goal_run!(company, goal)
+      unique = System.unique_integer([:positive])
+
+      {:ok, other_company} =
+        Companies.create_company(%{
+          name: "Other gate company #{unique}",
+          slug: "other-gate-#{unique}"
+        })
+
+      {:ok, paused_goal} =
+        Cympho.Goals.create_goal(%{title: "Other paused goal", company_id: other_company.id})
+
+      _paused_run =
+        goal_run!(other_company, paused_goal, %{status: :paused, paused_at: goal_run_now()})
+
+      {:ok, no_run_goal} =
+        Cympho.Goals.create_goal(%{title: "Other no-run goal", company_id: other_company.id})
+
+      other_task = goal_task!(other_company, no_run_goal)
+      assert other_task.id in Dispatcher.candidate_ids(other_company.id)
+
+      ids = Dispatcher.candidate_ids(company.id)
+
+      assert goal_task.id in ids
+      assert issue.id in ids
+      refute other_task.id in ids
+    end
+
+    test "candidate_ids/1 leaves out goal tasks of a paused run; goals with no run are unaffected",
+         %{company: company, goal: goal, issue: issue} do
+      goal_task = goal_task!(company, goal)
+      _run = goal_run!(company, goal, %{status: :paused, paused_at: goal_run_now()})
+
+      {:ok, other_goal} =
+        Cympho.Goals.create_goal(%{title: "Goal with no run", company_id: company.id})
+
+      other_task = goal_task!(company, other_goal)
+
+      ids = Dispatcher.candidate_ids(company.id)
+
+      refute goal_task.id in ids
+      assert other_task.id in ids
+      assert issue.id in ids
+    end
+
+    test "candidate_ids/1 leaves out goal tasks of an ended run until acknowledge/2", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      user = goal_run_owner!(company)
+      goal_task = goal_task!(company, goal)
+      planning = goal_task!(company, goal, %{origin_type: "backlog_planner"})
+
+      run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :spend_limit,
+          ended_at: goal_run_now(),
+          planning_issue_id: planning.id
+        })
+
+      ids = Dispatcher.candidate_ids(company.id)
+      refute planning.id in ids
+      refute goal_task.id in ids
+      assert issue.id in ids
+
+      # acknowledge/2 asks the application Dispatcher for a company poll. Keep
+      # dispatch off while that message is handled so no real session starts;
+      # ensure Dispatcher is running and sandbox-allowed so Dispatcher.state/0
+      # never fails with :noproc when no earlier test started it.
+      orchestrator_env = Application.get_env(:cympho, :orchestrator, [])
+
+      Application.put_env(
+        :cympho,
+        :orchestrator,
+        Keyword.put(orchestrator_env, :enabled, false)
+      )
+
+      dispatcher = ensure_dispatcher_for_db_tests()
+      Ecto.Adapters.SQL.Sandbox.allow(Cympho.Repo, self(), dispatcher)
+
+      assert {:ok, _acknowledged} = GoalRuns.acknowledge(run, user)
+      _ = Dispatcher.state()
+
+      ids = Dispatcher.candidate_ids(company.id)
+      refute planning.id in ids
+      assert goal_task.id in ids
+      assert issue.id in ids
+    end
+
+    test "candidate_ids/1 keeps the new running planner but not the ended run's planner", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      t = goal_run_now()
+      old = goal_task!(company, goal, %{origin_type: "backlog_planner"})
+      current = goal_task!(company, goal, %{origin_type: "backlog_planner"})
+
+      goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :owner_stopped,
+        planning_issue_id: old.id,
+        started_at: DateTime.add(t, -120, :second),
+        ended_at: DateTime.add(t, -90, :second),
+        acknowledged_at: DateTime.add(t, -60, :second)
+      })
+
+      goal_run!(company, goal, %{started_at: t, planning_issue_id: current.id})
+
+      ids = Dispatcher.candidate_ids(company.id)
+      refute old.id in ids
+      assert current.id in ids
+      assert issue.id in ids
+    end
+
+    test "candidate_ids/1 excludes nothing for an ended run's nil planning pointer", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      t = goal_run_now()
+      ordinary = goal_task!(company, goal)
+
+      goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :owner_stopped,
+        ended_at: t,
+        acknowledged_at: t,
+        planning_issue_id: nil
+      })
+
+      ids = Dispatcher.candidate_ids(company.id)
+      assert ordinary.id in ids
+      assert issue.id in ids
+    end
+
+    test "candidate_ids/1 uses the newest run by start time, never bypassed by UUID order", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      now = goal_run_now()
+      older_id = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+      newer_id = "00000000-0000-4000-8000-000000000001"
+
+      closed_goal_task = goal_task!(company, goal)
+
+      _older_acknowledged =
+        goal_run!(company, goal, %{
+          id: older_id,
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(now, -120, :second),
+          ended_at: DateTime.add(now, -90, :second),
+          acknowledged_at: DateTime.add(now, -80, :second)
+        })
+
+      _newer_paused =
+        goal_run!(company, goal, %{
+          id: newer_id,
+          status: :paused,
+          started_at: DateTime.add(now, -60, :second),
+          paused_at: DateTime.add(now, -30, :second)
+        })
+
+      ids = Dispatcher.candidate_ids(company.id)
+
+      refute closed_goal_task.id in ids
+      assert issue.id in ids
+    end
+
+    test "candidate_ids/1 leaves out goal tasks of a running run past its stop date", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      goal_task = goal_task!(company, goal)
+      _run = goal_run!(company, goal, %{stop_on: DateTime.add(goal_run_now(), -60, :second)})
+
+      ids = Dispatcher.candidate_ids(company.id)
+
+      refute goal_task.id in ids
+      assert issue.id in ids
+    end
+
+    test "candidate_ids/1 leaves out goal tasks of a running run at its run total", %{
+      company: company,
+      goal: goal,
+      agent: agent,
+      issue: issue
+    } do
+      goal_task = goal_task!(company, goal)
+
+      _run =
+        goal_run!(company, goal, %{
+          started_at: DateTime.add(goal_run_now(), -3600, :second),
+          max_runs: 2
+        })
+
+      _ = agent_run!(agent, goal_task)
+      assert goal_task.id in Dispatcher.candidate_ids(company.id)
+
+      _ = agent_run!(agent, goal_task)
+      ids = Dispatcher.candidate_ids(company.id)
+
+      refute goal_task.id in ids
+      assert issue.id in ids
+    end
+
+    test "candidate_ids/1 leaves out goal tasks of a running run at its spend limit", %{
+      company: company,
+      goal: goal,
+      agent: agent,
+      issue: issue
+    } do
+      goal_task = goal_task!(company, goal)
+
+      _run =
+        goal_run!(company, goal, %{
+          started_at: DateTime.add(goal_run_now(), -3600, :second),
+          spend_limit_usd: Decimal.new("5")
+        })
+
+      _ = spend!(goal_task, agent, "4.99")
+      assert goal_task.id in Dispatcher.candidate_ids(company.id)
+
+      _ = spend!(goal_task, agent, "0.01")
+      ids = Dispatcher.candidate_ids(company.id)
+
+      refute goal_task.id in ids
+      assert issue.id in ids
+    end
+
+    test "candidate_ids/1 gates a blocked task with a pending wake and an ended run's planner with no goal",
+         %{company: company, goal: goal, agent: agent, issue: issue} do
+      blocked =
+        goal_task!(company, goal, %{
+          status: :blocked,
+          assignee_id: agent.id,
+          assigned_role: "engineer"
+        })
+
+      {:ok, _wake} =
+        Cympho.Wakes.do_wake_agent(
+          agent.id,
+          blocked.id,
+          "escalation_from_subordinate",
+          "system",
+          nil,
+          %{}
+        )
+
+      planner = goal_task!(company, goal, %{goal_id: nil})
+
+      ids = Dispatcher.candidate_ids(company.id)
+      assert blocked.id in ids
+      assert planner.id in ids
+
+      _run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :owner_stopped,
+          ended_at: goal_run_now(),
+          planning_issue_id: planner.id
+        })
+
+      ids = Dispatcher.candidate_ids(company.id)
+      refute blocked.id in ids
+      refute planner.id in ids
+      assert issue.id in ids
+    end
+  end
+
   defp collect_dispatched(acc) do
     receive do
       {:dispatched, company_id} -> collect_dispatched([company_id | acc])
@@ -1953,5 +2243,23 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
           Process.whereis(Dispatcher)
         end
     end
+  end
+
+  defp goal_run_now, do: DateTime.utc_now() |> DateTime.truncate(:second)
+
+  defp goal_run_owner!(company) do
+    unique = System.unique_integer([:positive])
+
+    {:ok, user} =
+      Cympho.Users.create_user(%{
+        name: "Run owner #{unique}",
+        email: "run-owner-#{unique}@example.com",
+        password: "password1234"
+      })
+
+    {:ok, _membership} =
+      Companies.create_membership(%{company_id: company.id, user_id: user.id, role: "owner"})
+
+    user
   end
 end

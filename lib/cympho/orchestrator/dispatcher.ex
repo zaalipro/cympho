@@ -39,6 +39,7 @@ defmodule Cympho.Orchestrator.Dispatcher do
   alias Cympho.Issues.Issue
   alias Cympho.Wakes.AgentWake
   alias Cympho.Workspaces
+  alias Cympho.GoalRuns
 
   @poll_interval Application.compile_env(:cympho, [:orchestrator, :poll_interval], 30_000)
   @active_states Application.compile_env(:cympho, [:orchestrator, :active_states], [
@@ -2251,8 +2252,27 @@ defmodule Cympho.Orchestrator.Dispatcher do
     end
   end
 
+  @doc false
+  # Public for testing — ids the automatic poll would consider for one company.
+  def candidate_ids(company_id) when is_binary(company_id) do
+    company_id
+    |> candidate_query()
+    |> exclude(:preload)
+    |> select([i], i.id)
+    |> Cympho.Repo.all()
+  end
+
   defp candidate_query(company_id) do
     active_states = @active_states
+
+    # Hands-off runs (spec 5.5): a goal whose newest run is paused, ended and
+    # not acknowledged, or running past its date, run total or spend is closed,
+    # and its tasks are not candidates. Embed GoalRuns.closed_goal_ids_query/0
+    # directly. A goal that never had a run is never closed, so a company with
+    # no run selects what it did before. Separately exclude every ended run's
+    # planning task, even if its goal has reopened; the subquery selects no NULLs.
+    closed_goal_ids = GoalRuns.closed_goal_ids_query()
+    ended_planning_issue_ids = GoalRuns.ended_planning_issue_ids_query()
 
     query =
       from i in Cympho.Issues.Issue,
@@ -2269,7 +2289,9 @@ defmodule Cympho.Orchestrator.Dispatcher do
                        w.status == "pending" and
                        w.reason in ^["escalation_from_subordinate", "issue_children_completed"]
                )),
-        where: not is_nil(i.company_id) and c.status == "active"
+        where: not is_nil(i.company_id) and c.status == "active",
+        where: is_nil(i.goal_id) or i.goal_id not in subquery(closed_goal_ids),
+        where: i.id not in subquery(ended_planning_issue_ids)
 
     query =
       if company_id do
