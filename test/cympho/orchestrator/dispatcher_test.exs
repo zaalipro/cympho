@@ -1247,6 +1247,10 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
                ),
                :count
              ) == 2
+
+      # The Dispatcher may still be inside the DOWN handler: let it finish
+      # before this test's sandbox goes.
+      _ = GenServer.call(dispatcher, :state)
     end
 
     test "a fresh crash run is deferred and remains recoverable after becoming stale", %{
@@ -1749,7 +1753,12 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
         {:messages, messages} = Process.info(new_pid, :messages)
         assert Enum.count(messages, &(&1 == :demand_poll)) == 1
       after
+        # The queued poll must not run for real as this test ends: turn dispatch
+        # off, then let the Dispatcher drain its mailbox before the sandbox goes.
+        env = Application.get_env(:cympho, :orchestrator, [])
+        Application.put_env(:cympho, :orchestrator, Keyword.put(env, :enabled, false))
         :sys.resume(new_pid)
+        _ = GenServer.call(new_pid, :state)
       end
     end
 
