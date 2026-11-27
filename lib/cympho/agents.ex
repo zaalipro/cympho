@@ -1858,11 +1858,15 @@ defmodule Cympho.Agents do
         """
         COALESCE((?->>'temporary')::boolean, false) = false
         AND COALESCE((?->>'one_time')::boolean, false) = false
+        AND COALESCE(?->>'temporary' IN ('true', '1'), false) = false
+        AND COALESCE(?->>'one_time' IN ('true', '1'), false) = false
         AND COALESCE((?->'swarm'->>'temporary')::boolean, false) = false
         AND COALESCE((?->'swarm'->>'one_time')::boolean, false) = false
         """,
         a.config,
         a.config,
+        a.runtime_config,
+        a.runtime_config,
         a.runtime_config,
         a.runtime_config
       )

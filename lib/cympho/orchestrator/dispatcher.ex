@@ -2812,12 +2812,20 @@ defmodule Cympho.Orchestrator.Dispatcher do
   # goes idle (which won't help, but at least nothing crashes).
   defp escalate_no_agent_for_role(%Cympho.Issues.Issue{company_id: nil}), do: :ok
 
-  defp escalate_no_agent_for_role(%Cympho.Issues.Issue{
-         id: issue_id,
-         company_id: company_id,
-         assigned_role: role
-       }) do
-    case staffing_owner(company_id, role) do
+  defp escalate_no_agent_for_role(
+         %Cympho.Issues.Issue{id: issue_id, company_id: company_id, assigned_role: role} =
+           issue
+       ) do
+    owner =
+      case GoalRuns.running_run(company_id) do
+        nil ->
+          staffing_owner(company_id, role)
+
+        _run ->
+          if goal_run_hire_wanted?(issue), do: goal_run_staffing_owner(company_id, role)
+      end
+
+    case owner do
       {:ok, %Cympho.Agents.Agent{id: owner_id}} ->
         # Coalesce: don't spam if a recent no_agent_for_role already exists
         # for this issue. The wake queue dedups on agent+issue+reason, so
@@ -2840,6 +2848,42 @@ defmodule Cympho.Orchestrator.Dispatcher do
       )
 
       :ok
+  end
+
+  # Called only on the running-run branch, for goal and non-goal work alike.
+  # A hire is asked for only when the task is unassigned and nobody holds its
+  # inferred role. Paused permanent staff count; temporary workers do not (spec 5.7).
+  defp goal_run_hire_wanted?(%Issue{company_id: company_id} = issue) do
+    is_nil(issue.assignee_id) and
+      not goal_run_role_staffed?(company_id, Router.infer_role(issue))
+  end
+
+  defp goal_run_role_staffed?(company_id, role) do
+    company_id
+    |> Agents.list_agents_by_company()
+    |> Enum.any?(fn a ->
+      a.role == role and a.status != :terminated and a.governance_status != "terminated"
+    end)
+  end
+
+  defp goal_run_staffing_owner(company_id, role) do
+    cto =
+      if Agent.normalize_role(role) in @cto_staffed_roles do
+        Cympho.Repo.one(
+          from a in Agent,
+            where:
+              a.company_id == ^company_id and a.role == :cto and
+                a.status not in [:terminated, :pending_approval] and
+                a.governance_status not in ["terminated", "pending_approval"],
+            order_by: [asc: a.inserted_at, asc: a.id],
+            limit: 1
+        )
+      end
+
+    case cto do
+      %Agent{} -> {:ok, cto}
+      nil -> GoalRuns.ceo(company_id)
+    end
   end
 
   # Engineering staffing belongs to the CTO, who outranks every delivery role

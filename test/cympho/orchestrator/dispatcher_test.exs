@@ -3569,6 +3569,406 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
         assert error.postgres.code == :deadlock_detected
       end
     end
+
+    test "during a running run an assigned task (including non-goal work) asks for no hire", %{
+      company: company,
+      goal: goal,
+      agent: agent
+    } do
+      _ceo = goal_run_ceo!(company)
+      _run = goal_run!(company, goal)
+
+      {:ok, issue} =
+        Issues.create_issue(%{
+          title: "Assigned design work without a designer",
+          status: :todo,
+          company_id: company.id,
+          assignee_id: agent.id,
+          assigned_role: "designer"
+        })
+
+      assert is_nil(issue.goal_id)
+      assert issue.assignee_id == agent.id
+      refute Enum.any?(Agents.list_agents_by_company(company.id), &(&1.role == :designer))
+
+      Dispatcher.record_dispatch_failure(issue, State.new(), :no_agent)
+
+      assert goal_run_hire_wakes(issue.id) == []
+
+      goal_assigned =
+        goal_task!(company, goal, %{assignee_id: agent.id, assigned_role: "designer"})
+
+      Dispatcher.record_dispatch_failure(goal_assigned, State.new(), :no_agent)
+
+      assert goal_run_hire_wakes(goal_assigned.id) == []
+    end
+
+    test "during a running run an unassigned task whose role is staffed asks for no hire, even when that agent is paused",
+         %{company: company, goal: goal, agent: agent} do
+      goal_run_suspend_app_dispatcher!()
+      _ceo = goal_run_ceo!(company)
+      _run = goal_run!(company, goal)
+
+      {:ok, idle_staffed} =
+        Issues.create_issue(%{
+          title: "Unowned engineering work while the engineer is idle",
+          status: :todo,
+          company_id: company.id,
+          assigned_role: "engineer"
+        })
+
+      Dispatcher.record_dispatch_failure(idle_staffed, State.new(), :no_agent)
+
+      assert goal_run_hire_wakes(idle_staffed.id) == []
+
+      {:ok, _paused} =
+        Agents.pause_agent(
+          agent,
+          "Provider circuit breaker paused this agent after a provider limit."
+        )
+
+      {:ok, task} =
+        Issues.create_issue(%{
+          title: "Unowned engineering work",
+          status: :todo,
+          company_id: company.id,
+          assigned_role: "engineer"
+        })
+
+      Dispatcher.record_dispatch_failure(task, State.new(), :no_agent)
+
+      assert goal_run_hire_wakes(task.id) == []
+    end
+
+    test "during a running run a temporary worker does not suppress a hire wake", %{
+      company: company,
+      goal: goal
+    } do
+      ceo = goal_run_ceo!(company)
+      _run = goal_run!(company, goal)
+
+      variants = [
+        %{config: %{"temporary" => true}},
+        %{runtime_config: %{"temporary" => true}},
+        %{runtime_config: %{"one_time" => true}}
+      ]
+
+      for {flags, index} <- Enum.with_index(variants, 1) do
+        {:ok, temp} =
+          Agents.create_agent(
+            Map.merge(flags, %{
+              name: "Temp designer #{index}",
+              role: :designer,
+              status: :paused,
+              company_id: company.id,
+              adapter: :claude_code
+            })
+          )
+
+        assert Agents.temporary?(temp)
+        refute Enum.any?(Agents.list_agents_by_company(company.id), &(&1.id == temp.id))
+        refute Enum.any?(Agents.list_for_sidebar(company.id), &(&1.id == temp.id))
+
+        task =
+          goal_task!(company, goal, %{
+            title: "Unowned design under temp worker #{index}",
+            assigned_role: "designer"
+          })
+
+        Dispatcher.record_dispatch_failure(task, State.new(), :no_agent)
+
+        assert [wake] = goal_run_hire_wakes(task.id)
+        assert wake.agent_id == ceo.id
+      end
+    end
+
+    test "during a running run an unassigned task whose role has nobody asks for one hire (goal and non-goal work)",
+         %{company: company, goal: goal} do
+      ceo = goal_run_ceo!(company)
+      _run = goal_run!(company, goal)
+
+      goal_unowned =
+        goal_task!(company, goal, %{
+          title: "Unowned goal design work",
+          assigned_role: "designer"
+        })
+
+      {:ok, non_goal_unowned} =
+        Issues.create_issue(%{
+          title: "Unowned non-goal marketing work",
+          status: :todo,
+          company_id: company.id,
+          assigned_role: "marketer"
+        })
+
+      Dispatcher.record_dispatch_failure(goal_unowned, State.new(), :no_agent)
+      Dispatcher.record_dispatch_failure(non_goal_unowned, State.new(), :no_agent)
+
+      assert [goal_wake] = goal_run_hire_wakes(goal_unowned.id)
+      assert goal_wake.agent_id == ceo.id
+
+      assert [non_goal_wake] = goal_run_hire_wakes(non_goal_unowned.id)
+      assert non_goal_wake.agent_id == ceo.id
+    end
+
+    test "a paused run keeps the legacy hire wake for assigned non-goal work", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      ceo = goal_run_ceo!(company)
+      _run = goal_run!(company, goal, %{status: :paused, paused_at: goal_run_now()})
+      assert is_nil(issue.goal_id)
+      refute is_nil(issue.assignee_id)
+
+      Dispatcher.record_dispatch_failure(issue, State.new(), :no_agent)
+
+      assert [wake] = goal_run_hire_wakes(issue.id)
+      assert wake.agent_id == ceo.id
+    end
+
+    test "an ended run keeps the legacy hire wake for assigned non-goal work", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      ceo = goal_run_ceo!(company)
+
+      _run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          ended_at: goal_run_now()
+        })
+
+      assert is_nil(issue.goal_id)
+      refute is_nil(issue.assignee_id)
+
+      Dispatcher.record_dispatch_failure(issue, State.new(), :no_agent)
+
+      assert [wake] = goal_run_hire_wakes(issue.id)
+      assert wake.agent_id == ceo.id
+    end
+
+    test "during a running run status-only terminated staff do not suppress a hire", %{
+      company: company,
+      goal: goal
+    } do
+      ceo = goal_run_ceo!(company)
+      _run = goal_run!(company, goal)
+
+      {:ok, designer} =
+        Agents.create_agent(%{
+          name: "Status-only terminated designer",
+          role: :designer,
+          status: :terminated,
+          governance_status: "active",
+          company_id: company.id,
+          adapter: :claude_code
+        })
+
+      refute Agents.temporary?(designer)
+      task = goal_task!(company, goal, %{assigned_role: "designer"})
+
+      Dispatcher.record_dispatch_failure(task, State.new(), :no_agent)
+
+      assert [wake] = goal_run_hire_wakes(task.id)
+      assert wake.agent_id == ceo.id
+    end
+
+    test "during a running run governance-only terminated staff do not suppress a hire", %{
+      company: company,
+      goal: goal
+    } do
+      ceo = goal_run_ceo!(company)
+      _run = goal_run!(company, goal)
+
+      {:ok, designer} =
+        Agents.create_agent(%{
+          name: "Governance-only terminated designer",
+          role: :designer,
+          status: :idle,
+          governance_status: "terminated",
+          company_id: company.id,
+          adapter: :claude_code
+        })
+
+      refute Agents.temporary?(designer)
+      task = goal_task!(company, goal, %{assigned_role: "designer"})
+
+      Dispatcher.record_dispatch_failure(task, State.new(), :no_agent)
+
+      assert [wake] = goal_run_hire_wakes(task.id)
+      assert wake.agent_id == ceo.id
+    end
+
+    test "during a running run a keyword-inferred staffed role asks for no hire", %{
+      company: company,
+      goal: goal,
+      agent: agent
+    } do
+      goal_run_suspend_app_dispatcher!()
+      _ceo = goal_run_ceo!(company)
+      _run = goal_run!(company, goal)
+      {:ok, _paused} = Agents.pause_agent(agent, "Provider limit paused this agent.")
+
+      task = goal_task!(company, goal, %{title: "Implement the parser", assigned_role: nil})
+      assert is_nil(task.assignee_id)
+      assert is_nil(task.assigned_role)
+      assert Cympho.Orchestrator.Dispatcher.Router.infer_role(task) == :engineer
+
+      Dispatcher.record_dispatch_failure(task, State.new(), :no_agent)
+
+      assert goal_run_hire_wakes(task.id) == []
+    end
+
+    test "without a run runtime flags exclude only exact truthy values from shared lists", %{
+      company: company,
+      agent: permanent
+    } do
+      assert is_nil(GoalRuns.active_run(company.id))
+
+      {:ok, non_boolean} =
+        Agents.create_agent(%{
+          name: "Non-boolean runtime flags",
+          role: :designer,
+          status: :idle,
+          company_id: company.id,
+          adapter: :claude_code,
+          runtime_config: %{"temporary" => "yes", "one_time" => "yes"}
+        })
+
+      refute Agents.temporary?(non_boolean)
+
+      temporary_ids =
+        for flag <- ["temporary", "one_time"], value <- [true, "true", "1", 1] do
+          {:ok, temporary} =
+            Agents.create_agent(%{
+              name: "Runtime #{flag} #{inspect(value)}",
+              role: :designer,
+              status: :idle,
+              company_id: company.id,
+              adapter: :claude_code,
+              runtime_config: %{flag => value}
+            })
+
+          assert Agents.temporary?(temporary)
+          temporary.id
+        end
+
+      company_ids = Enum.map(Agents.list_agents_by_company(company.id), & &1.id)
+      sidebar_ids = Enum.map(Agents.list_for_sidebar(company.id), & &1.id)
+
+      for ids <- [company_ids, sidebar_ids] do
+        assert permanent.id in ids
+        assert non_boolean.id in ids
+        refute Enum.any?(temporary_ids, &(&1 in ids))
+      end
+    end
+
+    test "during a running run a status-only terminated CTO falls back to the live CEO", %{
+      company: company,
+      goal: goal
+    } do
+      ceo = goal_run_ceo!(company)
+      _run = goal_run!(company, goal)
+
+      {:ok, _cto} =
+        Agents.create_agent(%{
+          name: "Status-only terminated CTO",
+          role: :cto,
+          status: :terminated,
+          governance_status: "active",
+          company_id: company.id,
+          adapter: :claude_code
+        })
+
+      task = goal_task!(company, goal, %{assigned_role: "qa_engineer"})
+
+      Dispatcher.record_dispatch_failure(task, State.new(), :no_agent)
+
+      assert [wake] = goal_run_hire_wakes(task.id)
+      assert wake.agent_id == ceo.id
+    end
+
+    test "during a running run a status-only terminated older CEO is not the hire owner", %{
+      company: company,
+      goal: goal
+    } do
+      old_ceo = goal_run_ceo!(company)
+
+      old_ceo
+      |> Ecto.Changeset.change(
+        status: :terminated,
+        inserted_at: DateTime.add(goal_run_now(), -86_400, :second)
+      )
+      |> Cympho.Repo.update!()
+
+      ceo = goal_run_ceo!(company)
+      _run = goal_run!(company, goal)
+      task = goal_task!(company, goal, %{assigned_role: "designer"})
+
+      Dispatcher.record_dispatch_failure(task, State.new(), :no_agent)
+
+      assert [wake] = goal_run_hire_wakes(task.id)
+      assert wake.agent_id == ceo.id
+    end
+
+    test "with no run an assigned task still asks for a hire, as today", %{
+      company: company,
+      issue: issue
+    } do
+      ceo = goal_run_ceo!(company)
+
+      Dispatcher.record_dispatch_failure(issue, State.new(), :no_agent)
+
+      assert [wake] = goal_run_hire_wakes(issue.id)
+      assert wake.agent_id == ceo.id
+    end
+
+    test "during a running run a delivery role's hire goes to the oldest live CTO, any other role's to the CEO",
+         %{company: company, goal: goal} do
+      ceo = goal_run_ceo!(company)
+      _run = goal_run!(company, goal)
+
+      [_status_pending, _governance_pending, _governance_terminated, oldest_live, _newer] =
+        for {name, status, governance_status, days_old} <- [
+              {"Status-pending CTO", :pending_approval, "active", 5},
+              {"Governance-pending CTO", :idle, "pending_approval", 4},
+              {"Governance-terminated CTO", :idle, "terminated", 3},
+              {"Oldest live CTO", :idle, "active", 2},
+              {"Newer live CTO", :idle, "active", 1}
+            ] do
+          {:ok, cto} =
+            Agents.create_agent(%{
+              name: name,
+              role: :cto,
+              status: status,
+              governance_status: governance_status,
+              company_id: company.id,
+              adapter: :claude_code
+            })
+
+          cto
+          |> Ecto.Changeset.change(
+            inserted_at: DateTime.add(goal_run_now(), -days_old * 86_400, :second)
+          )
+          |> Cympho.Repo.update!()
+        end
+
+      delivery = goal_task!(company, goal, %{assigned_role: "qa_engineer"})
+      other = goal_task!(company, goal, %{assigned_role: "designer"})
+
+      Dispatcher.record_dispatch_failure(delivery, State.new(), :no_agent)
+      Dispatcher.record_dispatch_failure(other, State.new(), :no_agent)
+
+      assert [delivery_wake] = goal_run_hire_wakes(delivery.id)
+      assert delivery_wake.agent_id == oldest_live.id
+      assert delivery_wake.metadata["missing_role"] == "qa_engineer"
+
+      assert [other_wake] = goal_run_hire_wakes(other.id)
+      assert other_wake.agent_id == ceo.id
+    end
   end
 
   defp collect_dispatched(acc) do
@@ -3849,5 +4249,25 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
     after
       0 -> Enum.reverse(acc)
     end
+  end
+
+  defp goal_run_ceo!(company) do
+    {:ok, ceo} =
+      Agents.create_agent(%{
+        name: "Run CEO",
+        role: :ceo,
+        status: :idle,
+        company_id: company.id,
+        adapter: :claude_code
+      })
+
+    ceo
+  end
+
+  defp goal_run_hire_wakes(issue_id) do
+    Cympho.Repo.all(
+      from w in Cympho.Wakes.AgentWake,
+        where: w.issue_id == ^issue_id and w.reason == "no_agent_for_role"
+    )
   end
 end
