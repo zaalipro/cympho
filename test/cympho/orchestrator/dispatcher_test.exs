@@ -2317,6 +2317,1122 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
         end
       end
     end
+
+    test "two goal tasks with one remaining run slot start only one in a poll", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      goal_run_suspend_app_dispatcher!()
+
+      orchestrator_env = Application.get_env(:cympho, :orchestrator, [])
+
+      Application.put_env(
+        :cympho,
+        :orchestrator,
+        Keyword.put(orchestrator_env, :max_concurrent_agents, 10)
+      )
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+
+      t = goal_run_now()
+
+      _run =
+        goal_run!(company, goal, %{
+          max_runs: 2,
+          max_agents: 5,
+          started_at: DateTime.add(t, -3600, :second)
+        })
+
+      {agent_a, task_a} = goal_run_task_for_agent!(company, goal, "Slot A", priority: "critical")
+      {_agent_b, task_b} = goal_run_task_for_agent!(company, goal, "Slot B", priority: "low")
+
+      _ = agent_run!(agent_a, task_a, %{started_at: DateTime.add(t, -3600, :second)})
+
+      _ =
+        agent_run!(agent_a, task_a, %{
+          started_at: DateTime.add(t, -7200, :second),
+          completed_at: DateTime.add(t, -7100, :second)
+        })
+
+      _ = agent_run!(agent_a, task_a, %{status: "cancelled", started_at: nil, completed_at: nil})
+
+      {:ok, open_goal} =
+        Cympho.Goals.create_goal(%{title: "Acknowledged goal", company_id: company.id})
+
+      for g <- [goal, open_goal] do
+        goal_run!(company, g, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(t, -7200, :second),
+          ended_at: DateTime.add(t, -3700, :second),
+          acknowledged_at: DateTime.add(t, -3650, :second)
+        })
+      end
+
+      {_agent_c, task_c} =
+        goal_run_task_for_agent!(company, open_goal, "Slot C", priority: "high")
+
+      {_agent_d, task_d} =
+        goal_run_task_for_agent!(company, open_goal, "Slot D", priority: "high")
+
+      state =
+        with_mocks(goal_run_cap_mocks(self())) do
+          assert {:noreply, %State{} = state} =
+                   Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+          assert Enum.sort(collect_dispatched([])) == Enum.sort([task_a.id, task_c.id, task_d.id])
+          state
+        end
+
+      assert MapSet.equal?(state.running_issue_ids, MapSet.new([task_a.id, task_c.id, task_d.id]))
+      assert Cympho.Repo.get!(Cympho.Issues.Issue, task_b.id).status == :todo
+      assert Map.get(state.retry_attempts, task_b.id) == nil
+    end
+
+    test "a pending run row without started_at counts toward remaining slots across polls", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      goal_run_suspend_app_dispatcher!()
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+      t = goal_run_now()
+
+      _run =
+        goal_run!(company, goal, %{
+          max_runs: 1,
+          started_at: DateTime.add(t, -3600, :second)
+        })
+
+      {agent_a, task_a} = goal_run_task_for_agent!(company, goal, "Pending blocks")
+
+      _pending =
+        agent_run!(agent_a, task_a, %{status: "pending", started_at: nil, completed_at: nil})
+
+      # closed_goal_ids_query/0 counts started runs, so the task still appears in
+      # candidate_ids/1; poll admission holds the remaining-slot boundary.
+      assert task_a.id in Dispatcher.candidate_ids(company.id)
+
+      state =
+        with_mocks(goal_run_cap_mocks(self())) do
+          assert {:noreply, %State{} = state} =
+                   Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+          assert collect_dispatched([]) == []
+          refute :meck.called(Runtime, :dispatchable?, [:_, :_])
+          state
+        end
+
+      assert Cympho.Repo.get!(Cympho.Issues.Issue, task_a.id).status == :todo
+      assert Map.get(state.retry_attempts, task_a.id) == nil
+    end
+
+    test "an accepted start creating a pending run row is not double-subtracted across consecutive polls",
+         %{company: company, goal: goal, issue: issue} do
+      goal_run_suspend_app_dispatcher!()
+
+      orchestrator_env = Application.get_env(:cympho, :orchestrator, [])
+
+      Application.put_env(
+        :cympho,
+        :orchestrator,
+        Keyword.put(orchestrator_env, :max_concurrent_agents, 10)
+      )
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+      t = goal_run_now()
+
+      _run =
+        goal_run!(company, goal, %{
+          max_runs: 2,
+          max_agents: 5,
+          started_at: DateTime.add(t, -3600, :second)
+        })
+
+      {agent_1, task_1} = goal_run_task_for_agent!(company, goal, "Poll 1")
+      test_pid = self()
+      {:ok, supervisor} = ExUnit.fetch_test_supervisor()
+
+      mocks = [
+        {Runtime, [], [dispatchable?: fn _issue, _agent -> :ok end]},
+        {Cympho.RuntimeAdmission, [:passthrough],
+         [snapshot: fn _server -> goal_run_open_admission() end]},
+        {Orchestrator, [],
+         [
+           start_and_run: fn checked_out, agent_id ->
+             refute Cympho.Repo.in_transaction?()
+             # A newly created Orchestrator inserts a pending row before start returns.
+             pending_agent =
+               if agent_id == agent_1.id,
+                 do: agent_1,
+                 else: Cympho.Repo.get!(Cympho.Agents.Agent, agent_id)
+
+             _ =
+               agent_run!(pending_agent, checked_out, %{
+                 status: "pending",
+                 started_at: nil,
+                 completed_at: nil
+               })
+
+             pid = goal_run_controller!(supervisor)
+             send(test_pid, {:dispatched, checked_out.id})
+             {:ok, pid}
+           end,
+           whereis: fn _issue_id -> nil end,
+           stop: fn _issue_id, _reason -> :ok end
+         ]}
+      ]
+
+      state =
+        with_mocks(mocks) do
+          assert {:noreply, %State{} = state} =
+                   Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+          assert collect_dispatched([]) == [task_1.id]
+          state
+        end
+
+      {_agent_2, task_2} = goal_run_task_for_agent!(company, goal, "Poll 2")
+
+      state =
+        with_mocks(mocks) do
+          assert {:noreply, %State{} = state} =
+                   Dispatcher.handle_info({:poll_company, company.id}, state)
+
+          # Poll 1's pending row leaves 1 of 2 slots; Poll 2 must not subtract it twice.
+          assert collect_dispatched([]) == [task_2.id]
+          state
+        end
+
+      assert MapSet.size(state.running_issue_ids) == 2
+
+      {_agent_3, task_3} = goal_run_task_for_agent!(company, goal, "Poll 3 blocked")
+
+      with_mocks(mocks) do
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, company.id}, state)
+
+        assert collect_dispatched([]) == []
+        assert Cympho.Repo.get!(Cympho.Issues.Issue, task_3.id).status == :todo
+        assert Map.get(state.retry_attempts, task_3.id) == nil
+      end
+    end
+
+    test "an accepted start creating a pending run row is not double-subtracted within one poll",
+         %{company: company, goal: goal, issue: issue} do
+      goal_run_suspend_app_dispatcher!()
+
+      orchestrator_env = Application.get_env(:cympho, :orchestrator, [])
+
+      Application.put_env(
+        :cympho,
+        :orchestrator,
+        Keyword.put(orchestrator_env, :max_concurrent_agents, 10)
+      )
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+      t = goal_run_now()
+
+      _run =
+        goal_run!(company, goal, %{
+          max_runs: 2,
+          max_agents: 5,
+          started_at: DateTime.add(t, -3600, :second)
+        })
+
+      {_agent_1, task_1} =
+        goal_run_task_for_agent!(company, goal, "Same poll 1", priority: "critical")
+
+      {_agent_2, task_2} =
+        goal_run_task_for_agent!(company, goal, "Same poll 2", priority: "high")
+
+      {_agent_3, task_3} = goal_run_task_for_agent!(company, goal, "Same poll 3", priority: "low")
+      test_pid = self()
+      {:ok, supervisor} = ExUnit.fetch_test_supervisor()
+
+      mocks = [
+        {Runtime, [], [dispatchable?: fn _issue, _agent -> :ok end]},
+        {Cympho.RuntimeAdmission, [:passthrough],
+         [snapshot: fn _server -> goal_run_open_admission() end]},
+        {Orchestrator, [],
+         [
+           start_and_run: fn checked_out, agent_id ->
+             refute Cympho.Repo.in_transaction?()
+             pending_agent = Cympho.Repo.get!(Cympho.Agents.Agent, agent_id)
+
+             _ =
+               agent_run!(pending_agent, checked_out, %{
+                 status: "pending",
+                 started_at: nil,
+                 completed_at: nil
+               })
+
+             pid = goal_run_controller!(supervisor)
+             send(test_pid, {:dispatched, checked_out.id})
+             {:ok, pid}
+           end,
+           whereis: fn _issue_id -> nil end,
+           stop: fn _issue_id, _reason -> :ok end
+         ]}
+      ]
+
+      state =
+        with_mocks(mocks) do
+          assert {:noreply, %State{} = state} =
+                   Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+          assert collect_dispatched([]) == [task_1.id, task_2.id]
+          state
+        end
+
+      assert MapSet.size(state.running_issue_ids) == 2
+      assert Cympho.Repo.get!(Cympho.Issues.Issue, task_3.id).status == :todo
+      assert Map.get(state.retry_attempts, task_3.id) == nil
+
+      with_mocks(mocks) do
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, company.id}, state)
+
+        assert collect_dispatched([]) == []
+        assert Cympho.Repo.get!(Cympho.Issues.Issue, task_3.id).status == :todo
+        assert Map.get(state.retry_attempts, task_3.id) == nil
+      end
+    end
+
+    test "a failed Orchestrator start does not consume the poll slot", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      goal_run_suspend_app_dispatcher!()
+
+      orchestrator_env = Application.get_env(:cympho, :orchestrator, [])
+
+      Application.put_env(
+        :cympho,
+        :orchestrator,
+        Keyword.put(orchestrator_env, :max_concurrent_agents, 10)
+      )
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+      t = goal_run_now()
+
+      _run =
+        goal_run!(company, goal, %{
+          max_runs: 1,
+          max_agents: 5,
+          started_at: DateTime.add(t, -3600, :second)
+        })
+
+      {_agent_1, task_1} =
+        goal_run_task_for_agent!(company, goal, "Failing start", priority: "critical")
+
+      {_agent_2, task_2} =
+        goal_run_task_for_agent!(company, goal, "Backup start", priority: "low")
+
+      task_1_id = task_1.id
+      test_pid = self()
+      {:ok, supervisor} = ExUnit.fetch_test_supervisor()
+
+      mocks = [
+        {Runtime, [], [dispatchable?: fn _issue, _agent -> :ok end]},
+        {Cympho.RuntimeAdmission, [:passthrough],
+         [snapshot: fn _server -> goal_run_open_admission() end]},
+        {Orchestrator, [],
+         [
+           start_and_run: fn
+             %{id: ^task_1_id}, _agent_id ->
+               {:error, :start_failed}
+
+             checked_out, _agent_id ->
+               refute Cympho.Repo.in_transaction?()
+               pid = goal_run_controller!(supervisor)
+               send(test_pid, {:dispatched, checked_out.id})
+               {:ok, pid}
+           end,
+           whereis: fn _issue_id -> nil end,
+           stop: fn _issue_id, _reason -> :ok end
+         ]}
+      ]
+
+      with_mocks(mocks) do
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+        assert collect_dispatched([]) == [task_2.id]
+        assert MapSet.equal?(state.running_issue_ids, MapSet.new([task_2.id]))
+        assert Cympho.Repo.get!(Cympho.Issues.Issue, task_1.id).status == :todo
+      end
+    end
+
+    test "locked checkout recheck quietly skips without retry strike if Pause wins after candidate_query/1",
+         %{company: company, goal: goal, issue: issue} do
+      goal_run_suspend_app_dispatcher!()
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+      user = goal_run_owner!(company)
+
+      run = goal_run!(company, goal, %{max_runs: 3})
+      {_agent, task} = goal_run_task_for_agent!(company, goal, "Paused before checkout")
+
+      Process.put(:race_pause_done, false)
+
+      mocks = [
+        {Runtime, [],
+         [
+           dispatchable?: fn _issue, _agent ->
+             unless Process.get(:race_pause_done) do
+               Process.put(:race_pause_done, true)
+               {:ok, _paused} = GoalRuns.pause(run, user)
+             end
+
+             :ok
+           end
+         ]},
+        {Cympho.RuntimeAdmission, [:passthrough],
+         [snapshot: fn _server -> goal_run_open_admission() end]},
+        {Issues, [:passthrough],
+         [checkout_issue: fn _, _, _ -> flunk("must not checkout after refusal") end]},
+        {Orchestrator, [],
+         [
+           start_and_run: fn _checked_out, _agent_id -> flunk("must not start after Pause") end,
+           whereis: fn _issue_id -> nil end,
+           stop: fn _issue_id, _reason -> :ok end
+         ]}
+      ]
+
+      with_mocks(mocks) do
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+        assert collect_dispatched([]) == []
+        assert Cympho.Repo.get!(Cympho.Issues.Issue, task.id).status == :todo
+        assert Map.get(state.retry_attempts, task.id) == nil
+        assert Process.get(:race_pause_done)
+      end
+    end
+
+    test "locked checkout recheck quietly skips without retry strike if Stop wins after candidate_query/1",
+         %{company: company, goal: goal, issue: issue} do
+      goal_run_suspend_app_dispatcher!()
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+      user = goal_run_owner!(company)
+
+      run = goal_run!(company, goal, %{max_runs: 3})
+      {_agent, task} = goal_run_task_for_agent!(company, goal, "Stopped before checkout")
+
+      Process.put(:race_stop_done, false)
+
+      mocks = [
+        {Runtime, [],
+         [
+           dispatchable?: fn _issue, _agent ->
+             unless Process.get(:race_stop_done) do
+               Process.put(:race_stop_done, true)
+               {:ok, _ended} = GoalRuns.stop(run, user)
+             end
+
+             :ok
+           end
+         ]},
+        {Cympho.RuntimeAdmission, [:passthrough],
+         [snapshot: fn _server -> goal_run_open_admission() end]},
+        {Issues, [:passthrough],
+         [checkout_issue: fn _, _, _ -> flunk("must not checkout after refusal") end]},
+        {Orchestrator, [],
+         [
+           start_and_run: fn _checked_out, _agent_id -> flunk("must not start after Stop") end,
+           whereis: fn _issue_id -> nil end,
+           stop: fn _issue_id, _reason -> :ok end
+         ]}
+      ]
+
+      with_mocks(mocks) do
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+        assert collect_dispatched([]) == []
+        assert Cympho.Repo.get!(Cympho.Issues.Issue, task.id).status == :todo
+        assert Map.get(state.retry_attempts, task.id) == nil
+        assert Process.get(:race_stop_done)
+      end
+    end
+
+    for scenario <- [:acknowledged, :newer_run, :nil_goal] do
+      @tag ended_planner_case: scenario
+      test "locked checkout skips the ended planning task: #{scenario}", %{
+        company: company,
+        goal: goal,
+        issue: issue,
+        ended_planner_case: scenario
+      } do
+        goal_run_suspend_app_dispatcher!()
+        user = goal_run_owner!(company)
+
+        task =
+          if scenario == :nil_goal do
+            assert is_nil(issue.goal_id)
+            issue
+          else
+            {:ok, attached} = Issues.update_issue(issue, %{goal_id: goal.id})
+            attached
+          end
+
+        t = goal_run_now()
+
+        run =
+          goal_run!(company, goal, %{
+            started_at: DateTime.add(t, -120, :second),
+            planning_issue_id: task.id
+          })
+
+        calls = make_ref()
+
+        mocks = [
+          {Runtime, [],
+           [
+             dispatchable?: fn candidate, _agent ->
+               assert candidate.id == task.id
+               count = Process.get(calls, 0) + 1
+               Process.put(calls, count)
+
+               if count == 2 do
+                 # Selection already ran. Leave the issue open as after a missed cleanup.
+                 {1, [ended]} =
+                   Repo.update_all(
+                     from(r in Cympho.GoalRuns.GoalRun,
+                       where: r.id == ^run.id and r.status == :running,
+                       select: r
+                     ),
+                     set: [
+                       status: :ended,
+                       stop_reason: :owner_stopped,
+                       ended_at: DateTime.add(t, -1, :second)
+                     ]
+                   )
+
+                 if scenario != :nil_goal,
+                   do: assert({:ok, _} = GoalRuns.acknowledge(ended, user))
+
+                 if scenario == :newer_run, do: goal_run!(company, goal, %{started_at: t})
+               end
+
+               :ok
+             end
+           ]},
+          {Cympho.RuntimeAdmission, [:passthrough],
+           [snapshot: fn _server -> goal_run_open_admission() end]},
+          {Issues, [:passthrough],
+           [checkout_issue: fn _, _, _ -> flunk("must not checkout after refusal") end]},
+          {Orchestrator, [],
+           [
+             start_and_run: fn _, _ -> flunk("must not start the ended planner") end,
+             whereis: fn _ -> nil end,
+             stop: fn _, _ -> :ok end
+           ]}
+        ]
+
+        with_mocks(mocks) do
+          assert {:noreply, state} =
+                   Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+          assert Process.get(calls) == 2
+          assert collect_dispatched([]) == []
+          assert MapSet.size(state.running_issue_ids) == 0
+          refute Map.has_key?(state.retry_attempts, task.id)
+          fields = [:status, :goal_id, :assignee_id, :checked_out_at, :checkout_run_id]
+          assert Map.take(Cympho.Repo.reload!(task), fields) == Map.take(task, fields)
+        end
+      end
+    end
+
+    test "locked checkout recheck skips without checkout if a goal_id: nil task moves to a closed goal before checkout",
+         %{company: company, issue: issue} do
+      goal_run_suspend_app_dispatcher!()
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+
+      {:ok, closed_goal} =
+        Cympho.Goals.create_goal(%{title: "Closed target goal", company_id: company.id})
+
+      _run = goal_run!(company, closed_goal, %{status: :paused, paused_at: goal_run_now()})
+
+      {:ok, detached_agent} =
+        Agents.create_agent(%{
+          name: "Nil goal engineer",
+          role: "engineer",
+          status: :idle,
+          company_id: company.id,
+          adapter: :claude_code
+        })
+
+      {:ok, task} =
+        Issues.create_issue(%{
+          title: "Nil goal before checkout",
+          status: :todo,
+          company_id: company.id,
+          assignee_id: detached_agent.id,
+          assigned_role: "engineer"
+        })
+
+      assert is_nil(task.goal_id)
+      Process.put(:race_nil_goal_moved, false)
+
+      mocks = [
+        {Runtime, [],
+         [
+           dispatchable?: fn _issue, _agent ->
+             unless Process.get(:race_nil_goal_moved) do
+               Process.put(:race_nil_goal_moved, true)
+               {:ok, _moved} = Issues.update_issue(task, %{goal_id: closed_goal.id})
+             end
+
+             :ok
+           end
+         ]},
+        {Cympho.RuntimeAdmission, [:passthrough],
+         [snapshot: fn _server -> goal_run_open_admission() end]},
+        {Issues, [:passthrough],
+         [checkout_issue: fn _, _, _ -> flunk("must not checkout after refusal") end]},
+        {Orchestrator, [],
+         [
+           start_and_run: fn _checked_out, _agent_id ->
+             flunk("must not start after moving to a closed goal")
+           end,
+           whereis: fn _issue_id -> nil end,
+           stop: fn _issue_id, _reason -> :ok end
+         ]}
+      ]
+
+      with_mocks(mocks) do
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+        assert collect_dispatched([]) == []
+        reloaded = Cympho.Repo.get!(Cympho.Issues.Issue, task.id)
+        assert reloaded.status == :todo
+        assert reloaded.goal_id == closed_goal.id
+        refute Enum.any?(Cympho.Activities.list_activities(task.id), &(&1.action == "assigned"))
+        assert Map.get(state.retry_attempts, task.id) == nil
+      end
+    end
+
+    test "locked checkout recheck skips without checkout if a goal task moves to a closed goal before checkout",
+         %{company: company, goal: goal, issue: issue} do
+      goal_run_suspend_app_dispatcher!()
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+      _open_run = goal_run!(company, goal, %{max_runs: 3})
+
+      {:ok, closed_goal} =
+        Cympho.Goals.create_goal(%{title: "Ended closed target goal", company_id: company.id})
+
+      _closed_run =
+        goal_run!(company, closed_goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          ended_at: goal_run_now()
+        })
+
+      {_agent, task} = goal_run_task_for_agent!(company, goal, "Moved before checkout")
+      Process.put(:race_goal_moved, false)
+
+      mocks = [
+        {Runtime, [],
+         [
+           dispatchable?: fn _issue, _agent ->
+             unless Process.get(:race_goal_moved) do
+               Process.put(:race_goal_moved, true)
+               {:ok, _moved} = Issues.update_issue(task, %{goal_id: closed_goal.id})
+             end
+
+             :ok
+           end
+         ]},
+        {Cympho.RuntimeAdmission, [:passthrough],
+         [snapshot: fn _server -> goal_run_open_admission() end]},
+        {Issues, [:passthrough],
+         [checkout_issue: fn _, _, _ -> flunk("must not checkout after refusal") end]},
+        {Orchestrator, [],
+         [
+           start_and_run: fn _checked_out, _agent_id ->
+             flunk("must not start after moving to a closed goal")
+           end,
+           whereis: fn _issue_id -> nil end,
+           stop: fn _issue_id, _reason -> :ok end
+         ]}
+      ]
+
+      with_mocks(mocks) do
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+        assert collect_dispatched([]) == []
+        reloaded = Cympho.Repo.get!(Cympho.Issues.Issue, task.id)
+        assert reloaded.status == :todo
+        assert reloaded.goal_id == closed_goal.id
+        refute Enum.any?(Cympho.Activities.list_activities(task.id), &(&1.action == "assigned"))
+        assert Map.get(state.retry_attempts, task.id) == nil
+      end
+    end
+
+    test "fresh pending consumption after the poll allowance quietly blocks checkout", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      goal_run_suspend_app_dispatcher!()
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+      t = goal_run_now()
+
+      _run =
+        goal_run!(company, goal, %{
+          max_runs: 1,
+          started_at: DateTime.add(t, -3600, :second),
+          stop_on: DateTime.add(t, 86_400, :second),
+          spend_limit_usd: Decimal.new("1500")
+        })
+
+      {agent, task} = goal_run_task_for_agent!(company, goal, "Fresh pending limit")
+      assert agent.status == :idle
+      assert agent.governance_status == "active"
+      checks = make_ref()
+      Process.put(checks, {0, 0})
+
+      mocks = [
+        {Runtime, [],
+         [
+           dispatchable?: fn candidate, _agent ->
+             assert candidate.id == task.id
+             {calls, mutations} = Process.get(checks)
+             calls = calls + 1
+
+             if calls == 2 do
+               _ =
+                 agent_run!(agent, task, %{status: "pending", started_at: nil, completed_at: nil})
+
+               Process.put(checks, {calls, mutations + 1})
+             else
+               Process.put(checks, {calls, mutations})
+             end
+
+             :ok
+           end
+         ]},
+        {Cympho.RuntimeAdmission, [:passthrough],
+         [snapshot: fn _server -> goal_run_open_admission() end]},
+        {Issues, [:passthrough],
+         [checkout_issue: fn _, _, _ -> flunk("must not checkout after refusal") end]},
+        {Orchestrator, [],
+         [
+           start_and_run: fn _, _ -> flunk("must not start after fresh run exhaustion") end,
+           whereis: fn _issue_id -> nil end,
+           stop: fn _issue_id, _reason -> :ok end
+         ]}
+      ]
+
+      with_mocks(mocks) do
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+        assert Process.get(checks) == {2, 1}
+        assert collect_dispatched([]) == []
+        assert MapSet.size(state.running_issue_ids) == 0
+        reloaded = Cympho.Repo.get!(Cympho.Issues.Issue, task.id)
+        assert reloaded.status == :todo
+        fields = [:checked_out_at, :started_at, :checkout_run_id, :assignee_id, :assigned_role]
+        assert Map.take(reloaded, fields) == Map.take(task, fields)
+        assert Map.get(state.retry_attempts, task.id) == nil
+      end
+    end
+
+    test "a deadline moved past after the poll allowance quietly blocks checkout", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      goal_run_suspend_app_dispatcher!()
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+      t = goal_run_now()
+
+      run =
+        goal_run!(company, goal, %{
+          max_runs: 100,
+          started_at: DateTime.add(t, -3600, :second),
+          stop_on: DateTime.add(t, 86_400, :second),
+          spend_limit_usd: Decimal.new("1500")
+        })
+
+      {agent, task} = goal_run_task_for_agent!(company, goal, "Fresh deadline")
+      assert agent.status == :idle
+      assert agent.governance_status == "active"
+      checks = make_ref()
+      Process.put(checks, {0, 0})
+
+      mocks = [
+        {Runtime, [],
+         [
+           dispatchable?: fn candidate, _agent ->
+             assert candidate.id == task.id
+             {calls, mutations} = Process.get(checks)
+             calls = calls + 1
+
+             if calls == 2 do
+               run
+               |> Ecto.Changeset.change(stop_on: DateTime.add(goal_run_now(), -60, :second))
+               |> Cympho.Repo.update!()
+
+               Process.put(checks, {calls, mutations + 1})
+             else
+               Process.put(checks, {calls, mutations})
+             end
+
+             :ok
+           end
+         ]},
+        {Cympho.RuntimeAdmission, [:passthrough],
+         [snapshot: fn _server -> goal_run_open_admission() end]},
+        {Issues, [:passthrough],
+         [checkout_issue: fn _, _, _ -> flunk("must not checkout after refusal") end]},
+        {Orchestrator, [],
+         [
+           start_and_run: fn _, _ -> flunk("must not start after fresh deadline exhaustion") end,
+           whereis: fn _issue_id -> nil end,
+           stop: fn _issue_id, _reason -> :ok end
+         ]}
+      ]
+
+      with_mocks(mocks) do
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+        assert Process.get(checks) == {2, 1}
+        assert collect_dispatched([]) == []
+        assert MapSet.size(state.running_issue_ids) == 0
+        reloaded = Cympho.Repo.get!(Cympho.Issues.Issue, task.id)
+        assert reloaded.status == :todo
+        fields = [:checked_out_at, :started_at, :checkout_run_id, :assignee_id, :assigned_role]
+        assert Map.take(reloaded, fields) == Map.take(task, fields)
+        assert Map.get(state.retry_attempts, task.id) == nil
+      end
+    end
+
+    test "spend reaching its limit after the poll allowance quietly blocks checkout", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      goal_run_suspend_app_dispatcher!()
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+      t = goal_run_now()
+
+      _run =
+        goal_run!(company, goal, %{
+          max_runs: 100,
+          started_at: DateTime.add(t, -3600, :second),
+          stop_on: DateTime.add(t, 86_400, :second),
+          spend_limit_usd: Decimal.new("5")
+        })
+
+      {agent, task} = goal_run_task_for_agent!(company, goal, "Fresh spend limit")
+      assert agent.status == :idle
+      assert agent.governance_status == "active"
+      checks = make_ref()
+      Process.put(checks, {0, 0})
+
+      mocks = [
+        {Runtime, [],
+         [
+           dispatchable?: fn candidate, _agent ->
+             assert candidate.id == task.id
+             {calls, mutations} = Process.get(checks)
+             calls = calls + 1
+
+             if calls == 2 do
+               _ = spend!(task, agent, "5")
+               Process.put(checks, {calls, mutations + 1})
+             else
+               Process.put(checks, {calls, mutations})
+             end
+
+             :ok
+           end
+         ]},
+        {Cympho.RuntimeAdmission, [:passthrough],
+         [snapshot: fn _server -> goal_run_open_admission() end]},
+        {Issues, [:passthrough],
+         [checkout_issue: fn _, _, _ -> flunk("must not checkout after refusal") end]},
+        {Orchestrator, [],
+         [
+           start_and_run: fn _, _ -> flunk("must not start after fresh spend exhaustion") end,
+           whereis: fn _issue_id -> nil end,
+           stop: fn _issue_id, _reason -> :ok end
+         ]}
+      ]
+
+      with_mocks(mocks) do
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+        assert Process.get(checks) == {2, 1}
+        assert collect_dispatched([]) == []
+        assert MapSet.size(state.running_issue_ids) == 0
+        reloaded = Cympho.Repo.get!(Cympho.Issues.Issue, task.id)
+        assert reloaded.status == :todo
+        fields = [:checked_out_at, :started_at, :checkout_run_id, :assignee_id, :assigned_role]
+        assert Map.take(reloaded, fields) == Map.take(task, fields)
+        assert Map.get(state.retry_attempts, task.id) == nil
+      end
+    end
+
+    test "status termination after the second runtime check quietly blocks checkout", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      goal_run_suspend_app_dispatcher!()
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+      t = goal_run_now()
+
+      _run =
+        goal_run!(company, goal, %{
+          max_runs: 100,
+          started_at: DateTime.add(t, -3600, :second),
+          stop_on: DateTime.add(t, 86_400, :second),
+          spend_limit_usd: Decimal.new("1500")
+        })
+
+      {agent, task} = goal_run_task_for_agent!(company, goal, "Status terminated")
+      assert agent.status == :idle
+      assert agent.governance_status == "active"
+      checks = make_ref()
+      Process.put(checks, {0, 0})
+
+      mocks = [
+        {Runtime, [],
+         [
+           dispatchable?: fn candidate, _agent ->
+             assert candidate.id == task.id
+             {calls, mutations} = Process.get(checks)
+             calls = calls + 1
+
+             if calls == 2 do
+               agent |> Ecto.Changeset.change(status: :terminated) |> Cympho.Repo.update!()
+               Process.put(checks, {calls, mutations + 1})
+             else
+               Process.put(checks, {calls, mutations})
+             end
+
+             :ok
+           end
+         ]},
+        {Cympho.RuntimeAdmission, [:passthrough],
+         [snapshot: fn _server -> goal_run_open_admission() end]},
+        {Issues, [:passthrough],
+         [checkout_issue: fn _, _, _ -> flunk("must not checkout after refusal") end]},
+        {Orchestrator, [],
+         [
+           start_and_run: fn _, _ -> flunk("must not start a status-terminated agent") end,
+           whereis: fn _issue_id -> nil end,
+           stop: fn _issue_id, _reason -> :ok end
+         ]}
+      ]
+
+      with_mocks(mocks) do
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+        assert Process.get(checks) == {2, 1}
+        assert collect_dispatched([]) == []
+        assert MapSet.size(state.running_issue_ids) == 0
+        reloaded_agent = Cympho.Repo.get!(Cympho.Agents.Agent, agent.id)
+        assert reloaded_agent.status == :terminated
+        assert reloaded_agent.governance_status == "active"
+        reloaded = Cympho.Repo.get!(Cympho.Issues.Issue, task.id)
+        assert reloaded.status == :todo
+        fields = [:checked_out_at, :started_at, :checkout_run_id, :assignee_id, :assigned_role]
+        assert Map.take(reloaded, fields) == Map.take(task, fields)
+        assert Map.get(state.retry_attempts, task.id) == nil
+      end
+    end
+
+    test "governance termination after the second runtime check quietly blocks checkout", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      goal_run_suspend_app_dispatcher!()
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+      t = goal_run_now()
+
+      _run =
+        goal_run!(company, goal, %{
+          max_runs: 100,
+          started_at: DateTime.add(t, -3600, :second),
+          stop_on: DateTime.add(t, 86_400, :second),
+          spend_limit_usd: Decimal.new("1500")
+        })
+
+      {agent, task} = goal_run_task_for_agent!(company, goal, "Governance terminated")
+      assert agent.status == :idle
+      assert agent.governance_status == "active"
+      checks = make_ref()
+      Process.put(checks, {0, 0})
+
+      mocks = [
+        {Runtime, [],
+         [
+           dispatchable?: fn candidate, _agent ->
+             assert candidate.id == task.id
+             {calls, mutations} = Process.get(checks)
+             calls = calls + 1
+
+             if calls == 2 do
+               agent
+               |> Ecto.Changeset.change(governance_status: "terminated")
+               |> Cympho.Repo.update!()
+
+               Process.put(checks, {calls, mutations + 1})
+             else
+               Process.put(checks, {calls, mutations})
+             end
+
+             :ok
+           end
+         ]},
+        {Cympho.RuntimeAdmission, [:passthrough],
+         [snapshot: fn _server -> goal_run_open_admission() end]},
+        {Issues, [:passthrough],
+         [checkout_issue: fn _, _, _ -> flunk("must not checkout after refusal") end]},
+        {Orchestrator, [],
+         [
+           start_and_run: fn _, _ -> flunk("must not start a governance-terminated agent") end,
+           whereis: fn _issue_id -> nil end,
+           stop: fn _issue_id, _reason -> :ok end
+         ]}
+      ]
+
+      with_mocks(mocks) do
+        assert {:noreply, %State{} = state} =
+                 Dispatcher.handle_info({:poll_company, company.id}, State.new())
+
+        assert Process.get(checks) == {2, 1}
+        assert collect_dispatched([]) == []
+        assert MapSet.size(state.running_issue_ids) == 0
+        reloaded_agent = Cympho.Repo.get!(Cympho.Agents.Agent, agent.id)
+        assert reloaded_agent.status == :idle
+        assert reloaded_agent.governance_status == "terminated"
+        reloaded = Cympho.Repo.get!(Cympho.Issues.Issue, task.id)
+        assert reloaded.status == :todo
+        fields = [:checked_out_at, :started_at, :checkout_run_id, :assignee_id, :assigned_role]
+        assert Map.take(reloaded, fields) == Map.take(task, fields)
+        assert Map.get(state.retry_attempts, task.id) == nil
+      end
+    end
+
+    test "goal checkout locks company, run, agent and issue before checkout repeats its locks", %{
+      company: company,
+      goal: goal,
+      issue: issue
+    } do
+      goal_run_suspend_app_dispatcher!()
+
+      issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+      t = goal_run_now()
+
+      {:ok, agent} =
+        Agents.create_agent(%{
+          name: "Goal CEO Lock order",
+          role: :ceo,
+          status: :idle,
+          company_id: company.id,
+          adapter: :claude_code
+        })
+
+      # A real planning task: the selected CEO holds it with the planner's identity (D116).
+      task =
+        goal_task!(company, goal, %{
+          title: "Mission Planning",
+          status: :todo,
+          assignee_id: agent.id,
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      assert {:ok, %{id: selected_id}} = GoalRuns.ceo(company.id)
+      assert selected_id == agent.id
+
+      _run =
+        goal_run!(company, goal, %{
+          planning_issue_id: task.id,
+          max_runs: 100,
+          started_at: DateTime.add(t, -3600, :second),
+          stop_on: DateTime.add(t, 86_400, :second),
+          spend_limit_usd: Decimal.new("1500")
+        })
+
+      assert agent.status == :idle
+      assert agent.governance_status == "active"
+      test_pid = self()
+      {:ok, supervisor} = ExUnit.fetch_test_supervisor()
+
+      mocks = [
+        {Issues, [:passthrough],
+         [
+           checkout_issue: fn candidate, agent, role ->
+             assert Cympho.Repo.in_transaction?()
+             :meck.passthrough([candidate, agent, role])
+           end
+         ]},
+        {Runtime, [], [dispatchable?: fn _issue, _agent -> :ok end]},
+        {Cympho.RuntimeAdmission, [:passthrough],
+         [snapshot: fn _server -> goal_run_open_admission() end]},
+        {Orchestrator, [],
+         [
+           start_and_run: fn checked_out, _agent_id ->
+             refute Cympho.Repo.in_transaction?()
+             pid = goal_run_controller!(supervisor)
+             send(test_pid, {:dispatched, checked_out.id})
+             {:ok, pid}
+           end,
+           whereis: fn _issue_id -> nil end,
+           stop: fn _issue_id, _reason -> :ok end
+         ]}
+      ]
+
+      with_mocks(mocks) do
+        {result, locks} =
+          goal_run_capture_locks(fn ->
+            Dispatcher.handle_info({:poll_company, company.id}, State.new())
+          end)
+
+        assert {:noreply, %State{} = state} = result
+
+        assert locks == [
+                 {"companies", "FOR NO KEY UPDATE"},
+                 {"goal_runs", "FOR UPDATE"},
+                 {"agents", "FOR UPDATE"},
+                 {"issues", "FOR UPDATE"},
+                 {"goal_runs", :ended_planning_check},
+                 {"agents", "FOR UPDATE"},
+                 {"issues", "FOR UPDATE"}
+               ]
+
+        assert collect_dispatched([]) == [task.id]
+        assert MapSet.equal?(state.running_issue_ids, MapSet.new([task.id]))
+        assert Cympho.Repo.get!(Cympho.Issues.Issue, task.id).status == :in_progress
+        assert Map.get(state.retry_attempts, task.id) == nil
+      end
+    end
   end
 
   defp collect_dispatched(acc) do
@@ -2468,19 +3584,36 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
         :ok
 
       dispatcher ->
-        :ok = :sys.suspend(dispatcher)
+        try do
+          :ok = :sys.suspend(dispatcher)
 
-        on_exit(fn ->
-          # Polls queued meanwhile are handled now, while dispatch is off;
-          # the module setup's own on_exit then restores the original settings.
-          env = Application.get_env(:cympho, :orchestrator, [])
-          Application.put_env(:cympho, :orchestrator, Keyword.put(env, :enabled, false))
+          on_exit(fn ->
+            # Polls queued meanwhile are handled now, while dispatch is off;
+            # the module setup's own on_exit then restores the original settings.
+            env = Application.get_env(:cympho, :orchestrator, [])
+            Application.put_env(:cympho, :orchestrator, Keyword.put(env, :enabled, false))
 
-          if Process.alive?(dispatcher) do
-            :sys.resume(dispatcher)
-            _ = GenServer.call(dispatcher, :state)
-          end
-        end)
+            if Process.alive?(dispatcher) do
+              :sys.resume(dispatcher)
+              _ = GenServer.call(dispatcher, :state)
+
+              # A periodic timer armed earlier in the file must not poll inside a later test.
+              :sys.replace_state(dispatcher, fn %State{} = state ->
+                if is_reference(state.poll_timer), do: Process.cancel_timer(state.poll_timer)
+                %{state | poll_timer: nil, poll_token: nil}
+              end)
+            end
+          end)
+        catch
+          :exit, _reason ->
+            # An older test left it polling as it ended; it died with that test's sandbox.
+            wait_until(fn ->
+              pid = Process.whereis(Dispatcher)
+              assert is_pid(pid) and pid != dispatcher
+            end)
+
+            goal_run_suspend_app_dispatcher!()
+        end
     end
   end
 
@@ -2496,5 +3629,89 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
       max_local_runs: 10,
       recovery_status: :ok
     }
+  end
+
+  defp goal_run_task_for_agent!(company, goal, label, opts \\ []) do
+    {:ok, agent} =
+      Agents.create_agent(%{
+        name: "Goal agent #{label}",
+        role: "engineer",
+        status: :idle,
+        company_id: company.id,
+        adapter: :claude_code
+      })
+
+    task =
+      goal_task!(company, goal, %{
+        title: "Goal work #{label}",
+        status: :todo,
+        assignee_id: agent.id,
+        assigned_role: "engineer",
+        priority: Keyword.get(opts, :priority, "medium")
+      })
+
+    {agent, task}
+  end
+
+  # A stand-in controller owned by the test's own supervisor, like the ones in
+  # goal_run_cap_mocks/1: ExUnit stops it when the test ends. Take the supervisor
+  # in the test body, before the mocks.
+  defp goal_run_controller!(supervisor) do
+    {:ok, pid} =
+      Supervisor.start_child(supervisor, %{
+        id: make_ref(),
+        start: {Task, :start_link, [fn -> Process.sleep(:infinity) end]},
+        restart: :temporary
+      })
+
+    pid
+  end
+
+  defp goal_run_capture_locks(fun) do
+    tag = make_ref()
+    parent = self()
+    on_exit(fn -> :telemetry.detach(tag) end)
+
+    :ok =
+      :telemetry.attach(
+        tag,
+        [:cympho, :repo, :query],
+        fn _event, _measurements, metadata, _config ->
+          if self() == parent and
+               metadata.source in ["companies", "goal_runs", "agents", "issues"] do
+            case Regex.run(~r/\bFOR (?:NO KEY )?UPDATE\b/, metadata.query) do
+              [mode] ->
+                send(parent, {:goal_run_lock_query, tag, {metadata.source, mode}})
+
+              nil ->
+                if metadata.source == "goal_runs" and
+                     String.contains?(metadata.query, ~s("planning_issue_id" =)) do
+                  send(
+                    parent,
+                    {:goal_run_lock_query, tag, {metadata.source, :ended_planning_check}}
+                  )
+                end
+            end
+          end
+        end,
+        nil
+      )
+
+    result =
+      try do
+        fun.()
+      after
+        :telemetry.detach(tag)
+      end
+
+    {result, goal_run_collect_locks(tag, [])}
+  end
+
+  defp goal_run_collect_locks(tag, acc) do
+    receive do
+      {:goal_run_lock_query, ^tag, query} -> goal_run_collect_locks(tag, [query | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
   end
 end
