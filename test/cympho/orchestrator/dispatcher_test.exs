@@ -1376,6 +1376,10 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
                ),
                :count
              ) == 1
+
+      # The Dispatcher may still be inside the DOWN handler: let it finish
+      # before this test's sandbox goes.
+      _ = GenServer.call(dispatcher, :state)
     end
 
     test "does not clear a successor-bound checkout_run_id", %{
