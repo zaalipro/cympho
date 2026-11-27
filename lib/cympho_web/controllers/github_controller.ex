@@ -334,27 +334,35 @@ defmodule CymphoWeb.GithubController do
   # wake the company CEO for terminal sign-off — this preserves the
   # `ensure_approval_quality` gate that auto-:done was bypassing. The CEO
   # then `approve_issue` (or `request_changes`) to actually close the work.
-  defp handle_pr_action(issue, "closed", pr) do
-    if pr["merged"] == true do
-      Logger.info("PR merged for issue #{issue.id}, promoting to :in_review for CEO sign-off")
+  defp handle_pr_action(%Issue{id: id} = issue, "closed", pr) do
+    cond do
+      # D116: a merge must not route the running run's planning task to review;
+      # final_review_required asks for an approval the planning task refuses.
+      pr["merged"] == true and
+          match?(%{planning_issue_id: ^id}, Cympho.GoalRuns.running_run(issue.company_id)) ->
+        :ok
 
-      _ =
-        Cympho.Comments.create_comment(%{
-          body: "[review] PR merged. Awaiting CEO sign-off before this issue closes.",
-          author_type: "system",
-          author_id: "00000000-0000-0000-0000-000000000000",
-          issue_id: issue.id
-        })
+      pr["merged"] == true ->
+        Logger.info("PR merged for issue #{issue.id}, promoting to :in_review for CEO sign-off")
 
-      with {:ok, transitioned} <- Issues.transition_issue(issue, :in_review) do
-        # Direct fire of final-review wake; falls back to company CEO when
-        # the issue has no current assignee.
-        wake_for_final_review(transitioned)
-        {:ok, transitioned}
-      end
-    else
-      Logger.info("PR closed without merge for issue #{issue.id}, transitioning to blocked")
-      Issues.transition_issue(issue, :blocked)
+        _ =
+          Cympho.Comments.create_comment(%{
+            body: "[review] PR merged. Awaiting CEO sign-off before this issue closes.",
+            author_type: "system",
+            author_id: "00000000-0000-0000-0000-000000000000",
+            issue_id: issue.id
+          })
+
+        with {:ok, transitioned} <- Issues.transition_issue(issue, :in_review) do
+          # Direct fire of final-review wake; falls back to company CEO when
+          # the issue has no current assignee.
+          wake_for_final_review(transitioned)
+          {:ok, transitioned}
+        end
+
+      true ->
+        Logger.info("PR closed without merge for issue #{issue.id}, transitioning to blocked")
+        Issues.transition_issue(issue, :blocked)
     end
   end
 
