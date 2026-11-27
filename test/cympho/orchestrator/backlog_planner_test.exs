@@ -1209,6 +1209,34 @@ defmodule Cympho.Orchestrator.BacklogPlannerTest do
 
       assert pending_wakes(ceo.id, "mission_idle") == []
     end
+
+    test "a running run's planning task held by another agent goes back to the selected CEO",
+         %{company: company, goal: goal, ceo: ceo} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      %GoalRun{planning_issue_id: planning_id} = Repo.get!(GoalRun, run.id)
+
+      {:ok, other} =
+        Cympho.Agents.create_agent(%{
+          name: "Planning holder",
+          role: "engineer",
+          status: :idle,
+          company_id: company.id,
+          adapter: :claude_code
+        })
+
+      {:ok, _} =
+        Issues.update_issue(Issues.get_issue!(planning_id), %{
+          assignee_id: other.id,
+          assigned_role: "engineer"
+        })
+
+      _ = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)
+      planning = Issues.get_issue!(planning_id)
+
+      assert {planning.assignee_id, planning.assigned_role, planning.status} ==
+               {ceo.id, "ceo", :todo}
+    end
   end
 
   describe "{:plan_company, id} kick" do

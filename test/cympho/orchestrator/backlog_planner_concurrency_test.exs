@@ -435,6 +435,122 @@ defmodule Cympho.Orchestrator.BacklogPlannerConcurrencyTest do
     assert_only_planning_task_and_wake(company.id, ceo.id, planning.id)
   end
 
+  test "the Dispatcher skips a candidate whose issue row is locked and starts it on a later poll",
+       %{company: company} do
+    dispatcher = Process.whereis(Cympho.Orchestrator.Dispatcher)
+    env = Application.get_env(:cympho, :orchestrator, [])
+
+    on_exit(fn ->
+      Application.put_env(:cympho, :orchestrator, Keyword.put(env, :enabled, false))
+
+      if dispatcher && Process.alive?(dispatcher) do
+        :sys.resume(dispatcher)
+        _ = GenServer.call(dispatcher, :state)
+      end
+
+      Application.put_env(:cympho, :orchestrator, env)
+    end)
+
+    if dispatcher, do: :ok = :sys.suspend(dispatcher)
+    Application.put_env(:cympho, :orchestrator, Keyword.put(env, :enabled, true))
+
+    {:ok, agent} =
+      Cympho.Agents.create_agent(%{
+        name: "Busy checkout agent",
+        role: "engineer",
+        status: :idle,
+        company_id: company.id,
+        adapter: :claude_code
+      })
+
+    {:ok, task} =
+      Issues.create_issue(%{
+        title: "Busy checkout",
+        status: :todo,
+        company_id: company.id,
+        assignee_id: agent.id,
+        assigned_role: "engineer"
+      })
+
+    {:ok, supervisor} = ExUnit.fetch_test_supervisor()
+    parent = self()
+
+    mocks = [
+      {Cympho.Runtime, [], [dispatchable?: fn _issue, _agent -> :ok end]},
+      {Cympho.RuntimeAdmission, [:passthrough],
+       [
+         snapshot: fn _server ->
+           %{
+             status: :available,
+             reason: nil,
+             total_running: 0,
+             max_total_runs: 10,
+             local_running: 0,
+             max_local_runs: 10,
+             recovery_status: :ok
+           }
+         end
+       ]},
+      {Cympho.Orchestrator, [],
+       [
+         start_and_run: fn checked_out, _agent_id ->
+           refute Repo.in_transaction?()
+
+           {:ok, pid} =
+             Supervisor.start_child(supervisor, %{
+               id: make_ref(),
+               start: {Task, :start_link, [fn -> Process.sleep(:infinity) end]},
+               restart: :temporary
+             })
+
+           send(parent, {:dispatched, checked_out.id})
+           {:ok, pid}
+         end,
+         whereis: fn _ -> nil end,
+         stop: fn _, _ -> :ok end
+       ]}
+    ]
+
+    with_mocks(mocks) do
+      {:ok, state} =
+        Repo.transaction(fn ->
+          Repo.one!(from i in Issue, where: i.id == ^task.id, lock: "FOR UPDATE")
+
+          with_planner_db_worker(
+            fn ->
+              result =
+                Cympho.Orchestrator.Dispatcher.handle_info(
+                  {:poll_company, company.id},
+                  Cympho.Orchestrator.Dispatcher.State.new()
+                )
+
+              send(parent, {:poll_result, self(), result})
+            end,
+            fn {worker, ref} ->
+              # Fails with a blocking lock: the worker cannot answer while this transaction is open.
+              assert_receive {:poll_result, ^worker, {:noreply, state}}, 5_000
+              assert_receive {:DOWN, ^ref, :process, ^worker, :normal}, 5_000
+              refute_received {:dispatched, _}
+              assert MapSet.size(state.running_issue_ids) == 0
+              refute Map.has_key?(state.retry_attempts, task.id)
+              state
+            end
+          )
+        end)
+
+      fields = [:status, :assignee_id, :checked_out_at, :checkout_run_id]
+      assert Map.take(Repo.get!(Issue, task.id), fields) == Map.take(task, fields)
+
+      assert {:noreply, state} =
+               Cympho.Orchestrator.Dispatcher.handle_info({:poll_company, company.id}, state)
+
+      task_id = task.id
+      assert_receive {:dispatched, ^task_id}
+      assert MapSet.equal?(state.running_issue_ids, MapSet.new([task_id]))
+      assert Repo.get!(Issue, task_id).status == :in_progress
+    end
+  end
+
   for {kind, fields} <- [
         runtime: [status: :paused],
         governance: [status: :idle, governance_status: "paused"]

@@ -3430,7 +3430,7 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
                  {"companies", "FOR NO KEY UPDATE"},
                  {"goal_runs", "FOR UPDATE"},
                  {"agents", "FOR UPDATE"},
-                 {"issues", "FOR UPDATE"},
+                 {"issues", "FOR UPDATE NOWAIT"},
                  {"goal_runs", :ended_planning_check},
                  {"agents", "FOR UPDATE"},
                  {"issues", "FOR UPDATE"}
@@ -3440,6 +3440,129 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
         assert MapSet.equal?(state.running_issue_ids, MapSet.new([task.id]))
         assert Cympho.Repo.get!(Cympho.Issues.Issue, task.id).status == :in_progress
         assert Map.get(state.retry_attempts, task.id) == nil
+      end
+    end
+
+    for holder <- [:engineer, :other_ceo, :nobody], poll <- [:demand_poll, :poll_company] do
+      @tag planning_holder: holder, poll: poll
+      test "the running planning task held by another agent is skipped quietly: #{holder}, #{poll}",
+           %{
+             company: company,
+             goal: goal,
+             agent: agent,
+             issue: issue,
+             planning_holder: holder,
+             poll: poll
+           } do
+        goal_run_suspend_app_dispatcher!()
+        issue |> Ecto.Changeset.change(status: :cancelled) |> Cympho.Repo.update!()
+
+        ceos =
+          for n <- 1..2 do
+            {:ok, ceo} =
+              Agents.create_agent(%{
+                name: "Planning CEO #{n}",
+                role: :ceo,
+                status: :idle,
+                company_id: company.id,
+                adapter: :claude_code
+              })
+
+            ceo
+          end
+
+        {:ok, selected} = GoalRuns.ceo(company.id)
+
+        {held_by_id, role} =
+          case holder do
+            :engineer -> {agent.id, "engineer"}
+            :other_ceo -> {Enum.find(ceos, &(&1.id != selected.id)).id, "ceo"}
+            :nobody -> {nil, "ceo"}
+          end
+
+        task =
+          goal_task!(company, goal, %{
+            title: "Mission Planning",
+            status: :todo,
+            priority: "high",
+            assignee_id: held_by_id,
+            assigned_role: role,
+            origin_type: "backlog_planner",
+            origin_id: company.id
+          })
+
+        _run = goal_run!(company, goal, %{planning_issue_id: task.id})
+        {_sibling_agent, sibling} = goal_run_task_for_agent!(company, goal, "sibling")
+        test_pid = self()
+        {:ok, supervisor} = ExUnit.fetch_test_supervisor()
+
+        mocks = [
+          {Runtime, [],
+           [
+             dispatchable?: fn candidate, _agent ->
+               if candidate.id == task.id, do: flunk("must not preflight the wrong holder")
+               :ok
+             end
+           ]},
+          {Cympho.RuntimeAdmission, [:passthrough],
+           [snapshot: fn _server -> %{goal_run_open_admission() | max_total_runs: 1} end]},
+          {Orchestrator, [],
+           [
+             start_and_run: fn checked_out, _agent_id ->
+               if checked_out.id == task.id, do: flunk("must not start the wrong holder")
+               send(test_pid, {:dispatched, checked_out.id})
+               {:ok, goal_run_controller!(supervisor)}
+             end,
+             whereis: fn _ -> nil end,
+             stop: fn _, _ -> :ok end
+           ]}
+        ]
+
+        with_mocks(mocks) do
+          # One free slot: a global poll loads one row per page; a company poll loads four.
+          message = if poll == :demand_poll, do: :demand_poll, else: {:poll_company, company.id}
+          assert {:noreply, state} = Dispatcher.handle_info(message, State.new())
+
+          assert collect_dispatched([]) == [sibling.id]
+          refute Map.has_key?(state.retry_attempts, task.id)
+          refute Cympho.Repo.get_by(Cympho.Wakes.AgentWake, issue_id: task.id)
+          fields = [:status, :assignee_id, :assigned_role, :checked_out_at, :checkout_run_id]
+          assert Map.take(Cympho.Repo.reload!(task), fields) == Map.take(task, fields)
+        end
+      end
+    end
+
+    test "the checkout transaction reraises a database error that is not a busy lock", %{
+      company: company
+    } do
+      goal_run_suspend_app_dispatcher!()
+
+      mocks = [
+        {Runtime, [], [dispatchable?: fn _issue, _agent -> :ok end]},
+        {Cympho.RuntimeAdmission, [:passthrough],
+         [snapshot: fn _server -> goal_run_open_admission() end]},
+        {Issues, [:passthrough],
+         [
+           checkout_issue: fn _candidate, _agent, _role ->
+             raise Postgrex.Error,
+               postgres: %{code: "40P01", severity: "ERROR", message: "deadlock detected"}
+           end
+         ]},
+        {Orchestrator, [],
+         [
+           start_and_run: fn _, _ -> flunk("must not start") end,
+           whereis: fn _ -> nil end,
+           stop: fn _, _ -> :ok end
+         ]}
+      ]
+
+      with_mocks(mocks) do
+        error =
+          assert_raise Postgrex.Error, fn ->
+            Dispatcher.handle_info({:poll_company, company.id}, State.new())
+          end
+
+        assert error.postgres.code == :deadlock_detected
       end
     end
   end
@@ -3688,7 +3811,7 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
         fn _event, _measurements, metadata, _config ->
           if self() == parent and
                metadata.source in ["companies", "goal_runs", "agents", "issues"] do
-            case Regex.run(~r/\bFOR (?:NO KEY )?UPDATE\b/, metadata.query) do
+            case Regex.run(~r/\bFOR (?:NO KEY )?UPDATE(?: NOWAIT)?\b/, metadata.query) do
               [mode] ->
                 send(parent, {:goal_run_lock_query, tag, {metadata.source, mode}})
 

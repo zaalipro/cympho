@@ -2189,6 +2189,7 @@ defmodule Cympho.Orchestrator.Dispatcher do
                 %{next_retry_at: t} when t > now,
                 Map.get(state.retry_attempts, issue.id)
               ) and
+              not planning_held_by_other?(issue) and
               not locally_saturated?(issue, available_local_slots)
           end)
           |> Enum.map(fn {issue, idx} -> {issue, offset + idx} end)
@@ -2518,6 +2519,24 @@ defmodule Cympho.Orchestrator.Dispatcher do
 
   defp goal_run_exhausted?(_issue, _goal_allowances), do: false
 
+  # D116: the running run's planning task runs only for the CEO GoalRuns.ceo/1 selects.
+  # Any other holder, or none, is skipped quietly: no preflight, checkout or retry strike.
+  # BacklogPlanner's next planning pass returns it to that CEO (reset_run_planning_issue/2);
+  # its wake cooldown can delay that pass.
+  defp planning_held_by_other?(
+         %Issue{origin_type: "backlog_planner", id: id, assignee_id: assignee_id} = issue
+       ) do
+    case GoalRuns.running_run(issue.company_id) do
+      %GoalRun{planning_issue_id: ^id} ->
+        not match?({:ok, %Agent{id: ^assignee_id}}, GoalRuns.ceo(issue.company_id))
+
+      _ ->
+        false
+    end
+  end
+
+  defp planning_held_by_other?(_issue), do: false
+
   defp decrement_goal_allowance(goal_allowances, goal_id) when is_binary(goal_id) do
     if Map.has_key?(goal_allowances, goal_id) do
       Map.update!(goal_allowances, goal_id, &max(&1 - 1, 0))
@@ -2571,7 +2590,7 @@ defmodule Cympho.Orchestrator.Dispatcher do
                 case Cympho.Repo.one(
                        from i in Issue,
                          where: i.id == ^candidate.id,
-                         lock: "FOR UPDATE"
+                         lock: "FOR UPDATE NOWAIT"
                      ) do
                   nil ->
                     {:skip, :issue_missing}
@@ -2604,6 +2623,14 @@ defmodule Cympho.Orchestrator.Dispatcher do
       {:ok, {:skip, _reason} = skip} -> skip
       {:error, reason} -> {:error, reason}
     end
+  rescue
+    # D116: a busy issue is a quiet retry on a later poll, not a missing issue or a strike.
+    # Only this final Issue lock is NOWAIT; the Company wait stays unbounded (D69).
+    error in Postgrex.Error ->
+      case error.postgres do
+        %{code: :lock_not_available} -> {:skip, :issue_busy}
+        _ -> reraise error, __STACKTRACE__
+      end
   end
 
   defp admit_and_checkout(issue, agent, required_role, _goal_allowances) do
