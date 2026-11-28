@@ -594,6 +594,8 @@ defmodule Cympho.Agents do
   Spawns a new agent: creates the agent record and starts its heartbeat process.
   If governance requires approval for agent_hire, creates a BoardApproval instead
   and returns `{:error, :pending_board_approval, approval_id}`.
+  While the company has an open run (running or paused), no vote is opened; the
+  hire goes to the run's seat cap instead.
   Returns {:ok, agent} or {:error, reason}.
   """
   @spec spawn_agent(map(), String.t()) ::
@@ -794,12 +796,21 @@ defmodule Cympho.Agents do
   defp maybe_require_spawn_hire_approval(%Agent{company_id: nil}, _attrs), do: :ok
 
   defp maybe_require_spawn_hire_approval(%Agent{} = parent_agent, attrs) do
-    if BoardApprovals.governance_required?(parent_agent.company_id, "agent_hire") do
-      create_hire_approval(parent_agent.company_id, parent_agent.id, attrs)
-    else
-      :ok
+    cond do
+      # No hire vote opens during a hands-off run: the owner set the seats
+      # for this run (spec 5.4).
+      seat_run_open?(parent_agent.company_id) ->
+        :ok
+
+      BoardApprovals.governance_required?(parent_agent.company_id, "agent_hire") ->
+        create_hire_approval(parent_agent.company_id, parent_agent.id, attrs)
+
+      true ->
+        :ok
     end
   end
+
+  defp seat_run_open?(company_id), do: GoalRuns.active_run(company_id) != nil
 
   defp create_hire_approval(company_id, requester_agent_id, attrs) do
     role = attrs[:role] || attrs["role"]

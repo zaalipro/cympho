@@ -693,6 +693,76 @@ defmodule Cympho.AgentActions.TeamBuildingTest do
                  ceo.id
                )
     end
+
+    test "no hire vote opens while a run is open; after the run the vote is back", %{
+      company: company,
+      ceo: ceo,
+      cto: cto,
+      goal: goal,
+      seats: seats
+    } do
+      {:ok, company} =
+        Companies.execute_company_update(company, %{
+          governance_config:
+            Map.put(company.governance_config || %{}, "required_approvals", ["agent_hire"])
+        })
+
+      run = goal_run!(company, goal, %{max_agents: seats + 3})
+
+      assert {:ok, _hired} =
+               Agents.spawn_agent(
+                 %{name: "Unvoted Marketer", role: :marketer, company_id: company.id},
+                 ceo.id
+               )
+
+      refute Repo.exists?(
+               from a in Cympho.BoardApprovals.BoardApproval,
+                 where: a.company_id == ^company.id and a.category == "agent_hire"
+             )
+
+      run = run |> Ecto.Changeset.change(status: :paused) |> Repo.update!()
+
+      assert {:ok, _paused_hire} =
+               Agents.spawn_agent(
+                 %{name: "Paused Researcher", role: :researcher, company_id: company.id},
+                 cto.id
+               )
+
+      refute Repo.exists?(
+               from a in Cympho.BoardApprovals.BoardApproval,
+                 where: a.company_id == ^company.id and a.category == "agent_hire"
+             )
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      ended_run =
+        run
+        |> Ecto.Changeset.change(
+          status: :ended,
+          stop_reason: :owner_stopped,
+          ended_at: now
+        )
+        |> Repo.update!()
+
+      assert is_nil(ended_run.acknowledged_at)
+      assert GoalRuns.seat_cap(company.id) == seats + 3
+      assert GoalRuns.seats_filled(company.id) == seats + 2
+
+      # A run that is open in another company does not skip this company's vote.
+      other = mission_company!()
+      _other_run = goal_run!(other.company, other.goal)
+
+      assert {:error, :pending_board_approval, approval_id} =
+               Agents.spawn_agent(
+                 %{name: "Voted Researcher", role: :researcher, company_id: company.id},
+                 ceo.id
+               )
+
+      approval = Repo.get!(Cympho.BoardApprovals.BoardApproval, approval_id)
+
+      assert {approval.status, approval.category, approval.company_id,
+              approval.requested_by_agent_id} == {"pending", "agent_hire", company.id, ceo.id}
+    end
   end
 
   describe "delegate" do
