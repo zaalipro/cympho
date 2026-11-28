@@ -961,6 +961,190 @@ defmodule Cympho.AgentActions.TeamBuildingTest do
     end
   end
 
+  describe "approved hire through BoardApprovals" do
+    setup [:start_heartbeat_supervisor, :seat_run_goal]
+
+    test "with no run it hires through execute_approved_hire, with a heartbeat", %{
+      company: company,
+      ceo: ceo
+    } do
+      approval = seat_hire_approval!(company, ceo, "Approved Designer")
+
+      try do
+        assert {:ok, hired} = Cympho.BoardApprovals.execute_approved_action(approval)
+
+        assert hired.board_approval_id == approval.id
+        assert hired.created_by_agent_id == ceo.id
+        assert {:ok, _pid} = Cympho.AgentHeartbeat.whereis(hired.id)
+
+        assert Repo.exists?(
+                 from e in Cympho.BoardApprovals.BoardApprovalEffect,
+                   where: e.board_approval_id == ^approval.id
+               )
+      after
+        seat_stop_company_heartbeats(company.id)
+      end
+    end
+
+    test "at the seat cap it is refused and the approval stays unexecuted", %{
+      company: company,
+      ceo: ceo,
+      goal: goal,
+      seats: seats
+    } do
+      _run = goal_run!(company, goal, %{max_agents: seats})
+      approval = seat_hire_approval!(company, ceo, "Capped Approved Marketer")
+
+      try do
+        assert {:error, {:agent_limit_reached, ^seats, ^seats}} =
+                 Cympho.BoardApprovals.execute_approved_action(approval)
+
+        refute Enum.any?(
+                 Agents.list_agents_by_company(company.id),
+                 &(&1.name == "Capped Approved Marketer")
+               )
+
+        refute Repo.exists?(
+                 from e in Cympho.BoardApprovals.BoardApprovalEffect,
+                   where: e.board_approval_id == ^approval.id
+               )
+      after
+        seat_stop_company_heartbeats(company.id)
+      end
+    end
+
+    test "below the seat cap it hires with one job and a heartbeat", %{
+      company: company,
+      ceo: ceo,
+      goal: goal,
+      seats: seats
+    } do
+      _run = goal_run!(company, goal, %{max_agents: seats + 1})
+
+      approval =
+        seat_agent_hire_approval!(company, ceo, %{
+          "attrs" => %{
+            "name" => "Under-cap Approved Marketer",
+            "role" => "marketer",
+            "company_id" => company.id,
+            "max_concurrent_jobs" => 7
+          },
+          "parent_agent_id" => ceo.id
+        })
+
+      assert approval.requested_by_agent_id == ceo.id
+
+      try do
+        assert {:ok, hired} = Cympho.BoardApprovals.execute_approved_action(approval)
+
+        assert hired.max_concurrent_jobs == 1
+        assert hired.board_approval_id == approval.id
+        assert hired.created_by_agent_id == ceo.id
+        assert {:ok, _pid} = Cympho.AgentHeartbeat.whereis(hired.id)
+        assert GoalRuns.seats_filled(company.id) == seats + 1
+
+        assert Repo.exists?(
+                 from e in Cympho.BoardApprovals.BoardApprovalEffect,
+                   where: e.board_approval_id == ^approval.id
+               )
+      after
+        seat_stop_company_heartbeats(company.id)
+      end
+    end
+
+    test "when the agent already exists without a durable effect it returns :ok without failing or auditing",
+         %{company: company, ceo: ceo} do
+      approval = seat_hire_approval!(company, ceo, "Already Hired Marketer")
+
+      try do
+        assert {:ok, existing} = Cympho.BoardApprovals.execute_approved_action(approval)
+        assert existing.board_approval_id == approval.id
+        assert {:ok, heartbeat_pid} = Cympho.AgentHeartbeat.whereis(existing.id)
+
+        assert {1, _} =
+                 Repo.delete_all(
+                   from e in Cympho.BoardApprovals.BoardApprovalEffect,
+                     where: e.board_approval_id == ^approval.id
+                 )
+
+        require Mock
+        parent = self()
+
+        Mock.with_mock Cympho.GovernanceAuditLogs, [:passthrough],
+          log_action: fn action_type, actor, decision, opts ->
+            send(parent, {:audit_action, action_type})
+            :meck.passthrough([action_type, actor, decision, opts])
+          end do
+          assert :ok == Cympho.BoardApprovals.execute_approved_action(approval)
+        end
+
+        refute_received {:audit_action, "agent_hire_failed"}
+        refute_received {:audit_action, "agent_hire_executed"}
+
+        assert [only_agent] =
+                 Enum.filter(
+                   Agents.list_agents_by_company(company.id),
+                   &(&1.name == "Already Hired Marketer")
+                 )
+
+        assert only_agent.id == existing.id
+        assert only_agent.board_approval_id == approval.id
+        assert {:ok, ^heartbeat_pid} = Cympho.AgentHeartbeat.whereis(existing.id)
+
+        assert Repo.exists?(
+                 from e in Cympho.BoardApprovals.BoardApprovalEffect,
+                   where: e.board_approval_id == ^approval.id
+               )
+      after
+        seat_stop_company_heartbeats(company.id)
+      end
+    end
+
+    test "the owners governed hire executes through BoardApprovals at a full cap", %{
+      company: company,
+      goal: goal,
+      seats: seats
+    } do
+      _run = goal_run!(company, goal, %{max_agents: seats})
+
+      {:ok, company} =
+        Companies.execute_company_update(company, %{
+          governance_config: %{"required_approvals" => ["agent_hire"]}
+        })
+
+      assert Cympho.BoardApprovals.governance_required?(company.id, "agent_hire")
+
+      try do
+        assert {:error, :pending_board_approval, approval_id} =
+                 Agents.create_agent(%{
+                   name: "Governed Owner Marketer",
+                   role: :marketer,
+                   company_id: company.id,
+                   max_concurrent_jobs: 7
+                 })
+
+        approval = Repo.get!(Cympho.BoardApprovals.BoardApproval, approval_id)
+        assert approval.status == "pending"
+        assert is_nil(approval.proposal_data["parent_agent_id"])
+        assert is_nil(approval.requested_by_agent_id)
+        approval = approval |> Ecto.Changeset.change(status: "approved") |> Repo.update!()
+
+        assert {:ok, hired} = Cympho.BoardApprovals.execute_approved_action(approval)
+        assert hired.board_approval_id == approval.id
+        assert hired.max_concurrent_jobs == 7
+        assert {:ok, _pid} = Cympho.AgentHeartbeat.whereis(hired.id)
+        assert GoalRuns.seats_filled(company.id) == seats + 1
+
+        assert Repo.exists?(
+                 from e in Cympho.BoardApprovals.BoardApprovalEffect,
+                   where: e.board_approval_id == ^approval.id
+               )
+      after
+        seat_stop_company_heartbeats(company.id)
+      end
+    end
+  end
+
   describe "delegate" do
     test "CEO can delegate an issue to an engineer", %{
       ceo: ceo,
@@ -1355,5 +1539,12 @@ defmodule Cympho.AgentActions.TeamBuildingTest do
     #{Jason.encode!(%{"actions" => actions})}
     ```
     """
+  end
+
+  defp seat_hire_approval!(company, parent, name) do
+    seat_agent_hire_approval!(company, parent, %{
+      "attrs" => %{"name" => name, "role" => "marketer", "company_id" => company.id},
+      "parent_agent_id" => parent.id
+    })
   end
 end

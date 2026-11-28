@@ -162,31 +162,51 @@ defmodule CymphoWeb.BoardGovernanceApiTest do
           "threshold_type" => "any"
         })
 
-      board_user = create_user()
-      create_membership(board_user, company, "member", true)
+      try do
+        board_user = create_user()
+        create_membership(board_user, company, "member", true)
 
-      {:ok, approval} =
-        BoardApprovals.create_board_approval(%{
-          title: "Agent Hire: Vote Test",
-          category: "agent_hire",
-          company_id: company.id,
-          proposal_data: %{
-            "attrs" => %{
-              "name" => "Voted Agent",
-              "role" => "engineer",
-              "company_id" => company.id
+        {:ok, approval} =
+          BoardApprovals.create_board_approval(%{
+            title: "Agent Hire: Vote Test",
+            category: "agent_hire",
+            company_id: company.id,
+            proposal_data: %{
+              "attrs" => %{
+                "name" => "Voted Agent",
+                "role" => "engineer",
+                "company_id" => company.id
+              }
             }
-          }
-        })
+          })
 
-      {:ok, _vote} = BoardApprovals.cast_vote(approval.id, board_user.id, "approve", "Looks good")
+        {:ok, _vote} =
+          BoardApprovals.cast_vote(approval.id, board_user.id, "approve", "Looks good")
 
-      updated = BoardApprovals.get_board_approval!(approval.id)
-      assert updated.status == "approved"
+        updated = BoardApprovals.get_board_approval!(approval.id)
+        assert updated.status == "approved"
 
-      {:ok, agent} = BoardApprovals.execute_approved_action(updated)
-      assert agent.name == "Voted Agent"
-      assert agent.role == :engineer
+        {:ok, agent} = BoardApprovals.execute_approved_action(updated)
+        assert agent.name == "Voted Agent"
+        assert agent.role == :engineer
+      after
+        import Ecto.Query
+
+        agents =
+          Cympho.Repo.all(from a in Cympho.Agents.Agent, where: a.company_id == ^company.id)
+
+        Enum.each(agents, fn agent ->
+          case Cympho.AgentHeartbeat.whereis(agent.id) do
+            {:ok, pid} ->
+              ref = Process.monitor(pid)
+              Cympho.AgentHeartbeat.stop_for_agent(agent.id)
+              assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 5_000
+
+            :error ->
+              :ok
+          end
+        end)
+      end
     end
 
     test "deny vote with 'all' threshold cast first prevents auto-approve" do
