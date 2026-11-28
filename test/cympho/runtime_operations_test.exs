@@ -1083,6 +1083,201 @@ defmodule Cympho.RuntimeOperationsTest do
              )
     end
 
+    test "summarizes a refused CEO spawn_agent without claiming a hire succeeded" do
+      {:ok, company} =
+        Companies.create_company(%{name: "CEO Refusal Outcome Co", slug: unique_slug()})
+
+      {:ok, ceo} =
+        Agents.create_agent(%{
+          name: "Outcome Cap CEO",
+          role: :ceo,
+          status: :idle,
+          adapter: :process,
+          config: %{"command" => "echo", "model" => "custom"},
+          company_id: company.id
+        })
+
+      {:ok, _engineer} =
+        Agents.create_agent(%{
+          name: "Seat Engineer",
+          role: :engineer,
+          status: :idle,
+          adapter: :process,
+          config: %{"command" => "echo", "model" => "custom"},
+          company_id: company.id
+        })
+
+      {:ok, goal} =
+        Cympho.Goals.create_goal(%{
+          title: "Outcome Seat Cap Goal",
+          company_id: company.id,
+          goal_type: :mission
+        })
+
+      seats = Cympho.GoalRuns.seats_filled(company.id)
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal, %{max_agents: seats})
+
+      {:ok, ceo_issue} =
+        Issues.create_issue(%{
+          title: "Attempt marketer hire at cap",
+          status: :in_progress,
+          priority: :high,
+          assigned_role: "ceo",
+          company_id: company.id,
+          assignee_id: ceo.id
+        })
+
+      assert {:ok,
+              %{
+                results: [
+                  %{
+                    type: "spawn_agent",
+                    refused: "agent_limit_reached",
+                    count: ^seats,
+                    cap: ^seats
+                  }
+                ]
+              }} =
+               AgentActions.execute(ceo_issue, ceo, [
+                 %{"type" => "spawn_agent", "name" => "Blocked Marketer", "role" => "marketer"}
+               ])
+
+      snapshot = RuntimeOperations.snapshot(company.id)
+
+      entry =
+        Enum.find(
+          snapshot.ceo_outcomes.entries,
+          &(&1.issue_title == "Attempt marketer hire at cap" and &1.action_type == "spawn_agent")
+        )
+
+      assert entry != nil
+      assert entry.detail == "Hire refused: every seat is filled."
+      refute entry.detail =~ "Hired"
+      refute entry.detail =~ "Spawned or requested"
+
+      # A refused hire is a blocked signal, not a decomposition.
+      assert {entry.outcome, entry.outcome_label} == {:blocked, "Blocked"}
+      assert snapshot.ceo_outcomes.counts.blocked == 1
+      assert snapshot.ceo_outcomes.counts.decompositions == 0
+
+      # The owner accepting or reopening the task does not turn the refusal into an owner row.
+      assert {:ok, _comment} =
+               Comments.create_comment(%{
+                 body: "Owner accepted the CEO verification update.",
+                 author_type: "user",
+                 author_id: Ecto.UUID.generate(),
+                 issue_id: ceo_issue.id
+               })
+
+      resolved = RuntimeOperations.snapshot(company.id).ceo_outcomes
+
+      assert %{outcome: :blocked, detail: "Hire refused: every seat is filled."} =
+               Enum.find(
+                 resolved.entries,
+                 &(&1.issue_id == ceo_issue.id and &1.action_type == "spawn_agent")
+               )
+
+      assert {resolved.counts.blocked, resolved.counts.owner_acceptances} == {1, 0}
+    end
+
+    test "summarizes a successful CEO spawn_agent as a hire" do
+      {:ok, company} =
+        Companies.create_company(%{name: "CEO Hire Outcome Co", slug: unique_slug()})
+
+      {:ok, ceo} =
+        Agents.create_agent(%{
+          name: "Successful Hire Outcome CEO",
+          role: :ceo,
+          status: :idle,
+          adapter: :process,
+          config: %{"command" => "echo", "model" => "custom"},
+          company_id: company.id
+        })
+
+      {:ok, issue} =
+        Issues.create_issue(%{
+          title: "Successful marketer hire outcome",
+          status: :in_progress,
+          priority: :high,
+          assigned_role: "ceo",
+          company_id: company.id,
+          assignee_id: ceo.id
+        })
+
+      assert {:ok, _activity} =
+               Cympho.Activities.log_activity(%{
+                 issue_id: issue.id,
+                 company_id: company.id,
+                 actor_type: "agent",
+                 actor_id: ceo.id,
+                 action: "agent_action",
+                 metadata: %{
+                   action_type: "spawn_agent",
+                   result: %{type: "spawn_agent", name: "Outcome Marketer", role: "marketer"}
+                 }
+               })
+
+      entry =
+        company.id
+        |> RuntimeOperations.snapshot()
+        |> Map.fetch!(:ceo_outcomes)
+        |> Map.fetch!(:entries)
+        |> Enum.find(&(&1.issue_id == issue.id and &1.action_type == "spawn_agent"))
+
+      assert entry != nil
+      assert entry.detail == "Hired Outcome Marketer as Marketer."
+      assert entry.outcome == :decomposition
+    end
+
+    test "summarizes a pending CEO spawn_agent as a board approval request" do
+      {:ok, company} =
+        Companies.create_company(%{name: "CEO Pending Hire Outcome Co", slug: unique_slug()})
+
+      {:ok, ceo} =
+        Agents.create_agent(%{
+          name: "Pending Hire Outcome CEO",
+          role: :ceo,
+          status: :idle,
+          adapter: :process,
+          config: %{"command" => "echo", "model" => "custom"},
+          company_id: company.id
+        })
+
+      {:ok, issue} =
+        Issues.create_issue(%{
+          title: "Pending marketer hire outcome",
+          status: :in_progress,
+          priority: :high,
+          assigned_role: "ceo",
+          company_id: company.id,
+          assignee_id: ceo.id
+        })
+
+      assert {:ok, _activity} =
+               Cympho.Activities.log_activity(%{
+                 issue_id: issue.id,
+                 company_id: company.id,
+                 actor_type: "agent",
+                 actor_id: ceo.id,
+                 action: "agent_action",
+                 metadata: %{
+                   action_type: "spawn_agent",
+                   result: %{type: "spawn_agent", pending_approval: true}
+                 }
+               })
+
+      entry =
+        company.id
+        |> RuntimeOperations.snapshot()
+        |> Map.fetch!(:ceo_outcomes)
+        |> Map.fetch!(:entries)
+        |> Enum.find(&(&1.issue_id == issue.id and &1.action_type == "spawn_agent"))
+
+      assert entry != nil
+      assert entry.detail == "Hiring request is waiting for board approval."
+      assert entry.outcome == :decomposition
+    end
+
     test "normalizes CEO action execution feedback into recovery detail" do
       {:ok, company} =
         Companies.create_company(%{name: "CEO Action Feedback Co", slug: unique_slug()})
