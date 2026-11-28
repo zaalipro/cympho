@@ -3033,6 +3033,18 @@ defmodule Cympho.AgentActions do
         {:error, :unauthorized_spawn} ->
           {:error, :unauthorized_spawn}
 
+        # A hands-off run's seat cap (spec 5.4). A value, not an error: an
+        # error rolls back the whole batch and counts as a strike, and a seed
+        # in the same batch would be lost.
+        {:error, {:agent_limit_reached, count, cap}} ->
+          _ =
+            system_comment(
+              issue,
+              "Hire refused: #{count} of #{cap} seats are filled. Reuse an agent."
+            )
+
+          {:ok, %{type: "spawn_agent", refused: "agent_limit_reached", count: count, cap: cap}}
+
         {:error, reason} ->
           {:error, {:spawn_agent_failed, reason}}
       end

@@ -6,8 +6,10 @@ defmodule Cympho.AgentActions.TeamBuildingTest do
   alias Cympho.Orchestrator.Dispatcher
   alias Cympho.Wakes.AgentWake
   alias Cympho.GoalRuns
+  alias Cympho.Adapters.MockAdapter
   import Ecto.Query
   import Cympho.GoalRunsFixtures
+  import Mock
 
   setup do
     {:ok,
@@ -763,6 +765,200 @@ defmodule Cympho.AgentActions.TeamBuildingTest do
       assert {approval.status, approval.category, approval.company_id,
               approval.requested_by_agent_id} == {"pending", "agent_hire", company.id, ceo.id}
     end
+
+    test "with two free seats the third spawn_agent is refused as a value and the batch still commits its seed",
+         %{company: company, ceo: ceo, goal: goal, issue: issue, seats: seats} do
+      cap = seats + 2
+      _run = goal_run!(company, goal, %{max_agents: cap})
+
+      actions = [
+        %{"type" => "spawn_agent", "name" => "Batch Marketer", "role" => "marketer"},
+        %{"type" => "spawn_agent", "name" => "Batch Researcher", "role" => "researcher"},
+        %{"type" => "spawn_agent", "name" => "Batch Sales", "role" => "sales_development"},
+        %{
+          "type" => "seed_mission_issues",
+          "goal_id" => goal.id,
+          "initiatives" => [seat_initiative("Seat cap batch initiative")]
+        }
+      ]
+
+      with_mock Cympho.AgentHeartbeat, [:passthrough],
+        start_for_agent: fn _agent_id -> {:ok, self()} end do
+        assert {:ok, %{results: [first, second, refused, seed]}} =
+                 AgentActions.execute(issue, ceo, actions)
+
+        assert %{type: "spawn_agent", agent_id: _first_id} = first
+        assert %{type: "spawn_agent", agent_id: _second_id} = second
+
+        assert refused == %{
+                 type: "spawn_agent",
+                 refused: "agent_limit_reached",
+                 count: cap,
+                 cap: cap
+               }
+
+        assert %{type: "seed_mission_issues", created: [%{issue_id: seeded_id}]} = seed
+        assert Issues.get_issue!(seeded_id).goal_id == goal.id
+
+        refute Enum.any?(Agents.list_agents_by_company(company.id), &(&1.name == "Batch Sales"))
+        assert GoalRuns.seats_filled(company.id) == cap
+
+        assert Enum.any?(
+                 Comments.list_comments(issue.id),
+                 &(&1.body == "Hire refused: #{cap} of #{cap} seats are filled. Reuse an agent.")
+               )
+      end
+    end
+
+    test "a refused hire in a planning turn is no strike: the seed commits and the CEO's count stays 0",
+         %{company: company, ceo: ceo, goal: goal, issue: issue, seats: seats} do
+      MockAdapter.clear()
+      on_exit(fn -> MockAdapter.clear() end)
+
+      unless Process.whereis(Cympho.OrchestratorRegistry) do
+        start_supervised!({Registry, keys: :unique, name: Cympho.OrchestratorRegistry})
+      end
+
+      # Seed new work under this running run's own goal from its planning task.
+      # It remains in_progress and assigned to the CEO after the action loop,
+      # so part 2 must park it or roll back with :seed_planning_issue_not_parked.
+      planning =
+        goal_task!(company, goal, %{
+          title: "Mission Planning",
+          priority: "high",
+          origin_type: "backlog_planner",
+          origin_id: company.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      cap = seats + 2
+      _run = goal_run!(company, goal, %{max_agents: cap, planning_issue_id: planning.id})
+
+      # Module setup checked out `issue` to `ceo` (max_concurrent_jobs: 1);
+      # release it so `ceo` can check out `planning` without hitting :agent_at_capacity.
+      {:ok, _released} = Issues.force_release_issue(issue, :todo)
+      {:ok, planning} = Issues.checkout_issue(planning, ceo, :ceo)
+      on_exit(fn -> File.rm_rf(Cympho.Workspace.workspace_path(planning.id)) end)
+
+      actions = [
+        %{"type" => "spawn_agent", "name" => "Turn Marketer", "role" => "marketer"},
+        %{"type" => "spawn_agent", "name" => "Turn Researcher", "role" => "researcher"},
+        %{"type" => "spawn_agent", "name" => "Turn Sales", "role" => "sales_development"},
+        %{
+          "type" => "seed_mission_issues",
+          "goal_id" => goal.id,
+          "initiatives" => [seat_initiative("Seat cap turn initiative")]
+        }
+      ]
+
+      MockAdapter.script(ceo.id, planning.id, [
+        %{result: %{"content" => [%{"type" => "text", "text" => seat_actions_text(actions)}]}}
+      ])
+
+      with_mocks([
+        {Cympho.Adapters, [:passthrough],
+         [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]},
+        {Cympho.AgentHeartbeat, [:passthrough],
+         [start_for_agent: fn _agent_id -> {:ok, self()} end]}
+      ]) do
+        {:ok, pid} = Cympho.Orchestrator.start_and_run(planning, ceo.id)
+        ref = Process.monitor(pid)
+
+        try do
+          assert_receive {:DOWN, ^ref, :process, ^pid, reason}, 10_000
+          assert reason in [:normal, :noproc]
+        after
+          cleanup_ref = Process.monitor(pid)
+          if Process.alive?(pid), do: Process.exit(pid, :kill)
+          assert_receive {:DOWN, ^cleanup_ref, :process, ^pid, _reason}, 5_000
+        end
+      end
+
+      # A rolled-back batch would count one strike here (orchestrator.ex:1834-1892).
+      assert Repo.get!(Cympho.Agents.Agent, ceo.id).no_progress_failure_count == 0
+
+      latest_run =
+        Repo.one!(
+          from r in Cympho.HeartbeatEngine.Run,
+            where: r.issue_id == ^planning.id,
+            order_by: [desc: r.inserted_at],
+            limit: 1
+        )
+
+      assert latest_run.status == "completed"
+
+      reloaded_planning = Issues.get_issue!(planning.id)
+      assert reloaded_planning.status == :blocked
+      assert is_nil(reloaded_planning.assignee_id)
+      assert reloaded_planning.monitor_state["decomposition_parked"] == true
+
+      assert Enum.any?(
+               Comments.list_comments(planning.id),
+               &(&1.body == "Hire refused: #{cap} of #{cap} seats are filled. Reuse an agent.")
+             )
+
+      assert GoalRuns.seats_filled(company.id) == cap
+
+      assert Repo.exists?(
+               from i in Cympho.Issues.Issue,
+                 where: i.goal_id == ^goal.id and i.title == "Seat cap turn initiative"
+             )
+    end
+
+    test "a CEO hire under a cap stays a contract error and rolls the batch back", %{
+      company: company,
+      ceo: ceo,
+      goal: goal,
+      issue: issue,
+      seats: seats
+    } do
+      _run = goal_run!(company, goal, %{max_agents: seats + 3})
+
+      body = "Earlier write before refused CEO hire #{System.unique_integer([:positive])}"
+
+      assert {:error, {:spawn_agent_failed, :ceo_hire_refused}} =
+               AgentActions.execute(issue, ceo, [
+                 %{"type" => "comment", "body" => body},
+                 %{"type" => "spawn_agent", "name" => "Shadow CEO", "role" => "ceo"}
+               ])
+
+      refute Enum.any?(Comments.list_comments(issue.id), &(&1.body == body))
+      refute Enum.any?(Agents.list_agents_by_company(company.id), &(&1.name == "Shadow CEO"))
+    end
+
+    test "a refusal above the cap names the filled seats first, then the cap, in one system comment",
+         %{company: company, ceo: ceo, goal: goal, issue: issue, seats: seats} do
+      _run = goal_run!(company, goal, %{max_agents: seats})
+
+      # The owner's own hire is never refused, so the seats can exceed the cap.
+      {:ok, _owner_hire} =
+        Agents.create_agent(%{
+          name: "Owner Analyst",
+          role: :researcher,
+          company_id: company.id,
+          adapter: :claude_code
+        })
+
+      assert {:ok, %{results: [refused]}} =
+               AgentActions.execute(issue, ceo, [
+                 %{"type" => "spawn_agent", "name" => "Over Cap Marketer", "role" => "marketer"}
+               ])
+
+      assert refused == %{
+               type: "spawn_agent",
+               refused: "agent_limit_reached",
+               count: seats + 1,
+               cap: seats
+             }
+
+      assert [%{author_type: "system"}] =
+               Enum.filter(
+                 Comments.list_comments(issue.id),
+                 &(&1.body ==
+                     "Hire refused: #{seats + 1} of #{seats} seats are filled. Reuse an agent.")
+               )
+    end
   end
 
   describe "delegate" do
@@ -1139,5 +1335,25 @@ defmodule Cympho.AgentActions.TeamBuildingTest do
       review_deadline: DateTime.utc_now() |> DateTime.add(3600) |> DateTime.truncate(:second)
     })
     |> Repo.insert!()
+  end
+
+  defp seat_initiative(title) do
+    %{
+      "title" => title,
+      "description" =>
+        "Context: activation drops before the aha moment.\nDefinition of done: onboarding path is ready for CTO spec review.\nEvidence to inspect: activation baseline, proposed funnel, and owner-facing success signal.",
+      "role" => "product_manager",
+      "priority" => "high"
+    }
+  end
+
+  defp seat_actions_text(actions) do
+    """
+    Two specialists join and the next initiative is seeded.
+
+    ```cympho-actions
+    #{Jason.encode!(%{"actions" => actions})}
+    ```
+    """
   end
 end
