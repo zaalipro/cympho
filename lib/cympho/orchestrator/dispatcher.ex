@@ -2816,8 +2816,15 @@ defmodule Cympho.Orchestrator.Dispatcher do
          %Cympho.Issues.Issue{id: issue_id, company_id: company_id, assigned_role: role} =
            issue
        ) do
+    run = GoalRuns.running_run(company_id)
+
+    # During a running run the recipient and the wake's role follow the inferred
+    # role, as the hire check does: a task with no role written on it must still
+    # reach the CTO for a delivery role. With no running run nothing changes.
+    role = if run, do: Router.infer_role(issue), else: role
+
     owner =
-      case GoalRuns.running_run(company_id) do
+      case run do
         nil ->
           staffing_owner(company_id, role)
 

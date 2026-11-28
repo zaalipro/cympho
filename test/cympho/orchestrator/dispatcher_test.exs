@@ -3969,6 +3969,73 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
       assert [other_wake] = goal_run_hire_wakes(other.id)
       assert other_wake.agent_id == ceo.id
     end
+
+    test "during a running run a hire for a task with no role written on it goes by its inferred role",
+         %{company: company, goal: goal} do
+      goal_run_suspend_app_dispatcher!()
+      _ceo = goal_run_ceo!(company)
+      _run = goal_run!(company, goal)
+
+      {:ok, cto} =
+        Agents.create_agent(%{
+          name: "Live CTO",
+          role: :cto,
+          status: :idle,
+          company_id: company.id,
+          adapter: :claude_code
+        })
+
+      task = goal_task!(company, goal, %{title: "Run the regression suite", assigned_role: nil})
+      assert is_nil(task.assignee_id)
+      assert is_nil(task.assigned_role)
+      assert Cympho.Orchestrator.Dispatcher.Router.infer_role(task) == :qa_engineer
+
+      Dispatcher.record_dispatch_failure(task, State.new(), :no_agent)
+
+      assert [wake] = goal_run_hire_wakes(task.id)
+      assert wake.agent_id == cto.id
+      assert wake.metadata["missing_role"] == "qa_engineer"
+
+      # The rule is company-wide: work outside the run's goal follows it too.
+      non_goal =
+        goal_task!(company, goal, %{
+          title: "Run the smoke suite",
+          assigned_role: nil,
+          goal_id: nil
+        })
+
+      Dispatcher.record_dispatch_failure(non_goal, State.new(), :no_agent)
+
+      assert [non_goal_wake] = goal_run_hire_wakes(non_goal.id)
+      assert non_goal_wake.agent_id == cto.id
+    end
+
+    test "with no run a hire for a task with no role written on it still goes to the CEO, as today",
+         %{company: company, goal: goal} do
+      goal_run_suspend_app_dispatcher!()
+      ceo = goal_run_ceo!(company)
+      assert is_nil(GoalRuns.active_run(company.id))
+
+      {:ok, _cto} =
+        Agents.create_agent(%{
+          name: "Live CTO",
+          role: :cto,
+          status: :idle,
+          company_id: company.id,
+          adapter: :claude_code
+        })
+
+      task = goal_task!(company, goal, %{title: "Run the regression suite", assigned_role: nil})
+      assert is_nil(task.assignee_id)
+      assert is_nil(task.assigned_role)
+      assert Cympho.Orchestrator.Dispatcher.Router.infer_role(task) == :qa_engineer
+
+      Dispatcher.record_dispatch_failure(task, State.new(), :no_agent)
+
+      assert [wake] = goal_run_hire_wakes(task.id)
+      assert wake.agent_id == ceo.id
+      assert %{"missing_role" => nil} = wake.metadata
+    end
   end
 
   defp collect_dispatched(acc) do
