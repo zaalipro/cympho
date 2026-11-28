@@ -13,6 +13,7 @@ defmodule Cympho.Agents do
   alias Cympho.Issues.Issue
   alias Cympho.HeartbeatEngine.Run
   alias Cympho.HeartbeatEngine
+  alias Cympho.GoalRuns
 
   # Hard upper bound for unscoped agent listings. Real installs have far
   # fewer agents than this; the cap exists to prevent an unbounded `Repo.all`
@@ -598,6 +599,7 @@ defmodule Cympho.Agents do
   @spec spawn_agent(map(), String.t()) ::
           {:ok, Agent.t()}
           | {:error, Ecto.Changeset.t() | atom()}
+          | {:error, {:agent_limit_reached, non_neg_integer(), pos_integer()}}
           | {:error, :pending_board_approval, String.t()}
   def spawn_agent(attrs \\ %{}, parent_agent_id) when is_binary(parent_agent_id) do
     with {:ok, parent_agent} <- get_agent(parent_agent_id),
@@ -623,6 +625,77 @@ defmodule Cympho.Agents do
   end
 
   defp execute_spawn(attrs) do
+    case Ecto.UUID.cast(get_company_id(attrs)) do
+      {:ok, company_id} -> seat_spawn_for_company(attrs, company_id)
+      :error -> seat_insert_with_heartbeat(attrs)
+    end
+  end
+
+  # Locks the company row FOR NO KEY UPDATE on every company-scoped automated
+  # spawn (including no-cap spawns) so two hires cannot claim the last seat and
+  # a concurrent GoalRuns.start/3 cannot commit a stale seat floor (spec 5.4).
+  # Plain FOR UPDATE blocks inserts referencing the company and can deadlock
+  # with a transaction holding an issue lock before making such an insert.
+  # Refusals return as plain values: inside a CEO action batch this transaction
+  # is not a savepoint, so Repo.rollback would abort the whole batch.
+  defp seat_spawn_for_company(attrs, company_id) do
+    result =
+      Repo.transaction(fn ->
+        company =
+          Repo.one(
+            from c in Cympho.Companies.Company,
+              where: c.id == ^company_id,
+              lock: "FOR NO KEY UPDATE"
+          )
+
+        if company do
+          attrs = seat_apply_open_run_job_limit(attrs, company_id)
+
+          case GoalRuns.seat_cap(company_id) do
+            cap when is_integer(cap) ->
+              if seat_ceo_hire?(attrs) do
+                {:error, :ceo_hire_refused}
+              else
+                filled = GoalRuns.seats_filled(company_id)
+
+                if filled >= cap,
+                  do: {:error, {:agent_limit_reached, filled, cap}},
+                  else: seat_insert_with_heartbeat(attrs)
+              end
+
+            nil ->
+              seat_insert_with_heartbeat(attrs)
+          end
+        else
+          seat_insert_with_heartbeat(attrs)
+        end
+      end)
+
+    case result do
+      {:ok, value} -> value
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # During an open run each automated hire works one task at a time (spec 5.4);
+  # the schema default is 3. This covers agent-requested approved JSON hires
+  # and direct spawns while preserving attr key types; owner hires bypass it.
+  defp seat_apply_open_run_job_limit(attrs, company_id) do
+    if GoalRuns.active_run(company_id) != nil do
+      key =
+        if is_map_key(attrs, :company_id) or is_map_key(attrs, :role),
+          do: :max_concurrent_jobs,
+          else: "max_concurrent_jobs"
+
+      Map.put(attrs, key, 1)
+    else
+      attrs
+    end
+  end
+
+  defp seat_ceo_hire?(attrs), do: Agent.normalize_role(attrs[:role] || attrs["role"]) == :ceo
+
+  defp seat_insert_with_heartbeat(attrs) do
     case do_create_agent(attrs) do
       {:ok, agent} ->
         case Cympho.AgentHeartbeat.start_for_agent(agent.id) do
@@ -650,7 +723,10 @@ defmodule Cympho.Agents do
     # Idempotency check: ensure we don't create duplicate agents
     case Repo.get_by(Agent, board_approval_id: board_approval_id) do
       nil ->
-        attrs = proposal_data["attrs"] || %{}
+        attrs =
+          proposal_data["attrs"] || proposal_data["agent_attrs"] ||
+            proposal_data["agent_params"] || %{}
+
         parent_agent_id = proposal_data["parent_agent_id"]
 
         # Proposal data comes from JSON so keys are strings; keep them strings
@@ -664,12 +740,26 @@ defmodule Cympho.Agents do
             Map.put(attrs, "board_approval_id", board_approval_id)
           end
 
-        execute_spawn(child_attrs)
+        if seat_owner_hire?(board_approval_id, parent_agent_id) do
+          seat_insert_with_heartbeat(child_attrs)
+        else
+          execute_spawn(child_attrs)
+        end
 
       %Agent{} = _existing_agent ->
         # Agent already created for this approval
         {:error, :already_executed}
     end
+  end
+
+  # A missing parent alone does not prove owner origin: require the approval row
+  # and its nil requester too. A missing approval stays on the automated path.
+  defp seat_owner_hire?(board_approval_id, parent_agent_id) do
+    is_nil(parent_agent_id) and
+      Repo.exists?(
+        from a in Cympho.BoardApprovals.BoardApproval,
+          where: a.id == ^board_approval_id and is_nil(a.requested_by_agent_id)
+      )
   end
 
   @doc """

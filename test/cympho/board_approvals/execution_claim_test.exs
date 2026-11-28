@@ -407,5 +407,216 @@ defmodule Cympho.BoardApprovals.ExecutionClaimTest do
       assert Repo.aggregate(BoardApprovalEffect, :count) == 0
       assert Repo.aggregate(Budget, :count) == 0
     end
+
+    test "cap refusal through the executor leaves the agent uncreated and effect unexecuted", %{
+      company: company
+    } do
+      on_exit(fn -> seat_stop_company_heartbeats(company.id) end)
+
+      {:ok, ceo} =
+        Agents.create_agent(%{
+          name: "Claim CEO",
+          role: :ceo,
+          status: :idle,
+          company_id: company.id
+        })
+
+      {:ok, _engineer} =
+        Agents.create_agent(%{
+          name: "Claim Seat Engineer",
+          role: :engineer,
+          status: :idle,
+          company_id: company.id
+        })
+
+      {:ok, goal} =
+        Cympho.Goals.create_goal(%{
+          title: "Executor Seat Goal",
+          company_id: company.id,
+          goal_type: :mission
+        })
+
+      seats = Cympho.GoalRuns.seats_filled(company.id)
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal, %{max_agents: seats})
+
+      approval =
+        approved_approval(company, %{
+          requested_by_agent_id: ceo.id,
+          proposal_data: %{
+            "attrs" => %{
+              "name" => "Executor Capped Engineer",
+              "role" => "engineer",
+              "company_id" => company.id
+            },
+            "parent_agent_id" => ceo.id
+          }
+        })
+
+      assert {:noreply, _state} =
+               Cympho.BoardApprovals.BoardApprovalActionExecutor.handle_info(
+                 {:board_approval_resolved, approval},
+                 %{initial_recovery?: false}
+               )
+
+      refute Enum.any?(
+               Agents.list_agents_by_company(company.id),
+               &(&1.name == "Executor Capped Engineer")
+             )
+
+      refute Repo.exists?(
+               from e in BoardApprovalEffect,
+                 where: e.board_approval_id == ^approval.id
+             )
+
+      assert reload(approval).execution_state == "claimed"
+    end
+
+    test "the owners governed hire executes at a full cap without the one-job limit", %{
+      company: company
+    } do
+      on_exit(fn -> seat_stop_company_heartbeats(company.id) end)
+
+      {:ok, _ceo} =
+        Agents.create_agent(%{name: "Owner Claim CEO", role: :ceo, company_id: company.id})
+
+      {:ok, _engineer} =
+        Agents.create_agent(%{
+          name: "Owner Claim Seat",
+          role: :engineer,
+          company_id: company.id
+        })
+
+      {:ok, goal} =
+        Cympho.Goals.create_goal(%{
+          title: "Owner Executor Seat Goal",
+          company_id: company.id,
+          goal_type: :mission
+        })
+
+      seats = Cympho.GoalRuns.seats_filled(company.id)
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal, %{max_agents: seats})
+
+      {:ok, company} =
+        Companies.execute_company_update(company, %{
+          governance_config: %{"required_approvals" => ["agent_hire"]}
+        })
+
+      assert BoardApprovals.governance_required?(company.id, "agent_hire")
+
+      assert {:error, :pending_board_approval, approval_id} =
+               Agents.create_agent(%{
+                 name: "Governed Owner Engineer",
+                 role: :engineer,
+                 company_id: company.id,
+                 max_concurrent_jobs: 7
+               })
+
+      approval = Repo.get!(BoardApproval, approval_id)
+      assert approval.status == "pending"
+      assert is_nil(approval.proposal_data["parent_agent_id"])
+      assert is_nil(approval.requested_by_agent_id)
+      approval = approval |> Ecto.Changeset.change(status: "approved") |> Repo.update!()
+
+      assert {:noreply, _state} =
+               Cympho.BoardApprovals.BoardApprovalActionExecutor.handle_info(
+                 {:board_approval_resolved, approval},
+                 %{initial_recovery?: false}
+               )
+
+      hired = Repo.get_by!(Cympho.Agents.Agent, board_approval_id: approval.id)
+      assert hired.name == "Governed Owner Engineer"
+      assert hired.board_approval_id == approval.id
+      assert hired.max_concurrent_jobs == 7
+      assert {:ok, _pid} = Cympho.AgentHeartbeat.whereis(hired.id)
+      assert Cympho.GoalRuns.seats_filled(company.id) == seats + 1
+
+      assert Repo.exists?(
+               from e in BoardApprovalEffect, where: e.board_approval_id == ^approval.id
+             )
+
+      assert reload(approval).execution_state == "executed"
+    end
+
+    test "executor accepts a proposed agent_attrs hire below the cap", %{company: company} do
+      on_exit(fn -> seat_stop_company_heartbeats(company.id) end)
+
+      {:ok, ceo} =
+        Agents.create_agent(%{name: "Proposed Claim CEO", role: :ceo, company_id: company.id})
+
+      {:ok, _engineer} =
+        Agents.create_agent(%{
+          name: "Proposed Claim Seat",
+          role: :engineer,
+          company_id: company.id
+        })
+
+      {:ok, goal} =
+        Cympho.Goals.create_goal(%{
+          title: "Proposed Executor Seat Goal",
+          company_id: company.id,
+          goal_type: :mission
+        })
+
+      seats = Cympho.GoalRuns.seats_filled(company.id)
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal, %{max_agents: seats + 1})
+
+      {:ok, company} =
+        Companies.execute_company_update(company, %{
+          governance_config: %{"required_approvals" => ["agent_hire"]}
+        })
+
+      assert BoardApprovals.governance_required?(company.id, "agent_hire")
+
+      attrs = %{
+        "name" => "Proposed Executor Marketer",
+        "role" => "marketer",
+        "company_id" => company.id,
+        "max_concurrent_jobs" => 7
+      }
+
+      assert {:ok, proposed} = BoardApprovals.propose_agent_hire(company.id, attrs, ceo)
+      approval = Repo.get!(BoardApproval, proposed.id)
+      assert approval.status == "pending"
+      assert approval.proposal_data["agent_attrs"] == attrs
+      refute Map.has_key?(approval.proposal_data, "attrs")
+      assert approval.requested_by_agent_id == ceo.id
+      assert is_nil(approval.proposal_data["parent_agent_id"])
+      approval = approval |> Ecto.Changeset.change(status: "approved") |> Repo.update!()
+
+      assert {:noreply, _state} =
+               Cympho.BoardApprovals.BoardApprovalActionExecutor.handle_info(
+                 {:board_approval_resolved, approval},
+                 %{initial_recovery?: false}
+               )
+
+      hired = Repo.get_by!(Cympho.Agents.Agent, board_approval_id: approval.id)
+      assert hired.name == attrs["name"]
+      assert hired.board_approval_id == approval.id
+      assert hired.max_concurrent_jobs == 1
+      assert {:ok, _pid} = Cympho.AgentHeartbeat.whereis(hired.id)
+      assert Cympho.GoalRuns.seats_filled(company.id) == seats + 1
+
+      assert Repo.exists?(
+               from e in BoardApprovalEffect, where: e.board_approval_id == ^approval.id
+             )
+
+      assert reload(approval).execution_state == "executed"
+    end
+  end
+
+  defp seat_stop_company_heartbeats(company_id) do
+    agents = Repo.all(from a in Cympho.Agents.Agent, where: a.company_id == ^company_id)
+
+    Enum.each(agents, fn agent ->
+      case Cympho.AgentHeartbeat.whereis(agent.id) do
+        {:ok, pid} ->
+          ref = Process.monitor(pid)
+          Cympho.AgentHeartbeat.stop_for_agent(agent.id)
+          assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 5_000
+
+        :error ->
+          :ok
+      end
+    end)
   end
 end

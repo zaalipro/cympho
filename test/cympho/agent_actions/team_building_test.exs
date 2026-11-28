@@ -5,7 +5,9 @@ defmodule Cympho.AgentActions.TeamBuildingTest do
   alias Cympho.HeartbeatEngine.WakeupQueue
   alias Cympho.Orchestrator.Dispatcher
   alias Cympho.Wakes.AgentWake
+  alias Cympho.GoalRuns
   import Ecto.Query
+  import Cympho.GoalRunsFixtures
 
   setup do
     {:ok,
@@ -309,6 +311,387 @@ defmodule Cympho.AgentActions.TeamBuildingTest do
 
       assert {:error, :unauthorized_spawn} =
                AgentActions.execute(cto_issue, cto, actions)
+    end
+  end
+
+  describe "seat cap during a hands-off run" do
+    setup [:start_heartbeat_supervisor, :seat_run_goal]
+
+    test "a hire below the cap succeeds and the next hire at the cap is refused as a value", %{
+      company: company,
+      ceo: ceo,
+      goal: goal,
+      seats: seats
+    } do
+      cap = seats + 1
+      _run = goal_run!(company, goal, %{max_agents: cap})
+
+      assert {:ok, hired} =
+               Agents.spawn_agent(
+                 %{name: "Seat Marketer", role: :marketer, company_id: company.id},
+                 ceo.id
+               )
+
+      assert GoalRuns.seats_filled(company.id) == cap
+
+      assert {:ok, {:error, {:agent_limit_reached, ^cap, ^cap}}} =
+               Repo.transaction(fn ->
+                 Agents.spawn_agent(
+                   %{name: "Seat Researcher", role: :researcher, company_id: company.id},
+                   ceo.id
+                 )
+               end)
+
+      refute Enum.any?(Agents.list_agents_by_company(company.id), &(&1.name == "Seat Researcher"))
+
+      Cympho.AgentHeartbeat.stop_for_agent(hired.id)
+    end
+
+    test "a CEO hire is refused under a cap", %{
+      company: company,
+      ceo: ceo,
+      goal: goal,
+      seats: seats
+    } do
+      _run = goal_run!(company, goal, %{max_agents: seats + 3})
+
+      assert {:ok, {:error, :ceo_hire_refused}} =
+               Repo.transaction(fn ->
+                 Agents.spawn_agent(
+                   %{name: "Second CEO", role: :ceo, company_id: company.id},
+                   ceo.id
+                 )
+               end)
+
+      # An approved JSON hire names its role as a string; it is refused the same way.
+      approval =
+        seat_agent_hire_approval!(company, ceo, %{
+          "attrs" => %{"name" => "Approved CEO", "role" => "ceo", "company_id" => company.id},
+          "parent_agent_id" => ceo.id
+        })
+
+      assert {:error, :ceo_hire_refused} =
+               Agents.execute_approved_hire(approval.id, approval.proposal_data)
+
+      assert [_only_ceo] =
+               Enum.filter(Agents.list_agents_by_company(company.id), &(&1.role == :ceo))
+    end
+
+    test "an approved hire at the cap is refused and creates no agent", %{
+      company: company,
+      ceo: ceo,
+      goal: goal,
+      seats: seats
+    } do
+      _run = goal_run!(company, goal, %{max_agents: seats})
+
+      approval =
+        seat_agent_hire_approval!(company, ceo, %{
+          "attrs" => %{
+            "name" => "Approved Marketer",
+            "role" => "marketer",
+            "company_id" => company.id
+          },
+          "parent_agent_id" => ceo.id
+        })
+
+      # Both persisted requester and proposal parent establish agent origin.
+      assert approval.requested_by_agent_id == ceo.id
+      assert approval.proposal_data["parent_agent_id"] == ceo.id
+
+      assert {:error, {:agent_limit_reached, ^seats, ^seats}} =
+               Agents.execute_approved_hire(approval.id, approval.proposal_data)
+
+      refute Enum.any?(
+               Agents.list_agents_by_company(company.id),
+               &(&1.name == "Approved Marketer")
+             )
+
+      # The proposal's parent alone keeps it an agent-requested hire.
+      parent_only =
+        approval |> Ecto.Changeset.change(requested_by_agent_id: nil) |> Repo.update!()
+
+      assert {:error, {:agent_limit_reached, ^seats, ^seats}} =
+               Agents.execute_approved_hire(parent_only.id, parent_only.proposal_data)
+
+      # The third proposal shape is read too.
+      assert {:error, {:agent_limit_reached, ^seats, ^seats}} =
+               Agents.execute_approved_hire(approval.id, %{
+                 "agent_params" => approval.proposal_data["attrs"],
+                 "parent_agent_id" => ceo.id
+               })
+    end
+
+    test "an approved hire with no parent but an agent requester stays capped", %{
+      company: company,
+      ceo: ceo,
+      goal: goal,
+      seats: seats
+    } do
+      _run = goal_run!(company, goal, %{max_agents: seats})
+
+      approval =
+        seat_agent_hire_approval!(company, ceo, %{
+          "attrs" => %{
+            "name" => "Requester Only Marketer",
+            "role" => "marketer",
+            "company_id" => company.id
+          },
+          "parent_agent_id" => nil
+        })
+
+      # The persisted requester alone makes this an agent-requested hire.
+      assert approval.requested_by_agent_id == ceo.id
+      assert is_nil(approval.proposal_data["parent_agent_id"])
+
+      assert {:error, {:agent_limit_reached, ^seats, ^seats}} =
+               Agents.execute_approved_hire(approval.id, approval.proposal_data)
+
+      refute Repo.exists?(
+               from a in Cympho.Agents.Agent, where: a.board_approval_id == ^approval.id
+             )
+
+      # An id that names no approval row is not exempt either.
+      assert {:error, {:agent_limit_reached, ^seats, ^seats}} =
+               Agents.execute_approved_hire(Ecto.UUID.generate(), approval.proposal_data)
+    end
+
+    test "a missing company preserves the spawn changeset error", %{
+      company: company,
+      ceo: ceo
+    } do
+      refute Cympho.BoardApprovals.governance_required?(company.id, "agent_hire")
+      missing_company_id = Ecto.UUID.generate()
+      refute Repo.get(Cympho.Companies.Company, missing_company_id)
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Agents.spawn_agent(
+                 %{
+                   name: "Missing Company Marketer",
+                   role: :marketer,
+                   company_id: missing_company_id
+                 },
+                 ceo.id
+               )
+
+      assert "must belong to the same company" in errors_on(changeset).created_by_agent_id
+    end
+
+    test "the cap holds after the run ends until it is acknowledged", %{
+      company: company,
+      ceo: ceo,
+      goal: goal,
+      seats: seats
+    } do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          ended_at: now,
+          max_agents: seats
+        })
+
+      attrs = %{name: "Late Marketer", role: :marketer, company_id: company.id}
+
+      assert {:error, {:agent_limit_reached, ^seats, ^seats}} = Agents.spawn_agent(attrs, ceo.id)
+
+      run |> Ecto.Changeset.change(acknowledged_at: now) |> Repo.update!()
+
+      assert {:ok, hired} = Agents.spawn_agent(attrs, ceo.id)
+
+      # No cap any more: a CEO hire is allowed again, as before the run.
+      assert {:ok, _second_ceo} =
+               Agents.spawn_agent(
+                 %{name: "Second CEO", role: :ceo, company_id: company.id},
+                 ceo.id
+               )
+
+      Cympho.AgentHeartbeat.stop_for_agent(hired.id)
+    end
+
+    test "a hire during an open run works one task at a time; without a run it keeps 3", %{
+      company: company,
+      ceo: ceo,
+      goal: goal,
+      seats: seats
+    } do
+      assert {:ok, before_run} =
+               Agents.spawn_agent(
+                 %{name: "Pre-run Marketer", role: :marketer, company_id: company.id},
+                 ceo.id
+               )
+
+      assert before_run.max_concurrent_jobs == 3
+
+      run = goal_run!(company, goal, %{max_agents: seats + 3})
+
+      for status <- [:running, :paused] do
+        run |> Ecto.Changeset.change(status: status) |> Repo.update!()
+
+        assert {:ok, during_run} =
+                 Agents.spawn_agent(
+                   %{
+                     name: "Run Researcher #{status}",
+                     role: :researcher,
+                     company_id: company.id,
+                     max_concurrent_jobs: 8
+                   },
+                   ceo.id
+                 )
+
+        assert during_run.max_concurrent_jobs == 1
+      end
+
+      seat_stop_company_heartbeats(company.id)
+    end
+
+    test "an approved hire during an open run works one task at a time", %{
+      company: company,
+      ceo: ceo,
+      goal: goal,
+      seats: seats
+    } do
+      run = goal_run!(company, goal, %{max_agents: seats + 2})
+
+      for status <- [:running, :paused] do
+        run |> Ecto.Changeset.change(status: status) |> Repo.update!()
+
+        approval =
+          seat_agent_hire_approval!(company, ceo, %{
+            "attrs" => %{
+              "name" => "Approved Open Run Marketer #{status}",
+              "role" => "marketer",
+              "company_id" => company.id,
+              "max_concurrent_jobs" => 8
+            },
+            "parent_agent_id" => ceo.id
+          })
+
+        # Both fields make this agent-requested, never an exempt owner hire.
+        assert approval.requested_by_agent_id == ceo.id
+        assert approval.proposal_data["parent_agent_id"] == ceo.id
+        assert {:ok, hired} = Agents.execute_approved_hire(approval.id, approval.proposal_data)
+        assert hired.max_concurrent_jobs == 1
+      end
+
+      seat_stop_company_heartbeats(company.id)
+    end
+
+    test "a hire below an ended unacknowledged cap keeps its explicit job limit", %{
+      company: company,
+      ceo: ceo,
+      goal: goal,
+      seats: seats
+    } do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      cap = seats + 1
+
+      run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          ended_at: now,
+          max_agents: cap
+        })
+
+      assert is_nil(run.acknowledged_at)
+      assert GoalRuns.seat_cap(company.id) == cap
+      assert is_nil(GoalRuns.active_run(company.id))
+
+      assert {:ok, hired} =
+               Agents.spawn_agent(
+                 %{
+                   name: "Ended Run Marketer",
+                   role: :marketer,
+                   company_id: company.id,
+                   max_concurrent_jobs: 7
+                 },
+                 ceo.id
+               )
+
+      assert hired.max_concurrent_jobs == 7
+      assert GoalRuns.seats_filled(company.id) == cap
+    end
+
+    test "seat_cap/1 uses the newest run by start time, never bypassed by UUID order", %{
+      company: company,
+      ceo: ceo,
+      goal: goal,
+      seats: seats
+    } do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      _older_unacknowledged =
+        goal_run!(company, goal, %{
+          id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(now, -3600, :second),
+          ended_at: DateTime.add(now, -3500, :second),
+          max_agents: seats
+        })
+
+      _newer_acknowledged =
+        goal_run!(company, goal, %{
+          id: "00000000-0000-4000-8000-000000000001",
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(now, -1800, :second),
+          ended_at: DateTime.add(now, -1700, :second),
+          acknowledged_at: DateTime.add(now, -1600, :second),
+          max_agents: seats
+        })
+
+      assert {:ok, uncapped_hire} =
+               Agents.spawn_agent(
+                 %{name: "UUID Order Uncapped", role: :marketer, company_id: company.id},
+                 ceo.id
+               )
+
+      Cympho.AgentHeartbeat.stop_for_agent(uncapped_hire.id)
+
+      new_seats = seats + 1
+
+      _newer_still_unacknowledged =
+        goal_run!(company, goal, %{
+          id: "00000000-0000-4000-8000-000000000002",
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(now, -60, :second),
+          ended_at: DateTime.add(now, -30, :second),
+          max_agents: new_seats
+        })
+
+      assert {:error, {:agent_limit_reached, ^new_seats, ^new_seats}} =
+               Agents.spawn_agent(
+                 %{name: "UUID Order Refused", role: :researcher, company_id: company.id},
+                 ceo.id
+               )
+    end
+
+    test "the owner's own new agent is counted but never refused", %{
+      company: company,
+      ceo: ceo,
+      goal: goal,
+      seats: seats
+    } do
+      _run = goal_run!(company, goal, %{max_agents: seats})
+
+      assert {:ok, _owner_hire} =
+               Agents.create_agent(%{name: "Owner Hire", role: :engineer, company_id: company.id})
+
+      assert GoalRuns.seats_filled(company.id) == seats + 1
+
+      # Above the cap an automated hire is refused with the real count, then the cap.
+      filled = seats + 1
+
+      assert {:error, {:agent_limit_reached, ^filled, ^seats}} =
+               Agents.spawn_agent(
+                 %{name: "Over Cap Marketer", role: :marketer, company_id: company.id},
+                 ceo.id
+               )
     end
   end
 
@@ -649,5 +1032,42 @@ defmodule Cympho.AgentActions.TeamBuildingTest do
     Restart packet: resume from the conflicting spec lines and either update scope or delegate a clarified implementation.
     """
     |> String.trim()
+  end
+
+  defp seat_run_goal(%{company: company}) do
+    on_exit(fn -> seat_stop_company_heartbeats(company.id) end)
+    goal = Repo.get_by!(Cympho.Goals.Goal, company_id: company.id, goal_type: :mission)
+
+    %{goal: goal, seats: GoalRuns.seats_filled(company.id)}
+  end
+
+  defp seat_stop_company_heartbeats(company_id) do
+    agents = Repo.all(from a in Cympho.Agents.Agent, where: a.company_id == ^company_id)
+
+    Enum.each(agents, fn agent ->
+      case Cympho.AgentHeartbeat.whereis(agent.id) do
+        {:ok, pid} ->
+          ref = Process.monitor(pid)
+          Cympho.AgentHeartbeat.stop_for_agent(agent.id)
+          assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 5_000
+
+        :error ->
+          :ok
+      end
+    end)
+  end
+
+  defp seat_agent_hire_approval!(company, requester, proposal_data) do
+    %Cympho.BoardApprovals.BoardApproval{}
+    |> Cympho.BoardApprovals.BoardApproval.changeset(%{
+      title: "Agent-requested seat hire",
+      category: "agent_hire",
+      status: "approved",
+      company_id: company.id,
+      requested_by_agent_id: requester.id,
+      proposal_data: proposal_data,
+      review_deadline: DateTime.utc_now() |> DateTime.add(3600) |> DateTime.truncate(:second)
+    })
+    |> Repo.insert!()
   end
 end
