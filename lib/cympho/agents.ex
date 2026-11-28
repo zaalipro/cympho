@@ -1462,8 +1462,16 @@ defmodule Cympho.Agents do
   @doc """
   Pauses an agent by setting runtime and governance status to paused.
 
-  `paused_by_user_id:` records the person who paused it; without one the pause
-  is automatic (a breaker or a hard stop) and becomes an owner item.
+  `paused_by_user_id:` records the person who paused it. Omitting it or passing
+  nil keeps the locked row's marker. With no marker the pause is automatic
+  (a breaker or a hard stop) and becomes an owner item. The new pause still
+  sets `paused_at`, `pause_reason` and `governance_reasoning`.
+
+  `rehome?: false` leaves the agent's assigned work and its wakes where they
+  are. It does not stop running issue controllers, log rehome activity, wake
+  a manager or nudge dispatch. The pause broadcast, owner-attention update and
+  opt-in `work_stopped` notification are unchanged.
+  The default, `true`, rehomes the queue through `RehomePaused`.
   """
   def pause_agent(%Agent{} = agent) do
     pause_agent(agent, "Agent paused")
@@ -1479,6 +1487,12 @@ defmodule Cympho.Agents do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
 
     with_nonterminated_agent(agent, fn locked ->
+      paused_by_user_id =
+        case Keyword.get(opts, :paused_by_user_id) do
+          nil -> locked.paused_by_user_id
+          id -> id
+        end
+
       locked
       |> Ecto.Changeset.change(%{
         status: :paused,
@@ -1486,13 +1500,15 @@ defmodule Cympho.Agents do
         governance_reasoning: reason,
         paused_at: now,
         pause_reason: reason,
-        paused_by_user_id: Keyword.get(opts, :paused_by_user_id)
+        paused_by_user_id: paused_by_user_id
       })
       |> Repo.update()
     end)
     |> case do
       {:ok, updated} ->
-        _ = Cympho.Issues.RehomePaused.rehome_for_paused_agent(updated, reason: reason)
+        if Keyword.get(opts, :rehome?, true) do
+          _ = Cympho.Issues.RehomePaused.rehome_for_paused_agent(updated, reason: reason)
+        end
 
         Cympho.PubSubGuard.company_broadcast(
           updated.company_id,

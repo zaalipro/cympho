@@ -124,6 +124,16 @@ defmodule Cympho.Notifications.AlertEventsTest do
       refute_email(ctx.outsider)
     end
 
+    test "keeping the queue still emails work stopped", ctx do
+      reason = "3 failed attempts in a row on AL-1"
+      assert {:ok, _} = Agents.pause_agent(ctx.agent, reason, rehome?: false)
+
+      assert Repo.get!(Issue, ctx.issue.id).assignee_id == ctx.agent.id
+      assert_email(ctx.chooser, "Ravi was paused")
+      refute_email(ctx.quiet)
+      refute_email(ctx.outsider)
+    end
+
     test "spending at the warning line and at the limit emails spend threshold", ctx do
       Repo.insert!(%BudgetPolicy{
         company_id: ctx.company.id,

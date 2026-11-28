@@ -388,6 +388,22 @@ defmodule Cympho.CompanyPauseResumeTest do
       end
     end
 
+    test "forgets a person's pause that landed on a company-paused agent", %{company: company} do
+      agent = Agents.list_agents_by_company(company.id) |> hd()
+      {:ok, _} = Companies.pause_company(company, "setup pause")
+
+      # A stale page: the person's Pause reaches a row the company already paused.
+      assert {:ok, _} =
+               Agents.pause_agent(agent, "Agent paused", paused_by_user_id: Ecto.UUID.generate())
+
+      {:ok, _} = Companies.resume_company(Companies.get_company!(company.id))
+
+      resumed = Repo.get!(Agent, agent.id)
+      assert resumed.status == :idle
+      assert resumed.governance_status == "active"
+      assert resumed.paused_by_user_id == nil
+    end
+
     test "broadcasts company_resumed event", %{company: company} do
       {:ok, _} = Companies.pause_company(company, "setup pause")
 

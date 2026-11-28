@@ -421,6 +421,8 @@ defmodule Cympho.Companies do
       status: previous_agent_status(marker),
       paused_at: nil,
       pause_reason: marker["previous_pause_reason"],
+      # Active again: a person's pause that landed on this row meanwhile is over.
+      paused_by_user_id: nil,
       runtime_config: runtime_config
     }
 

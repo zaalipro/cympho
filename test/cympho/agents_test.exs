@@ -201,6 +201,108 @@ defmodule Cympho.AgentsTest do
     end
   end
 
+  describe "pause_agent/3 rehome?" do
+    setup [:create_company, :create_agent]
+
+    @no_progress_pause_reason "No-progress circuit breaker paused this agent after 3 " <>
+                                "consecutive no-progress turns. Fix its instructions, " <>
+                                "runtime profile, or model choice, then resume the agent."
+
+    test "rehome?: false keeps the agent's queue and wakes in place", %{
+      company: company,
+      agent: agent
+    } do
+      alias Cympho.Issues
+      alias Cympho.Wakes
+      alias Cympho.Wakes.AgentWake
+
+      {:ok, todo} =
+        Issues.create_issue(%{
+          title: "Queued work",
+          company_id: company.id,
+          status: :todo,
+          assignee_id: agent.id
+        })
+
+      {:ok, wake} =
+        Wakes.do_wake_agent(agent.id, todo.id, "manual_dispatch", "system", nil, %{
+          "source" => "test"
+        })
+
+      assert {:ok, paused} = Agents.pause_agent(agent, @no_progress_pause_reason, rehome?: false)
+
+      assert paused.status == :paused
+      assert paused.pause_reason == @no_progress_pause_reason
+      assert paused.paused_by_user_id == nil
+
+      stored = Repo.get!(Agent, agent.id)
+      assert stored.status == :paused
+      assert stored.governance_status == "paused"
+      assert %DateTime{} = stored.paused_at
+      assert stored.pause_reason == @no_progress_pause_reason
+
+      kept = Issues.get_issue!(todo.id)
+      assert kept.assignee_id == agent.id
+      assert kept.status == :todo
+      assert Repo.get!(AgentWake, wake.id).status == "pending"
+    end
+
+    test "rehome?: true rehomes the queue, as the default does", %{
+      company: company,
+      agent: agent
+    } do
+      alias Cympho.Issues
+      alias Cympho.Wakes
+      alias Cympho.Wakes.AgentWake
+
+      {:ok, todo} =
+        Issues.create_issue(%{
+          title: "Queued work",
+          company_id: company.id,
+          status: :todo,
+          assignee_id: agent.id
+        })
+
+      {:ok, wake} =
+        Wakes.do_wake_agent(agent.id, todo.id, "manual_dispatch", "system", nil, %{
+          "source" => "test"
+        })
+
+      assert {:ok, _paused} = Agents.pause_agent(agent, @no_progress_pause_reason, rehome?: true)
+
+      assert Issues.get_issue!(todo.id).assignee_id == nil
+      assert Repo.get!(AgentWake, wake.id).status == "cancelled"
+    end
+
+    test "a late breaker preserves the owner's pause marker", %{agent: agent} do
+      owner_id = Ecto.UUID.generate()
+      assert {:ok, _} = Agents.pause_agent(agent, "Agent paused", paused_by_user_id: owner_id)
+      assert Repo.get!(Agent, agent.id).paused_by_user_id == owner_id
+
+      # An older time on the row shows that the breaker's pause sets its own.
+      earlier = ~U[2026-01-01 00:00:00Z]
+
+      Repo.get!(Agent, agent.id)
+      |> Ecto.Changeset.change(%{paused_at: earlier})
+      |> Repo.update!()
+
+      # Only the locked row has the owner marker, not the original agent struct.
+      assert {:ok, paused} = Agents.pause_agent(agent, @no_progress_pause_reason, rehome?: false)
+
+      assert paused.paused_by_user_id == owner_id
+      stored = Repo.get!(Agent, agent.id)
+      assert stored.paused_by_user_id == owner_id
+      assert stored.pause_reason == @no_progress_pause_reason
+      assert stored.governance_reasoning == @no_progress_pause_reason
+      assert DateTime.compare(stored.paused_at, earlier) == :gt
+
+      # A person's pause still replaces the marker.
+      other_id = Ecto.UUID.generate()
+      assert {:ok, _} = Agents.pause_agent(agent, "Agent paused", paused_by_user_id: other_id)
+      assert Repo.get!(Agent, agent.id).paused_by_user_id == other_id
+    end
+  end
+
   describe "dispatch eligibility" do
     setup [:create_company]
 
