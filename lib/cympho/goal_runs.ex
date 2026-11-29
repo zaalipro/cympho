@@ -1757,4 +1757,119 @@ defmodule Cympho.GoalRuns do
 
   defp paused?(%Agent{status: status, governance_status: governance_status}),
     do: status == :paused or governance_status == "paused"
+
+  # ── Bounded recovery ──
+
+  # Spec 5.7 and contract A.4. A provider pause waits 15 minutes, then 1 hour,
+  # then 4 hours, then every 4 hours, and is never counted against a bound.
+  # Another breaker pause waits 15 minutes, at most 3 times per agent in this
+  # run's rolling 24-hour window.
+  @resume_provider_steps_minutes [15, 60, 240]
+  @resume_breaker_wait_minutes 15
+  @resume_breaker_bound 3
+  @resume_window_seconds 24 * 60 * 60
+
+  @doc """
+  Estimates when this agent is eligible for auto-resume as of `now`. A past
+  timestamp is already due; `nil` means there is no current estimate.
+
+  An eligible breaker pause in the same company can have an estimate on a
+  running or paused run, but only a running run may lift it. The delay starts
+  at `paused_at`, or `updated_at` for a legacy row with no `paused_at`.
+  A provider waits 15 minutes, then 1 hour, then 4 hours without a bound.
+  Other breakers wait 15 minutes, with no estimate after 3 breaker resumes.
+  Count only this run's stamps for this agent and kind: `now - 24h < stamp <= now`.
+
+  Estimates can change as stamps expire. For a noon pause with one provider
+  resume yesterday at 12:01, the noon lookup gives 13:00; at 12:02 it gives 12:15.
+  """
+  @spec next_resume_at(GoalRun.t(), Agent.t(), DateTime.t()) :: DateTime.t() | nil
+  def next_resume_at(run, agent, now \\ DateTime.utc_now())
+
+  def next_resume_at(
+        %GoalRun{status: status, company_id: company_id} = run,
+        %Agent{company_id: company_id} = agent,
+        now
+      )
+      when status in [:running, :paused] and not is_nil(company_id) do
+    paused_at = agent.paused_at || agent.updated_at
+
+    case breaker_pause_kind(agent) do
+      :provider ->
+        minutes = resume_provider_step(resume_count(run, agent.id, "provider", now))
+        DateTime.add(paused_at, minutes * 60, :second)
+
+      :breaker ->
+        if resume_count(run, agent.id, "breaker", now) >= @resume_breaker_bound do
+          nil
+        else
+          DateTime.add(paused_at, @resume_breaker_wait_minutes * 60, :second)
+        end
+
+      nil ->
+        nil
+    end
+  end
+
+  def next_resume_at(%GoalRun{}, %Agent{}, _now), do: nil
+
+  @doc """
+  The earliest provider eligibility estimate in the run's company at `now`,
+  including temporary agents. Returns `nil` when none currently has an estimate.
+  """
+  @spec provider_wait_until(GoalRun.t(), DateTime.t()) :: DateTime.t() | nil
+  def provider_wait_until(%GoalRun{} = run, now \\ DateTime.utc_now()) do
+    run.company_id
+    |> resume_paused_agents()
+    |> Enum.filter(fn {_agent, kind} -> kind == :provider end)
+    |> Enum.map(fn {agent, _kind} -> next_resume_at(run, agent, now) end)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.min(DateTime, fn -> nil end)
+  end
+
+  # Paused agents of the company that auto-resume may lift, with their kind.
+  defp resume_paused_agents(company_id) do
+    company_id
+    |> Agents.list_paused_agents()
+    |> Enum.flat_map(fn agent ->
+      case breaker_pause_kind(agent) do
+        nil -> []
+        kind -> [{agent, kind}]
+      end
+    end)
+  end
+
+  defp resume_provider_step(count),
+    do: Enum.at(@resume_provider_steps_minutes, count, List.last(@resume_provider_steps_minutes))
+
+  defp resume_count(%GoalRun{auto_resumes: auto_resumes}, agent_id, kind, now) do
+    (auto_resumes || %{})
+    |> Map.get(agent_id, %{})
+    |> Map.get(kind, [])
+    |> Enum.count(fn
+      stamp when is_binary(stamp) ->
+        case DateTime.from_iso8601(stamp) do
+          {:ok, at, _offset} -> DateTime.compare(at, now) != :gt and resume_recent?(at, now)
+          _error -> false
+        end
+
+      _stamp ->
+        false
+    end)
+  end
+
+  # Task 5.7 trims stored strings by expiry only: a newer committed stamp must survive.
+  defp resume_recent?(stamp, now) when is_binary(stamp) do
+    case DateTime.from_iso8601(stamp) do
+      {:ok, at, _offset} -> resume_recent?(at, now)
+      _error -> false
+    end
+  end
+
+  defp resume_recent?(%DateTime{} = at, now) do
+    cutoff = DateTime.add(now, -@resume_window_seconds, :second)
+    DateTime.compare(at, cutoff) == :gt
+  end
+
+  defp resume_recent?(_stamp, _now), do: false
 end

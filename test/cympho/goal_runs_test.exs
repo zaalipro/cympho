@@ -4659,6 +4659,215 @@ defmodule Cympho.GoalRunsTest do
     end
   end
 
+  describe "next_resume_at/3" do
+    setup %{agents: agents} do
+      %{engineer: Enum.find(agents, &(&1.role == :engineer))}
+    end
+
+    test "a provider pause waits 15 minutes, then 1 hour, then 4 hours, and is never bounded",
+         %{company: company, goal: goal, engineer: engineer} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      paused_at = resume_minutes_ago(now, 1)
+      attrs = %{started_at: resume_minutes_ago(now, 31)}
+      run = Cympho.GoalRunsFixtures.goal_run!(company, goal, attrs)
+      agent = resume_pause!(engineer, resume_reason(:provider), paused_at)
+
+      for {resumes, minutes} <- [{0, 15}, {1, 60}, {2, 240}, {9, 240}] do
+        run = %{run | auto_resumes: %{agent.id => %{"provider" => resume_stamps(now, resumes)}}}
+        next = Cympho.GoalRuns.next_resume_at(run, agent, now)
+
+        assert DateTime.compare(next, DateTime.add(paused_at, minutes * 60, :second)) == :eq
+      end
+
+      expected = DateTime.add(paused_at, 15 * 60, :second)
+      assert Cympho.GoalRuns.next_resume_at(run, agent, now) == expected
+      assert Cympho.GoalRuns.next_resume_at(%{run | status: :paused}, agent, now) == expected
+      assert Cympho.GoalRuns.next_resume_at(%{run | status: :ended}, agent, now) == nil
+
+      legacy_clock = resume_minutes_ago(now, 30)
+
+      legacy =
+        agent
+        |> Ecto.Changeset.change(paused_at: nil, updated_at: legacy_clock)
+        |> Repo.update!()
+
+      assert Cympho.GoalRuns.next_resume_at(run, legacy, now) ==
+               DateTime.add(legacy_clock, 15 * 60, :second)
+    end
+
+    test "other breaker pauses wait 15 minutes, at most 3 times in 24 hours",
+         %{company: company, goal: goal, engineer: engineer, cto: cto} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      paused_at = resume_minutes_ago(now, 1)
+      run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+
+      for reason <- [resume_reason(:no_progress), resume_reason(:adapter)] do
+        agent = resume_pause!(engineer, reason, paused_at)
+
+        for resumes <- 0..2 do
+          run = %{run | auto_resumes: %{agent.id => %{"breaker" => resume_stamps(now, resumes)}}}
+          next = Cympho.GoalRuns.next_resume_at(run, agent, now)
+
+          assert DateTime.compare(next, DateTime.add(paused_at, 15 * 60, :second)) == :eq
+        end
+
+        stamps = resume_stamps(now, 3)
+        mixed = %{agent.id => %{"provider" => stamps}, cto.id => %{"breaker" => stamps}}
+
+        assert Cympho.GoalRuns.next_resume_at(%{run | auto_resumes: mixed}, agent, now) ==
+                 DateTime.add(paused_at, 15 * 60, :second)
+
+        bound_used = %{run | auto_resumes: %{agent.id => %{"breaker" => stamps}}}
+        assert Cympho.GoalRuns.next_resume_at(bound_used, agent, now) == nil
+      end
+    end
+
+    test "resume times older than 24 hours do not count",
+         %{company: company, goal: goal, engineer: engineer, cto: cto} do
+      now = ~U[2024-01-02 12:00:00Z]
+      paused_at = resume_minutes_ago(now, 16)
+      old = now |> DateTime.add(-25 * 3600, :second) |> DateTime.to_iso8601()
+      attrs = %{started_at: resume_minutes_ago(now, 26 * 60)}
+      run = Cympho.GoalRunsFixtures.goal_run!(company, goal, attrs)
+      provider = resume_pause!(engineer, resume_reason(:provider), paused_at)
+      breaker = resume_pause!(cto, resume_reason(:no_progress), paused_at)
+
+      due = resume_minutes_ago(now, 1)
+      assert Cympho.GoalRuns.next_resume_at(run, provider, now) == due
+      assert Cympho.GoalRuns.next_resume_at(run, breaker, now) == due
+      assert Cympho.GoalRuns.provider_wait_until(run, now) == due
+
+      run = %{
+        run
+        | auto_resumes: %{
+            provider.id => %{"provider" => [old, old]},
+            breaker.id => %{"breaker" => [old, old, old]}
+          }
+      }
+
+      fifteen = DateTime.add(paused_at, 15 * 60, :second)
+      assert DateTime.compare(Cympho.GoalRuns.next_resume_at(run, provider, now), fifteen) == :eq
+      assert DateTime.compare(Cympho.GoalRuns.next_resume_at(run, breaker, now), fifteen) == :eq
+    end
+
+    test "resume stamps count only in the rolling window at the supplied clock",
+         %{company: company, goal: goal, engineer: engineer, cto: cto} do
+      now = ~U[2024-01-02 12:00:00Z]
+      paused_at = resume_minutes_ago(now, 1)
+      attrs = %{started_at: resume_minutes_ago(now, 26 * 60)}
+      run = Cympho.GoalRunsFixtures.goal_run!(company, goal, attrs)
+      provider = resume_pause!(engineer, resume_reason(:provider), paused_at)
+      breaker = resume_pause!(cto, resume_reason(:no_progress), paused_at)
+      two = [DateTime.to_iso8601(now) | resume_stamps(now, 1)]
+      fifteen = DateTime.add(paused_at, 15 * 60, :second)
+      hour = DateTime.add(paused_at, 60 * 60, :second)
+
+      for {offset, provider_at, breaker_at} <-
+            [{-86_399, hour, nil}, {-86_400, fifteen, fifteen}, {1, fifteen, fifteen}] do
+        stamp = now |> DateTime.add(offset, :second) |> DateTime.to_iso8601()
+
+        history = %{
+          provider.id => %{"provider" => [stamp]},
+          breaker.id => %{"breaker" => [stamp | two]}
+        }
+
+        snapshot = %{run | auto_resumes: history}
+        assert Cympho.GoalRuns.next_resume_at(snapshot, provider, now) == provider_at
+        assert Cympho.GoalRuns.next_resume_at(snapshot, breaker, now) == breaker_at
+      end
+    end
+
+    test "never for a person's pause, a budget pause, a company pause, or a governance-terminated or pending-approval agent",
+         %{company: company, goal: goal, agents: agents, user: user} do
+      [ceo, cto, engineer | rest] = agents
+      extra = hd(rest)
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      paused_at = resume_minutes_ago(now, 24 * 60)
+      run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+
+      person =
+        resume_pause!(engineer, resume_reason(:no_progress), paused_at,
+          paused_by_user_id: user.id
+        )
+
+      budget = resume_pause!(cto, resume_reason(:budget), paused_at)
+
+      company_paused =
+        ceo
+        |> resume_pause!(resume_reason(:no_progress), paused_at)
+        |> Ecto.Changeset.change(
+          runtime_config:
+            Map.put(ceo.runtime_config || %{}, "company_runtime_pause", %{
+              "source" => "global_runtime_control"
+            })
+        )
+        |> Repo.update!()
+
+      eligible = resume_pause!(extra, resume_reason(:provider), paused_at)
+
+      assert Cympho.GoalRuns.next_resume_at(run, eligible, now) ==
+               DateTime.add(paused_at, 15 * 60, :second)
+
+      assert Cympho.GoalRuns.next_resume_at(run, %{eligible | status: :terminated}, now) == nil
+
+      terminated =
+        eligible
+        |> Ecto.Changeset.change(governance_status: "terminated")
+        |> Repo.update!()
+
+      pending =
+        terminated
+        |> Ecto.Changeset.change(governance_status: "pending_approval")
+        |> Repo.update!()
+
+      assert Cympho.GoalRuns.next_resume_at(run, person, now) == nil
+      assert Cympho.GoalRuns.next_resume_at(run, budget, now) == nil
+      assert Cympho.GoalRuns.next_resume_at(run, company_paused, now) == nil
+      assert Cympho.GoalRuns.next_resume_at(run, terminated, now) == nil
+      assert Cympho.GoalRuns.next_resume_at(run, pending, now) == nil
+    end
+
+    test "provider_wait_until/2 is the earliest provider resume, nil with none",
+         %{company: company, goal: goal, engineer: engineer, cto: cto, ceo: ceo} do
+      now = ~U[2024-01-02 12:00:00Z]
+      attrs = %{started_at: resume_minutes_ago(now, 60)}
+      run = Cympho.GoalRunsFixtures.goal_run!(company, goal, attrs)
+      other = Cympho.GoalRunsFixtures.mission_company!()
+      other_run = Cympho.GoalRunsFixtures.goal_run!(other.company, other.goal, attrs)
+      foreign = resume_pause!(other.cto, resume_reason(:provider), resume_minutes_ago(now, 20))
+
+      assert Cympho.GoalRuns.next_resume_at(other_run, foreign, now) == resume_minutes_ago(now, 5)
+      assert Cympho.GoalRuns.next_resume_at(run, foreign, now) == nil
+      assert Cympho.GoalRuns.provider_wait_until(run, now) == nil
+
+      [first, last] = Enum.sort_by([engineer, cto], & &1.id)
+
+      winner =
+        last
+        |> Ecto.Changeset.change(config: Map.put(last.config || %{}, "temporary", true))
+        |> Repo.update!()
+        |> resume_pause!(resume_reason(:provider), resume_minutes_ago(now, 5))
+
+      # Only the temporary provider waits in this company; both clocks see empty history.
+      wait = DateTime.add(now, 10 * 60, :second)
+      assert Cympho.GoalRuns.next_resume_at(run, winner, now) == wait
+      assert Cympho.GoalRuns.provider_wait_until(run, now) == wait
+      assert Cympho.GoalRuns.next_resume_at(run, winner) == wait
+      assert Cympho.GoalRuns.provider_wait_until(run) == wait
+
+      # The lower-id provider paused first, but its one stamp puts its estimate at T+48m.
+      resume_pause!(first, resume_reason(:provider), resume_minutes_ago(now, 12))
+      stamp = now |> resume_minutes_ago(30) |> DateTime.to_iso8601()
+      run = %{run | auto_resumes: %{first.id => %{"provider" => [stamp]}}}
+      # A breaker pause is not a provider wait.
+      resume_pause!(ceo, resume_reason(:no_progress), resume_minutes_ago(now, 14))
+
+      ids = Enum.map(Cympho.Agents.list_paused_agents(company.id), & &1.id)
+      assert ids == Enum.sort([first.id, winner.id, ceo.id])
+      assert Cympho.GoalRuns.provider_wait_until(run, now) == wait
+    end
+  end
+
   defp now, do: DateTime.utc_now() |> DateTime.truncate(:second)
 
   defp company_run_count(company_id) do
@@ -4775,6 +4984,41 @@ defmodule Cympho.GoalRunsTest do
       0 -> Enum.reverse(acc)
     end
   end
+
+  defp resume_reason(:provider),
+    do:
+      "Provider circuit breaker paused this agent after provider rate limiting. " <>
+        "The hands-off run retries it automatically; check credentials, quota or fallback " <>
+        "profiles if it keeps happening."
+
+  defp resume_reason(:no_progress),
+    do:
+      "No-progress circuit breaker paused this agent after 3 consecutive no-progress turns. " <>
+        "Fix its instructions, runtime profile, or model choice, then resume the agent."
+
+  defp resume_reason(:adapter),
+    do:
+      "Adapter circuit breaker paused this agent after 3 consecutive adapter resolution failures. Fix the runtime/provider configuration, then resume the agent."
+
+  defp resume_reason(:budget),
+    do:
+      "Budget hard stop 00000000-0000-0000-0000-000000000001: company spend 101.00 USD reached 100.00 USD. Raise or resolve the budget before resuming."
+
+  # Pauses `agent` with `reason`, keeping its queue, then moves `paused_at` back.
+  defp resume_pause!(agent, reason, paused_at, opts \\ []) do
+    {:ok, paused} = Cympho.Agents.pause_agent(agent, reason, Keyword.put(opts, :rehome?, false))
+
+    paused
+    |> Ecto.Changeset.change(paused_at: paused_at)
+    |> Repo.update!()
+  end
+
+  # `count` ISO 8601 stamps, one minute apart, all inside the last 24 hours.
+  defp resume_stamps(now, count) do
+    for i <- 1..count//1, do: now |> DateTime.add(-i * 60, :second) |> DateTime.to_iso8601()
+  end
+
+  defp resume_minutes_ago(now, minutes), do: DateTime.add(now, -minutes * 60, :second)
 end
 
 defmodule Cympho.GoalRunsAcknowledgementLockTest do

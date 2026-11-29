@@ -59,6 +59,17 @@ defmodule Cympho.Agents do
   end
 
   @doc """
+  Lists a company's paused agents in id order. Recovery includes temporary
+  workers, so this query does not use `exclude_temporary/1`.
+  """
+  def list_paused_agents(company_id) do
+    Agent
+    |> where(company_id: ^company_id, status: :paused)
+    |> order_by([a], asc: a.id)
+    |> Repo.all()
+  end
+
+  @doc """
   Returns the first active CEO agent for a company.
   """
   def get_company_ceo(company_id) do
