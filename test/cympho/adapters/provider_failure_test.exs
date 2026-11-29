@@ -87,4 +87,66 @@ defmodule Cympho.Adapters.ProviderFailureTest do
                ]
              })
   end
+
+  test "detects provider text in a result marked is_error" do
+    assert {:error, {:provider_failure, :rate_limited, snippet}} =
+             ProviderFailure.detect(%{
+               "type" => "result",
+               "subtype" => "success",
+               "is_error" => true,
+               "result" => "rate limit exceeded"
+             })
+
+    assert snippet =~ "rate limit exceeded"
+
+    assert {:error, {:provider_failure, :rate_limited, _snippet}} =
+             ProviderFailure.detect(%{
+               type: "result",
+               subtype: "success",
+               is_error: true,
+               result: "rate limit exceeded"
+             })
+  end
+
+  test "does not scan a result whose is_error is false" do
+    assert :ok =
+             ProviderFailure.detect(%{
+               "type" => "result",
+               "subtype" => "success",
+               "is_error" => false,
+               "result" => "rate limit exceeded"
+             })
+
+    assert :ok =
+             ProviderFailure.detect(%{
+               type: "result",
+               subtype: "success",
+               is_error: false,
+               result: "rate limit exceeded"
+             })
+  end
+
+  test "does not read a provider status from a Claude result's usage" do
+    result = %{
+      "type" => "result",
+      "result" => "Anthropic CLI reached the turn cap",
+      "usage" => %{"input_tokens" => 503}
+    }
+
+    markers = [%{"error" => "failed"}, %{"is_error" => true}, %{"subtype" => "error_max_turns"}]
+
+    for marker <- markers do
+      marked = Map.merge(result, marker)
+      assert :ok = ProviderFailure.detect(marked)
+
+      assert {:error, {:provider_failure, :provider_unavailable, _snippet}} =
+               ProviderFailure.detect(%{marked | "result" => "Anthropic returned 503"})
+    end
+  end
+
+  test "keeps a telemetry-looking line whose payload is not a map in the scan" do
+    output = ~s({"type":"event_msg","payload":"rate limit exceeded"})
+
+    assert {:error, {:provider_failure, :rate_limited, _snippet}} = ProviderFailure.detect(output)
+  end
 end

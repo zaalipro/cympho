@@ -93,12 +93,10 @@ defmodule Cympho.Adapters.ProviderFailure do
   def detect(output, secrets) when is_binary(output), do: detect_text(output, secrets)
 
   def detect(%{} = output, secrets) do
-    text = flatten_text(output)
-
     if error_shaped?(output) do
-      detect_text(text, secrets)
+      detect_text(output, secrets)
     else
-      detect_runtime_blocked_text(text, secrets)
+      detect_runtime_blocked_text(flatten_text(output), secrets)
     end
   end
 
@@ -116,15 +114,30 @@ defmodule Cympho.Adapters.ProviderFailure do
     end
   end
 
-  defp detect_text(text, secrets) do
+  defp detect_text(output, secrets) do
+    output =
+      if is_map(output) do
+        Map.reject(output, fn {key, value} ->
+          key in ["subtype", :subtype] and not is_binary(value)
+        end)
+      else
+        output
+      end
+
+    full = output |> flatten_text() |> strip_adapter_telemetry() |> String.trim()
+
     clean =
-      text
-      |> to_string()
-      |> strip_adapter_telemetry()
-      |> String.trim()
+      if is_map(output) and
+           (Map.get(output, "type") == "result" or Map.get(output, :type) == "result" or
+              marked_result?(output)) do
+        keys = ~w(result error errors subtype) ++ ~w(result error errors subtype)a
+        output |> Map.take(keys) |> flatten_text() |> strip_adapter_telemetry() |> String.trim()
+      else
+        full
+      end
 
     lower = String.downcase(clean)
-    runtime_blocked = detect_runtime_blocked_text(clean, secrets)
+    runtime_blocked = detect_runtime_blocked_text(full, secrets)
 
     cond do
       contains_any?(lower, @quota_needles) ->
@@ -154,7 +167,14 @@ defmodule Cympho.Adapters.ProviderFailure do
   defp error_shaped?(map) do
     Map.has_key?(map, "error") or Map.has_key?(map, :error) or
       Map.get(map, "type") == "error" or Map.get(map, :type) == "error" or
-      Map.get(map, "status") == "error" or Map.get(map, :status) == "error"
+      Map.get(map, "status") == "error" or Map.get(map, :status) == "error" or
+      marked_result?(map)
+  end
+
+  defp marked_result?(map) do
+    Map.get(map, "is_error") == true or Map.get(map, :is_error) == true or
+      match?("error_" <> _, Map.get(map, "subtype")) or
+      match?("error_" <> _, Map.get(map, :subtype))
   end
 
   defp strip_adapter_telemetry(text) do
@@ -165,7 +185,7 @@ defmodule Cympho.Adapters.ProviderFailure do
   end
 
   defp adapter_telemetry_line?(line) do
-    with {:ok, %{"type" => "event_msg", "payload" => payload}} <- Jason.decode(line),
+    with {:ok, %{"type" => "event_msg", "payload" => %{} = payload}} <- Jason.decode(line),
          true <- Map.get(payload, "type") == "token_count" do
       true
     else

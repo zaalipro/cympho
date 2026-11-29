@@ -983,6 +983,57 @@ defmodule Cympho.AgentRunnerTest do
     end
   end
 
+  describe "run/4 results marked as errors" do
+    test "a result marked is_error with rate limit text is a provider failure, not a reply" do
+      session_id =
+        run_result_claude!(~s({"type":"result","is_error":true,"result":"rate limit exceeded"}))
+
+      assert_receive {:turn_ended_with_error, ^session_id,
+                      {:provider_failure, :rate_limited, snippet}},
+                     @receive_timeout
+
+      assert snippet =~ "rate limit exceeded"
+      assert :ok = Cympho.AdapterSessions.wait_for_exit(session_id, @receive_timeout)
+      refute_received {:turn_completed, ^session_id, _result}
+    end
+
+    test "an error subtype without is_error preserves a rate limit from the errors list" do
+      result = %{
+        "type" => "result",
+        "subtype" => "error_during_execution",
+        "errors" => ["Couldn't continue: rate limit exceeded"]
+      }
+
+      session_id = run_result_claude!(Jason.encode!(result))
+
+      assert_receive {:turn_ended_with_error, ^session_id,
+                      {:provider_failure, :rate_limited, snippet}},
+                     @receive_timeout
+
+      assert snippet =~ "Couldn't continue: rate limit exceeded"
+      assert :ok = Cympho.AdapterSessions.wait_for_exit(session_id, @receive_timeout)
+      refute_received {:turn_completed, ^session_id, _result}
+    end
+
+    test "a provider failure retains the original result with usage but no cost" do
+      result = %{
+        "type" => "result",
+        "is_error" => true,
+        "result" => "rate limit exceeded",
+        "usage" => %{"input_tokens" => 17, "output_tokens" => 3}
+      }
+
+      session_id = run_result_claude!(Jason.encode!(result))
+
+      assert_receive {:turn_ended_with_error, ^session_id,
+                      {:provider_failure, :rate_limited, _snippet}, ^result},
+                     @receive_timeout
+
+      assert :ok = Cympho.AdapterSessions.wait_for_exit(session_id, @receive_timeout)
+      refute_received {:turn_completed, ^session_id, _result}
+    end
+  end
+
   # A stand-in Claude CLI that prints `result` with billed usage and cost, then
   # exits when `exit: true`, else keeps running.
   defp run_billed_claude!(result, opts \\ []) do
@@ -1017,6 +1068,39 @@ defmodule Cympho.AgentRunnerTest do
         stall_timeout: Keyword.get(opts, :stall_timeout, 30_000),
         max_run_ms: 60_000
       )
+
+    assert_receive {:session_started, ^session_id}, @receive_timeout
+    session_id
+  end
+
+  # A stand-in Claude CLI that prints one JSON line and exits 0.
+  defp run_result_claude!(json) do
+    tmp_dir =
+      Path.join(System.tmp_dir!(), "cympho-agent-runner-result-#{System.unique_integer()}")
+
+    File.mkdir_p!(tmp_dir)
+    on_exit(fn -> File.rm_rf!(tmp_dir) end)
+
+    File.write!(Path.join(tmp_dir, "result.json"), json <> "\n")
+    command = Path.join(tmp_dir, "fake-claude")
+    File.write!(command, "#!/bin/sh\nexec cat ./result.json\n")
+    File.chmod!(command, 0o755)
+
+    session_id =
+      AgentRunner.run(
+        %{id: "result-command", title: "Result", description: "Result"},
+        "agent-1",
+        self(),
+        cwd: tmp_dir,
+        config: %{"command" => command},
+        env: %{"ANTHROPIC_API_KEY" => "test-key"},
+        stall_timeout: 5_000
+      )
+
+    on_exit(fn ->
+      assert :ok =
+               Cympho.AdapterSessions.cancel_and_wait(session_id, :test_cleanup, @receive_timeout)
+    end)
 
     assert_receive {:session_started, ^session_id}, @receive_timeout
     session_id
