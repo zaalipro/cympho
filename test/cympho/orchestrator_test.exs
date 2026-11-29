@@ -3304,16 +3304,20 @@ defmodule Cympho.OrchestratorTest do
       # The checkout preloads every comment on the task.
       assert [%Comments.Comment{body: "Earlier owner note"}] = checked_out.comments
 
+      wake = budget_wake!(agent_id, issue.id, "issue_children_completed")
+
       with_mocks([
         {Cympho.Adapters, [], [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]}
       ]) do
-        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, agent_id)
+        assert {:ok, pid} =
+                 Orchestrator.start_and_run(checked_out, agent_id, input_budget_bytes: 100_000)
 
         try do
           wait_until(fn -> assert :sys.get_state(pid).session_id end)
+          assert Wakes.get_agent_wake!(wake.id).status == "consumed"
           assert %Ecto.Association.NotLoaded{} = :sys.get_state(pid).issue.comments
         after
-          assert :ok = Orchestrator.stop(issue.id)
+          send(pid, {:stop_orchestrator, :normal})
           assert :ok = wait_until_stopped(pid)
         end
       end
@@ -3754,6 +3758,226 @@ defmodule Cympho.OrchestratorTest do
              )
 
       assert_receive {:goal_run_changed, ^run_id}, 5_000
+    end
+  end
+
+  describe "over-budget prompt" do
+    test "blocks the task once instead of releasing it every poll", %{
+      agent: agent,
+      agent_id: agent_id,
+      issue: issue
+    } do
+      MockAdapter.clear()
+      on_exit(fn -> MockAdapter.clear() end)
+
+      {:ok, checked_out} = Issues.checkout_issue(issue, agent_id)
+
+      assert {:ok, %Agent{status: :running}} =
+               Agents.update_agent_status(agent, %{status: :running})
+
+      assert Repo.get!(Agent, agent_id).status == :running
+      prior_ids = MapSet.new(Comments.list_comments(issue.id), & &1.id)
+      assert Cympho.HeartbeatEngine.list_runs_for_issue(issue.id) == []
+
+      with_mocks([
+        {Cympho.Adapters, [], [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]}
+      ]) do
+        assert :ok = with_budget_controller(checked_out, agent_id, &wait_until_stopped/1)
+      end
+
+      reloaded = Issues.get_issue!(issue.id)
+      assert reloaded.status == :blocked
+      assert is_nil(reloaded.assignee_id)
+      assert is_nil(reloaded.checkout_run_id)
+      assert is_nil(reloaded.checked_out_at)
+      refute Cympho.Orchestrator.Dispatcher.runnable_candidate?(reloaded)
+
+      new_comments =
+        Enum.reject(Comments.list_comments(issue.id), &MapSet.member?(prior_ids, &1.id))
+
+      assert [%{author_type: "system"} = comment] = new_comments
+      assert comment.body =~ "Runtime start aborted: Protected prompt content"
+      assert comment.body =~ "Task blocked"
+
+      assert comment.body =~
+               "its latest review feedback, or raise the input budget, then move it back to todo."
+
+      assert [%Run{status: "failed"} = run] = Cympho.HeartbeatEngine.list_runs_for_issue(issue.id)
+      assert run.log_excerpt =~ "prompt_input_budget_exceeded"
+      assert Repo.get!(Agent, agent_id).status == :idle
+    end
+
+    test "cancels pending resume wakes on an over-budget goal task for both no-run and running-run goals",
+         %{company: company, agent_id: agent_id, issue: other_issue} do
+      MockAdapter.clear()
+      on_exit(fn -> MockAdapter.clear() end)
+
+      {:ok, goal} = Cympho.Goals.create_goal(%{title: "Budget goal", company_id: company.id})
+
+      {:ok, other_agent} =
+        Agents.create_agent(%{name: "Budget peer", role: "engineer", company_id: company.id})
+
+      unrelated = budget_wake!(agent_id, other_issue.id, "issue_children_completed")
+
+      for run? <- [false, true] do
+        if run?, do: Cympho.GoalRunsFixtures.goal_run!(company, goal)
+
+        task =
+          Cympho.GoalRunsFixtures.goal_task!(company, goal, %{
+            assignee_id: agent_id,
+            assigned_role: "engineer"
+          })
+
+        resume_wakes =
+          for reason <- ~w(escalation_from_subordinate issue_children_completed) do
+            budget_wake!(agent_id, task.id, reason)
+          end
+
+        claimed =
+          other_agent.id
+          |> budget_wake!(task.id, "manual_dispatch")
+          |> Wakes.AgentWake.changeset(%{
+            status: "running",
+            attempt_count: 1,
+            claim_token: Ecto.UUID.generate(),
+            claimed_at: DateTime.utc_now()
+          })
+          |> Repo.update!()
+
+        assert claimed.claim_token && claimed.claimed_at
+        {:ok, checked_out} = Issues.checkout_issue(task, agent_id)
+
+        with_mocks([
+          {Cympho.Adapters, [], [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]}
+        ]) do
+          assert :ok = with_budget_controller(checked_out, agent_id, &wait_until_stopped/1)
+        end
+
+        reloaded = Issues.get_issue!(task.id)
+        assert reloaded.status == :blocked
+        assert is_nil(reloaded.assignee_id)
+
+        for wake <- resume_wakes do
+          assert Wakes.get_agent_wake!(wake.id).status == "cancelled"
+        end
+
+        assert %{status: "cancelled", claim_token: nil, claimed_at: nil} =
+                 Wakes.get_agent_wake!(claimed.id)
+
+        assert Wakes.get_agent_wake!(unrelated.id).status == "pending"
+        refute Cympho.Orchestrator.Dispatcher.runnable_candidate?(reloaded)
+      end
+    end
+
+    test "an owner cancellation before the budget block keeps the task cancelled and its wake untouched",
+         %{agent: agent, issue: issue} do
+      final = owner_change_before_budget_block(agent, issue, %{status: :cancelled})
+
+      assert final.status == :cancelled
+      assert final.assignee_id == agent.id
+    end
+
+    test "an owner unassignment before the budget block is left alone", %{
+      agent: agent,
+      issue: issue
+    } do
+      final = owner_change_before_budget_block(agent, issue, %{assignee_id: nil})
+
+      assert final.status == :todo
+      assert is_nil(final.assignee_id)
+    end
+
+    test "an owner block before the budget block keeps the owner's row", %{
+      agent: agent,
+      issue: issue
+    } do
+      final = owner_change_before_budget_block(agent, issue, %{status: :blocked})
+
+      assert final.status == :blocked
+      assert final.assignee_id == agent.id
+    end
+  end
+
+  defp budget_wake!(agent_id, issue_id, reason) do
+    assert {:ok, %{status: "pending"} = wake} =
+             Wakes.do_wake_agent(agent_id, issue_id, reason, "system", nil, %{"source" => "test"})
+
+    wake
+  end
+
+  defp with_budget_controller(issue, agent_id, fun) do
+    assert {:ok, pid} = Orchestrator.start_and_run(issue, agent_id, input_budget_bytes: 100)
+
+    try do
+      fun.(pid)
+    after
+      send(pid, {:stop_orchestrator, :operator_stop})
+      assert :ok = wait_until_stopped(pid)
+    end
+  end
+
+  # Starts an over-budget run and, after fail_run/3 released the checkout and
+  # before the budget handler runs, applies the owner's change. The handler
+  # must then leave the row, its comments and a new wake alone and still set
+  # the agent idle. Returns the final row.
+  defp owner_change_before_budget_block(agent, issue, owner_attrs) do
+    agent_id = agent.id
+    {:ok, checked_out} = Issues.checkout_issue(issue, agent_id)
+
+    assert {:ok, %Agent{status: :running}} =
+             Agents.update_agent_status(agent, %{status: :running})
+
+    prior_ids = MapSet.new(Comments.list_comments(issue.id), & &1.id)
+    parent = self()
+    gate = make_ref()
+    company_id = issue.company_id
+
+    with_mocks([
+      {Cympho.Adapters, [], [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]},
+      {Cympho.Notifications.Dispatcher, [:passthrough],
+       [
+         notify_company_opt_in: fn
+           ^company_id, "work_stopped", _build ->
+             send(parent, {gate, self()})
+             receive do: (^gate -> :ok)
+
+           id, event, build ->
+             :meck.passthrough([id, event, build])
+         end
+       ]}
+    ]) do
+      with_budget_controller(checked_out, agent_id, fn pid ->
+        ref = Process.monitor(pid)
+
+        wake =
+          try do
+            # fail_run/3 already released this checkout; the budget stop has not run yet.
+            assert_receive {^gate, ^pid}, 3_000
+            released = Issues.get_issue!(issue.id)
+            assert released.status == :todo
+            assert released.assignee_id == agent_id
+            assert is_nil(released.checkout_run_id) and is_nil(released.checked_out_at)
+
+            assert {:ok, _changed} = Issues.update_issue(released, owner_attrs)
+
+            # Terminal cleanup cancels older wakes. This one must survive the budget handler.
+            budget_wake!(agent_id, issue.id, "manual_dispatch")
+          after
+            send(pid, gate)
+          end
+
+        assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 3_000
+        assert MapSet.new(Comments.list_comments(issue.id), & &1.id) == prior_ids
+        assert Wakes.get_agent_wake!(wake.id).status == "pending"
+
+        assert [%Run{status: "failed"} = run] =
+                 Cympho.HeartbeatEngine.list_runs_for_issue(issue.id)
+
+        assert run.log_excerpt =~ "prompt_input_budget_exceeded"
+        assert Repo.get!(Agent, agent_id).status == :idle
+
+        Issues.get_issue!(issue.id)
+      end)
     end
   end
 

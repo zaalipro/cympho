@@ -762,6 +762,18 @@ defmodule Cympho.Orchestrator do
     not successor_owns_checkout? and not reassigned_to_other? and not already_terminal?
   end
 
+  # Stricter than session_still_owns_failure_path?/2: when the session has a
+  # run, the row is this session's only if it shows that exact run, or is the
+  # row this session's own failure already released (todo, no checkout).
+  defp session_owns_exact_checkout?(%Issue{} = latest, %__MODULE__{} = session) do
+    session_still_owns_failure_path?(latest, session) and
+      (is_nil(session.run_id) or
+         (latest.assignee_id == session.agent_id and
+            (latest.checkout_run_id == session.run_id or
+               (latest.status == :todo and is_nil(latest.checkout_run_id) and
+                  is_nil(latest.checked_out_at)))))
+  end
+
   defp maybe_clear_session_owned_checkout(%__MODULE__{run_id: nil}, _latest), do: :ok
 
   defp maybe_clear_session_owned_checkout(%__MODULE__{} = session, %Issue{} = latest) do
@@ -1585,14 +1597,43 @@ defmodule Cympho.Orchestrator do
     {:stop, :normal, session}
   end
 
+  # Global change 4: overflow of the attempted profile (including a fallback) parks an owned
+  # task. It does not mean the primary profile would exceed the budget on the next poll.
   defp stop_before_adapter_dispatch(
          %__MODULE__{} = session,
          {:prompt_input_budget_exceeded, details}
        ) do
-    create_system_comment(
-      session.issue,
-      "Runtime start aborted: Protected prompt content (#{details.required_bytes} bytes) exceeds the configured input budget (#{details.budget_bytes} bytes) by #{details.excess_bytes} bytes."
-    )
+    with {:ok, latest} <- Issues.get_issue(session.issue.id),
+         true <- session_owns_exact_checkout?(latest, session) || {:error, :ownership_changed},
+         {:ok, blocked} <-
+           Issues.update_issue(latest, %{
+             status: :blocked,
+             assignee_id: nil,
+             checkout_run_id: nil,
+             checked_out_at: nil
+           }) do
+      create_system_comment(
+        blocked,
+        "Runtime start aborted: Protected prompt content (#{details.required_bytes} bytes) " <>
+          "exceeds the configured input budget (#{details.budget_bytes} bytes) " <>
+          "by #{details.excess_bytes} bytes. Task blocked so it is not retried on every poll. " <>
+          "Shorten its description or its latest review feedback, or raise the input budget, " <>
+          "then move it back to todo."
+      )
+
+      _ =
+        Cympho.Wakes.cancel_issue_wakes(blocked.id, "Prompt input budget exceeded; task blocked")
+    else
+      {:error, reason} ->
+        Logger.info("Skipped over-budget task block",
+          component: "orchestrator",
+          company_id: session.issue.company_id,
+          issue_id: session.issue.id,
+          agent_id: session.agent_id,
+          run_id: session.run_id,
+          reason: inspect(reason)
+        )
+    end
 
     set_agent_idle(session.agent_id)
     {:stop, :normal, session}
