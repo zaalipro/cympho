@@ -263,6 +263,36 @@ defmodule Cympho.Adapters.Error do
     classify_string(raw, adapter, :no_output)
   end
 
+  defp classify({:result_error, subtype}, raw, adapter) do
+    # The real CLI marks a failed turn with the subtype "success": that names no error.
+    subtype = if is_binary(subtype) and subtype != "success", do: subtype, else: nil
+
+    case subtype && Cympho.Adapters.ProviderFailure.detect(subtype) do
+      {:error, {:provider_failure, _, _} = provider} ->
+        classify(provider, raw, adapter)
+
+      _ ->
+        detail = clean_detail(subtype)
+        label = adapter_label(adapter)
+
+        message =
+          if detail do
+            "#{label} ended the turn with error result (#{detail})."
+          else
+            "#{label} marked its turn result as an error."
+          end
+
+        {
+          :unknown,
+          "Adapter result error",
+          message,
+          detail,
+          "Cympho does not retain the CLI’s diagnostic text for this error. " <>
+            "Check the CLI’s own logs if available."
+        }
+    end
+  end
+
   defp classify(_reason, raw, adapter), do: classify_string(raw, adapter)
 
   defp classify_string(raw, adapter, forced_category \\ nil) do
