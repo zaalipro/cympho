@@ -1768,6 +1768,7 @@ defmodule Cympho.GoalRuns do
   @resume_breaker_wait_minutes 15
   @resume_breaker_bound 3
   @resume_window_seconds 24 * 60 * 60
+  @resume_provider_limit_seconds 24 * 60 * 60
 
   @doc """
   Estimates when this agent is eligible for auto-resume as of `now`. A past
@@ -1872,4 +1873,290 @@ defmodule Cympho.GoalRuns do
   end
 
   defp resume_recent?(_stamp, _now), do: false
+
+  @doc """
+  Tick step 8 for a running run (spec 5.7). Ends the run as
+  `:ceo_unrecoverable` when the selected CEO is breaker-paused with its 3 resumes
+  used, or as `:provider_limit` when an agent waits on the provider and no agent
+  run on a goal task has completed for at least 24 hours. A lost finish claim
+  returns `:skipped` without lifting a pause. Otherwise attempts the due breaker
+  pauses; each lift and its `auto_resumes` stamp commit together, with best-effort
+  publications after commit. Never lifts a person's, a budget or a company pause.
+  Returns `:skipped` unless the company is active and the run is `:running`.
+  """
+  @spec auto_resume(GoalRun.t(), DateTime.t()) ::
+          :ok | :skipped | {:ended, :ceo_unrecoverable | :provider_limit}
+  def auto_resume(%GoalRun{id: id, company_id: company_id}, now \\ DateTime.utc_now()) do
+    now = DateTime.truncate(now, :second)
+
+    with %GoalRun{status: :running} = run <- Repo.get_by(GoalRun, id: id, company_id: company_id),
+         %Company{} = company <- Repo.get(Company, company_id),
+         true <- Companies.active?(company) do
+      resume_running(run, now)
+    else
+      _inactive_or_not_running -> :skipped
+    end
+  end
+
+  defp resume_running(run, now) do
+    paused = resume_paused_agents(run.company_id)
+
+    if resume_stop_reason(run, paused, now) do
+      resume_finish(run.company_id, run.id, now)
+    else
+      resume_due_agents(run, paused, now)
+    end
+  end
+
+  defp resume_stop_reason(run, paused, now) do
+    cond do
+      resume_ceo_spent?(run, paused, now) -> :ceo_unrecoverable
+      resume_provider_starved?(run, paused, now) -> :provider_limit
+      true -> nil
+    end
+  end
+
+  defp resume_ceo_spent?(run, paused, now) do
+    case ceo(run.company_id) do
+      {:ok, ceo} ->
+        Enum.any?(paused, fn {agent, kind} ->
+          agent.id == ceo.id and kind == :breaker and is_nil(next_resume_at(run, agent, now))
+        end)
+
+      {:error, :not_found} ->
+        false
+    end
+  end
+
+  defp resume_provider_starved?(run, paused, now) do
+    Enum.any?(paused, fn {_agent, kind} -> kind == :provider end) and
+      DateTime.diff(now, resume_last_goal_completion(run), :second) >=
+        @resume_provider_limit_seconds
+  end
+
+  # The newest completed agent run on a goal task since the run started, or
+  # the run's start when there is none.
+  defp resume_last_goal_completion(run) do
+    from(r in Run,
+      join: i in Issue,
+      on: i.id == r.issue_id,
+      where:
+        r.company_id == ^run.company_id and i.company_id == ^run.company_id and
+          i.goal_id == ^run.goal_id,
+      where: r.status in ["completed", "succeeded"] and not is_nil(r.completed_at),
+      where: r.completed_at >= ^run.started_at,
+      select: max(r.completed_at)
+    )
+    |> Repo.one()
+    |> Kernel.||(run.started_at)
+  end
+
+  defp resume_finish(company_id, id, now) do
+    previous_marker = Process.get(:cympho_agent_actions_defer_terminal_effects, :absent)
+    previous_effects = HeartbeatEngine.deferred_terminal_effects_snapshot()
+    HeartbeatEngine.clear_deferred_terminal_effects()
+    Process.put(:cympho_agent_actions_defer_terminal_effects, true)
+
+    {result, effects} =
+      try do
+        result =
+          Repo.transaction(fn ->
+            with {%Company{} = company, %GoalRun{status: :running} = current} <-
+                   lock_company_and_run(company_id, id),
+                 true <- Companies.active?(company),
+                 reason when not is_nil(reason) <-
+                   resume_stop_reason(current, resume_paused_agents(company_id), now) do
+              expected = [
+                status: :running,
+                paused_at: current.paused_at,
+                idle_since: current.idle_since,
+                last_ticked_at: current.last_ticked_at,
+                zero_progress_cycles: current.zero_progress_cycles
+              ]
+
+              case finish(current, reason, expected: expected) do
+                {:ok, _ended} -> {:ended, reason}
+                {:error, _already_ended_or_stale} -> :skipped
+              end
+            else
+              _lost_guard_or_no_reason -> :skipped
+            end
+          end)
+
+        {result, HeartbeatEngine.deferred_terminal_effects_snapshot()}
+      after
+        HeartbeatEngine.restore_deferred_terminal_effects(previous_effects)
+        resume_restore_defer_marker(previous_marker)
+      end
+
+    case result do
+      {:ok, {:ended, _reason} = ended} ->
+        if previous_marker == true do
+          # An outer action transaction owns the eventual commit/rollback.
+          HeartbeatEngine.restore_deferred_terminal_effects(
+            Map.merge(previous_effects, effects, fn _key, outer, inner -> inner ++ outer end)
+          )
+        else
+          HeartbeatEngine.restore_deferred_terminal_effects(effects)
+
+          try do
+            HeartbeatEngine.flush_deferred_terminal_effects()
+          after
+            HeartbeatEngine.restore_deferred_terminal_effects(previous_effects)
+          end
+        end
+
+        ended
+
+      _skipped_or_error ->
+        :skipped
+    end
+  end
+
+  defp resume_restore_defer_marker(:absent),
+    do: Process.delete(:cympho_agent_actions_defer_terminal_effects)
+
+  defp resume_restore_defer_marker(value),
+    do: Process.put(:cympho_agent_actions_defer_terminal_effects, value)
+
+  defp resume_due_agents(run, paused, now) do
+    due_candidates =
+      Enum.filter(paused, fn {agent, _kind} ->
+        case next_resume_at(run, agent, now) do
+          %DateTime{} = due -> DateTime.compare(due, now) != :gt
+          nil -> false
+        end
+      end)
+
+    case due_candidates do
+      [] ->
+        company =
+          from(r in GoalRun,
+            join: c in Company,
+            on: c.id == r.company_id,
+            where: r.id == ^run.id and r.company_id == ^run.company_id and r.status == ^:running,
+            select: c
+          )
+          |> Repo.one()
+
+        if Companies.active?(company), do: :ok, else: :skipped
+
+      candidates ->
+        Enum.reduce_while(candidates, :ok, fn {agent, _kind}, :ok ->
+          case resume_one_agent(run.id, run.company_id, agent.id, now) do
+            :resumed -> {:cont, :ok}
+            :skip_agent -> {:cont, :ok}
+            :stop_run -> {:halt, :skipped}
+          end
+        end)
+    end
+  end
+
+  defp resume_one_agent(run_id, company_id, agent_id, now) do
+    tx_result =
+      Repo.transaction(fn ->
+        with {%Company{} = company, %GoalRun{status: :running} = current_run} <-
+               lock_company_and_run(company_id, run_id),
+             true <- Companies.active?(company) do
+          with %Agent{} = fresh_agent <- Repo.get_by(Agent, id: agent_id, company_id: company_id),
+               kind when kind in [:provider, :breaker] <- breaker_pause_kind(fresh_agent),
+               %DateTime{} = due <- next_resume_at(current_run, fresh_agent, now),
+               true <- DateTime.compare(due, now) != :gt,
+               {:ok, resumed_agent} <- resume_breaker_agent(current_run, fresh_agent) do
+            auto_resumes =
+              resume_append_stamp(current_run.auto_resumes, fresh_agent.id, kind, now)
+
+            from(r in GoalRun,
+              where:
+                r.id == ^current_run.id and r.company_id == ^company_id and
+                  r.status == ^:running
+            )
+            |> Repo.update_all(set: [auto_resumes: auto_resumes])
+            |> case do
+              {1, _} -> {:resumed, resumed_agent, kind}
+              {0, _} -> Repo.rollback(:stop_run)
+            end
+          else
+            _stale_or_changed -> :skip_agent
+          end
+        else
+          _inactive_or_not_running -> :stop_run
+        end
+      end)
+
+    case tx_result do
+      {:ok, {:resumed, resumed_agent, kind}} ->
+        after_commit(fn ->
+          Logger.info("goal run lifted a breaker pause",
+            component: "goal_runs",
+            company_id: company_id,
+            agent_id: resumed_agent.id,
+            goal_run_id: run_id,
+            kind: kind
+          )
+
+          publish_resumed_agent_safely(resumed_agent, run_id)
+        end)
+
+        :resumed
+
+      {:ok, refusal} when refusal in [:skip_agent, :stop_run] ->
+        refusal
+
+      {:error, :stop_run} ->
+        :stop_run
+    end
+  end
+
+  defp publish_resumed_agent_safely(agent, run_id) do
+    company_id = agent.company_id
+
+    publications = [
+      fn -> PubSubGuard.company_broadcast(company_id, "agents", {:agent_updated, agent}) end,
+      fn -> OwnerAttention.notify_changed(company_id) end
+    ]
+
+    Enum.each(publications, fn publish ->
+      try do
+        publish.()
+      catch
+        kind, reason ->
+          Logger.warning("goal run auto_resume broadcast failed",
+            component: "goal_runs",
+            company_id: company_id,
+            agent_id: agent.id,
+            goal_run_id: run_id,
+            error: Exception.format(kind, reason)
+          )
+      end
+    end)
+  end
+
+  # Stored times trimmed to 24 hours, plus one stamp for the resumed agent
+  # (contract B.2 write rule).
+  defp resume_append_stamp(auto_resumes, agent_id, kind, now) do
+    stamp = DateTime.to_iso8601(now)
+    key = Atom.to_string(kind)
+
+    auto_resumes
+    |> resume_trim(now)
+    |> Map.update(agent_id, %{key => [stamp]}, fn entry ->
+      Map.update(entry, key, [stamp], &(&1 ++ [stamp]))
+    end)
+  end
+
+  defp resume_trim(auto_resumes, now) do
+    (auto_resumes || %{})
+    |> Enum.map(fn {agent_id, entry} -> {agent_id, resume_trim_entry(entry, now)} end)
+    |> Enum.reject(fn {_agent_id, entry} -> entry == %{} end)
+    |> Map.new()
+  end
+
+  defp resume_trim_entry(entry, now) do
+    # Count only through now (5.6), but an earlier sweep must not delete newer stamps.
+    entry
+    |> Enum.map(fn {kind, stamps} -> {kind, Enum.filter(stamps, &resume_recent?(&1, now))} end)
+    |> Enum.reject(fn {_kind, stamps} -> stamps == [] end)
+    |> Map.new()
+  end
 end

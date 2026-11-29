@@ -4868,6 +4868,1220 @@ defmodule Cympho.GoalRunsTest do
     end
   end
 
+  describe "auto_resume/2" do
+    setup %{agents: agents} do
+      %{engineer: Enum.find(agents, &(&1.role == :engineer))}
+    end
+
+    test "lifts a no-progress pause after 15 minutes; keeps tasks and wakes and broadcasts after commit",
+         %{company: company, goal: goal, engineer: engineer} do
+      now = ~U[2026-11-13 12:00:00Z]
+
+      task =
+        Cympho.GoalRunsFixtures.goal_task!(company, goal, %{
+          assignee_id: engineer.id,
+          assigned_role: "engineer"
+        })
+
+      {:ok, wake} =
+        Cympho.Wakes.do_wake_agent(engineer.id, task.id, "manual_dispatch", "system", nil, %{
+          "source" => "test"
+        })
+
+      run = goal_run!(company, goal, %{started_at: resume_minutes_ago(now, 60)})
+      reason = resume_reason(:no_progress)
+      paused = resume_pause!(engineer, reason, resume_minutes_ago(now, 15))
+      assert paused.governance_reasoning == reason
+      :ok = Agents.subscribe(company.id)
+      :ok = OwnerAttention.subscribe(company.id)
+      :ok = Cympho.GoalRuns.subscribe(company.id)
+
+      assert :ok = Cympho.GoalRuns.auto_resume(run, DateTime.add(now, -1, :second))
+      assert Repo.get!(Agent, engineer.id).status == :paused
+      assert Repo.get!(GoalRun, run.id).auto_resumes == %{}
+      refute_received {:agent_updated, _}
+      refute_received {:owner_attention_changed, _}
+
+      # The caller's clock has microseconds; the stored stamp is to the second.
+      clock = %{now | microsecond: {654_321, 6}}
+
+      resume_with_effect_scope(fn ->
+        assert {:ok, :ok} =
+                 Repo.transaction(fn ->
+                   assert :ok = Cympho.GoalRuns.auto_resume(run, clock)
+                   refute_received {:agent_updated, _}
+                   refute_received {:owner_attention_changed, _}
+                   :ok
+                 end)
+
+        refute_received {:agent_updated, _}
+        refute_received {:owner_attention_changed, _}
+        Process.delete(:cympho_agent_actions_defer_terminal_effects)
+        HeartbeatEngine.flush_deferred_terminal_effects()
+      end)
+
+      assert %Agent{
+               status: :idle,
+               governance_status: "active",
+               governance_reasoning: nil,
+               paused_at: nil,
+               pause_reason: nil,
+               paused_by_user_id: nil
+             } = Repo.get!(Agent, engineer.id)
+
+      assert Issues.get_issue!(task.id).assignee_id == engineer.id
+      assert Repo.get!(AgentWake, wake.id).status == "pending"
+
+      assert Repo.get!(GoalRun, run.id).auto_resumes ==
+               %{engineer.id => %{"breaker" => [DateTime.to_iso8601(now)]}}
+
+      engineer_id = engineer.id
+      company_id = company.id
+      assert_receive {:agent_updated, %Agent{id: ^engineer_id, status: :idle}}
+      assert_receive {:owner_attention_changed, ^company_id}
+      refute_received {:agent_updated, _}
+      refute_received {:owner_attention_changed, _}
+      refute_received {:goal_run_changed, _}
+    end
+
+    test "trims resume times older than 24 hours when it records a new one",
+         %{company: company, goal: goal, engineer: engineer, cto: cto, ceo: ceo} do
+      now = ~U[2026-11-13 12:00:00Z]
+      iso = fn seconds -> now |> DateTime.add(seconds, :second) |> DateTime.to_iso8601() end
+      old = iso.(-86_401)
+      cutoff = iso.(-86_400)
+      inside = iso.(-86_399)
+      recent = iso.(-3600)
+      future = iso.(1)
+
+      run =
+        goal_run!(company, goal, %{
+          started_at: resume_minutes_ago(now, 26 * 60),
+          auto_resumes: %{
+            engineer.id => %{
+              "breaker" => [old, cutoff, inside, recent, future],
+              "provider" => [old, inside]
+            },
+            # An emptied kind and an agent whose stamps have all expired leave nothing behind.
+            cto.id => %{"breaker" => [cutoff, recent], "provider" => [old]},
+            ceo.id => %{"breaker" => [old, cutoff]}
+          }
+        })
+
+      # Only two breaker stamps count at now. A later committed stamp still survives pruning.
+      resume_pause!(engineer, resume_reason(:adapter), resume_minutes_ago(now, 16))
+      assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+      assert Repo.get!(Agent, engineer.id).status == :idle
+
+      assert Repo.get!(GoalRun, run.id).auto_resumes == %{
+               engineer.id => %{
+                 "breaker" => [inside, recent, future, DateTime.to_iso8601(now)],
+                 "provider" => [inside]
+               },
+               cto.id => %{"breaker" => [recent]}
+             }
+    end
+
+    test "the fourth breaker resume in 24 hours does not happen",
+         %{company: company, goal: goal, engineer: engineer} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      run =
+        Cympho.GoalRunsFixtures.goal_run!(company, goal, %{
+          auto_resumes: %{engineer.id => %{"breaker" => resume_stamps(now, 3)}}
+        })
+
+      resume_pause!(engineer, resume_reason(:no_progress), resume_minutes_ago(now, 60))
+      assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+
+      assert Repo.get!(Agent, engineer.id).status == :paused
+      assert Repo.get!(GoalRun, run.id).status == :running
+      assert Repo.get!(GoalRun, run.id).auto_resumes == run.auto_resumes
+    end
+
+    test "resumes a non-CEO agent whose breaker pause started before the run when within its bound",
+         %{company: company, goal: goal, engineer: engineer, cto: cto} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      run =
+        Cympho.GoalRunsFixtures.goal_run!(company, goal, %{
+          started_at: resume_minutes_ago(now, 5)
+        })
+
+      resume_pause!(engineer, resume_reason(:no_progress), resume_minutes_ago(now, 20))
+      resume_pause!(cto, resume_reason(:adapter), resume_minutes_ago(now, 18))
+      assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+
+      assert Repo.get!(Agent, engineer.id).status == :idle
+      assert Repo.get!(Agent, cto.id).status == :idle
+      current = Repo.get!(GoalRun, run.id)
+      assert current.status == :running
+      stamp = DateTime.to_iso8601(now)
+
+      assert current.auto_resumes == %{
+               engineer.id => %{"breaker" => [stamp]},
+               cto.id => %{"breaker" => [stamp]}
+             }
+    end
+
+    test "a provider pause is lifted after its wait however often it was lifted before",
+         %{company: company, goal: goal, engineer: engineer} do
+      now = ~U[2026-11-13 12:00:00Z]
+
+      history =
+        for minutes <- [1360, 1280, 1030, 780, 530, 280] do
+          now |> resume_minutes_ago(minutes) |> DateTime.to_iso8601()
+        end
+
+      run =
+        goal_run!(company, goal, %{
+          started_at: resume_minutes_ago(now, 23 * 60),
+          auto_resumes: %{engineer.id => %{"provider" => history}}
+        })
+
+      worker =
+        engineer
+        |> Ecto.Changeset.change(config: Map.put(engineer.config || %{}, "temporary", true))
+        |> Repo.update!()
+        |> resume_pause!(resume_reason(:provider), resume_minutes_ago(now, 240))
+
+      worker_id = worker.id
+      company_id = company.id
+      assert worker.config["temporary"] == true
+      assert Cympho.GoalRuns.next_resume_at(run, worker, now) == now
+      assert Cympho.GoalRuns.provider_wait_until(run, now) == now
+      :ok = Agents.subscribe(company_id)
+      :ok = OwnerAttention.subscribe(company_id)
+      :ok = Cympho.GoalRuns.subscribe(company_id)
+      assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+
+      assert %Agent{
+               status: :idle,
+               governance_status: "active",
+               governance_reasoning: nil,
+               paused_at: nil,
+               pause_reason: nil,
+               paused_by_user_id: nil
+             } = Repo.get!(Agent, worker_id)
+
+      current = Repo.get!(GoalRun, run.id)
+      assert current.status == :running
+
+      assert current.auto_resumes == %{
+               worker_id => %{"provider" => history ++ [DateTime.to_iso8601(now)]}
+             }
+
+      assert_receive {:agent_updated, %Agent{id: ^worker_id, status: :idle}}
+      assert_receive {:owner_attention_changed, ^company_id}
+      refute_received {:agent_updated, _}
+      refute_received {:owner_attention_changed, _}
+      refute_received {:goal_run_changed, _}
+    end
+
+    test "a CEO inside its bound is resumed", %{company: company, goal: goal, ceo: ceo} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      run =
+        Cympho.GoalRunsFixtures.goal_run!(company, goal, %{
+          auto_resumes: %{ceo.id => %{"breaker" => resume_stamps(now, 2)}}
+        })
+
+      resume_pause!(ceo, resume_reason(:adapter), resume_minutes_ago(now, 16))
+      assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+
+      assert Repo.get!(Agent, ceo.id).status == :idle
+      assert Repo.get!(GoalRun, run.id).status == :running
+    end
+
+    test "a CEO with its 3 breaker resumes used ends the run as ceo_unrecoverable",
+         %{company: company, goal: goal, ceo: ceo, engineer: engineer, cto: cto} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      run =
+        goal_run!(company, goal, %{
+          started_at: resume_minutes_ago(now, 25 * 60),
+          auto_resumes: %{ceo.id => %{"breaker" => resume_stamps(now, 3)}}
+        })
+
+      resume_pause!(ceo, resume_reason(:adapter), now)
+      resume_pause!(engineer, resume_reason(:no_progress), resume_minutes_ago(now, 16))
+      resume_pause!(cto, resume_reason(:provider), resume_minutes_ago(now, 16))
+      :ok = Agents.subscribe(company.id)
+      :ok = OwnerAttention.subscribe(company.id)
+      :ok = Cympho.GoalRuns.subscribe(company.id)
+      company_id = company.id
+      run_id = run.id
+
+      resume_with_effect_scope(fn ->
+        HeartbeatEngine.defer_post_commit(fn -> send(self(), :outer_finish_callback) end)
+
+        assert {:ok, {:ended, :ceo_unrecoverable}} =
+                 Repo.transaction(fn ->
+                   result = Cympho.GoalRuns.auto_resume(run, now)
+                   refute_received :outer_finish_callback
+                   refute_received {:goal_run_changed, _}
+                   refute_received {:owner_attention_changed, _}
+                   result
+                 end)
+
+        refute_received :outer_finish_callback
+        refute_received {:goal_run_changed, _}
+        refute_received {:owner_attention_changed, _}
+        Process.delete(:cympho_agent_actions_defer_terminal_effects)
+        HeartbeatEngine.flush_deferred_terminal_effects()
+        assert_received :outer_finish_callback
+        assert_receive {:goal_run_changed, ^run_id}
+        assert_receive {:owner_attention_changed, ^company_id}
+        refute_received {:goal_run_changed, _}
+        refute_received {:owner_attention_changed, _}
+      end)
+
+      ended = Repo.get!(GoalRun, run.id)
+      assert ended.status == :ended
+      assert ended.stop_reason == :ceo_unrecoverable
+      assert ended.auto_resumes == run.auto_resumes
+      assert Repo.get!(Agent, ceo.id).status == :paused
+      assert Repo.get!(Agent, engineer.id).status == :paused
+      assert Repo.get!(Agent, cto.id).status == :paused
+      refute_received {:agent_updated, _}
+    end
+
+    test "an exhausted backup CEO does not end the selected CEO's run",
+         %{company: company, goal: goal, ceo: ceo} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      ceo = Repo.update!(Ecto.Changeset.change(ceo, inserted_at: resume_minutes_ago(now, 100)))
+
+      backup =
+        Repo.insert!(%Agent{
+          company_id: company.id,
+          name: "Backup CEO",
+          role: :ceo,
+          adapter: :claude_code,
+          status: :idle,
+          governance_status: "active",
+          inserted_at: DateTime.add(ceo.inserted_at, 10, :second)
+        })
+
+      stamps = for m <- [75, 50, 25], do: now |> resume_minutes_ago(m) |> DateTime.to_iso8601()
+
+      run =
+        goal_run!(company, goal, %{
+          started_at: resume_minutes_ago(now, 90),
+          auto_resumes: %{backup.id => %{"breaker" => stamps}}
+        })
+
+      paused = resume_pause!(backup, resume_reason(:adapter), now)
+      selected_id = ceo.id
+      backup_id = backup.id
+      assert {:ok, %Agent{id: ^selected_id}} = Cympho.GoalRuns.ceo(company.id)
+      :ok = Agents.subscribe(company.id)
+      :ok = OwnerAttention.subscribe(company.id)
+      :ok = Cympho.GoalRuns.subscribe(company.id)
+      assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+      assert Repo.get!(GoalRun, run.id).status == :running
+      assert Repo.get!(GoalRun, run.id).auto_resumes == run.auto_resumes
+      assert Repo.get!(Agent, backup_id).status == :paused
+      refute_received {:agent_updated, _}
+      refute_received {:owner_attention_changed, _}
+      refute_received {:goal_run_changed, _}
+
+      # Change only selection order: the same exhausted pause now belongs to the selected CEO.
+      paused
+      |> Ecto.Changeset.change(inserted_at: DateTime.add(ceo.inserted_at, -10, :second))
+      |> Repo.update!()
+
+      assert {:ok, %Agent{id: ^backup_id}} = Cympho.GoalRuns.ceo(company.id)
+      assert {:ended, :ceo_unrecoverable} = Cympho.GoalRuns.auto_resume(run, now)
+      ended = Repo.get!(GoalRun, run.id)
+      assert {ended.status, ended.stop_reason} == {:ended, :ceo_unrecoverable}
+      assert ended.auto_resumes == run.auto_resumes
+      assert Repo.get!(Agent, backup_id).status == :paused
+      refute_received {:agent_updated, _}
+    end
+
+    test "a terminated or pending_approval CEO never triggers ceo_unrecoverable",
+         %{company: company, goal: goal, ceo: ceo, engineer: engineer} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      stamps = for m <- [75, 50, 25], do: now |> resume_minutes_ago(m) |> DateTime.to_iso8601()
+      spent = %{ceo.id => %{"breaker" => stamps}}
+
+      run =
+        goal_run!(company, goal, %{
+          started_at: resume_minutes_ago(now, 90),
+          auto_resumes: spent
+        })
+
+      paused = resume_pause!(ceo, resume_reason(:adapter), resume_minutes_ago(now, 16))
+
+      for history <- [spent, %{}] do
+        Repo.get!(GoalRun, run.id)
+        |> Ecto.Changeset.change(auto_resumes: history)
+        |> Repo.update!()
+
+        for {status, gov} <- [
+              {:paused, "terminated"},
+              {:paused, "pending_approval"},
+              {:terminated, "paused"},
+              {:pending_approval, "paused"}
+            ] do
+          Repo.get!(Agent, ceo.id)
+          |> Ecto.Changeset.change(status: status, governance_status: gov)
+          |> Repo.update!()
+
+          assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+          current = Repo.get!(Agent, ceo.id)
+          assert {current.status, current.governance_status} == {status, gov}
+
+          assert {current.paused_at, current.pause_reason} ==
+                   {paused.paused_at, paused.pause_reason}
+
+          assert Repo.get!(GoalRun, run.id).status == :running
+          assert Repo.get!(GoalRun, run.id).auto_resumes == history
+        end
+      end
+
+      # No live CEO rules out only that stop reason; another due worker can still recover.
+      assert {:error, :not_found} = Cympho.GoalRuns.ceo(company.id)
+      resume_pause!(engineer, resume_reason(:adapter), resume_minutes_ago(now, 16))
+      assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+      assert Repo.get!(Agent, engineer.id).status == :idle
+      assert Repo.get!(Agent, ceo.id).status == :pending_approval
+
+      assert Repo.get!(GoalRun, run.id).auto_resumes == %{
+               engineer.id => %{"breaker" => [DateTime.to_iso8601(now)]}
+             }
+
+      # Restore the one runtime field that blocked the last unspent case.
+      Repo.get!(Agent, ceo.id) |> Ecto.Changeset.change(status: :paused) |> Repo.update!()
+      assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+      assert Repo.get!(Agent, ceo.id).status == :idle
+
+      assert Repo.get!(GoalRun, run.id).auto_resumes[ceo.id] == %{
+               "breaker" => [DateTime.to_iso8601(now)]
+             }
+    end
+
+    test "a provider pause with no goal work completed for 24 hours ends the run as provider_limit",
+         %{company: company, goal: goal, engineer: engineer} do
+      now = ~U[2026-11-13 12:00:00Z]
+      run = goal_run!(company, goal, %{started_at: DateTime.add(now, -86_400, :second)})
+
+      foreign = Cympho.GoalRunsFixtures.mission_company!()
+      foreign_task = Cympho.GoalRunsFixtures.goal_task!(foreign.company, foreign.goal)
+
+      # Reproduce a historical foreign issue linked to this goal without context validation.
+      foreign_task = foreign_task |> Ecto.Changeset.change(goal_id: goal.id) |> Repo.update!()
+      local = goal_task!(company, goal)
+      outside = goal_task!(company, goal, %{goal_id: nil})
+      assert is_nil(outside.goal_id)
+
+      {:ok, other_goal} = Goals.create_goal(%{title: "Another goal", company_id: company.id})
+      sibling = goal_task!(company, other_goal)
+
+      recent = %{
+        started_at: resume_minutes_ago(now, 121),
+        completed_at: resume_minutes_ago(now, 120)
+      }
+
+      # Each recent completion misses just one predicate of the qualifying join.
+      agent_run!(engineer, foreign_task, Map.put(recent, :company_id, company.id))
+      agent_run!(engineer, local, Map.put(recent, :company_id, foreign.company.id))
+      agent_run!(engineer, outside, recent)
+      agent_run!(engineer, sibling, recent)
+      agent_run!(engineer, local, Map.put(recent, :status, "failed"))
+
+      # A completion from before the run started does not move the 24 hours back.
+      agent_run!(engineer, local, %{
+        started_at: DateTime.add(run.started_at, -120, :second),
+        completed_at: DateTime.add(run.started_at, -1, :second)
+      })
+
+      # Age alone is not a stop reason.
+      assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+      assert Repo.get!(GoalRun, run.id).status == :running
+
+      provider = resume_pause!(engineer, resume_reason(:provider), resume_minutes_ago(now, 15))
+      assert Cympho.GoalRuns.next_resume_at(run, provider, now) == now
+      :ok = Agents.subscribe(company.id)
+      assert :ok = Cympho.GoalRuns.auto_resume(run, DateTime.add(now, -1, :second))
+      assert Repo.get!(GoalRun, run.id).status == :running
+      assert Repo.get!(Agent, engineer.id).status == :paused
+
+      assert {:ended, :provider_limit} = Cympho.GoalRuns.auto_resume(run, now)
+      ended = Repo.get!(GoalRun, run.id)
+      assert ended.status == :ended
+      assert ended.stop_reason == :provider_limit
+      assert ended.auto_resumes == run.auto_resumes
+      assert Repo.get!(Agent, engineer.id).status == :paused
+      refute_received {:agent_updated, _}
+    end
+
+    test "goal work completed in the last 24 hours keeps a provider-paused run going",
+         %{company: company, goal: goal, engineer: engineer} do
+      now = ~U[2026-11-13 12:00:00Z]
+      run = goal_run!(company, goal, %{started_at: resume_minutes_ago(now, 27 * 60)})
+      task = goal_task!(company, goal)
+
+      agent_run!(engineer, task, %{
+        started_at: resume_minutes_ago(now, 26 * 60),
+        completed_at: resume_minutes_ago(now, 25 * 60)
+      })
+
+      recent =
+        agent_run!(engineer, task, %{
+          started_at: resume_minutes_ago(now, 25 * 60),
+          completed_at: resume_minutes_ago(now, 120)
+        })
+
+      resume_pause!(engineer, resume_reason(:provider), resume_minutes_ago(now, 1))
+
+      # Only the recent row can prevent the stop; test each qualifying status on its own.
+      for status <- ["completed", "succeeded"] do
+        recent |> Ecto.Changeset.change(status: status) |> Repo.update!()
+        assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+        assert Repo.get!(GoalRun, run.id).status == :running
+        assert Repo.get!(Agent, engineer.id).status == :paused
+      end
+
+      # The same completion stops protecting the run once it is 24 hours old.
+      starved_at = DateTime.add(recent.completed_at, 86_400, :second)
+      assert {:ended, :provider_limit} = Cympho.GoalRuns.auto_resume(run, starved_at)
+    end
+
+    test "a person's pause and a budget pause are never lifted",
+         %{company: company, goal: goal, engineer: engineer, cto: cto, user: user} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      day_ago = resume_minutes_ago(now, 24 * 60)
+      run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+
+      resume_pause!(engineer, resume_reason(:no_progress), day_ago, paused_by_user_id: user.id)
+      resume_pause!(cto, resume_reason(:budget), day_ago)
+
+      assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+
+      assert Repo.get!(Agent, engineer.id).status == :paused
+      assert Repo.get!(Agent, cto.id).status == :paused
+      assert Repo.get!(GoalRun, run.id).auto_resumes == %{}
+    end
+
+    test "returns :skipped and lifts nothing when the run is paused, ended, or the company is paused",
+         %{company: company, goal: goal, engineer: engineer} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      missing = %GoalRun{id: Ecto.UUID.generate(), company_id: company.id, status: :running}
+      assert :skipped = Cympho.GoalRuns.auto_resume(missing, now)
+
+      resume_pause!(engineer, resume_reason(:no_progress), resume_minutes_ago(now, 16))
+      paused_run = goal_run!(company, goal, %{status: :paused, paused_at: now})
+      assert :skipped = Cympho.GoalRuns.auto_resume(%{paused_run | status: :running}, now)
+      assert Repo.get!(Agent, engineer.id).status == :paused
+
+      paused_run
+      |> Ecto.Changeset.change(status: :ended, stop_reason: :owner_stopped, ended_at: now)
+      |> Repo.update!()
+
+      ended_run =
+        Cympho.GoalRunsFixtures.goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: resume_minutes_ago(now, 60),
+          ended_at: resume_minutes_ago(now, 5)
+        })
+
+      assert :skipped = Cympho.GoalRuns.auto_resume(%{ended_run | status: :running}, now)
+      assert Repo.get!(Agent, engineer.id).status == :paused
+
+      running_run =
+        Cympho.GoalRunsFixtures.goal_run!(company, goal, %{
+          started_at: resume_minutes_ago(now, 30)
+        })
+
+      foreign = Cympho.GoalRunsFixtures.mission_company!()
+
+      assert :skipped =
+               Cympho.GoalRuns.auto_resume(%{running_run | company_id: foreign.company.id}, now)
+
+      assert Repo.get!(Agent, engineer.id).status == :paused
+      assert Repo.get!(GoalRun, running_run.id).auto_resumes == %{}
+
+      company
+      |> Ecto.Changeset.change(status: "paused")
+      |> Repo.update!()
+
+      assert :skipped = Cympho.GoalRuns.auto_resume(running_run, now)
+      assert Repo.get!(Agent, engineer.id).status == :paused
+    end
+
+    test "empty discovery rechecks the run and the company independently",
+         %{company: company, goal: goal, user: user} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      other = mission_company!()
+
+      for {guard, company, goal, owner} <- [
+            {:run, company, goal, user},
+            {:company, other.company, other.goal, other.user}
+          ] do
+        run = goal_run!(company, goal)
+        run_id = run.id
+        company_id = company.id
+        assert [] = Agents.list_paused_agents(company_id)
+        :ok = Agents.subscribe(company_id)
+        :ok = OwnerAttention.subscribe(company_id)
+        :ok = Cympho.GoalRuns.subscribe(company_id)
+        assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+        refute_received {:goal_run_changed, ^run_id}
+        refute_received {:owner_attention_changed, ^company_id}
+
+        with_mock Agents, [:passthrough],
+          list_paused_agents: fn
+            ^company_id ->
+              assert [] = :meck.passthrough([company_id])
+
+              case guard do
+                :run ->
+                  assert {:ok, %GoalRun{status: :paused}} = Cympho.GoalRuns.pause(run, owner)
+
+                :company ->
+                  # Change only the company guard; there is no due agent or run transition.
+                  company |> Ecto.Changeset.change(status: "paused") |> Repo.update!()
+              end
+
+              send(self(), {:empty_discovery, company_id})
+              []
+
+            id ->
+              :meck.passthrough([id])
+          end do
+          assert :skipped = Cympho.GoalRuns.auto_resume(run, now)
+        end
+
+        assert_received {:empty_discovery, ^company_id}
+        current = Repo.get!(GoalRun, run_id)
+        assert current.auto_resumes == run.auto_resumes
+
+        if guard == :run do
+          assert current.status == :paused
+          assert Repo.get!(Cympho.Companies.Company, company_id).status == "active"
+          assert_receive {:goal_run_changed, ^run_id}
+        else
+          assert current.status == :running
+          assert Repo.get!(Cympho.Companies.Company, company_id).status == "paused"
+        end
+
+        refute_received {:goal_run_changed, ^run_id}
+        refute_received {:owner_attention_changed, ^company_id}
+        refute_received {:agent_updated, _}
+        assert {[], 0} = AuditTrail.list_company_events(company_id, event_type: "goal_run_ended")
+      end
+    end
+
+    test "skips an agent without broadcasting when a human pause lands between discovery and lock",
+         %{company: company, goal: goal, engineer: engineer, user: user} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      paused = resume_pause!(engineer, resume_reason(:no_progress), resume_minutes_ago(now, 16))
+
+      company_id = company.id
+      engineer_id = engineer.id
+      assert [%Agent{id: ^engineer_id}] = observed = Agents.list_paused_agents(company_id)
+      :ok = Agents.subscribe(company_id)
+      :ok = OwnerAttention.subscribe(company_id)
+
+      # Sample first, let the real owner pause win, then replay that discovery result at the seam.
+      owned =
+        resume_pause!(paused, paused.pause_reason, paused.paused_at, paused_by_user_id: user.id)
+
+      assert {owned.paused_at, owned.pause_reason} == {paused.paused_at, paused.pause_reason}
+      assert is_nil(paused.paused_by_user_id)
+
+      assert_receive {:agent_paused, %Agent{id: ^engineer_id, paused_by_user_id: owner_id}}
+      assert owner_id == user.id
+      assert_receive {:owner_attention_changed, ^company_id}
+
+      with_mock Agents, [:passthrough],
+        list_paused_agents: fn
+          ^company_id -> observed
+          id -> :meck.passthrough([id])
+        end do
+        assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+        assert_called(Agents.list_paused_agents(company_id))
+      end
+
+      reloaded = Repo.get!(Agent, engineer.id)
+      assert reloaded.status == :paused
+      assert reloaded.paused_by_user_id == user.id
+
+      assert {reloaded.paused_at, reloaded.pause_reason} ==
+               {paused.paused_at, paused.pause_reason}
+
+      assert Repo.get!(GoalRun, run.id).auto_resumes == %{}
+      refute_received {:agent_updated, _}
+      refute_received {:owner_attention_changed, _}
+    end
+
+    test "the locked allowance can become spent without a change to the agent's pause",
+         %{company: company, goal: goal, engineer: engineer} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      history = for m <- [90, 60], do: now |> resume_minutes_ago(m) |> DateTime.to_iso8601()
+
+      spent = %{
+        engineer.id => %{
+          "breaker" => history ++ [DateTime.to_iso8601(resume_minutes_ago(now, 30))]
+        }
+      }
+
+      run =
+        goal_run!(company, goal, %{
+          started_at: resume_minutes_ago(now, 120),
+          auto_resumes: %{engineer.id => %{"breaker" => history}}
+        })
+
+      paused = resume_pause!(engineer, resume_reason(:adapter), resume_minutes_ago(now, 16))
+      assert Cympho.GoalRuns.next_resume_at(run, paused, now) == resume_minutes_ago(now, 1)
+      company_id = company.id
+      :ok = Agents.subscribe(company_id)
+      :ok = OwnerAttention.subscribe(company_id)
+      :ok = Cympho.GoalRuns.subscribe(company_id)
+
+      with_mock Agents, [:passthrough],
+        list_paused_agents: fn
+          ^company_id ->
+            agents = :meck.passthrough([company_id])
+            run |> Ecto.Changeset.change(auto_resumes: spent) |> Repo.update!()
+            agents
+
+          id ->
+            :meck.passthrough([id])
+        end do
+        assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+      end
+
+      current = Repo.get!(Agent, engineer.id)
+      assert current.status == :paused
+      assert {current.paused_at, current.pause_reason} == {paused.paused_at, paused.pause_reason}
+      assert Repo.get!(GoalRun, run.id).auto_resumes == spent
+      refute_received {:agent_updated, _}
+      refute_received {:owner_attention_changed, _}
+      refute_received {:goal_run_changed, _}
+    end
+
+    test "stale discovery after another recovery keeps one stamp and one broadcast",
+         %{company: company, goal: goal, engineer: engineer} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      resume_pause!(engineer, resume_reason(:no_progress), resume_minutes_ago(now, 16))
+      [observed] = Agents.list_paused_agents(company.id)
+      assert observed.id == engineer.id
+      assert observed.status == :paused
+      later = goal_task!(company, goal, %{goal_id: nil})
+      company_id = company.id
+      engineer_id = engineer.id
+      expected = %{engineer_id => %{"breaker" => [DateTime.to_iso8601(now)]}}
+      :ok = Agents.subscribe(company_id)
+      :ok = OwnerAttention.subscribe(company_id)
+      :ok = Cympho.GoalRuns.subscribe(company_id)
+
+      # The real winner commits before we install the mock. Replay its original due snapshot.
+      assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+      assert Repo.get!(Agent, engineer_id).status == :idle
+      assert Repo.get!(GoalRun, run.id).auto_resumes == expected
+
+      resume_with_effect_scope(fn ->
+        with_mock Agents, [:passthrough],
+          list_paused_agents: fn
+            ^company_id ->
+              send(self(), :observed_already_lifted_agent)
+              [observed]
+
+            id ->
+              :meck.passthrough([id])
+          end do
+          assert {:ok, :still_usable} =
+                   Repo.transaction(fn ->
+                     assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+
+                     later
+                     |> Ecto.Changeset.change(title: "After stale discovery")
+                     |> Repo.update!()
+
+                     :still_usable
+                   end)
+        end
+
+        Process.delete(:cympho_agent_actions_defer_terminal_effects)
+        HeartbeatEngine.flush_deferred_terminal_effects()
+      end)
+
+      assert_received :observed_already_lifted_agent
+      assert Repo.get!(Issue, later.id).title == "After stale discovery"
+      assert Repo.get!(GoalRun, run.id).auto_resumes == expected
+      assert_receive {:agent_updated, %Agent{id: ^engineer_id, status: :idle}}
+      assert_receive {:owner_attention_changed, ^company_id}
+      refute_received {:agent_updated, _}
+      refute_received {:owner_attention_changed, _}
+      refute_received {:goal_run_changed, _}
+    end
+
+    test "a lost run guard before a due lift leaves the caller's transaction usable",
+         %{company: company, goal: goal, engineer: engineer} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      run = goal_run!(company, goal)
+      later = goal_task!(company, goal, %{goal_id: nil})
+      paused = resume_pause!(engineer, resume_reason(:adapter), resume_minutes_ago(now, 16))
+      assert Cympho.GoalRuns.next_resume_at(run, paused, now) == resume_minutes_ago(now, 1)
+      company_id = company.id
+      :ok = Agents.subscribe(company_id)
+      :ok = OwnerAttention.subscribe(company_id)
+      :ok = Cympho.GoalRuns.subscribe(company_id)
+
+      resume_with_effect_scope(fn ->
+        with_mock Agents, [:passthrough],
+          list_paused_agents: fn
+            ^company_id ->
+              agents = :meck.passthrough([company_id])
+              company |> Ecto.Changeset.change(status: "paused") |> Repo.update!()
+              agents
+
+            id ->
+              :meck.passthrough([id])
+          end do
+          assert {:ok, :still_usable} =
+                   Repo.transaction(fn ->
+                     assert :skipped = Cympho.GoalRuns.auto_resume(run, now)
+
+                     later
+                     |> Ecto.Changeset.change(title: "After lost run guard")
+                     |> Repo.update!()
+
+                     :still_usable
+                   end)
+        end
+
+        Process.delete(:cympho_agent_actions_defer_terminal_effects)
+        HeartbeatEngine.flush_deferred_terminal_effects()
+      end)
+
+      assert Repo.get!(Issue, later.id).title == "After lost run guard"
+      assert Repo.get!(Cympho.Companies.Company, company_id).status == "paused"
+      assert Repo.get!(GoalRun, run.id).status == :running
+      assert Repo.get!(GoalRun, run.id).auto_resumes == run.auto_resumes
+      assert Repo.get!(Agent, engineer.id).status == :paused
+      refute_received {:agent_updated, _}
+      refute_received {:owner_attention_changed, _}
+      refute_received {:goal_run_changed, _}
+    end
+
+    test "a real Pause after the first committed resume keeps its stamp and skips remaining agents",
+         %{company: company, goal: goal, engineer: engineer, cto: cto, user: user} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+
+      resume_pause!(engineer, resume_reason(:no_progress), resume_minutes_ago(now, 16))
+      resume_pause!(cto, resume_reason(:no_progress), resume_minutes_ago(now, 16))
+      company_id = company.id
+
+      # Pause through the owner sender, which GoalRuns.pause/2 does not call. The agent
+      # broadcast has already returned; the real Pause may freely broadcast its run event.
+      with_mock OwnerAttention, [:passthrough],
+        notify_changed: fn
+          ^company_id ->
+            result = :meck.passthrough([company_id])
+            refute Repo.in_transaction?()
+            current = Repo.get!(GoalRun, run.id)
+            [id] = Map.keys(current.auto_resumes)
+            assert current.auto_resumes[id]["breaker"] == [DateTime.to_iso8601(now)]
+            assert Repo.get!(Agent, id).status == :idle
+            assert {:ok, %GoalRun{status: :paused}} = Cympho.GoalRuns.pause(run, user)
+            send(self(), {:paused_after_resume, id})
+            result
+
+          id ->
+            :meck.passthrough([id])
+        end do
+        assert :skipped = Cympho.GoalRuns.auto_resume(run, now)
+      end
+
+      assert_received {:paused_after_resume, first_id}
+      assert first_id in [engineer.id, cto.id]
+      other_id = Enum.find([engineer.id, cto.id], &(&1 != first_id))
+      assert Repo.get!(Agent, first_id).status == :idle
+      assert Repo.get!(Agent, other_id).status == :paused
+      current = Repo.get!(GoalRun, run.id)
+      assert current.status == :paused
+      assert current.auto_resumes == %{first_id => %{"breaker" => [DateTime.to_iso8601(now)]}}
+    end
+
+    test "a real Pause between recovery discovery and finish leaves the run paused",
+         %{company: company, goal: goal, ceo: ceo, user: user} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      run =
+        Cympho.GoalRunsFixtures.goal_run!(company, goal, %{
+          started_at: resume_minutes_ago(now, 5),
+          auto_resumes: %{ceo.id => %{"breaker" => resume_stamps(now, 3)}}
+        })
+
+      resume_pause!(ceo, resume_reason(:adapter), resume_minutes_ago(now, 1))
+      :ok = Cympho.GoalRuns.subscribe(company.id)
+      Process.put(:list_calls, 0)
+
+      with_mock Agents, [:passthrough],
+        list_paused_agents: fn c_id ->
+          call = Process.get(:list_calls, 0) + 1
+          Process.put(:list_calls, call)
+          agents = :meck.passthrough([c_id])
+
+          if c_id == company.id and call == 1 do
+            refute Repo.in_transaction?()
+            assert {:ok, %GoalRun{status: :paused}} = Cympho.GoalRuns.pause(run, user)
+          end
+
+          agents
+        end do
+        assert :skipped = Cympho.GoalRuns.auto_resume(run, now)
+      end
+
+      current = Repo.get!(GoalRun, run.id)
+      assert current.status == :paused
+      assert current.stop_reason == nil
+      assert current.ended_at == nil
+      assert current.auto_resumes == run.auto_resumes
+      run_id = run.id
+      assert_receive {:goal_run_changed, ^run_id}
+      refute_receive {:goal_run_changed, _}
+    end
+
+    test "the locked finish recheck selects the current reason in CEO-first order",
+         %{company: company, goal: goal, ceo: ceo, engineer: engineer, user: user} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      resume_pause!(engineer, resume_reason(:provider), resume_minutes_ago(now, 16))
+      resume_pause!(ceo, resume_reason(:adapter), now)
+      company_id = company.id
+      :ok = Agents.subscribe(company_id)
+      :ok = OwnerAttention.subscribe(company_id)
+      :ok = Cympho.GoalRuns.subscribe(company_id)
+
+      # Provider starvation is constant. Change only the selected CEO's eligibility between
+      # discovery and the locked list read. A direct marker edit has no fixture broadcasts.
+      for {first_owner, locked_owner, reason} <- [
+            {user.id, nil, :ceo_unrecoverable},
+            {nil, user.id, :provider_limit}
+          ] do
+        run =
+          goal_run!(company, goal, %{
+            started_at: resume_minutes_ago(now, 25 * 60),
+            auto_resumes: %{ceo.id => %{"breaker" => resume_stamps(now, 3)}}
+          })
+
+        Repo.get!(Agent, ceo.id)
+        |> Ecto.Changeset.change(paused_by_user_id: first_owner)
+        |> Repo.update!()
+
+        reads = make_ref()
+
+        with_mock Agents, [:passthrough],
+          list_paused_agents: fn
+            ^company_id ->
+              count = Process.get(reads, 0) + 1
+              Process.put(reads, count)
+
+              if count == 2 do
+                assert Repo.in_transaction?()
+
+                Repo.get!(Agent, ceo.id)
+                |> Ecto.Changeset.change(paused_by_user_id: locked_owner)
+                |> Repo.update!()
+              end
+
+              :meck.passthrough([company_id])
+
+            id ->
+              :meck.passthrough([id])
+          end do
+          assert {:ended, ^reason} = Cympho.GoalRuns.auto_resume(run, now)
+        end
+
+        assert Process.delete(reads) == 2
+        ended = Repo.get!(GoalRun, run.id)
+        assert {ended.status, ended.stop_reason} == {:ended, reason}
+        assert ended.auto_resumes == run.auto_resumes
+        assert Repo.get!(Agent, ceo.id).status == :paused
+        assert Repo.get!(Agent, engineer.id).status == :paused
+        run_id = run.id
+        assert_receive {:goal_run_changed, ^run_id}
+        assert_receive {:owner_attention_changed, ^company_id}
+        refute_received {:goal_run_changed, _}
+        refute_received {:owner_attention_changed, _}
+        refute_received {:agent_updated, _}
+      end
+    end
+
+    test "a lost finish claim returns skipped without end effects",
+         %{company: company, goal: goal, engineer: engineer} do
+      now = ~U[2026-11-13 12:00:00Z]
+      run = goal_run!(company, goal, %{started_at: resume_minutes_ago(now, 25 * 60)})
+      task = goal_task!(company, goal)
+      paused = resume_pause!(engineer, resume_reason(:provider), resume_minutes_ago(now, 16))
+      assert Cympho.GoalRuns.next_resume_at(run, paused, now) == resume_minutes_ago(now, 1)
+      company_id = company.id
+      :ok = Agents.subscribe(company_id)
+      :ok = Cympho.GoalRuns.subscribe(company_id)
+      :ok = OwnerAttention.subscribe(company_id)
+      reads = make_ref()
+
+      resume_with_effect_scope(fn ->
+        HeartbeatEngine.defer_post_commit(fn -> send(self(), :outer_resume_callback) end)
+        assert {:ok, _} = Issues.update_issue(task, %{title: "Pending at lost finish"})
+        outer = HeartbeatEngine.deferred_terminal_effects_snapshot()
+        assert [_queued_update] = outer.issue_updates
+        assert [_sentinel] = outer.callbacks
+
+        with_mock Agents, [:passthrough],
+          list_paused_agents: fn
+            ^company_id ->
+              count = Process.get(reads, 0) + 1
+              Process.put(reads, count)
+
+              if count == 2 do
+                assert Repo.in_transaction?()
+
+                agent_run!(engineer, task, %{
+                  started_at: resume_minutes_ago(now, 121),
+                  completed_at: resume_minutes_ago(now, 120)
+                })
+              end
+
+              :meck.passthrough([company_id])
+
+            id ->
+              :meck.passthrough([id])
+          end do
+          assert :skipped = Cympho.GoalRuns.auto_resume(run, now)
+        end
+
+        assert Process.get(:cympho_agent_actions_defer_terminal_effects) == true
+        assert HeartbeatEngine.deferred_terminal_effects_snapshot() == outer
+        refute_received :outer_resume_callback
+        Process.delete(:cympho_agent_actions_defer_terminal_effects)
+        HeartbeatEngine.flush_deferred_terminal_effects()
+        assert_received :outer_resume_callback
+      end)
+
+      assert Process.delete(reads) == 2
+
+      assert Repo.get_by!(Run, issue_id: task.id, agent_id: engineer.id).completed_at ==
+               resume_minutes_ago(now, 120)
+
+      current = Repo.get!(GoalRun, run.id)
+      assert current.status == :running
+      assert is_nil(current.stop_reason)
+      assert is_nil(current.ended_at)
+      assert current.auto_resumes == run.auto_resumes
+      assert Repo.get!(Agent, engineer.id).status == :paused
+      assert {[], 0} = AuditTrail.list_company_events(company_id, event_type: "goal_run_ended")
+      refute_received {:agent_updated, _}
+      refute_received {:goal_run_changed, _}
+      refute_received {:owner_attention_changed, _}
+    end
+
+    test "a rolled-back recovery finish discards its callback and restores the outer effect scope",
+         %{company: company, goal: goal, engineer: engineer, cto: cto} do
+      now = ~U[2026-11-13 12:00:00Z]
+      before_cutoff = DateTime.add(now, -1, :second)
+      run = goal_run!(company, goal, %{started_at: DateTime.add(now, -86_400, :second)})
+      outer_task = goal_task!(company, goal, %{goal_id: nil})
+      task_id = outer_task.id
+      paused = resume_pause!(engineer, resume_reason(:adapter), resume_minutes_ago(now, 16))
+      resume_pause!(cto, resume_reason(:provider), resume_minutes_ago(now, 1))
+      company_id = company.id
+      :ok = Agents.subscribe(company_id)
+      :ok = Cympho.GoalRuns.subscribe(company_id)
+      :ok = OwnerAttention.subscribe(company_id)
+      :ok = Phoenix.PubSub.subscribe(Cympho.PubSub, "company:#{company_id}:issues")
+
+      # Test config normally suppresses info; make a premature success log observable.
+      previous_level = Logger.get_module_level(Cympho.GoalRuns)
+
+      on_exit(fn ->
+        case previous_level do
+          [] -> Logger.delete_module_level(Cympho.GoalRuns)
+          [{module, level}] -> Logger.put_module_level(module, level)
+        end
+      end)
+
+      :ok = Logger.put_module_level(Cympho.GoalRuns, :info)
+      log_opts = [format: "$metadata$message\n", metadata: [:goal_run_id]]
+
+      log =
+        capture_log(log_opts, fn ->
+          resume_with_effect_scope(fn ->
+            HeartbeatEngine.defer_post_commit(fn -> send(self(), :outer_resume_callback) end)
+            assert {:ok, _} = Issues.update_issue(outer_task, %{title: "Queued outer update"})
+            outer = HeartbeatEngine.deferred_terminal_effects_snapshot()
+            assert [sentinel] = outer.callbacks
+
+            assert [{old_issue, updated, _}] = outer.issue_updates
+            assert old_issue.id == task_id
+            assert {updated.id, updated.title} == {task_id, "Queued outer update"}
+
+            assert {:error, :discard_recovery} =
+                     Repo.transaction(fn ->
+                       # Before the provider cutoff only the engineer is due; one second later
+                       # the same run is eligible to finish. Roll both operations back together.
+                       assert :ok = Cympho.GoalRuns.auto_resume(run, before_cutoff)
+                       assert Repo.get!(Agent, engineer.id).status == :idle
+
+                       stamps = %{
+                         engineer.id => %{"breaker" => [DateTime.to_iso8601(before_cutoff)]}
+                       }
+
+                       assert Repo.get!(GoalRun, run.id).auto_resumes == stamps
+
+                       assert [lift, ^sentinel] =
+                                HeartbeatEngine.deferred_terminal_effects_snapshot().callbacks
+
+                       refute_received {:agent_updated, _}
+                       refute_received {:owner_attention_changed, _}
+
+                       reads = make_ref()
+
+                       with_mock Agents, [:passthrough],
+                         list_paused_agents: fn
+                           ^company_id ->
+                             count = Process.get(reads, 0) + 1
+                             Process.put(reads, count)
+
+                             if count == 2 do
+                               inside = HeartbeatEngine.deferred_terminal_effects_snapshot()
+                               assert inside.issue_updates == []
+                               assert inside.callbacks == []
+                             end
+
+                             :meck.passthrough([company_id])
+
+                           id ->
+                             :meck.passthrough([id])
+                         end do
+                         assert {:ended, :provider_limit} = Cympho.GoalRuns.auto_resume(run, now)
+                       end
+
+                       assert Process.delete(reads) == 2
+                       merged = HeartbeatEngine.deferred_terminal_effects_snapshot()
+                       assert [finish, ^lift, ^sentinel] = merged.callbacks
+                       assert is_function(finish, 0)
+                       assert %{merged | callbacks: outer.callbacks} == outer
+                       assert Process.get(:cympho_agent_actions_defer_terminal_effects) == true
+                       refute_received {:goal_run_changed, _}
+                       refute_received {:owner_attention_changed, _}
+                       refute_received {:agent_updated, _}
+                       Repo.rollback(:discard_recovery)
+                     end)
+
+            # As in AgentActions, the owner of the aborted transaction discards its callbacks;
+            # a bare Repo.rollback/1 does not roll back process dictionary entries.
+            HeartbeatEngine.restore_deferred_terminal_effects(outer)
+            current = Repo.get!(Agent, engineer.id)
+            assert {current.status, current.governance_status} == {:paused, "paused"}
+
+            assert {current.paused_at, current.pause_reason} ==
+                     {paused.paused_at, paused.pause_reason}
+
+            assert Repo.get!(GoalRun, run.id).status == :running
+            assert Repo.get!(GoalRun, run.id).auto_resumes == run.auto_resumes
+
+            assert {[], 0} =
+                     AuditTrail.list_company_events(company_id, event_type: "goal_run_ended")
+
+            refute_received {:issue_updated, %{id: ^task_id}}
+            refute_received :outer_resume_callback
+            Process.delete(:cympho_agent_actions_defer_terminal_effects)
+            HeartbeatEngine.flush_deferred_terminal_effects()
+            assert_received :outer_resume_callback
+            assert_receive {:issue_updated, %{id: ^task_id, title: "Queued outer update"}}
+            refute_received {:goal_run_changed, _}
+            refute_received {:owner_attention_changed, _}
+            refute_received {:agent_updated, _}
+          end)
+        end)
+
+      refute log =~ "goal run lifted a breaker pause"
+
+      # Positive log control on the restored, still-due row, this time committing the lift.
+      committed =
+        capture_log(log_opts, fn ->
+          assert :ok = Cympho.GoalRuns.auto_resume(run, before_cutoff)
+        end)
+
+      assert committed =~ "goal_run_id=#{run.id} goal run lifted a breaker pause"
+    end
+
+    test "isolates post-commit broadcast failures so the resumed agent and stamp commit",
+         %{company: company, goal: goal, engineer: engineer} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      other = mission_company!()
+      other_engineer = Enum.find(other.agents, &(&1.role == :engineer))
+
+      for {failed, company, goal, engineer} <- [
+            {:owner, company, goal, engineer},
+            {:agent, other.company, other.goal, other_engineer}
+          ] do
+        run = goal_run!(company, goal)
+        resume_pause!(engineer, resume_reason(:no_progress), resume_minutes_ago(now, 16))
+        company_id = company.id
+        id = engineer.id
+        :ok = Agents.subscribe(company_id)
+        :ok = OwnerAttention.subscribe(company_id)
+        :ok = Cympho.GoalRuns.subscribe(company_id)
+
+        mocks =
+          case failed do
+            :owner ->
+              [
+                {OwnerAttention, [:passthrough],
+                 notify_changed: fn
+                   ^company_id -> raise "owner notification unavailable"
+                   other_id -> :meck.passthrough([other_id])
+                 end}
+              ]
+
+            :agent ->
+              [
+                {Cympho.PubSubGuard, [:passthrough],
+                 company_broadcast: fn
+                   ^company_id, "agents", {:agent_updated, %Agent{id: ^id}} ->
+                     exit(:agent_broadcast_unavailable)
+
+                   c_id, suffix, message ->
+                     :meck.passthrough([c_id, suffix, message])
+                 end}
+              ]
+          end
+
+        log =
+          capture_log([format: "$metadata$message\n", metadata: [:goal_run_id]], fn ->
+            with_mocks mocks do
+              assert :ok = Cympho.GoalRuns.auto_resume(run, now)
+            end
+          end)
+
+        assert log =~ "goal_run_id=#{run.id} goal run auto_resume broadcast failed"
+        assert Repo.get!(Agent, id).status == :idle
+
+        assert Repo.get!(GoalRun, run.id).auto_resumes == %{
+                 id => %{"breaker" => [DateTime.to_iso8601(now)]}
+               }
+
+        case failed do
+          :owner -> assert_receive {:agent_updated, %Agent{id: ^id, status: :idle}}
+          :agent -> assert_receive {:owner_attention_changed, ^company_id}
+        end
+
+        refute_received {:agent_updated, %Agent{id: ^id}}
+        refute_received {:owner_attention_changed, ^company_id}
+        refute_received {:goal_run_changed, _}
+      end
+    end
+  end
+
   defp now, do: DateTime.utc_now() |> DateTime.truncate(:second)
 
   defp company_run_count(company_id) do
@@ -4982,6 +6196,24 @@ defmodule Cympho.GoalRunsTest do
       {:repo_query, ^ref, query} -> drain_repo_queries(ref, [query | acc])
     after
       0 -> Enum.reverse(acc)
+    end
+  end
+
+  defp resume_with_effect_scope(fun) do
+    marker = Process.get(:cympho_agent_actions_defer_terminal_effects, :absent)
+    effects = HeartbeatEngine.deferred_terminal_effects_snapshot()
+    HeartbeatEngine.clear_deferred_terminal_effects()
+    Process.put(:cympho_agent_actions_defer_terminal_effects, true)
+
+    try do
+      fun.()
+    after
+      HeartbeatEngine.restore_deferred_terminal_effects(effects)
+
+      case marker do
+        :absent -> Process.delete(:cympho_agent_actions_defer_terminal_effects)
+        value -> Process.put(:cympho_agent_actions_defer_terminal_effects, value)
+      end
     end
   end
 
@@ -5438,5 +6670,376 @@ defmodule Cympho.GoalRunsStartDeletionLockTest do
     ref = Process.monitor(pid)
     Process.exit(pid, :kill)
     assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
+  end
+end
+
+defmodule Cympho.GoalRunsRecoveryConcurrencyTest do
+  use ExUnit.Case, async: false
+
+  import Mock
+  import Ecto.Query
+  import Cympho.GoalRunsFixtures, only: [goal_run!: 3]
+
+  alias Cympho.{Agents, Companies, GoalRuns, OwnerAttention, Repo}
+  alias Cympho.Agents.Agent
+  alias Cympho.Companies.Company
+  alias Cympho.GoalRuns.GoalRun
+  alias Cympho.GovernanceAuditLogs.GovernanceAuditLog
+  alias Cympho.Wakes.AgentWake
+  alias Ecto.Adapters.SQL.Sandbox
+
+  setup do
+    company_id = Ecto.UUID.generate()
+
+    on_exit(fn ->
+      Sandbox.unboxed_run(Repo, fn ->
+        Repo.delete_all(
+          from(w in AgentWake,
+            join: a in Agent,
+            on: a.id == w.agent_id,
+            where: a.company_id == ^company_id
+          )
+        )
+
+        Repo.delete_all(
+          from(l in GovernanceAuditLog,
+            where: l.resource_type == "company" and l.resource_id == ^company_id
+          )
+        )
+
+        Repo.delete_all(from(c in Company, where: c.id == ^company_id))
+      end)
+    end)
+
+    :ok = Sandbox.checkout(Repo, sandbox: false)
+    unique = System.unique_integer([:positive])
+
+    company =
+      %Company{id: company_id}
+      |> Company.changeset(%{name: "Recovery race #{unique}", slug: "recovery-race-#{unique}"})
+      |> Repo.insert!()
+
+    {:ok, goal} = Cympho.Goals.create_goal(%{title: "Recovery race", company_id: company.id})
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    agent =
+      Repo.insert!(%Agent{
+        name: "Paused worker",
+        role: :engineer,
+        company_id: company.id,
+        status: :paused,
+        governance_status: "paused",
+        pause_reason:
+          "No-progress circuit breaker paused this agent after 3 consecutive " <>
+            "no-progress turns. " <>
+            "Fix its instructions, runtime profile, or model choice, then resume the agent.",
+        paused_at: DateTime.add(now, -16 * 60, :second)
+      })
+
+    %{company: company, goal: goal, agent: agent, now: now}
+  end
+
+  test "overlapping recoveries serialize and publish exactly one committed stamp",
+       %{company: company, goal: goal, agent: agent, now: now} do
+    run = goal_run!(company, goal, %{})
+    other = Repo.insert!(%Agent{name: "Other worker", role: :engineer, company_id: company.id})
+    recent = DateTime.to_iso8601(DateTime.add(now, -1, :second))
+    existing = %{other.id => %{"breaker" => [recent]}}
+    expected = Map.put(existing, agent.id, %{"breaker" => [DateTime.to_iso8601(now)]})
+
+    recover = fn ->
+      Process.put(
+        :resume_write_barrier,
+        {"auto_resumes", :resume_stamp_ready, :resume_stamp_continue}
+      )
+
+      GoalRuns.auto_resume(run, now)
+    end
+
+    with_resume_workers(company.id, [resume_discovery_mock(company.id)], fn ->
+      {first, first_backend} = resume_db_task(recover)
+      {second, second_backend} = resume_db_task(recover)
+      first_pid = first.pid
+      second_pid = second.pid
+      assert_receive {:resume_discovered, ^first_pid}, 5_000
+      assert_receive {:resume_discovered, ^second_pid}, 5_000
+
+      # Both discovered the old run. Only the observer has committed this other agent's stamp.
+      run |> Ecto.Changeset.change(auto_resumes: existing) |> Repo.update!()
+      send(first_pid, :resume_discovery_continue)
+      assert_receive {:resume_stamp_ready, ^first_pid}, 5_000
+      assert Repo.get!(Agent, agent.id).status == :paused
+      assert Repo.get!(GoalRun, run.id).auto_resumes == existing
+      refute_resume_publication()
+
+      # The second worker is still at discovery: the first holds the company row itself.
+      sql = "SELECT id FROM companies WHERE id = $1 FOR NO KEY UPDATE NOWAIT"
+
+      assert {:error, %Postgrex.Error{postgres: %{pg_code: "55P03"}}} =
+               Repo.query(sql, [Ecto.UUID.dump!(company.id)])
+
+      send(second_pid, :resume_discovery_continue)
+      assert :ok = resume_wait_blocked(second_backend, first_backend)
+      send(first_pid, :resume_stamp_continue)
+      assert_receive {:resume_committed, ^first_pid}, 5_000
+      assert Repo.get!(Agent, agent.id).status == :idle
+      assert Repo.get!(GoalRun, run.id).auto_resumes == expected
+      refute_resume_publication()
+      send(first_pid, :resume_commit_continue)
+      assert Task.await(first, 5_000) == :ok
+
+      # The run still qualifies; the already-lifted candidate skips before any write.
+      assert Task.await(second, 5_000) == :ok
+      refute_received {:resume_stamp_ready, ^second_pid}
+    end)
+
+    assert Repo.get!(Agent, agent.id).status == :idle
+    assert Repo.get!(GoalRun, run.id).auto_resumes == expected
+    agent_id = agent.id
+    company_id = company.id
+    assert_receive {:agent_updated, %Agent{id: ^agent_id, status: :idle}}, 5_000
+    assert_receive {:owner_attention_changed, ^company_id}, 5_000
+    refute_resume_publication()
+  end
+
+  test "company Pause before recovery locks wins without a finish",
+       %{company: company, goal: goal, agent: agent, now: now} do
+    run = resume_provider_run(company, goal, agent, now)
+    parent = self()
+
+    with_resume_workers(company.id, [resume_discovery_mock(company.id)], fn ->
+      {pause, pause_backend} =
+        resume_db_task(fn ->
+          Repo.transaction(
+            fn ->
+              {:ok, paused} = Companies.pause_company(company)
+              send(parent, {:resume_pause_ready, self()})
+
+              receive do
+                :resume_pause_continue -> paused.status
+              end
+            end,
+            timeout: :infinity
+          )
+        end)
+
+      pause_pid = pause.pid
+      assert_receive {:resume_pause_ready, ^pause_pid}, 5_000
+      assert Companies.get_company!(company.id).status == "active"
+      {recovery, recovery_backend} = resume_db_task(fn -> GoalRuns.auto_resume(run, now) end)
+      recovery_pid = recovery.pid
+      assert_receive {:resume_discovered, ^recovery_pid}, 5_000
+      send(recovery_pid, :resume_discovery_continue)
+      assert :ok = resume_wait_blocked(recovery_backend, pause_backend)
+      send(pause_pid, :resume_pause_continue)
+      assert {:ok, "paused"} = Task.await(pause, 5_000)
+      assert Task.await(recovery, 5_000) == :skipped
+    end)
+
+    current = Repo.get!(GoalRun, run.id)
+    assert current.status == :running
+    assert current.stop_reason == nil
+    assert current.auto_resumes == %{}
+    assert Companies.get_company!(company.id).status == "paused"
+    assert Repo.get!(Agent, agent.id).status == :paused
+    refute_resume_publication()
+  end
+
+  test "recovery holds the company lock through finish and publishes only after commit",
+       %{company: company, goal: goal, agent: agent, now: now} do
+    run = resume_provider_run(company, goal, agent, now)
+
+    with_resume_workers(company.id, [], fn ->
+      {recovery, recovery_backend} =
+        resume_db_task(fn ->
+          Process.put(
+            :resume_write_barrier,
+            {"stop_reason", :resume_finish_ready, :resume_finish_continue}
+          )
+
+          GoalRuns.auto_resume(run, now)
+        end)
+
+      recovery_pid = recovery.pid
+      assert_receive {:resume_finish_ready, ^recovery_pid}, 5_000
+      assert Repo.get!(GoalRun, run.id).status == :running
+      {pause, pause_backend} = resume_db_task(fn -> Companies.pause_company(company) end)
+      assert :ok = resume_wait_blocked(pause_backend, recovery_backend)
+      refute_resume_publication()
+      send(recovery_pid, :resume_finish_continue)
+      assert_receive {:resume_committed, ^recovery_pid}, 5_000
+      assert %GoalRun{status: :ended, stop_reason: :provider_limit} = Repo.get!(GoalRun, run.id)
+      refute_resume_publication()
+      send(recovery_pid, :resume_commit_continue)
+      assert Task.await(recovery, 5_000) == {:ended, :provider_limit}
+      assert {:ok, %{status: "paused"}} = Task.await(pause, 5_000)
+    end)
+
+    assert Repo.get!(GoalRun, run.id).auto_resumes == %{}
+    paused_at = agent.paused_at
+    assert %Agent{status: :paused, paused_at: ^paused_at} = Repo.get!(Agent, agent.id)
+    assert Companies.get_company!(company.id).status == "paused"
+    company_id = company.id
+    run_id = run.id
+    assert_receive :resume_finish_published, 5_000
+    assert_receive {:goal_run_changed, ^run_id}, 5_000
+    assert_receive {:owner_attention_changed, ^company_id}, 5_000
+    refute_resume_publication()
+  end
+
+  defp resume_provider_run(company, goal, agent, now) do
+    agent
+    |> Ecto.Changeset.change(
+      pause_reason:
+        "Provider circuit breaker paused this agent after provider rate limiting. " <>
+          "The hands-off run retries it automatically; check credentials, quota or fallback " <>
+          "profiles if it keeps happening."
+    )
+    |> Repo.update!()
+
+    goal_run!(company, goal, %{started_at: DateTime.add(now, -25 * 3600, :second)})
+  end
+
+  defp resume_discovery_mock(company_id) do
+    parent = self()
+
+    list = fn id ->
+      agents = :meck.passthrough([id])
+
+      if id == company_id and not Repo.in_transaction?() do
+        send(parent, {:resume_discovered, self()})
+
+        receive do
+          :resume_discovery_continue -> :ok
+        end
+      end
+
+      agents
+    end
+
+    {Agents, [:passthrough], [list_paused_agents: list]}
+  end
+
+  defp with_resume_workers(company_id, mocks, fun) do
+    parent = self()
+    :ok = Agents.subscribe(company_id)
+    :ok = OwnerAttention.subscribe(company_id)
+    :ok = GoalRuns.subscribe(company_id)
+
+    record_event = fn
+      %{company_id: ^company_id} = attrs ->
+        in_tx? = Repo.in_transaction?()
+
+        if attrs.event_type == "goal_run_ended" and not in_tx? do
+          send(parent, :resume_finish_published)
+        else
+          send(parent, {:unexpected_resume_audit, attrs.event_type, in_tx?})
+        end
+
+        {:ok, attrs}
+
+      attrs ->
+        :meck.passthrough([attrs])
+    end
+
+    audit = {Cympho.AuditTrail, [:passthrough], [record_event: record_event]}
+    tag = make_ref()
+    on_exit(fn -> :telemetry.detach(tag) end)
+
+    with_mocks([audit | mocks]) do
+      start_supervised!({Task.Supervisor, name: __MODULE__.Workers})
+
+      try do
+        :ok = :telemetry.attach(tag, [:cympho, :repo, :query], &resume_query_barrier/4, parent)
+        fun.()
+      after
+        # Synchronously joins all children, even a worker still checking out or holding a lock.
+        stop_supervised!(__MODULE__.Workers)
+      end
+    end
+  end
+
+  defp resume_query_barrier(_event, _times, %{query: query, result: result}, parent) do
+    case {Process.get(:resume_write_barrier), result} do
+      {{column, ready, continue}, {:ok, %{num_rows: 1}}} ->
+        if String.starts_with?(query, ~s(UPDATE "goal_runs" )) and
+             String.contains?(query, ~s("#{column}" =)) do
+          Process.put(:resume_write_barrier, :commit)
+          send(parent, {ready, self()})
+
+          receive do
+            ^continue -> :ok
+          end
+        end
+
+      {:commit, {:ok, _}} when query == "commit" ->
+        Process.delete(:resume_write_barrier)
+        send(parent, {:resume_committed, self()})
+
+        receive do
+          :resume_commit_continue -> :ok
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp refute_resume_publication do
+    refute_received :resume_finish_published
+    refute_received {:unexpected_resume_audit, _, _}
+    refute_received {:agent_updated, _}
+    refute_received {:owner_attention_changed, _}
+    refute_received {:goal_run_changed, _}
+  end
+
+  defp resume_db_task(fun) do
+    parent = self()
+
+    task =
+      Task.Supervisor.async_nolink(
+        __MODULE__.Workers,
+        fn ->
+          :ok = Sandbox.checkout(Repo, sandbox: false)
+
+          try do
+            %{rows: [[backend]]} = Repo.query!("SELECT pg_backend_pid()")
+            send(parent, {:resume_backend, self(), backend})
+            fun.()
+          after
+            :ok = Sandbox.checkin(Repo)
+          end
+        end,
+        shutdown: :brutal_kill
+      )
+
+    pid = task.pid
+
+    receive do
+      {:resume_backend, ^pid, backend} -> {task, backend}
+    after
+      5_000 -> flunk("recovery database backend was not announced")
+    end
+  end
+
+  defp resume_wait_blocked(worker, blocker) do
+    resume_wait_blocked(worker, blocker, System.monotonic_time(:millisecond) + 5_000)
+  end
+
+  defp resume_wait_blocked(worker, blocker, deadline) do
+    %{rows: [[blocked?]]} =
+      Repo.query!("SELECT $1 = ANY(pg_blocking_pids($2))", [blocker, worker])
+
+    cond do
+      blocked? ->
+        :ok
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        flunk("expected a database lock wait")
+
+      true ->
+        Process.sleep(10)
+        resume_wait_blocked(worker, blocker, deadline)
+    end
   end
 end
