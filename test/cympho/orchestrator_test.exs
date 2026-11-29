@@ -2407,6 +2407,34 @@ defmodule Cympho.OrchestratorTest do
     end
   end
 
+  test "a result error clears the adapter-resolution failure streak", %{
+    agent: agent,
+    issue: issue
+  } do
+    {:ok, %{adapter_failure_count: 2}} = Agents.update_agent(agent, %{adapter_failure_count: 2})
+    {:ok, checked_out} = Issues.checkout_issue(issue, agent.id)
+    session_id = make_ref()
+    session = %Orchestrator{issue: checked_out, agent_id: agent.id, session_id: session_id}
+    message = {:turn_ended_with_error, session_id, {:result_error, "error_max_turns"}}
+
+    assert {:stop, :normal, _session} = Orchestrator.handle_info(message, session)
+    assert Repo.get!(Agent, agent.id).adapter_failure_count == 0
+  end
+
+  test "a failure of another kind leaves the adapter-resolution failure streak alone", %{
+    agent: agent,
+    issue: issue
+  } do
+    {:ok, %{adapter_failure_count: 2}} = Agents.update_agent(agent, %{adapter_failure_count: 2})
+    {:ok, checked_out} = Issues.checkout_issue(issue, agent.id)
+    session_id = make_ref()
+    session = %Orchestrator{issue: checked_out, agent_id: agent.id, session_id: session_id}
+    message = {:turn_ended_with_error, session_id, {:exit_code, 1}}
+
+    assert {:stop, :normal, _session} = Orchestrator.handle_info(message, session)
+    assert Repo.get!(Agent, agent.id).adapter_failure_count == 2
+  end
+
   describe "no_adapter_available error path" do
     test "increments adapter failure counter on agent row", %{
       agent_id: agent_id,

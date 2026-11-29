@@ -997,6 +997,116 @@ defmodule Cympho.AgentRunnerTest do
       refute_received {:turn_completed, ^session_id, _result}
     end
 
+    test "an error_max_turns result is a failed run that still reports its usage" do
+      json =
+        Jason.encode!(%{
+          "type" => "result",
+          "subtype" => "error_max_turns",
+          "content" => [
+            %{"type" => "tool_use", "id" => "call-1", "name" => "Read", "input" => %{}}
+          ]
+        })
+
+      session_id = run_billed_claude!(json, exit: true)
+
+      assert_receive event when elem(event, 1) == session_id and elem(event, 0) != :turn_progress,
+                     @receive_timeout
+
+      assert {:tool_call_detected, ^session_id, %{"id" => "call-1", "name" => "Read"}} = event
+
+      assert_receive {:turn_ended_with_error, ^session_id, {:result_error, "error_max_turns"},
+                      billed},
+                     @receive_timeout
+
+      assert billed["total_cost_usd"] == 0.12
+      assert billed["usage"] == %{"input_tokens" => 1000, "output_tokens" => 200}
+      assert :ok = Cympho.AdapterSessions.wait_for_exit(session_id, @receive_timeout)
+      refute_received {:turn_completed, ^session_id, _result}
+    end
+
+    test "an error_* subtype without is_error is a failed run" do
+      session_id = run_result_claude!(~s({"type":"result","subtype":"error_during_execution"}))
+
+      assert_receive {:turn_ended_with_error, ^session_id,
+                      {:result_error, "error_during_execution"}},
+                     @receive_timeout
+
+      assert :ok = Cympho.AdapterSessions.wait_for_exit(session_id, @receive_timeout)
+      refute_received {:turn_completed, ^session_id, _result}
+    end
+
+    test "a flag alone fails the run without a subtype" do
+      session_id = run_result_claude!(~s({"type":"result","is_error":true}))
+
+      assert_receive {:turn_ended_with_error, ^session_id, {:result_error, nil}}, @receive_timeout
+      assert :ok = Cympho.AdapterSessions.wait_for_exit(session_id, @receive_timeout)
+      refute_received {:turn_completed, ^session_id, _result}
+    end
+
+    test "a flagged result keeps its subtype and fails the run on a nonzero exit" do
+      json = ~s({"type":"result","subtype":"success","is_error":true})
+      session_id = run_billed_claude!(json, exit: 1)
+
+      assert_receive {:turn_ended_with_error, ^session_id, {:result_error, "success"}, billed},
+                     @receive_timeout
+
+      assert billed["total_cost_usd"] == 0.12
+      assert :ok = Cympho.AdapterSessions.wait_for_exit(session_id, @receive_timeout)
+      refute_received {:turn_completed, ^session_id, _result}
+    end
+
+    test "a non-text subtype on a marked result is reported as nil" do
+      for subtype <- [7, ["insufficient_quota"]] do
+        json = Jason.encode!(%{"type" => "result", "is_error" => true, "subtype" => subtype})
+        session_id = run_result_claude!(json)
+
+        assert_receive {:turn_ended_with_error, ^session_id, {:result_error, nil}},
+                       @receive_timeout
+
+        assert :ok = Cympho.AdapterSessions.wait_for_exit(session_id, @receive_timeout)
+        refute_received {:turn_completed, ^session_id, _result}
+      end
+    end
+
+    test "a marked result does not stop a CLI held open after reporting it" do
+      json =
+        Jason.encode!(%{
+          "type" => "result",
+          "subtype" => "error_max_turns",
+          "content" => [
+            %{"type" => "tool_use", "id" => "held-open", "name" => "Read", "input" => %{}}
+          ]
+        })
+
+      session_id = run_billed_claude!(json)
+      assert_receive {:tool_call_detected, ^session_id, %{"id" => "held-open"}}, 15_000
+      assert :ok = Cympho.AdapterSessions.cancel_and_wait(session_id, :operator_stop)
+
+      assert_receive {:turn_ended_with_error, ^session_id, {:cancelled, :operator_stop},
+                      %{"subtype" => "error_max_turns", "total_cost_usd" => 0.12}},
+                     @receive_timeout
+
+      refute_received {:turn_completed, ^session_id, _result}
+      refute_received {:turn_ended_with_error, ^session_id, _reason}
+      refute_received {:turn_ended_with_error, ^session_id, _reason, _billed}
+    end
+
+    test "a successful result is still the agent's reply" do
+      reply = "Added handling for rate limit exceeded responses."
+
+      json =
+        Jason.encode!(%{
+          "type" => "result",
+          "subtype" => "success",
+          "is_error" => false,
+          "result" => reply
+        })
+
+      session_id = run_result_claude!(json)
+      assert_receive {:turn_completed, ^session_id, result}, @receive_timeout
+      assert result["result"] == reply
+    end
+
     test "an error subtype without is_error preserves a rate limit from the errors list" do
       result = %{
         "type" => "result",
@@ -1053,7 +1163,14 @@ defmodule Cympho.AgentRunnerTest do
       |> Jason.encode!()
 
     command = Path.join(tmp_dir, "fake-claude")
-    tail = if opts[:exit], do: "exit 0", else: "exec sleep 30"
+
+    tail =
+      case opts[:exit] do
+        nil -> "exec sleep 30"
+        true -> "exit 0"
+        code -> "exit #{code}"
+      end
+
     File.write!(command, "#!/bin/sh\nprintf '%s\\n' '#{billed}'\n#{tail}\n")
     File.chmod!(command, 0o755)
 
@@ -1069,6 +1186,7 @@ defmodule Cympho.AgentRunnerTest do
         max_run_ms: 60_000
       )
 
+    on_exit(fn -> :ok = Cympho.AdapterSessions.cancel_and_wait(session_id, :test_cleanup) end)
     assert_receive {:session_started, ^session_id}, @receive_timeout
     session_id
   end

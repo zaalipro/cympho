@@ -715,6 +715,7 @@ defmodule Cympho.Orchestrator do
     case Issues.get_issue(issue.id) do
       {:ok, latest} ->
         if session_still_owns_failure_path?(latest, session) do
+          if match?({:result_error, _}, reason), do: reset_adapter_failure(agent_id)
           block_issue(latest)
         else
           _ = maybe_clear_session_owned_checkout(session, latest)

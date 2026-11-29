@@ -491,7 +491,10 @@ defmodule Cympho.AgentRunner do
         end
 
       {^port, {:exit_status, _code}} ->
-        {:ok, state.result}
+        case result_error(state.result) do
+          nil -> {:ok, state.result}
+          reason -> billed_error(reason, state.result)
+        end
 
       {:cancel_session, ^session_id, reason} ->
         billed_error({:cancelled, reason}, state.result || queued_result(port, state))
@@ -541,6 +544,17 @@ defmodule Cympho.AgentRunner do
        do: {:error, reason, result}
 
   defp billed_error(reason, _result), do: {:error, reason}
+
+  # Claude marks a failed turn in its result: `is_error: true`, or an
+  # `error_*` subtype (max turns, error during execution). Such a result is a
+  # failed run, never the agent's reply.
+  defp result_error(%{"is_error" => true} = result) do
+    subtype = result["subtype"]
+    {:result_error, if(is_binary(subtype), do: subtype)}
+  end
+
+  defp result_error(%{"subtype" => "error_" <> _ = subtype}), do: {:result_error, subtype}
+  defp result_error(_result), do: nil
 
   # Output delivered before a cancel was handled can hold the billed result.
   # The CLI is stopped first, so nothing more arrives; the result is only
