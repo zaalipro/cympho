@@ -4078,6 +4078,308 @@ defmodule Cympho.OrchestratorTest do
       assert Issues.get_issue!(queued.id).assignee_id == nil
       assert Wakes.get_agent_wake!(wake.id).status == "cancelled"
     end
+
+    test "a provider limit on a goal task releases it to todo with its assignee", %{
+      company: company,
+      goal: goal,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      {task, queues} = goal_run_provider_case!(company, goal, agent_id)
+      reason = {:provider_failure, :rate_limited, "HTTP 429 Too Many Requests"}
+      bound = goal_run_provider_session!(task, agent_id, reason)
+
+      reloaded = Issues.get_issue!(task.id)
+      assert reloaded.status == :todo
+      assert reloaded.assignee_id == agent_id
+      assert is_nil(reloaded.checkout_run_id)
+      assert is_nil(reloaded.checked_out_at)
+      assert reloaded.lock_version == bound.lock_version + 1
+      assert_goal_run_provider_queues(queues, agent_id, "pending")
+      assert_goal_run_provider_pause(task.id, agent_id, reason, "provider rate limiting")
+    end
+
+    test "a provider outage on a goal task releases it and pauses the agent with the provider reason",
+         %{company: company, goal: goal, agent_id: agent_id} do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      {task, queues} = goal_run_provider_case!(company, goal, agent_id)
+      reason = {:http_error, 503, "service unavailable"}
+      goal_run_provider_session!(task, agent_id, reason)
+
+      reloaded = Issues.get_issue!(task.id)
+      assert reloaded.status == :todo
+      assert reloaded.assignee_id == agent_id
+      assert is_nil(reloaded.checkout_run_id)
+      assert is_nil(reloaded.checked_out_at)
+      assert_goal_run_provider_queues(queues, agent_id, "pending")
+      assert_goal_run_provider_pause(task.id, agent_id, reason, "a provider outage")
+    end
+
+    test "when the run is paused, a provider limit on a goal task blocks it and rehomes the queue",
+         %{company: company, goal: goal, agent_id: agent_id} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      attrs = %{status: :paused, paused_at: now}
+      _paused = Cympho.GoalRunsFixtures.goal_run!(company, goal, attrs)
+      {task, queues} = goal_run_provider_case!(company, goal, agent_id)
+      reason = {:provider_failure, :rate_limited, "HTTP 429 Too Many Requests"}
+      goal_run_provider_session!(task, agent_id, reason)
+
+      assert Issues.get_issue!(task.id).status == :blocked
+      assert Repo.get!(Agent, agent_id).status == :paused
+      assert_goal_run_provider_queues(queues, nil, "cancelled")
+    end
+
+    test "with no run, a provider limit on a goal task blocks it and rehomes the queue, as today",
+         %{company: company, goal: goal, agent_id: agent_id} do
+      {task, queues} = goal_run_provider_case!(company, goal, agent_id)
+      reason = {:provider_failure, :rate_limited, "HTTP 429 Too Many Requests"}
+      goal_run_provider_session!(task, agent_id, reason)
+
+      assert Issues.get_issue!(task.id).status == :blocked
+      assert Repo.get!(Agent, agent_id).status == :paused
+      assert_goal_run_provider_queues(queues, nil, "cancelled")
+    end
+
+    test "quota exhaustion on a running goal retains its task and queue", %{
+      company: company,
+      goal: goal,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      {task, queues} = goal_run_provider_case!(company, goal, agent_id)
+      reason = {:provider_failure, :quota_exceeded, "insufficient_quota"}
+      goal_run_provider_session!(task, agent_id, reason)
+
+      reloaded = Issues.get_issue!(task.id)
+      assert reloaded.status == :todo
+      assert reloaded.assignee_id == agent_id
+      assert_goal_run_provider_queues(queues, agent_id, "pending")
+      assert_goal_run_provider_pause(task.id, agent_id, reason, "quota exhaustion")
+    end
+
+    test "quota exhaustion without a run blocks the task and rehomes its queue", %{
+      company: company,
+      goal: goal,
+      agent_id: agent_id
+    } do
+      {task, queues} = goal_run_provider_case!(company, goal, agent_id)
+      reason = {:provider_failure, :quota_exceeded, "insufficient_quota"}
+      goal_run_provider_session!(task, agent_id, reason)
+
+      assert Issues.get_issue!(task.id).status == :blocked
+      assert Repo.get!(Agent, agent_id).status == :paused
+      assert_goal_run_provider_queues(queues, nil, "cancelled")
+    end
+
+    test "an outage on a paused goal blocks the task and idles the agent", %{
+      company: company,
+      goal: goal,
+      agent_id: agent_id
+    } do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      attrs = %{status: :paused, paused_at: now}
+      _paused = Cympho.GoalRunsFixtures.goal_run!(company, goal, attrs)
+      {task, queues} = goal_run_provider_case!(company, goal, agent_id)
+      goal_run_provider_session!(task, agent_id, {:http_error, 503, "service unavailable"})
+
+      assert Issues.get_issue!(task.id).status == :blocked
+      assert Repo.get!(Agent, agent_id).status == :idle
+      assert_goal_run_provider_queues(queues, agent_id, "pending")
+    end
+
+    test "a non-provider failure on a running goal blocks the task and idles the agent", %{
+      company: company,
+      goal: goal,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      {task, queues} = goal_run_provider_case!(company, goal, agent_id)
+      goal_run_provider_session!(task, agent_id, {:http_error, 403, "forbidden"})
+
+      assert Issues.get_issue!(task.id).status == :blocked
+      assert Repo.get!(Agent, agent_id).status == :idle
+      assert_goal_run_provider_queues(queues, agent_id, "pending")
+    end
+
+    test "provider wait releases a still-bound checkout when the heartbeat clear is refused", %{
+      company: company,
+      goal: goal,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      {task, _queues} = goal_run_provider_case!(company, goal, agent_id)
+      task_id = task.id
+      observer = self()
+      reason = {:http_error, 503, "service unavailable"}
+
+      with_mock Issues, [:passthrough],
+        clear_checkout_lock_for_run: fn
+          ^task_id, ^agent_id, run_id, :todo when is_binary(run_id) ->
+            send(observer, {:heartbeat_clear_refused, run_id})
+            {:error, :checkout_not_owned}
+
+          id, agent, run, status ->
+            :meck.passthrough([id, agent, run, status])
+        end do
+        bound = goal_run_provider_session!(task, agent_id, reason)
+        run_id = bound.checkout_run_id
+        assert_received {:heartbeat_clear_refused, ^run_id}
+        # The release is the compare-and-set, never a plain update (D8).
+        assert called(Issues.clear_checkout_lock(:_, :todo))
+
+        reloaded = Issues.get_issue!(task.id)
+        assert reloaded.status == :todo
+        assert reloaded.assignee_id == agent_id
+        assert is_nil(reloaded.checkout_run_id)
+        assert is_nil(reloaded.checked_out_at)
+        assert_goal_run_provider_pause(task.id, agent_id, reason, "a provider outage")
+      end
+    end
+
+    test "a late provider error leaves a fresh unbound checkout of the same agent alone", %{
+      company: company,
+      goal: goal,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      {task, _queues} = goal_run_provider_case!(company, goal, agent_id)
+      reason = {:http_error, 529, "overloaded"}
+
+      successor =
+        goal_run_provider_session!(task, agent_id, reason, fn bound ->
+          {:ok, released} =
+            Issues.clear_checkout_lock_for_run(task.id, agent_id, bound.checkout_run_id, :todo)
+
+          {:ok, next} = Issues.checkout_issue(released, agent_id)
+          assert next.status == :in_progress
+          assert next.assignee_id == agent_id
+          assert is_nil(next.checkout_run_id)
+          assert %DateTime{} = next.checked_out_at
+          next
+        end)
+
+      reloaded = Issues.get_issue!(task.id)
+      assert reloaded.status == :in_progress
+      assert reloaded.assignee_id == agent_id
+      assert is_nil(reloaded.checkout_run_id)
+      assert reloaded.checked_out_at == successor.checked_out_at
+      assert reloaded.lock_version == successor.lock_version
+      assert_goal_run_provider_pause(task.id, agent_id, reason, "a provider outage")
+    end
+
+    test "a late provider error leaves a blocked unassigned task alone", %{
+      company: company,
+      goal: goal,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      {task, _queues} = goal_run_provider_case!(company, goal, agent_id)
+      reason = {:provider_failure, :provider_unavailable, "overloaded"}
+
+      blocked =
+        goal_run_provider_session!(task, agent_id, reason, fn bound ->
+          {:ok, row} =
+            Issues.update_issue(bound, %{
+              status: :blocked,
+              assignee_id: nil,
+              checkout_run_id: nil,
+              checked_out_at: nil
+            })
+
+          assert row.status == :blocked
+          assert is_nil(row.assignee_id)
+          row
+        end)
+
+      reloaded = Issues.get_issue!(task.id)
+      assert reloaded.status == :blocked
+      assert is_nil(reloaded.assignee_id)
+      assert is_nil(reloaded.checkout_run_id)
+      assert is_nil(reloaded.checked_out_at)
+      assert reloaded.lock_version == blocked.lock_version
+      assert_goal_run_provider_pause(task.id, agent_id, reason, "a provider outage")
+    end
+
+    test "an outage after the task moves to another goal takes the ordinary path", %{
+      company: company,
+      goal: goal,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      {:ok, other} = Cympho.Goals.create_goal(%{company_id: company.id, title: "Other goal"})
+      {task, queues} = goal_run_provider_case!(company, goal, agent_id)
+      reason = {:http_error, 503, "service unavailable"}
+
+      goal_run_provider_session!(task, agent_id, reason, fn bound ->
+        assert bound.goal_id == goal.id
+        {:ok, moved} = Issues.update_issue(bound, %{goal_id: other.id})
+        assert moved.goal_id == other.id
+        assert moved.assignee_id == agent_id
+        assert moved.checkout_run_id == bound.checkout_run_id
+        assert moved.checked_out_at == bound.checked_out_at
+        assert moved.status == :in_progress
+      end)
+
+      reloaded = Issues.get_issue!(task.id)
+      assert reloaded.goal_id == other.id
+      assert reloaded.status == :blocked
+      assert Repo.get!(Agent, agent_id).status == :idle
+      assert_goal_run_provider_queues(queues, agent_id, "pending")
+    end
+
+    test "a late provider error leaves a task given to another agent alone", %{
+      company: company,
+      goal: goal,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      {task, queues} = goal_run_provider_case!(company, goal, agent_id)
+
+      {:ok, other} =
+        Agents.create_agent(%{name: "Other engineer", role: "engineer", company_id: company.id})
+
+      reason = {:http_error, 503, "service unavailable"}
+
+      moved =
+        goal_run_provider_session!(task, agent_id, reason, fn bound ->
+          {:ok, row} = Issues.update_issue(bound, %{assignee_id: other.id})
+          assert row.assignee_id == other.id
+          row
+        end)
+
+      reloaded = Issues.get_issue!(task.id)
+      assert reloaded.status == :in_progress
+      assert reloaded.assignee_id == other.id
+      assert reloaded.lock_version == moved.lock_version
+      assert_goal_run_provider_queues(queues, agent_id, "pending")
+      assert_goal_run_provider_pause(task.id, agent_id, reason, "a provider outage")
+    end
+
+    test "a late non-provider failure leaves a task given to another agent alone", %{
+      company: company,
+      goal: goal,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      {task, queues} = goal_run_provider_case!(company, goal, agent_id)
+
+      {:ok, other} =
+        Agents.create_agent(%{name: "Other engineer", role: "engineer", company_id: company.id})
+
+      moved =
+        goal_run_provider_session!(task, agent_id, {:http_error, 403, "forbidden"}, fn bound ->
+          {:ok, row} = Issues.update_issue(bound, %{assignee_id: other.id})
+          assert row.assignee_id == other.id
+          row
+        end)
+
+      reloaded = Issues.get_issue!(task.id)
+      assert reloaded.status == :in_progress
+      assert reloaded.assignee_id == other.id
+      assert reloaded.lock_version == moved.lock_version
+      assert Repo.get!(Agent, agent_id).status == :idle
+      assert_goal_run_provider_queues(queues, agent_id, "pending")
+    end
   end
 
   defp budget_wake!(agent_id, issue_id, reason) do
@@ -4378,5 +4680,121 @@ defmodule Cympho.OrchestratorTest do
     after
       cleanup.()
     end
+  end
+
+  defp goal_run_provider_case!(company, goal, agent_id) do
+    if dispatcher = Process.whereis(Orchestrator.Dispatcher) do
+      on_exit(fn ->
+        if Process.alive?(dispatcher) do
+          :sys.resume(dispatcher)
+          _ = GenServer.call(dispatcher, :state)
+        end
+      end)
+
+      :ok = :sys.suspend(dispatcher)
+    end
+
+    assigned = %{assignee_id: agent_id, assigned_role: "engineer"}
+    task = Cympho.GoalRunsFixtures.goal_task!(company, goal, assigned)
+
+    queues =
+      for goal_id <- [goal.id, nil] do
+        attrs = Map.put(assigned, :goal_id, goal_id)
+        queued = Cympho.GoalRunsFixtures.goal_task!(company, goal, attrs)
+        assert queued.goal_id == goal_id
+
+        {:ok, wake} =
+          Wakes.do_wake_agent(agent_id, queued.id, "manual_dispatch", "system", nil, %{
+            "source" => "goal-run-test"
+          })
+
+        {queued, wake}
+      end
+
+    assert_goal_run_provider_queues(queues, agent_id, "pending")
+    {:ok, checked_out} = Issues.checkout_issue(task, agent_id)
+    {checked_out, queues}
+  end
+
+  defp goal_run_provider_session!(issue, agent_id, reason, before_error \\ fn bound -> bound end) do
+    MockAdapter.script(agent_id, issue.id, [:silent])
+
+    with_mocks([
+      {Cympho.Adapters, [:passthrough],
+       [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]}
+    ]) do
+      {:ok, pid} = Orchestrator.start_and_run(issue, agent_id)
+
+      try do
+        monitor = Process.monitor(pid)
+
+        session =
+          wait_until(fn ->
+            state = :sys.get_state(pid)
+            assert state.session_id
+            state
+          end)
+
+        {:ok, worker} = Cympho.AdapterSessions.owner(session.session_id)
+
+        try do
+          bound = Issues.get_issue!(issue.id)
+          assert bound.status == :in_progress
+          assert bound.assignee_id == agent_id
+          assert is_binary(session.run_id)
+          assert bound.checkout_run_id == session.run_id
+          assert %DateTime{} = bound.checked_out_at
+          agent = Repo.get!(Agent, agent_id)
+          {:ok, running} = Agents.update_agent_status(agent, %{status: :running})
+          assert running.status == :running
+          observed = before_error.(bound)
+
+          send(pid, {:turn_ended_with_error, session.session_id, reason})
+          send(worker, {:finish_worker, session.session_id})
+          assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}, 5_000
+          observed
+        after
+          send(worker, {:finish_worker, session.session_id})
+          assert :ok = wait_until_stopped(worker)
+        end
+      after
+        # A unique Registry can still list a controller that has just exited.
+        if Process.alive?(pid) and Orchestrator.whereis(issue.id) == pid,
+          do: Orchestrator.stop(issue.id, :shutdown)
+
+        assert :ok = wait_until_stopped(pid)
+      end
+    end
+  end
+
+  defp assert_goal_run_provider_queues(queues, assignee_id, wake_status) do
+    Enum.each(queues, fn {queued, wake} ->
+      row = Issues.get_issue!(queued.id)
+      assert row.status == :todo
+      assert row.assignee_id == assignee_id
+      assert Wakes.get_agent_wake!(wake.id).status == wake_status
+    end)
+  end
+
+  defp assert_goal_run_provider_pause(issue_id, agent_id, reason, label) do
+    agent = Repo.get!(Agent, agent_id)
+    assert agent.status == :paused
+    assert Cympho.GoalRuns.breaker_pause_kind(agent) == :provider
+
+    assert agent.pause_reason ==
+             "Provider circuit breaker paused this agent after #{label}. " <>
+               "The hands-off run retries it automatically; check credentials, " <>
+               "quota or fallback profiles if it keeps happening."
+
+    {agent_comments, others} =
+      Enum.split_with(Comments.list_comments(issue_id), &(&1.author_type == "agent"))
+
+    assert [%{author_id: ^agent_id, body: diagnostic}] = agent_comments
+    assert diagnostic == Cympho.Adapters.Error.comment(reason, adapter: "claude_code")
+    assert [%{author_type: "system", body: pause}] = others
+
+    assert pause ==
+             "Provider circuit breaker paused this agent and kept its queue and wakes " <>
+               "for the hands-off run. #{agent.pause_reason}"
   end
 end

@@ -702,42 +702,53 @@ defmodule Cympho.Orchestrator do
   defp finish_failed_session(%__MODULE__{} = session, reason) do
     issue = session.issue
     agent_id = session.agent_id
-
+    provider_failure? = provider_fallback_failure?(reason)
     error_body = Error.comment(reason, adapter: session_adapter_name(session))
 
-    # Best-effort comment: a comment failure must never prevent the issue
-    # from being blocked and the agent from being released below.
-    create_agent_comment(issue, agent_id, error_body)
+    if not provider_failure? or match?({:ok, _}, Issues.get_issue(issue.id)) do
+      create_agent_comment(issue, agent_id, error_body)
+    end
 
-    # Intervene reassign / crash reclaim / successor bind may have already
-    # moved ownership. Re-blocking would undo that recovery (stuck sessions
-    # thrash between :todo reassignment and :blocked from a dying session).
     case Issues.get_issue(issue.id) do
       {:ok, latest} ->
-        if session_still_owns_failure_path?(latest, session) do
-          if match?({:result_error, _}, reason), do: reset_adapter_failure(agent_id)
-          block_issue(latest)
-        else
-          _ = maybe_clear_session_owned_checkout(session, latest)
+        provider_wait? = provider_failure? and goal_run_task?(latest)
 
-          Logger.info(
-            "[Orchestrator] finish_failed_session skipped block — ownership already moved",
-            issue_id: issue.id,
-            agent_id: agent_id,
-            current_assignee_id: latest.assignee_id,
-            current_status: latest.status,
-            checkout_run_id: latest.checkout_run_id
-          )
+        cond do
+          not session_still_owns_failure_path?(latest, session) ->
+            _ = maybe_clear_session_owned_checkout(session, latest)
+
+            Logger.info(
+              "[Orchestrator] finish_failed_session skipped block — ownership already moved",
+              issue_id: issue.id,
+              agent_id: agent_id,
+              current_assignee_id: latest.assignee_id,
+              current_status: latest.status,
+              checkout_run_id: latest.checkout_run_id
+            )
+
+          provider_wait? ->
+            if session_owns_exact_checkout?(latest, session) do
+              goal_run_release_for_provider(latest)
+            end
+
+          true ->
+            if match?({:result_error, _}, reason), do: reset_adapter_failure(agent_id)
+            block_issue(latest)
         end
+
+        if provider_limit_failure?(reason) or provider_wait? do
+          opts = if provider_wait?, do: [keep_queue?: true], else: []
+          pause_agent_for_provider_limit(agent_id, latest, reason, opts)
+        else
+          set_agent_idle(agent_id)
+        end
+
+      {:error, _} when provider_failure? ->
+        set_agent_idle(agent_id)
 
       {:error, _} ->
         block_issue(issue)
-    end
-
-    if provider_limit_failure?(reason) do
-      pause_agent_for_provider_limit(agent_id, issue, reason)
-    else
-      set_agent_idle(agent_id)
+        set_agent_idle(agent_id)
     end
 
     {:stop, :normal, session}
@@ -1479,9 +1490,10 @@ defmodule Cympho.Orchestrator do
     end
   end
 
-  defp pause_agent_for_provider_limit(agent_id, %Issue{} = issue, reason) do
+  defp pause_agent_for_provider_limit(agent_id, %Issue{} = issue, reason, opts \\ []) do
     # The queued work remains available if the agent is resumed.
-    keep_queue? = goal_run_running?(issue.company_id)
+    keep_queue? =
+      Keyword.get_lazy(opts, :keep_queue?, fn -> goal_run_running?(issue.company_id) end)
 
     reason_text =
       if keep_queue? do
@@ -1527,6 +1539,13 @@ defmodule Cympho.Orchestrator do
     do: "provider rate limiting"
 
   defp provider_limit_label({:http_error, 429, _detail}), do: "provider rate limiting"
+
+  defp provider_limit_label({:provider_failure, :provider_unavailable, _detail}),
+    do: "a provider outage"
+
+  defp provider_limit_label({:http_error, status, _detail})
+       when status in [500, 502, 503, 504, 529],
+       do: "a provider outage"
 
   defp provider_limit_label(_reason), do: "provider limit failure"
 
@@ -2079,6 +2098,38 @@ defmodule Cympho.Orchestrator do
     case safe_get_agent(agent_id) do
       {:ok, %{company_id: company_id}} -> goal_run_running?(company_id)
       _ -> false
+    end
+  end
+
+  defp goal_run_task?(%Issue{goal_id: goal_id, company_id: company_id})
+       when is_binary(goal_id) and is_binary(company_id) do
+    match?(%{goal_id: ^goal_id}, Cympho.GoalRuns.running_run(company_id))
+  end
+
+  defp goal_run_task?(_issue), do: false
+
+  # The caller checked ownership. fail_run/3 normally did the only release needed.
+  defp goal_run_release_for_provider(%Issue{
+         status: :todo,
+         checkout_run_id: nil,
+         checked_out_at: nil
+       }),
+       do: :ok
+
+  # CAS checkout clear only (D8): sets todo, clears checkout, keeps assignee,
+  # and refuses to clobber a raced ownership change on conflict.
+  defp goal_run_release_for_provider(%Issue{} = latest) do
+    case Issues.clear_checkout_lock(latest, :todo) do
+      {:ok, _issue} ->
+        :ok
+
+      {:error, error} ->
+        Logger.warning("[Orchestrator] could not release goal task after provider failure",
+          issue_id: latest.id,
+          company_id: latest.company_id,
+          component: "goal_runs",
+          error: inspect(error)
+        )
     end
   end
 
