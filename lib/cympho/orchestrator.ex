@@ -450,7 +450,11 @@ defmodule Cympho.Orchestrator do
     # Adapter failure reasons can carry raw CLI output or provider error
     # bodies. Strip this run's secrets before the reason is logged, persisted
     # on the run or traces, or put in a comment.
-    reason = Redaction.redact_term(reason, Redaction.runtime_secrets(session.runtime_context))
+    reason =
+      reason
+      |> Redaction.redact_term(Redaction.runtime_secrets(session.runtime_context))
+      |> normalize_result_error_provider(session_adapter_name(session))
+
     session = release_after_adapter_exit(session)
     issue = session.issue
     agent_id = session.agent_id
@@ -712,9 +716,19 @@ defmodule Cympho.Orchestrator do
     case Issues.get_issue(issue.id) do
       {:ok, latest} ->
         provider_wait? = provider_failure? and goal_run_task?(latest)
+        result_error? = match?({:result_error, _}, reason)
+        owned_result_error? = result_error? and session_owns_exact_checkout?(latest, session)
 
         cond do
-          not session_still_owns_failure_path?(latest, session) ->
+          owned_result_error? ->
+            if latest.status == :in_progress do
+              _ = Issues.clear_checkout_lock(latest, :todo)
+            end
+
+            reset_adapter_failure(agent_id)
+            finalize_agent_after_completed_turn(latest, agent_id, {:error, reason})
+
+          result_error? or not session_still_owns_failure_path?(latest, session) ->
             _ = maybe_clear_session_owned_checkout(session, latest)
 
             Logger.info(
@@ -732,15 +746,16 @@ defmodule Cympho.Orchestrator do
             end
 
           true ->
-            if match?({:result_error, _}, reason), do: reset_adapter_failure(agent_id)
             block_issue(latest)
         end
 
-        if provider_limit_failure?(reason) or provider_wait? do
-          opts = if provider_wait?, do: [keep_queue?: true], else: []
-          pause_agent_for_provider_limit(agent_id, latest, reason, opts)
-        else
-          set_agent_idle(agent_id)
+        unless owned_result_error? do
+          if provider_limit_failure?(reason) or provider_wait? do
+            opts = if provider_wait?, do: [keep_queue?: true], else: []
+            pause_agent_for_provider_limit(agent_id, latest, reason, opts)
+          else
+            set_agent_idle(agent_id)
+          end
         end
 
       {:error, _} when provider_failure? ->
@@ -753,6 +768,20 @@ defmodule Cympho.Orchestrator do
 
     {:stop, :normal, session}
   end
+
+  defp normalize_result_error_provider({:result_error, subtype} = reason, adapter)
+       when is_binary(subtype) and subtype != "" do
+    case Error.normalize(reason, adapter: adapter) do
+      %{category: category}
+      when category in [:quota_exceeded, :rate_limited, :provider_unavailable] ->
+        {:provider_failure, category, subtype}
+
+      _ ->
+        reason
+    end
+  end
+
+  defp normalize_result_error_provider(reason, _adapter), do: reason
 
   # Only park when this session still owns the live failure path. A reassign,
   # force handoff, or successor run bind means someone else owns recovery.
@@ -2546,23 +2575,31 @@ defmodule Cympho.Orchestrator do
   defp park_issue_for_repeated_contract_failure(issue, agent_id, failure_count, reason) do
     now = DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
 
+    attempted_fix =
+      if match?({:result_error, _}, reason) do
+        "See the turn output or the adapter error comment for the latest failed turn."
+      else
+        "Server rejection comments listed the contract repair; agent did not self-correct in time."
+      end
+
     packet = %{
       "schema" => "cympho.blocker_packet.v1",
       "kind" => "other",
       "reason" =>
-        "Paused after #{failure_count} consecutive action-contract failures: #{inspect(reason)}",
+        "Paused after #{failure_count} consecutive no-progress turns: #{inspect(reason)}",
       "cause" =>
         "Agent produced #{failure_count} consecutive non-resolving or contract-invalid turns.",
-      "attempted_fix" =>
-        "Server rejection comments listed the contract repair; agent did not self-correct in time.",
+      "attempted_fix" => attempted_fix,
       "needs" =>
-        "Operator repair of agent instructions, runtime profile, or model choice; then resume the agent.",
+        "Operator repair of agent instructions, runtime profile, or model choice; " <>
+          "then resume the agent.",
       "current_state" =>
         "Agent paused by no-progress circuit breaker; issue parked for owner recovery.",
       "next_decision" =>
         "Fix the agent, resume it, and re-dispatch this issue — or reassign ownership.",
       "restart_packet" =>
-        "After resume, re-read the latest system rejection comments and emit a valid resolving action.",
+        "After resume, re-read the latest system rejection comments " <>
+          "and emit a valid resolving action.",
       "blocked_by_agent_id" => agent_id,
       "blocked_at" => now
     }
