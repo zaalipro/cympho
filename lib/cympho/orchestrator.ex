@@ -1480,21 +1480,41 @@ defmodule Cympho.Orchestrator do
   end
 
   defp pause_agent_for_provider_limit(agent_id, %Issue{} = issue, reason) do
+    # The queued work remains available if the agent is resumed.
+    keep_queue? = goal_run_running?(issue.company_id)
+
     reason_text =
-      "Provider circuit breaker paused this agent after #{provider_limit_label(reason)}. Fix credentials, quota, or fallback profiles, then resume the agent."
+      if keep_queue? do
+        "Provider circuit breaker paused this agent after #{provider_limit_label(reason)}. " <>
+          "The hands-off run retries it automatically; check credentials, quota or fallback " <>
+          "profiles if it keeps happening."
+      else
+        "Provider circuit breaker paused this agent after #{provider_limit_label(reason)}. " <>
+          "Fix credentials, quota, or fallback profiles, then resume the agent."
+      end
 
-    {:ok, cancelled_wakes} = Cympho.Wakes.cancel_agent_wakes(agent_id, reason_text)
+    comment_body =
+      if keep_queue? do
+        "Provider circuit breaker paused this agent and kept its queue and wakes for the " <>
+          "hands-off run. #{reason_text}"
+      else
+        {:ok, cancelled_wakes} = Cympho.Wakes.cancel_agent_wakes(agent_id, reason_text)
 
-    case Agents.pause_agent(agent_id, reason_text) do
+        "Provider circuit breaker paused this agent and cancelled #{cancelled_wakes} queued " <>
+          "#{pluralize(cancelled_wakes, "wake")} for this agent. #{reason_text}"
+      end
+
+    case Agents.pause_agent(agent_id, reason_text, rehome?: not keep_queue?) do
       {:ok, _agent} ->
-        create_system_comment(
-          issue,
-          "Provider circuit breaker paused this agent and cancelled #{cancelled_wakes} queued #{pluralize(cancelled_wakes, "wake")} for this agent. #{reason_text}"
-        )
+        create_system_comment(issue, comment_body)
 
       {:error, error} ->
-        Logger.warning(
-          "[Orchestrator] Failed to pause agent #{agent_id} after provider circuit breaker trip: #{inspect(error)}"
+        Logger.warning("[Orchestrator] Failed to pause agent after provider circuit breaker trip",
+          component: "orchestrator",
+          company_id: issue.company_id,
+          issue_id: issue.id,
+          agent_id: agent_id,
+          reason: inspect(error)
         )
 
         set_agent_error(agent_id)
@@ -1894,18 +1914,36 @@ defmodule Cympho.Orchestrator do
           # preserving assignee so the agent can self-correct on the next wake.
           set_agent_idle(agent_id)
 
+        {:tripped, failure_count, :kept} ->
+          park_issue_for_repeated_contract_failure(issue, agent_id, failure_count, reason)
+          # The parked task leaves this agent; its own wakes on it would never be read.
+          consume_pending_wakes(agent_id, issue.id)
+
+          create_system_comment(
+            issue,
+            "No-progress circuit breaker paused this agent after #{failure_count} consecutive " <>
+              "no-progress turns and kept its queue and wakes for the hands-off run. " <>
+              "The agent kept producing non-resolving work; fix its instructions, runtime " <>
+              "profile, or model choice, then resume it."
+          )
+
         {:tripped, failure_count, cancelled_wakes} ->
           park_issue_for_repeated_contract_failure(issue, agent_id, failure_count, reason)
 
           create_system_comment(
             issue,
-            "No-progress circuit breaker paused this agent after #{failure_count} consecutive action-contract failures and cancelled #{cancelled_wakes} queued #{pluralize(cancelled_wakes, "wake")}. The agent kept producing non-resolving work; fix its instructions, runtime profile, or model choice, then resume it."
+            "No-progress circuit breaker paused this agent after #{failure_count} consecutive " <>
+              "no-progress turns and cancelled #{cancelled_wakes} queued " <>
+              "#{pluralize(cancelled_wakes, "wake")}. The agent kept producing non-resolving " <>
+              "work; fix its instructions, runtime profile, or model choice, then resume it."
           )
 
         {:failed_to_trip, failure_count} ->
           create_system_comment(
             issue,
-            "No-progress circuit breaker reached #{failure_count} consecutive action-contract failures, but Cympho could not pause the agent automatically. The agent was left in error state for operator repair."
+            "No-progress circuit breaker reached #{failure_count} consecutive no-progress " <>
+              "turns, but Cympho could not pause the agent automatically. The agent was left " <>
+              "in error state for operator repair."
           )
       end
     else
@@ -1944,21 +1982,32 @@ defmodule Cympho.Orchestrator do
 
   defp pause_agent_for_no_progress_circuit_breaker(agent_id, failure_count) do
     reason =
-      "No-progress circuit breaker paused this agent after #{failure_count} consecutive action-contract failures. Fix its instructions, runtime profile, or model choice, then resume the agent."
+      "No-progress circuit breaker paused this agent after #{failure_count} consecutive " <>
+        "no-progress turns. Fix its instructions, runtime profile, or model choice, then " <>
+        "resume the agent."
 
-    cancelled_wakes =
-      case Cympho.Wakes.cancel_agent_wakes(agent_id, reason) do
-        {:ok, count} -> count
+    keep_queue? = goal_run_running_for_agent?(agent_id)
+
+    wake_outcome =
+      if keep_queue? do
+        :kept
+      else
+        case Cympho.Wakes.cancel_agent_wakes(agent_id, reason) do
+          {:ok, count} -> count
+        end
       end
 
-    case Agents.pause_agent(agent_id, reason) do
+    case Agents.pause_agent(agent_id, reason, rehome?: not keep_queue?) do
       {:ok, _agent} ->
         reset_no_progress_failure(agent_id)
-        {:ok, cancelled_wakes}
+        {:ok, wake_outcome}
 
       {:error, error} ->
         Logger.warning(
-          "[Orchestrator] Failed to pause agent #{agent_id} after no-progress circuit breaker trip: #{inspect(error)}"
+          "[Orchestrator] Failed to pause agent after no-progress circuit breaker trip",
+          component: "orchestrator",
+          agent_id: agent_id,
+          reason: inspect(error)
         )
 
         set_agent_error(agent_id)
@@ -1997,20 +2046,39 @@ defmodule Cympho.Orchestrator do
 
   defp pause_agent_for_adapter_circuit_breaker(agent_id, failure_count) do
     reason =
-      "Adapter circuit breaker paused this agent after #{failure_count} consecutive adapter resolution failures. Fix the runtime/provider configuration, then resume the agent."
+      "Adapter circuit breaker paused this agent after #{failure_count} consecutive adapter " <>
+        "resolution failures. Fix the runtime/provider configuration, then resume the agent."
 
-    case Agents.pause_agent(agent_id, reason) do
+    keep_queue? = goal_run_running_for_agent?(agent_id)
+
+    case Agents.pause_agent(agent_id, reason, rehome?: not keep_queue?) do
       {:ok, _agent} ->
         reset_adapter_failure(agent_id)
         :ok
 
       {:error, error} ->
-        Logger.warning(
-          "[Orchestrator] Failed to pause agent #{agent_id} after adapter circuit breaker trip: #{inspect(error)}"
+        Logger.warning("[Orchestrator] Failed to pause agent after adapter circuit breaker trip",
+          component: "orchestrator",
+          agent_id: agent_id,
+          reason: inspect(error)
         )
 
         set_agent_error(agent_id)
         :error
+    end
+  end
+
+  # Hands-off goal runs (spec 5.7). These read the company's running run; a
+  # company with no run takes none of the run paths.
+  defp goal_run_running?(company_id) when is_binary(company_id),
+    do: not is_nil(Cympho.GoalRuns.running_run(company_id))
+
+  defp goal_run_running?(_company_id), do: false
+
+  defp goal_run_running_for_agent?(agent_id) do
+    case safe_get_agent(agent_id) do
+      {:ok, %{company_id: company_id}} -> goal_run_running?(company_id)
+      _ -> false
     end
   end
 
