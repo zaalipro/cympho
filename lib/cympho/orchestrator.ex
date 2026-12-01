@@ -570,23 +570,20 @@ defmodule Cympho.Orchestrator do
         check_adapter_session_liveness(session)
 
       {:stop, :company_paused} ->
-        Logger.warning(
-          "[Orchestrator] Company paused during active session for issue #{session.issue.id}, stopping gracefully"
+        Logger.warning("[Orchestrator] Company paused during active session, stopping gracefully",
+          component: "orchestrator",
+          issue_id: session.issue.id
         )
 
         create_agent_comment(
           session.issue,
           session.agent_id,
-          "Session stopped: company was paused. Issue released for re-dispatch when company resumes."
+          "Session stopped: company was paused. Cleanup waits for execution to stop " <>
+            "and preserves newer ownership."
         )
 
-        release_issue_after_adapter_error(session.issue)
-        set_agent_idle(session.agent_id)
-
         # A shutdown-shaped reason (unlike :normal) makes terminate/2 cancel
-        # the live adapter session and the engine run. Stopping :normal here
-        # left the CLI process running and the run stuck in "running" until
-        # the watchdog noticed.
+        # the live adapter session and attempt guarded run cancellation.
         {:stop, {:shutdown, :company_paused}, session}
     end
   end
@@ -924,32 +921,25 @@ defmodule Cympho.Orchestrator do
     cleanup_result = cleanup_adapter_session(session.session_id, reason)
 
     if cleanup_result == :ok do
-      _ = release_runtime_admission(session)
-    end
-
-    if cleanup_result == :ok do
-      finalize_active_run_on_shutdown(session, reason)
       settle_cancelled_turn_usage(session)
-    end
+      _ = release_runtime_admission(session)
+      finalize_active_run_on_shutdown(session, reason)
 
-    if cleanup_result == :ok do
       if dispatcher = Process.whereis(Cympho.Orchestrator.Dispatcher) do
         send(dispatcher, {:session_ended, session.issue.id, reason})
       end
     end
 
-    _ =
-      Logger.info(
-        "[Orchestrator] terminated for issue #{session.issue.id}, agent #{session.agent_id}, reason: #{inspect(reason)}"
-      )
+    Logger.info("[Orchestrator] terminated",
+      issue_id: session.issue.id,
+      agent_id: session.agent_id,
+      reason: inspect(reason)
+    )
 
     :ok
   end
 
-  # A stopped adapter's terminal message lands here during cleanup: an error
-  # carrying the usage its turn had already billed, or a turn that completed
-  # as it was stopped. Settle that usage onto the now-terminal run; the
-  # stopped turn's actions are not run.
+  # A stopped turn can still be billed while its run is active. Do not run its actions.
   defp settle_cancelled_turn_usage(%__MODULE__{session_id: session_id, run_id: run_id})
        when not is_nil(session_id) and is_binary(run_id) do
     usage =
@@ -960,12 +950,34 @@ defmodule Cympho.Orchestrator do
         0 -> nil
       end
 
-    with %{} <- usage, {:ok, run} <- HeartbeatEngine.get_run(run_id) do
-      HeartbeatEngine.record_late_usage(run, extract_run_attrs(usage))
+    if is_map(usage) do
+      attrs = extract_run_attrs(usage)
+
+      with {:ok, run} <- HeartbeatEngine.get_run(run_id),
+           {:ok, _} <- HeartbeatEngine.record_stopped_turn_usage(run, attrs) do
+        :ok
+      else
+        {:error, reason} -> log_usage_drain_failure(run_id, reason)
+      end
     end
+
+    :ok
+  rescue
+    error -> log_usage_drain_failure(run_id, error)
+  catch
+    :exit, why -> log_usage_drain_failure(run_id, {:exit, why})
   end
 
   defp settle_cancelled_turn_usage(_session), do: :ok
+
+  defp log_usage_drain_failure(run_id, reason) do
+    Logger.warning("[Orchestrator] failed to settle stopped-turn usage",
+      run_id: run_id,
+      reason: inspect(reason)
+    )
+
+    :ok
+  end
 
   defp cleanup_adapter_session(nil, _reason), do: :ok
 
@@ -978,76 +990,172 @@ defmodule Cympho.Orchestrator do
   end
 
   defp finalize_active_run_on_shutdown(%__MODULE__{run_id: nil} = session, reason) do
-    # No run row — still drop any remote env bound to the issue on cancel/stop.
     if cancellation_shutdown_reason?(reason) do
-      _ = cancel_issue_environment(session)
+      handle_owned_shutdown_result(session, fn -> cancel_issue_environment(session) end)
+    else
+      :ok
     end
-
-    :ok
   end
 
   defp finalize_active_run_on_shutdown(%__MODULE__{}, :normal), do: :ok
 
   defp finalize_active_run_on_shutdown(%__MODULE__{} = session, reason) do
-    with {:ok, run} <- HeartbeatEngine.get_run(session.run_id),
-         true <- active_run_status?(Map.get(run, :status)) do
-      result =
-        if cancellation_shutdown_reason?(reason) do
-          HeartbeatEngine.cancel_run(run)
-        else
-          HeartbeatEngine.fail_run(run, {:orchestrator_terminated, reason})
-        end
+    cancel? = cancellation_shutdown_reason?(reason)
 
-      case result do
-        {:ok, _updated} ->
-          :ok
+    handle_owned_shutdown_result(session, fn ->
+      case HeartbeatEngine.get_run(session.run_id) do
+        {:ok, run} ->
+          if active_run_status?(run.status) or cancel? do
+            cancel_owned_active_run(session, reason)
+          else
+            :skipped
+          end
 
-        {:error, error} ->
-          Logger.warning(
-            "[Orchestrator] failed to finalize run #{session.run_id} during shutdown: #{inspect(error)}"
-          )
-
-          # Run finalize failed; still attempt env release so stop paths cannot
-          # leak sandbox spend when provider_ref is present.
-          _ = cancel_issue_environment(session)
+        {:error, :not_found} ->
+          if cancel?, do: cancel_owned_active_run(session, reason), else: :skipped
       end
-    else
-      _ ->
-        if cancellation_shutdown_reason?(reason) do
-          _ = cancel_issue_environment(session)
-        end
+    end)
+  end
 
-        :ok
+  defp cancel_owned_active_run(%{issue: %{id: issue_id}, run_id: run_id} = session, reason)
+       when is_binary(issue_id) do
+    cancel? = cancellation_shutdown_reason?(reason)
+
+    Cympho.Repo.transaction(fn ->
+      case Cympho.Repo.one(from(i in Issue, where: i.id == ^issue_id, lock: "FOR UPDATE")) do
+        nil ->
+          # A deleted task has no checkout or workspace left to guard; its run still has to end.
+          run =
+            Cympho.Repo.one(
+              from(r in HeartbeatEngine.Run, where: r.id == ^run_id, lock: "FOR UPDATE")
+            )
+
+          cond do
+            is_nil(run) or not active_run_status?(run.status) -> :skipped
+            cancel? -> HeartbeatEngine.cancel_run(run)
+            true -> HeartbeatEngine.fail_run(run, {:orchestrator_terminated, reason})
+          end
+
+        %Issue{} = current ->
+          run =
+            Cympho.Repo.one(
+              from(r in HeartbeatEngine.Run, where: r.id == ^run_id, lock: "FOR UPDATE")
+            )
+
+          cond do
+            run && active_run_status?(run.status) ->
+              with :ok <- release_locked(current, session) do
+                if cancel? do
+                  HeartbeatEngine.cancel_run(run)
+                else
+                  HeartbeatEngine.fail_run(run, {:orchestrator_terminated, reason})
+                end
+              end
+
+            cancel? ->
+              release_locked(current, session)
+
+            true ->
+              :skipped
+          end
+      end
+    end)
+  end
+
+  defp cancel_owned_active_run(_session, _reason), do: :skipped
+
+  defp handle_owned_shutdown_result(session, cleanup) do
+    case cleanup.() do
+      {:ok, {:ok, _run}} -> :ok
+      {:ok, :ok} -> :ok
+      {:ok, :skipped} -> :skipped
+      :skipped -> :skipped
+      {:ok, {:error, why}} -> log_owned_shutdown_failure(session, why)
+      {:error, why} -> log_owned_shutdown_failure(session, why)
     end
   rescue
-    error ->
-      Logger.warning(
-        "[Orchestrator] failed to finalize run #{session.run_id} during shutdown: #{Exception.message(error)}"
-      )
+    error -> log_owned_shutdown_failure(session, Exception.message(error))
+  catch
+    kind, why -> log_owned_shutdown_failure(session, {kind, why})
   end
 
-  defp cancel_issue_environment(%__MODULE__{issue: issue}) when not is_nil(issue) do
-    issue_id = Map.get(issue, :id)
+  defp log_owned_shutdown_failure(session, why) do
+    Logger.warning("shutdown cleanup incomplete",
+      component: "orchestrator",
+      company_id: Map.get(session.issue, :company_id),
+      issue_id: Map.get(session.issue, :id),
+      agent_id: session.agent_id,
+      run_id: session.run_id,
+      reason: inspect(why)
+    )
 
-    try do
-      Cympho.Workspaces.cancel_and_release_for_issue(issue, %{
-        reason: "orchestrator_shutdown",
-        company_id: Map.get(issue, :company_id)
-      })
-    rescue
-      error ->
-        Logger.warning(
-          "[Orchestrator] environment cancel/release failed during shutdown",
-          component: "orchestrator",
-          issue_id: issue_id,
-          error: Exception.message(error)
-        )
+    {:error, why}
+  end
 
-        :ok
+  defp cancel_issue_environment(%__MODULE__{issue: %{id: issue_id}} = session)
+       when is_binary(issue_id) do
+    Cympho.Repo.transaction(fn ->
+      case Cympho.Repo.one(from(i in Issue, where: i.id == ^issue_id, lock: "FOR UPDATE")) do
+        %Issue{} = current -> release_locked(current, session)
+        nil -> :skipped
+      end
+    end)
+  end
+
+  defp cancel_issue_environment(_session), do: :skipped
+
+  defp release_locked(current, session) do
+    cond do
+      not session_owns_issue_environment?(current, session.issue, session) ->
+        :skipped
+
+      not shutdown_execution_stopped?(current.id) ->
+        {:error, :cleanup_pending}
+
+      true ->
+        Cympho.Workspaces.cancel_and_release_for_issue(current, %{
+          reason: "orchestrator_shutdown",
+          company_id: current.company_id
+        })
     end
   end
 
-  defp cancel_issue_environment(_session), do: :ok
+  defp shutdown_execution_stopped?(issue_id) do
+    controller = whereis(issue_id)
+    other_controller? = is_pid(controller) and controller != self() and Process.alive?(controller)
+
+    not other_controller? and Cympho.AdapterSessions.owners_for_issue(issue_id) == {:ok, []}
+  end
+
+  defp session_owns_issue_environment?(%Issue{} = current, snapshot, %__MODULE__{} = session) do
+    same_company? =
+      is_binary(current.company_id) and current.company_id == Map.get(snapshot, :company_id)
+
+    same_agent? = is_binary(session.agent_id) and current.assignee_id == session.agent_id
+
+    same_company? and same_agent? and
+      current.execution_workspace_id == Map.get(snapshot, :execution_workspace_id) and
+      execution_ownership_matches?(current, snapshot, session.run_id)
+  end
+
+  defp execution_ownership_matches?(%Issue{} = current, _snapshot, run_id)
+       when is_binary(run_id) do
+    current.checkout_run_id == run_id
+  end
+
+  defp execution_ownership_matches?(%Issue{} = current, snapshot, nil) do
+    snapshot_checked_out_at = Map.get(snapshot, :checked_out_at)
+    snapshot_lock_version = Map.get(snapshot, :lock_version)
+
+    is_nil(current.checkout_run_id) and
+      not is_nil(current.checked_out_at) and
+      match?(%DateTime{}, snapshot_checked_out_at) and
+      DateTime.compare(current.checked_out_at, snapshot_checked_out_at) == :eq and
+      is_integer(snapshot_lock_version) and
+      current.lock_version == snapshot_lock_version
+  end
+
+  defp execution_ownership_matches?(_current, _snapshot, _other), do: false
 
   defp active_run_status?(status), do: status in ["pending", "queued", "running"]
 

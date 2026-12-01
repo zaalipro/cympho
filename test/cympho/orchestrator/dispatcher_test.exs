@@ -611,6 +611,1272 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
     %{company: company, agent: agent, issue: issue}
   end
 
+  describe "deferred hands-off cleanup" do
+    setup ctx do
+      if ctx[:deferred_inline_poll], do: goal_run_suspend_app_dispatcher!()
+      env = Application.get_env(:cympho, :orchestrator, [])
+      on_exit(fn -> Application.put_env(:cympho, :orchestrator, env) end)
+      Application.put_env(:cympho, :orchestrator, Keyword.put(env, :enabled, false))
+      %{company: company, project: project, goal: goal, cto: agent} = fixture = mission_company!()
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      run = goal_run!(company, goal, %{status: :ended, stop_reason: :deadline, ended_at: now})
+
+      {:ok, pw} =
+        Cympho.Workspaces.create_project_workspace(%{
+          name: "Deferred cleanup PW",
+          company_id: company.id,
+          project_id: project.id,
+          default_ref: "main",
+          source_type: "local"
+        })
+
+      {:ok, handle} = Cympho.Workspaces.Drivers.Fake.acquire(%{company_id: company.id}, %{})
+
+      {:ok, workspace} =
+        Cympho.Workspaces.create_execution_workspace(%{
+          name: "Deferred cleanup EW",
+          status: "open",
+          company_id: company.id,
+          project_id: project.id,
+          project_workspace_id: pw.id,
+          provider_type: "fake",
+          provider_ref: handle.provider_ref
+        })
+
+      issue =
+        goal_task!(company, goal, %{
+          assignee_id: agent.id,
+          project_id: project.id,
+          execution_workspace_id: workspace.id
+        })
+
+      heartbeat = agent_run!(agent, issue, %{status: "running", completed_at: nil})
+      {:ok, issue} = Issues.bind_checkout_run(issue.id, agent.id, heartbeat.id)
+      parent = self()
+      session_id = make_ref()
+      reason = Map.get(ctx, :controller_exit_reason, {:shutdown, "Hands-off run ended: deadline"})
+      issue_id = issue.id
+
+      # Even a readiness timeout must not leak the registered worker.
+      on_exit(fn ->
+        case Cympho.AdapterSessions.owner(session_id) do
+          {:ok, pid} ->
+            ref = Process.monitor(pid)
+            send(pid, :finish_cleanup)
+            assert_receive {:DOWN, ^ref, :process, ^pid, _}, 1_000
+
+          {:error, :not_found} ->
+            :ok
+        end
+
+        wait_until(fn -> assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(issue_id) end)
+
+        if ctx[:deferred_shutdown] do
+          if dispatcher = Process.whereis(Dispatcher) do
+            send(dispatcher, {:session_ended, issue_id, reason})
+            Dispatcher.state()
+          end
+        end
+      end)
+
+      start_controller = fn body ->
+        start_supervised!({Task, body}, id: make_ref(), restart: :temporary)
+      end
+
+      controller =
+        start_controller.(fn ->
+          {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, issue_id, nil)
+
+          worker =
+            Cympho.AdapterSessions.spawn_registered(
+              session_id,
+              [runtime_issue_id: issue_id],
+              fn ->
+                test_ref = Process.monitor(parent)
+
+                receive do
+                  :finish_cleanup -> :ok
+                  {:DOWN, ^test_ref, :process, ^parent, _} -> :ok
+                end
+              end
+            )
+
+          send(parent, {:deferred_worker, worker})
+
+          receive do
+            :stop -> exit(reason)
+          end
+        end)
+
+      assert_receive {:deferred_worker, worker}, 1_000
+      controller_ref = Process.monitor(controller)
+
+      initial_state = %{
+        State.new()
+        | running_issue_ids: MapSet.new([issue_id]),
+          running_classes: %{issue_id => :local_process},
+          monitors: %{controller_ref => issue_id}
+      }
+
+      send(controller, :stop)
+      assert_receive {:DOWN, ^controller_ref, :process, ^controller, ^reason} = down, 1_000
+      assert {:noreply, deferred_state} = Dispatcher.handle_info(down, initial_state)
+      action = if reason == :killed, do: :crash, else: :stop
+
+      assert [{worker_ref, {:adapter_cleanup, ^issue_id, ^reason, ^action}}] =
+               Map.to_list(deferred_state.monitors)
+
+      assert deferred_state.running_issue_ids == MapSet.new([issue_id])
+      assert deferred_state.running_classes == %{issue_id => :local_process}
+      assert Process.alive?(worker)
+      assert {:ok, [^worker]} = Cympho.AdapterSessions.owners_for_issue(issue_id)
+      wait_until(fn -> assert Orchestrator.whereis(issue_id) == nil end)
+
+      finish_worker = fn ref ->
+        send(worker, :finish_cleanup)
+        assert_receive {:DOWN, ^ref, :process, ^worker, :normal} = down, 1_000
+        wait_until(fn -> assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(issue_id) end)
+        down
+      end
+
+      tracking_tick = fn state, ids ->
+        assert %{tracking_retry: {ref, ^ids}} = state
+        assert is_reference(ref)
+        assert_receive {:timeout, ^ref, :retry_issue_tracking} = tick, 1_000
+        tick
+      end
+
+      row_fields = fn %{__struct__: schema} = row -> Map.take(row, schema.__schema__(:fields)) end
+
+      # Suspension belongs to the tagged test, not to a linked poll task.
+      terminal_poll = fn state ->
+        saved_env = Application.get_env(:cympho, :orchestrator, [])
+
+        try do
+          Application.put_env(:cympho, :orchestrator, Keyword.put(saved_env, :enabled, true))
+          {:noreply, state} = Dispatcher.handle_info(:poll, state)
+          Process.cancel_timer(state.poll_timer)
+          state
+        after
+          Application.put_env(:cympho, :orchestrator, saved_env)
+        end
+      end
+
+      Map.merge(fixture, %{
+        agent: agent,
+        issue: issue,
+        run: run,
+        heartbeat: heartbeat,
+        workspace: workspace,
+        handle: handle,
+        worker: worker,
+        worker_ref: worker_ref,
+        deferred_state: deferred_state,
+        controller: controller,
+        controller_ref: controller_ref,
+        start_controller: start_controller,
+        finish_worker: finish_worker,
+        tracking_tick: tracking_tick,
+        row_fields: row_fields,
+        terminal_poll: terminal_poll
+      })
+    end
+
+    for entry <- [
+          :worker_down,
+          :session_ended,
+          :company_stop,
+          :controller_down,
+          :controller_retry,
+          :crash_worker_down
+        ] do
+      if entry == :crash_worker_down do
+        @tag controller_exit_reason: :killed
+      end
+
+      test "tracking retries after ledger recovery without touching ownership; entry=#{entry}",
+           ctx do
+        entry = unquote(entry)
+        issue_id = ctx.issue.id
+        reason = {:shutdown, "Hands-off run ended: deadline"}
+        if pid = Process.whereis(Dispatcher), do: :sys.get_state(pid)
+        backdate_run(ctx.heartbeat)
+        down = ctx.finish_worker.(ctx.worker_ref)
+        assert {:ok, []} = Cympho.AdapterSessions.owners_for_controller(ctx.controller)
+        base = %{ctx.deferred_state | monitors: %{}}
+
+        {message, initial} =
+          case entry do
+            worker_entry when worker_entry in [:worker_down, :crash_worker_down] ->
+              {down, ctx.deferred_state}
+
+            :session_ended ->
+              {{:session_ended, issue_id, reason}, base}
+
+            :company_stop ->
+              {{:company_stop_finished, [issue_id]}, base}
+
+            :controller_down ->
+              {{:DOWN, ctx.controller_ref, :process, ctx.controller, reason},
+               %{base | monitors: %{ctx.controller_ref => issue_id}}}
+
+            :controller_retry ->
+              {{:retry_controller_cleanup, issue_id, ctx.controller, reason}, base}
+          end
+
+        snapshot = fn ->
+          [
+            ctx.row_fields.(Issues.get_issue!(issue_id)),
+            ctx.row_fields.(Cympho.Repo.get!(Cympho.HeartbeatEngine.Run, ctx.heartbeat.id)),
+            ctx.row_fields.(Cympho.Repo.get!(Cympho.Agents.Agent, ctx.agent.id)),
+            ctx.row_fields.(Cympho.Workspaces.get_execution_workspace!(ctx.workspace.id))
+          ]
+        end
+
+        before = snapshot.()
+        ids = MapSet.new([issue_id])
+        assert is_nil(Map.get(initial, :tracking_retry))
+
+        if entry == :controller_retry do
+          assert {:noreply, immediate} = Dispatcher.handle_info(message, initial)
+          refute MapSet.member?(immediate.running_issue_ids, issue_id)
+          refute Map.has_key?(immediate.running_classes, issue_id)
+          assert is_nil(immediate.tracking_retry)
+        end
+
+        {retained, retry} =
+          with_mock Cympho.AdapterSessions, [:passthrough],
+            owners_for_issue: fn _ -> {:error, :not_started} end do
+            assert {:noreply, retained} = Dispatcher.handle_info(message, initial)
+            assert retained.running_issue_ids == ids
+            assert retained.running_classes == %{issue_id => :local_process}
+            assert retained.monitors == %{}
+            tick = ctx.tracking_tick.(retained, ids)
+
+            assert {:noreply, still_retained} = Dispatcher.handle_info(tick, retained)
+            assert still_retained.running_issue_ids == ids
+            assert still_retained.running_classes == retained.running_classes
+            next_tick = ctx.tracking_tick.(still_retained, ids)
+            refute next_tick == tick
+            {still_retained, next_tick}
+          end
+
+        # With a healthy, empty ledger, only the live successor keeps the slot.
+        assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(issue_id)
+        {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, issue_id, nil)
+
+        {owned, last_tick} =
+          try do
+            assert {:noreply, owned} = Dispatcher.handle_info(retry, retained)
+            assert owned.running_issue_ids == ids
+            assert owned.running_classes == %{issue_id => :local_process}
+            refute_received {:stop_orchestrator, _}
+            tick = ctx.tracking_tick.(owned, ids)
+            refute tick == retry
+            {owned, tick}
+          after
+            Registry.unregister(Cympho.OrchestratorRegistry, issue_id)
+          end
+
+        assert {:noreply, released} = Dispatcher.handle_info(last_tick, owned)
+        assert released.running_issue_ids == MapSet.new()
+        assert released.running_classes == %{}
+        assert released.monitors == %{}
+        assert released.tracking_retry == nil
+
+        # The obsolete reference stays inert even with a visible controller again.
+        {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, issue_id, nil)
+
+        try do
+          assert {:noreply, ^released} = Dispatcher.handle_info(last_tick, released)
+          refute_received {:stop_orchestrator, _}
+        after
+          Registry.unregister(Cympho.OrchestratorRegistry, issue_id)
+        end
+
+        assert snapshot.() == before
+        assert {:ok, _} = Cympho.Workspaces.Drivers.Fake.execute(ctx.handle, "echo retained", %{})
+        refute_receive {:retry_issue_cleanup, ^issue_id, _}, 500
+      end
+    end
+
+    test "tracking retries share one timer across repeated and distinct retained IDs", ctx do
+      _down = ctx.finish_worker.(ctx.worker_ref)
+      first = ctx.issue.id
+      second = Ecto.UUID.generate()
+      ids = MapSet.new([first, second])
+
+      initial = %{
+        ctx.deferred_state
+        | running_issue_ids: ids,
+          running_classes: %{first => :local_process, second => :gateway},
+          monitors: %{}
+      }
+
+      assert %{tracking_retry: nil} = initial
+
+      {pending, retry} =
+        with_mock Cympho.AdapterSessions, [:passthrough],
+          owners_for_issue: fn _ -> {:error, :not_started} end do
+          first_event = {:session_ended, first, :normal}
+          assert {:noreply, one} = Dispatcher.handle_info(first_event, initial)
+          assert {ref, members} = one.tracking_retry
+          assert members == MapSet.new([first])
+          assert {:noreply, ^one} = Dispatcher.handle_info(first_event, one)
+
+          assert {:noreply, both} = Dispatcher.handle_info({:session_ended, second, :normal}, one)
+          assert {^ref, ^ids} = both.tracking_retry
+          tick = ctx.tracking_tick.(both, ids)
+          assert {:noreply, next} = Dispatcher.handle_info(tick, both)
+          assert next.running_issue_ids == ids
+          assert next.running_classes == initial.running_classes
+          next_tick = ctx.tracking_tick.(next, ids)
+          refute next_tick == tick
+          {next, next_tick}
+        end
+
+      assert {:noreply, cleared} = Dispatcher.handle_info(retry, pending)
+      assert cleared.running_issue_ids == MapSet.new()
+      assert cleared.running_classes == %{}
+      assert cleared.tracking_retry == nil
+      refute_receive {:timeout, _, :retry_issue_tracking}, 500
+    end
+
+    test "company completions and tracking ticks cannot recreate an absent slot", ctx do
+      _down = ctx.finish_worker.(ctx.worker_ref)
+      id = ctx.issue.id
+      ids = MapSet.new([id])
+      absent = %{ctx.deferred_state | running_issue_ids: MapSet.new(), monitors: %{}}
+      assert absent.running_classes == %{id => :local_process}
+      assert is_nil(Map.get(absent, :tracking_retry))
+      empty = %{absent | running_classes: %{}}
+      completion = {:company_stop_finished, [id]}
+
+      stale =
+        with_mock Cympho.AdapterSessions, [:passthrough],
+          owners_for_issue: fn _ -> {:error, :not_started} end do
+          assert {:noreply, ^empty} = Dispatcher.handle_info(completion, absent)
+          assert_called_exactly(Cympho.AdapterSessions.owners_for_issue(id), 0)
+
+          tracked = %{absent | running_issue_ids: ids}
+          assert {:noreply, batch} = Dispatcher.handle_info(completion, tracked)
+          assert_called_exactly(Cympho.AdapterSessions.owners_for_issue(id), 1)
+          tick = ctx.tracking_tick.(batch, ids)
+          # Only membership disappeared; the delivered batch still names this ID.
+          missing = %{batch | running_issue_ids: MapSet.new()}
+          assert {:noreply, ^empty} = Dispatcher.handle_info(tick, missing)
+          assert_called_exactly(Cympho.AdapterSessions.owners_for_issue(id), 1)
+          tick
+        end
+
+      # A session-ended event, unlike a company completion, can count a live successor.
+      {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, id, nil)
+
+      newer =
+        try do
+          assert {:noreply, ^empty} = Dispatcher.handle_info(stale, empty)
+          assert {:noreply, newer} = Dispatcher.handle_info({:session_ended, id, :normal}, empty)
+          assert newer.running_issue_ids == ids
+          newer
+        after
+          Registry.unregister(Cympho.OrchestratorRegistry, id)
+        end
+
+      # A real recheck would now remove the slot, but the old timer must leave it alone.
+      {ref, ^ids} = newer.tracking_retry
+      refute stale == {:timeout, ref, :retry_issue_tracking}
+      assert {:noreply, ^newer} = Dispatcher.handle_info(stale, newer)
+      assert {:noreply, pruned} = Dispatcher.handle_info(completion, newer)
+      assert pruned.running_issue_ids == MapSet.new()
+      assert pruned.running_classes == %{}
+      assert {^ref, members} = pruned.tracking_retry
+      assert members == MapSet.new()
+      tick = ctx.tracking_tick.(pruned, members)
+      assert {:noreply, ^empty} = Dispatcher.handle_info(tick, pruned)
+    end
+
+    @tag controller_exit_reason: :killed
+    test "a crashed controller's final worker recovers its exact stale running checkout", ctx do
+      id = ctx.issue.id
+      ref = ctx.worker_ref
+      assert %{^ref => {:adapter_cleanup, ^id, :killed, :crash}} = ctx.deferred_state.monitors
+      stale = backdate_run(ctx.heartbeat)
+      down = ctx.finish_worker.(ref)
+      assert {:ok, %{status: "running"}} = Cympho.HeartbeatEngine.get_run(stale.id)
+      assert Issues.get_issue!(id).checkout_run_id == stale.id
+
+      assert {:noreply, released} = Dispatcher.handle_info(down, ctx.deferred_state)
+
+      assert {:ok, %{status: "failed", error_reason: "stale_run_recovered"}} =
+               Cympho.HeartbeatEngine.get_run(stale.id)
+
+      issue = Issues.get_issue!(id)
+      assert issue.status == :todo
+      assert issue.assignee_id == ctx.agent.id
+      assert is_nil(issue.checkout_run_id)
+      assert is_nil(issue.checked_out_at)
+      refute MapSet.member?(released.running_issue_ids, id)
+      refute Map.has_key?(released.running_classes, id)
+    end
+
+    @tag :deferred_inline_poll
+    test "terminal polling retains the running ID and class until the worker exits", ctx do
+      # Seed the terminal row directly: the poll, not transition side effects,
+      # is the entry point under test. The controller is already gone.
+      terminal =
+        ctx.issue
+        |> Ecto.Changeset.change(%{status: :done, checkout_run_id: nil, checked_out_at: nil})
+        |> Cympho.Repo.update!()
+
+      id = terminal.id
+      ids = MapSet.new([id])
+      admission = %{recovery_status: :recovering, status: :available, reason: nil}
+
+      with_mocks([
+        {Cympho.RuntimeAdmission, [:passthrough], [snapshot: fn _ -> admission end]},
+        {Cympho.Recovery, [:passthrough], [process_due: fn _ -> :ok end]}
+      ]) do
+        # With no pending monitor, only the live ledger worker can retain this slot.
+        assert Process.alive?(ctx.worker)
+        live = ctx.terminal_poll.(%{ctx.deferred_state | monitors: %{}})
+        assert live.running_issue_ids == ids
+        assert live.running_classes == %{id => :local_process}
+        assert live.monitors == %{}
+        tick = ctx.tracking_tick.(live, ids)
+        down = ctx.finish_worker.(ctx.worker_ref)
+        assert {:noreply, gone} = Dispatcher.handle_info(tick, live)
+        assert gone.running_issue_ids == MapSet.new()
+        assert gone.running_classes == %{}
+        assert gone.tracking_retry == nil
+
+        # The ledger is empty. Hold the real DOWN back: now only the saved monitor retains it.
+        pending = ctx.terminal_poll.(ctx.deferred_state)
+        assert pending.running_issue_ids == ids
+        assert pending.running_classes == %{id => :local_process}
+        assert pending.monitors == ctx.deferred_state.monitors
+        assert pending.tracking_retry == nil
+        refute_receive {:timeout, _, :retry_issue_tracking}, 500
+
+        other = Ecto.UUID.generate()
+        other_controller = ctx.start_controller.(fn -> Process.sleep(:infinity) end)
+        other_ref = Process.monitor(other_controller)
+
+        pending = %{
+          pending
+          | running_issue_ids: MapSet.put(pending.running_issue_ids, other),
+            running_classes: Map.put(pending.running_classes, other, :gateway),
+            monitors: Map.put(pending.monitors, other_ref, other)
+        }
+
+        assert {:noreply, released} = Dispatcher.handle_info(down, pending)
+        assert released.running_issue_ids == MapSet.new([other])
+        assert released.running_classes == %{other => :gateway}
+        assert released.monitors == %{other_ref => other}
+        assert released.tracking_retry == nil
+        Process.demonitor(other_ref, [:flush])
+        assert Issues.get_issue!(id).status == :done
+      end
+    end
+
+    for race_point <- [:after_query, :after_recheck] do
+      @tag :deferred_inline_poll
+      test "terminal polling preserves a reopened successor; race=#{race_point}", ctx do
+        race_point = unquote(race_point)
+        change = if race_point == :after_query, do: :status, else: :pid
+        assert_terminal_poll_barrier(ctx, race_point, change)
+      end
+    end
+
+    for change <- [:version, :pid] do
+      @tag :deferred_inline_poll
+      test "terminal polling rechecks the selection before stopping; change=#{change}", ctx do
+        assert_terminal_poll_barrier(ctx, :after_query, unquote(change))
+      end
+    end
+
+    defp assert_terminal_poll_barrier(ctx, race_point, change) do
+      parent = self()
+      issue_id = ctx.issue.id
+      agent_id = ctx.agent.id
+      run_id = ctx.heartbeat.id
+      initial = deferred_state_without_worker(ctx)
+
+      # Split a reopen from its controller handoff. The status-only case keeps the real
+      # checkout; replacing the PID must not also change the row or the reported agent/run.
+      attrs =
+        if change == :status,
+          do: %{status: :done},
+          else: %{status: :done, assignee_id: nil, checkout_run_id: nil, checked_out_at: nil}
+
+      terminal = ctx.issue |> Ecto.Changeset.change(attrs) |> Repo.update!()
+      before = ctx.row_fields.(terminal)
+      old = terminal_poll_controller!(ctx, issue_id, agent_id, run_id)
+      old_ref = Process.monitor(old)
+      tag = make_ref()
+
+      barrier = fn ->
+        send(parent, {:terminal_poll_barrier, self()})
+
+        receive do
+          :continue_terminal_poll -> :ok
+        end
+      end
+
+      if race_point == :after_query do
+        # Both the old ID-only select and the new snapshot select have these cast parameters.
+        # Ecto emits the real query result in the polling process, before Repo.all/1 returns.
+        on_exit(fn -> :telemetry.detach(tag) end)
+
+        :ok =
+          :telemetry.attach(
+            tag,
+            [:cympho, :repo, :query],
+            fn _, _, meta, _ ->
+              if Process.get(:terminal_poll_test) == tag and
+                   match?(%{source: "issues", cast_params: [[^issue_id], _]}, meta) and
+                   String.contains?(meta.query, ~s|."status" = ANY(|) and
+                   match?({:ok, %{num_rows: 1}}, meta.result) do
+                barrier.()
+              end
+            end,
+            nil
+          )
+      end
+
+      before_stop = if race_point == :after_recheck, do: barrier, else: fn -> :ok end
+
+      with_mocks(terminal_owner_mocks(parent, before_stop)) do
+        poll =
+          Task.async(fn ->
+            Process.put(:terminal_poll_test, tag)
+            ctx.terminal_poll.(initial)
+          end)
+
+        try do
+          poller = poll.pid
+          assert_receive {:terminal_poll_barrier, ^poller}, 5_000
+
+          if race_point == :after_recheck do
+            assert_received {:terminal_stop_attempt, ^old, ^agent_id, ^run_id, :issue_terminal}
+          end
+
+          row = from(i in Cympho.Issues.Issue, where: i.id == ^issue_id)
+
+          {survivor, expected} =
+            case change do
+              :status ->
+                assert before.checkout_run_id == run_id
+                assert {1, _} = Repo.update_all(row, set: [status: :in_progress])
+                {old, %{before | status: :in_progress}}
+
+              :version ->
+                assert {1, _} = Repo.update_all(row, inc: [lock_version: 1])
+                {old, %{before | lock_version: before.lock_version + 1}}
+
+              :pid ->
+                if race_point == :after_query do
+                  # Keep both PIDs alive: neither may be asked to stop.
+                  send(old, :unregister)
+                  assert_receive {:poll_controller_unregistered, ^old}, 1_000
+                else
+                  # The committed stop already names old; the replacement even has its identity.
+                  send(old, :finish)
+                  assert_receive {:DOWN, ^old_ref, :process, ^old, :normal}, 1_000
+                end
+
+                wait_until(fn -> assert is_nil(Orchestrator.whereis(issue_id)) end)
+                {terminal_poll_controller!(ctx, issue_id, agent_id, run_id), before}
+            end
+
+          send(poller, :continue_terminal_poll)
+          state = Task.await(poll, 5_000)
+          refute_received {:broad_terminal_stop, ^issue_id, _}
+          refute_received {:terminal_stop_attempt, _, _, _, _}
+          refute_received {:terminal_stop_request, _, _}
+          refute_received {:poll_controller_stopped, _}
+          if race_point == :after_query, do: assert(Process.alive?(old))
+          assert Process.alive?(survivor)
+          assert Orchestrator.whereis(issue_id) == survivor
+          assert MapSet.member?(state.running_issue_ids, issue_id)
+          assert state.running_classes[issue_id] == :local_process
+          assert ctx.row_fields.(Issues.get_issue!(issue_id)) == expected
+          assert Repo.get!(Cympho.HeartbeatEngine.Run, run_id).status == "running"
+
+          assert {:ok, _} =
+                   Cympho.Workspaces.Drivers.Fake.execute(ctx.handle, "echo retained", %{})
+        after
+          Task.shutdown(poll, :brutal_kill)
+        end
+      end
+    end
+
+    defp deferred_state_without_worker(ctx) do
+      ctx.finish_worker.(ctx.worker_ref)
+      state = ctx.deferred_state
+      %{state | monitors: Map.delete(state.monitors, ctx.worker_ref)}
+    end
+
+    defp terminal_poll_controller!(ctx, issue_id, agent_id, run_id) do
+      parent = self()
+
+      pid =
+        ctx.start_controller.(fn ->
+          {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, issue_id, nil)
+          send(parent, {:poll_controller_ready, self()})
+
+          loop = fn loop ->
+            receive do
+              {:"$gen_call", {caller, _} = from, :get_session_state} ->
+                send(parent, {:terminal_owner_read, self(), caller})
+                GenServer.reply(from, %{issue_id: issue_id, agent_id: agent_id, run_id: run_id})
+                loop.(loop)
+
+              {:"$gen_call", from, {:stop_if_owner, owner, run, reason} = request} ->
+                send(parent, {:terminal_stop_request, self(), request})
+
+                if owner == agent_id and run == run_id do
+                  send(parent, {:poll_controller_stopped, self()})
+                  GenServer.reply(from, :ok)
+                  exit(reason)
+                else
+                  GenServer.reply(from, {:error, :not_running})
+                  loop.(loop)
+                end
+
+              :unregister ->
+                Registry.unregister(Cympho.OrchestratorRegistry, issue_id)
+                send(parent, {:poll_controller_unregistered, self()})
+                loop.(loop)
+
+              :finish ->
+                :ok
+            end
+          end
+
+          loop.(loop)
+        end)
+
+      assert_receive {:poll_controller_ready, ^pid}, 1_000
+      pid
+    end
+
+    defp terminal_owner_mocks(parent, before_stop \\ fn -> :ok end) do
+      admission = %{recovery_status: :recovering, status: :available, reason: nil}
+
+      [
+        {Cympho.RuntimeAdmission, [:passthrough], [snapshot: fn _ -> admission end]},
+        {Cympho.Recovery, [:passthrough], [process_due: fn _ -> :ok end]},
+        {Orchestrator, [:passthrough],
+         [
+           stop: fn id, reason ->
+             send(parent, {:broad_terminal_stop, id, reason})
+             :ok
+           end,
+           stop_owned: fn pid, owner, run, reason ->
+             refute Repo.in_transaction?()
+             send(parent, {:terminal_stop_attempt, pid, owner, run, reason})
+             before_stop.()
+             :meck.passthrough([pid, owner, run, reason])
+           end
+         ]}
+      ]
+    end
+
+    for ownership <- [
+          :matched,
+          :different_assignee,
+          :different_run,
+          :fully_cleared,
+          :cleared_assignee_timed,
+          :cleared_assignee_bound
+        ] do
+      @tag :deferred_inline_poll
+      test "terminal polling checks the unchanged owner's identity; ownership=#{ownership}",
+           ctx do
+        ownership = unquote(ownership)
+        initial = deferred_state_without_worker(ctx)
+        issue_id = ctx.issue.id
+
+        agent_id = ctx.agent.id
+        run_id = ctx.heartbeat.id
+        other = agent_run!(ctx.agent, ctx.issue)
+        assert ctx.issue.assignee_id == agent_id
+        assert ctx.issue.checkout_run_id == run_id
+        assert other.id != run_id
+        assert ctx.ceo.id != agent_id
+
+        # The controller, its bound run and the other real run are identical across the cases.
+        # Against :matched, each refusal changes one field of the terminal fixture.
+        owner_fields =
+          case ownership do
+            :matched -> %{}
+            :different_assignee -> %{assignee_id: ctx.ceo.id}
+            :different_run -> %{checkout_run_id: other.id}
+            :fully_cleared -> %{assignee_id: nil, checkout_run_id: nil, checked_out_at: nil}
+            # A cleared assignee is accepted only when both checkout fields are cleared too.
+            :cleared_assignee_timed -> %{assignee_id: nil, checkout_run_id: nil}
+            :cleared_assignee_bound -> %{assignee_id: nil, checked_out_at: nil}
+          end
+
+        terminal =
+          ctx.issue
+          |> Ecto.Changeset.change(Map.put(owner_fields, :status, :done))
+          |> Repo.update!()
+
+        pid = terminal_poll_controller!(ctx, issue_id, agent_id, run_id)
+        ref = Process.monitor(pid)
+        caller = self()
+
+        with_mocks(terminal_owner_mocks(caller)) do
+          state = ctx.terminal_poll.(initial)
+          refute_received {:broad_terminal_stop, ^issue_id, _}
+          assert_receive {:terminal_owner_read, ^pid, ^caller}, 1_000
+
+          if ownership in [:matched, :fully_cleared] do
+            assert_received {:terminal_stop_attempt, ^pid, ^agent_id, ^run_id, :issue_terminal}
+
+            assert_receive {:terminal_stop_request, ^pid,
+                            {:stop_if_owner, ^agent_id, ^run_id, :issue_terminal}},
+                           1_000
+
+            assert_receive {:DOWN, ^ref, :process, ^pid, :issue_terminal}, 1_000
+            refute MapSet.member?(state.running_issue_ids, issue_id)
+            refute Map.has_key?(state.running_classes, issue_id)
+          else
+            refute_received {:terminal_stop_attempt, _, _, _, _}
+            refute_received {:terminal_stop_request, _, _}
+            assert Process.alive?(pid)
+            assert MapSet.member?(state.running_issue_ids, issue_id)
+            assert state.running_classes[issue_id] == :local_process
+          end
+
+          assert ctx.row_fields.(Issues.get_issue!(issue_id)) == ctx.row_fields.(terminal)
+        end
+      end
+    end
+
+    @tag :deferred_inline_poll
+    test "terminal polling logs and skips a controller that does not answer in time", ctx do
+      parent = self()
+      issue_id = ctx.issue.id
+      initial = deferred_state_without_worker(ctx)
+      terminal = ctx.issue |> Ecto.Changeset.change(%{status: :done}) |> Repo.update!()
+
+      silent =
+        ctx.start_controller.(fn ->
+          {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, issue_id, nil)
+          send(parent, {:silent_controller_ready, self()})
+
+          receive do
+            :finish -> :ok
+          end
+        end)
+
+      assert_receive {:silent_controller_ready, ^silent}, 1_000
+
+      options = [
+        level: :warning,
+        format: "[$level] $metadata$message\n",
+        metadata: [:component, :issue_id],
+        colors: [enabled: false]
+      ]
+
+      with_mocks(terminal_owner_mocks(parent)) do
+        # The identity call waits its full 5 seconds.
+        assert {state, log} =
+                 ExUnit.CaptureLog.with_log(options, fn -> ctx.terminal_poll.(initial) end)
+
+        assert [warning] =
+                 log
+                 |> String.split("\n")
+                 |> Enum.filter(&String.contains?(&1, "did not answer"))
+
+        assert warning =~ "[warning]"
+        assert warning =~ "component=dispatcher "
+        assert warning =~ "issue_id=#{issue_id} "
+
+        assert warning =~
+                 "[Dispatcher] controller of a finished task did not answer; stop skipped"
+
+        refute_received {:broad_terminal_stop, ^issue_id, _}
+        refute_received {:terminal_stop_attempt, _, _, _, _}
+        assert Process.alive?(silent)
+        assert Orchestrator.whereis(issue_id) == silent
+        assert MapSet.member?(state.running_issue_ids, issue_id)
+        assert state.running_classes[issue_id] == :local_process
+        assert ctx.row_fields.(Issues.get_issue!(issue_id)) == ctx.row_fields.(terminal)
+      end
+
+      send(silent, :finish)
+    end
+
+    @tag :deferred_inline_poll
+    test "a locked terminal row keeps its controller and slot until the next poll", ctx do
+      alias Cympho.Issues.Issue
+      alias Ecto.Adapters.SQL.Sandbox
+
+      parent = self()
+      issue_id = Ecto.UUID.generate()
+      agent_id = ctx.agent.id
+      run_id = ctx.heartbeat.id
+      base = deferred_state_without_worker(ctx)
+      ids = MapSet.new([issue_id])
+      initial = %{base | running_issue_ids: ids, running_classes: %{issue_id => :local_process}}
+      lock = from(i in Issue, where: i.id == ^issue_id, select: i.id, lock: "FOR UPDATE")
+
+      # Commit just this standalone terminal row, not the sandboxed mission or any FK to it.
+      # Register its deletion before insertion; neither connection changes the shared pool mode.
+      on_exit(fn ->
+        Sandbox.unboxed_run(Repo, fn ->
+          Repo.delete_all(from i in Issue, where: i.id == ^issue_id)
+        end)
+      end)
+
+      pid = terminal_poll_controller!(ctx, issue_id, agent_id, run_id)
+      ref = Process.monitor(pid)
+
+      poll_twice = fn ->
+        :ok = Sandbox.checkout(Repo)
+
+        released =
+          try do
+            %{rows: [[backend]]} = Repo.query!("SELECT pg_backend_pid()")
+            assert Repo.get!(Issue, issue_id).status == :done
+            retained = ctx.terminal_poll.(initial)
+            send(parent, {:terminal_poll_returned, self(), backend, retained})
+
+            # Only this plain control may block; roll back its lock before retry.
+            assert {:error, :control_only} =
+                     Repo.transaction(fn ->
+                       ^issue_id = Repo.one!(lock)
+                       Repo.rollback(:control_only)
+                     end)
+
+            ctx.terminal_poll.(retained)
+          after
+            Sandbox.checkin(Repo)
+          end
+
+        send(parent, {:unlocked_terminal_poll, self(), released})
+      end
+
+      with_mocks(terminal_owner_mocks(parent)) do
+        Sandbox.unboxed_run(Repo, fn ->
+          %Issue{id: issue_id}
+          |> Issue.changeset(%{title: "Locked terminal control", status: :done})
+          |> Repo.insert!()
+
+          probe_id = make_ref()
+
+          try do
+            assert {:ok, probe} =
+                     Repo.transaction(fn ->
+                       ^issue_id = Repo.one!(lock)
+                       %{rows: [[holder_backend]]} = Repo.query!("SELECT pg_backend_pid()")
+
+                       probe = start_supervised!({Task, poll_twice}, id: probe_id)
+
+                       assert_receive {:terminal_poll_returned, ^probe, waiter_backend, held},
+                                      5_000
+
+                       refute waiter_backend == holder_backend
+                       refute_received {:broad_terminal_stop, ^issue_id, _}
+                       refute_received {:terminal_stop_attempt, _, _, _, _}
+                       refute_received {:terminal_stop_request, _, _}
+                       assert_receive {:terminal_owner_read, ^pid, ^probe}, 1_000
+                       assert Process.alive?(pid)
+                       assert Orchestrator.whereis(issue_id) == pid
+                       assert held.running_issue_ids == ids
+                       assert held.running_classes == %{issue_id => :local_process}
+
+                       wait_until(fn ->
+                         assert %{rows: [[true]]} =
+                                  Repo.query!("SELECT $1 = ANY(pg_blocking_pids($2))", [
+                                    holder_backend,
+                                    waiter_backend
+                                  ])
+                       end)
+
+                       probe
+                     end)
+
+            assert_receive {:unlocked_terminal_poll, ^probe, released}, 5_000
+            refute_received {:broad_terminal_stop, ^issue_id, _}
+            assert_received {:terminal_stop_attempt, ^pid, ^agent_id, ^run_id, :issue_terminal}
+
+            assert_receive {:terminal_stop_request, ^pid,
+                            {:stop_if_owner, ^agent_id, ^run_id, :issue_terminal}},
+                           1_000
+
+            assert_receive {:DOWN, ^ref, :process, ^pid, :issue_terminal}, 1_000
+            refute MapSet.member?(released.running_issue_ids, issue_id)
+            refute Map.has_key?(released.running_classes, issue_id)
+            assert Repo.get!(Issue, issue_id).status == :done
+          after
+            stop_supervised(probe_id)
+          end
+        end)
+      end
+    end
+
+    test "controller cleanup retry clears both stale ID and class with an empty ledger", ctx do
+      issue_id = ctx.issue.id
+      state = deferred_state_without_worker(ctx)
+      assert MapSet.member?(state.running_issue_ids, issue_id)
+      assert state.running_classes[issue_id] == :local_process
+      assert {:ok, []} = Cympho.AdapterSessions.owners_for_controller(ctx.controller)
+      snapshot = ctx.row_fields.(Issues.get_issue!(issue_id))
+
+      assert {:noreply, released} =
+               Dispatcher.handle_info(
+                 {:retry_controller_cleanup, issue_id, ctx.controller,
+                  {:shutdown, "Hands-off run ended: deadline"}},
+                 state
+               )
+
+      refute MapSet.member?(released.running_issue_ids, issue_id)
+      refute Map.has_key?(released.running_classes, issue_id)
+      assert ctx.row_fields.(Issues.get_issue!(issue_id)) == snapshot
+      assert {:ok, _} = Cympho.Workspaces.Drivers.Fake.execute(ctx.handle, "echo retained", %{})
+      refute_receive {:retry_issue_cleanup, ^issue_id, _}, 500
+    end
+
+    test "controller cleanup retry recovers a crashed controller's stale running checkout", ctx do
+      id = ctx.issue.id
+      state = deferred_state_without_worker(ctx)
+      stale = backdate_run(ctx.heartbeat)
+      assert {:ok, []} = Cympho.AdapterSessions.owners_for_controller(ctx.controller)
+      assert {:ok, %{status: "running"}} = Cympho.HeartbeatEngine.get_run(stale.id)
+      assert Issues.get_issue!(id).checkout_run_id == stale.id
+
+      assert {:noreply, released} =
+               Dispatcher.handle_info(
+                 {:retry_controller_cleanup, id, ctx.controller, :killed},
+                 state
+               )
+
+      assert {:ok, %{status: "failed", error_reason: "stale_run_recovered"}} =
+               Cympho.HeartbeatEngine.get_run(stale.id)
+
+      issue = Issues.get_issue!(id)
+      assert issue.status == :todo
+      assert issue.assignee_id == ctx.agent.id
+      assert is_nil(issue.checkout_run_id)
+      assert is_nil(issue.checked_out_at)
+      refute MapSet.member?(released.running_issue_ids, id)
+      refute Map.has_key?(released.running_classes, id)
+    end
+
+    for reason <- [
+          {:shutdown, "Hands-off run ended: deadline"},
+          {:shutdown, :company_paused},
+          {:runtime_stop, "operator stop"},
+          :shutdown_test_failure
+        ] do
+      @tag :deferred_shutdown
+      test "shutdown finalization retains ownership until every issue worker exits; " <>
+             "reason=#{inspect(reason)}",
+           ctx do
+        alias Cympho.HeartbeatEngine.Run
+        alias Cympho.Workspaces.Drivers.Fake
+
+        issue_id = ctx.issue.id
+        heartbeat_id = ctx.heartbeat.id
+        reason = unquote(Macro.escape(reason))
+
+        session = %Orchestrator{
+          issue: ctx.issue,
+          agent_id: ctx.agent.id,
+          run_id: heartbeat_id,
+          session_id: nil
+        }
+
+        snapshot = ctx.row_fields.(Issues.get_issue!(issue_id))
+        assert snapshot.status == :in_progress
+        assert snapshot.checkout_run_id == heartbeat_id
+
+        assert_retained = fn ->
+          assert ctx.row_fields.(Issues.get_issue!(issue_id)) == snapshot
+          assert Repo.get!(Run, heartbeat_id).status == "running"
+          assert {:ok, _} = Fake.execute(ctx.handle, "echo retained", %{})
+        end
+
+        # The controller has exited; this issue still has a registered worker.
+        assert :ok = Orchestrator.terminate(reason, session)
+        assert_retained.()
+        ctx.finish_worker.(ctx.worker_ref)
+
+        dispatcher = Process.whereis(Dispatcher)
+        :sys.suspend(dispatcher)
+
+        try do
+          with_mock Cympho.AdapterSessions, [:passthrough],
+            owners_for_issue: fn _ -> {:error, :not_started} end do
+            assert :ok = Orchestrator.terminate(reason, session)
+            assert_retained.()
+          end
+        after
+          if Process.alive?(dispatcher) do
+            :sys.resume(dispatcher)
+            _ = GenServer.call(dispatcher, :state)
+          end
+        end
+
+        parent = self()
+
+        controller =
+          ctx.start_controller.(fn ->
+            {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, issue_id, nil)
+            send(parent, {:successor_registered, self()})
+            receive do: (:finish -> :ok)
+          end)
+
+        ref = Process.monitor(controller)
+
+        try do
+          assert_receive {:successor_registered, ^controller}, 1_000
+          assert Orchestrator.whereis(issue_id) == controller
+          assert :ok = Orchestrator.terminate(reason, session)
+          assert_retained.()
+          assert Process.alive?(controller)
+        after
+          send(controller, :finish)
+          assert_receive {:DOWN, ^ref, :process, ^controller, _reason}, 1_000
+        end
+
+        wait_until(fn -> assert is_nil(Orchestrator.whereis(issue_id)) end)
+        {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, issue_id, nil)
+
+        try do
+          assert Orchestrator.whereis(issue_id) == self()
+          assert :ok = Orchestrator.terminate(reason, session)
+        after
+          Registry.unregister(Cympho.OrchestratorRegistry, issue_id)
+        end
+
+        expected_status = if reason == :shutdown_test_failure, do: "failed", else: "cancelled"
+        assert Repo.get!(Run, heartbeat_id).status == expected_status
+        released = Issues.get_issue!(issue_id)
+        assert released.status == :todo
+        assert released.assignee_id == ctx.agent.id
+        assert is_nil(released.checkout_run_id)
+        assert is_nil(released.checked_out_at)
+        assert {:error, :released} = Fake.execute(ctx.handle, "echo released", %{})
+      end
+    end
+
+    for {exit_name, exit_reason} <- [
+          {"hands-off", {:shutdown, "Hands-off run ended: deadline"}},
+          {"normal", :normal},
+          {"shutdown", :shutdown},
+          {"shutdown detail", {:shutdown, "requested shutdown"}},
+          {"runtime stop", {:runtime_stop, "operator_issue_pause"}},
+          {"operator stop", :operator_stop},
+          {"terminal issue", :issue_terminal},
+          {"deleted issue", :issue_deleted}
+        ] do
+      @tag controller_exit_reason: exit_reason
+      test "deferred #{exit_name} worker exit preserves a newer human pause", ctx do
+        assert_deferred_pause_preserved(ctx, ctx.worker_ref, ctx.deferred_state)
+      end
+
+      @tag controller_exit_reason: exit_reason
+      test "deferred #{exit_name} worker exit preserves acknowledged replacement ownership",
+           ctx do
+        assert_deferred_replacement_preserved(ctx, :registered)
+      end
+    end
+
+    @tag controller_exit_reason: :normal
+    test "deferred normal worker exit preserves replacement ownership before registration", ctx do
+      assert_deferred_replacement_preserved(ctx, :unregistered)
+    end
+
+    test "an explicitly deferred worker stop preserves a newer human pause", ctx do
+      issue_id = ctx.issue.id
+      assert Process.alive?(ctx.worker)
+      Process.demonitor(ctx.worker_ref, [:flush])
+      monitors = Map.delete(ctx.deferred_state.monitors, ctx.worker_ref)
+      initial = %{ctx.deferred_state | monitors: monitors}
+
+      assert {:noreply, pending} =
+               Dispatcher.handle_info(
+                 {:defer_adapter_cleanup, issue_id, ctx.worker, :operator_issue_pause},
+                 initial
+               )
+
+      assert [{ref, {:adapter_cleanup, ^issue_id, :operator_issue_pause, :stop}}] =
+               Map.to_list(pending.monitors)
+
+      refute ref == ctx.worker_ref
+      assert_deferred_pause_preserved(ctx, ref, pending)
+    end
+
+    test "an explicit issue stop still releases current ownership after the worker exits", ctx do
+      alias Cympho.HeartbeatEngine.Run
+      alias Cympho.Workspaces.Drivers.Fake
+
+      issue_id = ctx.issue.id
+      down = ctx.finish_worker.(ctx.worker_ref)
+      assert {:noreply, _state} = Dispatcher.handle_info(down, ctx.deferred_state)
+
+      bound = Issues.get_issue!(issue_id)
+      assert bound.status == :in_progress
+      assert bound.assignee_id == ctx.agent.id
+      assert bound.checkout_run_id == ctx.heartbeat.id
+      assert Repo.get!(Run, ctx.heartbeat.id).status == "running"
+      assert {:ok, _} = Fake.execute(ctx.handle, "echo retained", %{})
+
+      assert {:ok, result} = Dispatcher.stop_issue(issue_id, :operator_issue_pause)
+      assert issue_id in result.issue_ids
+      assert result.deferred_issue_ids == []
+      assert result.issues_released == 1
+      assert result.runs_cancelled == 1
+      released = Issues.get_issue!(issue_id)
+      assert released.status == :todo
+      assert is_nil(released.checkout_run_id)
+      assert Repo.get!(Run, ctx.heartbeat.id).status == "cancelled"
+      assert {:error, :released} = Fake.execute(ctx.handle, "echo released", %{})
+    end
+  end
+
+  defp assert_deferred_pause_preserved(ctx, worker_ref, pending) do
+    issue_id = ctx.issue.id
+
+    {:ok, paused} =
+      Agents.pause_agent(ctx.agent, "Paused by the owner",
+        paused_by_user_id: ctx.user.id,
+        rehome?: false
+      )
+
+    assert paused.status == :paused
+    assert paused.paused_by_user_id == ctx.user.id
+    issue_snapshot = ctx.row_fields.(Issues.get_issue!(issue_id))
+    assert issue_snapshot.checkout_run_id == ctx.heartbeat.id
+    down = ctx.finish_worker.(worker_ref)
+    assert {:noreply, state} = Dispatcher.handle_info(down, pending)
+
+    stored = Repo.get!(Cympho.Agents.Agent, paused.id)
+
+    fields = [
+      :status,
+      :governance_status,
+      :governance_reasoning,
+      :pause_reason,
+      :paused_at,
+      :paused_by_user_id
+    ]
+
+    assert Map.take(stored, fields) == Map.take(paused, fields)
+    assert ctx.row_fields.(Issues.get_issue!(issue_id)) == issue_snapshot
+    assert Repo.get!(Cympho.HeartbeatEngine.Run, ctx.heartbeat.id).status == "running"
+    workspace = Cympho.Workspaces.get_execution_workspace!(ctx.workspace.id)
+    assert workspace.provider_ref == ctx.handle.provider_ref
+    assert {:ok, _} = Cympho.Workspaces.Drivers.Fake.execute(ctx.handle, "echo retained", %{})
+    refute MapSet.member?(state.running_issue_ids, issue_id)
+    refute Map.has_key?(state.running_classes, issue_id)
+    assert state.monitors == %{}
+    refute_receive {:retry_issue_cleanup, ^issue_id, _}, 500
+  end
+
+  defp assert_deferred_replacement_preserved(ctx, registration) do
+    alias Cympho.Workspaces
+    alias Cympho.Workspaces.Drivers.Fake
+
+    issue_id = ctx.issue.id
+    assert {:ok, _} = Cympho.GoalRuns.acknowledge(ctx.run, ctx.user)
+
+    started_at = DateTime.add(ctx.run.started_at, 1, :second)
+    replacement = goal_run!(ctx.company, ctx.goal, %{started_at: started_at})
+    successor_run = agent_run!(ctx.agent, ctx.issue, %{status: "running", completed_at: nil})
+    {:ok, successor_handle} = Fake.acquire(%{company_id: ctx.company.id}, %{})
+    on_exit(fn -> Fake.release(successor_handle, %{}) end)
+    refute successor_handle.provider_ref == ctx.handle.provider_ref
+
+    {:ok, successor_workspace} =
+      Workspaces.create_execution_workspace(%{
+        name: "Successor EW",
+        status: "open",
+        company_id: ctx.company.id,
+        project_id: ctx.project.id,
+        project_workspace_id: ctx.workspace.project_workspace_id,
+        provider_type: "fake",
+        provider_ref: successor_handle.provider_ref
+      })
+
+    # Stage the workspace first. The checkout changes only the run, not the agent or workspace.
+    {:ok, current} =
+      Issues.update_issue(Issues.get_issue!(issue_id), %{
+        execution_workspace_id: successor_workspace.id
+      })
+
+    assert current.checkout_run_id == ctx.heartbeat.id
+
+    {:ok, _} =
+      current
+      |> Cympho.Issues.Issue.changeset(%{checkout_run_id: successor_run.id})
+      |> Repo.update()
+
+    # Both registration variants have this same durable replacement when the old DOWN arrives.
+    issue_snapshot = ctx.row_fields.(Issues.get_issue!(issue_id))
+    assert issue_snapshot.checkout_run_id == successor_run.id
+    assert issue_snapshot.execution_workspace_id == successor_workspace.id
+    assert issue_snapshot.assignee_id == current.assignee_id
+    assert issue_snapshot.checked_out_at == current.checked_out_at
+    assert issue_snapshot.lock_version == current.lock_version
+    agent_snapshot = ctx.row_fields.(Repo.get!(Cympho.Agents.Agent, ctx.agent.id))
+    heartbeat = fn id -> ctx.row_fields.(Repo.get!(Cympho.HeartbeatEngine.Run, id)) end
+    old_run = heartbeat.(ctx.heartbeat.id)
+    new_run = heartbeat.(successor_run.id)
+    assert old_run.status == "running"
+    assert new_run.status == "running"
+
+    if registration == :registered do
+      {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, issue_id, nil)
+    end
+
+    try do
+      controller = if registration == :registered, do: self(), else: nil
+      assert Orchestrator.whereis(issue_id) == controller
+      down = ctx.finish_worker.(ctx.worker_ref)
+      assert {:noreply, state} = Dispatcher.handle_info(down, ctx.deferred_state)
+
+      refute_received {:stop_orchestrator, _reason}
+      assert Orchestrator.whereis(issue_id) == controller
+      assert ctx.row_fields.(Issues.get_issue!(issue_id)) == issue_snapshot
+      assert ctx.row_fields.(Repo.get!(Cympho.Agents.Agent, ctx.agent.id)) == agent_snapshot
+      assert heartbeat.(ctx.heartbeat.id) == old_run
+      assert heartbeat.(successor_run.id) == new_run
+
+      for {workspace, handle} <- [
+            {ctx.workspace, ctx.handle},
+            {successor_workspace, successor_handle}
+          ] do
+        stored = Workspaces.get_execution_workspace!(workspace.id)
+        assert stored.provider_ref == handle.provider_ref
+        assert {:ok, _} = Fake.execute(handle, "echo retained", %{})
+      end
+
+      assert Cympho.GoalRuns.running_run(ctx.company.id).id == replacement.id
+
+      if registration == :registered do
+        assert MapSet.member?(state.running_issue_ids, issue_id)
+        assert state.running_classes[issue_id] == :local_process
+      else
+        refute MapSet.member?(state.running_issue_ids, issue_id)
+        refute Map.has_key?(state.running_classes, issue_id)
+      end
+
+      assert state.monitors == %{}
+      refute_receive {:retry_issue_cleanup, ^issue_id, _}, 500
+    after
+      if registration == :registered do
+        Registry.unregister(Cympho.OrchestratorRegistry, issue_id)
+      end
+    end
+  end
+
   describe "restart live-session accounting" do
     test "rebuilds and monitors a surviving registered orchestrator", %{
       company: company
@@ -800,24 +2066,45 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
     parent = self()
     session_id = make_ref()
 
-    controller =
-      spawn(fn ->
-        worker =
-          Cympho.AdapterSessions.spawn_registered(
-            session_id,
-            [runtime_issue_id: issue.id],
-            fn ->
-              receive do
-                {:cancel_session, ^session_id, _reason} ->
-                  send(parent, {:orphan_cancelled, self()})
-                  receive do: (:finish_cleanup -> :ok)
-              end
-            end
-          )
+    on_exit(fn ->
+      case Cympho.AdapterSessions.owner(session_id) do
+        {:ok, worker} ->
+          ref = Process.monitor(worker)
+          Process.exit(worker, :kill)
+          assert_receive {:DOWN, ^ref, :process, ^worker, _reason}, 1_000
 
-        send(parent, {:orphan_worker, worker})
-        Process.sleep(:infinity)
-      end)
+        {:error, :not_found} ->
+          :ok
+      end
+
+      wait_until(fn -> assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(issue.id) end)
+      send(Dispatcher, {:session_ended, issue.id, :normal})
+      wait_until(fn -> refute MapSet.member?(Dispatcher.state().running_issue_ids, issue.id) end)
+    end)
+
+    controller =
+      start_supervised!(
+        {Task,
+         fn ->
+           worker =
+             Cympho.AdapterSessions.spawn_registered(
+               session_id,
+               [runtime_issue_id: issue.id],
+               fn ->
+                 receive do
+                   {:cancel_session, ^session_id, _reason} ->
+                     send(parent, {:orphan_cancelled, self()})
+                     receive do: (:finish_cleanup -> :ok)
+                 end
+               end
+             )
+
+           send(parent, {:orphan_worker, worker})
+           Process.sleep(:infinity)
+         end},
+        id: make_ref(),
+        restart: :temporary
+      )
 
     assert_receive {:orphan_worker, worker}, 1_000
     Process.exit(controller, :kill)
@@ -825,21 +2112,12 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
 
     assert {:ok, result} = Dispatcher.stop_issue(issue.id, :operator_issue_pause)
     assert issue.id in result.deferred_issue_ids
-    assert Issues.get_issue!(issue.id).status == :in_progress
-    assert agent.id == issue.assignee_id
+    current = Issues.get_issue!(issue.id)
+    assert current.status == :in_progress
+    assert current.assignee_id == agent.id
 
     send(worker, :finish_cleanup)
     wait_until(fn -> refute Process.alive?(worker) end)
-
-    wait_until(fn ->
-      assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(issue.id)
-    end)
-
-    # Drain this test's deferred cleanup before its sandbox owner exits. The
-    # application Dispatcher may not share this test's DB connection, so it
-    # deliberately retries rather than completing database cleanup here.
-    send(Dispatcher, {:session_ended, issue.id, :normal})
-    refute MapSet.member?(Dispatcher.state().running_issue_ids, issue.id)
   end
 
   test "admits blocked issue with pending issue_children_completed wake", %{

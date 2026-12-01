@@ -684,33 +684,22 @@ defmodule Cympho.Orchestrator.Dispatcher do
 
   @impl true
   def handle_info({:session_ended, issue_id, _reason}, %State{} = state) do
-    {running_issue_ids, running_classes} =
-      if live_orchestrator?(issue_id) do
-        {MapSet.put(state.running_issue_ids, issue_id), state.running_classes}
-      else
-        {MapSet.delete(state.running_issue_ids, issue_id),
-         Map.delete(state.running_classes, issue_id)}
-      end
-
-    new_state = %{state | running_issue_ids: running_issue_ids, running_classes: running_classes}
-    {:noreply, new_state}
+    {:noreply, reconcile_issue_tracking(state, issue_id)}
   end
+
+  def handle_info(
+        {:timeout, ref, :retry_issue_tracking},
+        %State{tracking_retry: {ref, ids}} = state
+      ) do
+    {:noreply, Enum.reduce(ids, %{state | tracking_retry: nil}, &recheck_existing/2)}
+  end
+
+  def handle_info({:timeout, _stale_ref, :retry_issue_tracking}, %State{} = state),
+    do: {:noreply, state}
 
   def handle_info({:company_stop_finished, issue_ids}, %State{} = state)
       when is_list(issue_ids) do
-    removable_issue_ids =
-      Enum.reject(issue_ids, fn issue_id ->
-        live_orchestrator?(issue_id) or adapter_cleanup_pending?(state.monitors, issue_id)
-      end)
-
-    new_state = %{
-      state
-      | running_issue_ids:
-          MapSet.difference(state.running_issue_ids, MapSet.new(removable_issue_ids)),
-        running_classes: Map.drop(state.running_classes, removable_issue_ids)
-    }
-
-    {:noreply, new_state}
+    {:noreply, Enum.reduce(issue_ids, state, &recheck_existing/2)}
   end
 
   def handle_info({:defer_adapter_cleanup, issue_id, worker_pid, reason}, %State{} = state)
@@ -765,18 +754,17 @@ defmodule Cympho.Orchestrator.Dispatcher do
     end
   end
 
-  def handle_info({:retry_controller_cleanup, issue_id, controller_pid, reason}, %State{} = state) do
+  def handle_info(
+        {:retry_controller_cleanup, issue_id, controller_pid, reason},
+        %State{} = state
+      ) do
     case Cympho.AdapterSessions.owners_for_controller(controller_pid) do
       {:ok, []} ->
-        if live_orchestrator?(issue_id) do
-          {:noreply, %{state | running_issue_ids: MapSet.put(state.running_issue_ids, issue_id)}}
-        else
-          unless graceful_down_reason?(reason),
-            do: release_crashed_session_issue(issue_id, reason)
-
-          {:noreply,
-           %{state | running_issue_ids: MapSet.delete(state.running_issue_ids, issue_id)}}
+        unless graceful_down_reason?(reason) or live_orchestrator?(issue_id) do
+          release_crashed_session_issue(issue_id, reason)
         end
+
+        {:noreply, reconcile_issue_tracking(state, issue_id)}
 
       {:ok, workers} ->
         action = if(graceful_down_reason?(reason), do: :stop, else: :crash)
@@ -820,21 +808,11 @@ defmodule Cympho.Orchestrator.Dispatcher do
             {:noreply, monitor_adapter_workers(state, issue_id, workers, reason, action)}
 
           {:ok, []} ->
-            if live_orchestrator?(issue_id) do
-              {:noreply,
-               %{state | running_issue_ids: MapSet.put(state.running_issue_ids, issue_id)}}
-            else
-              unless graceful_down_reason?(reason) do
-                release_crashed_session_issue(issue_id, reason)
-              end
-
-              {:noreply,
-               %{
-                 state
-                 | running_issue_ids: MapSet.delete(state.running_issue_ids, issue_id),
-                   running_classes: Map.delete(state.running_classes, issue_id)
-               }}
+            unless graceful_down_reason?(reason) or live_orchestrator?(issue_id) do
+              release_crashed_session_issue(issue_id, reason)
             end
+
+            {:noreply, reconcile_issue_tracking(state, issue_id)}
 
           {:error, :not_started} ->
             Process.send_after(
@@ -1008,65 +986,58 @@ defmodule Cympho.Orchestrator.Dispatcher do
     end)
   end
 
-  defp finish_adapter_cleanup(state, monitors, issue_id, reason, :stop) do
-    case safe_stop_issue_for_retry(issue_id, reason) do
-      {:ok, %{deferred_issue_ids: deferred}} ->
-        running_issue_ids =
-          if issue_id in deferred,
-            do: MapSet.put(state.running_issue_ids, issue_id),
-            else: MapSet.delete(state.running_issue_ids, issue_id)
-
-        running_classes =
-          if issue_id in deferred,
-            do: state.running_classes,
-            else: Map.delete(state.running_classes, issue_id)
-
-        {:noreply,
-         %{
-           state
-           | monitors: monitors,
-             running_issue_ids: running_issue_ids,
-             running_classes: running_classes
-         }}
-
-      {:error, :retry} ->
-        Process.send_after(
-          self(),
-          {:retry_issue_cleanup, issue_id, reason},
-          @adapter_ledger_retry_ms
-        )
-
-        {:noreply,
-         %{
-           state
-           | monitors: monitors,
-             running_issue_ids: MapSet.put(state.running_issue_ids, issue_id)
-         }}
-
-      _completed ->
-        {:noreply,
-         %{
-           state
-           | monitors: monitors,
-             running_issue_ids: MapSet.delete(state.running_issue_ids, issue_id)
-         }}
-    end
+  defp finish_adapter_cleanup(state, monitors, issue_id, _reason, :stop) do
+    {:noreply, reconcile_issue_tracking(%{state | monitors: monitors}, issue_id)}
   end
 
   defp finish_adapter_cleanup(state, monitors, issue_id, reason, :crash) do
     release_crashed_session_issue(issue_id, reason)
+    {:noreply, reconcile_issue_tracking(%{state | monitors: monitors}, issue_id)}
+  end
 
-    running_issue_ids =
-      if live_orchestrator?(issue_id),
-        do: MapSet.put(state.running_issue_ids, issue_id),
-        else: MapSet.delete(state.running_issue_ids, issue_id)
+  defp reconcile_issue_tracking(%State{} = state, issue_id) do
+    cond do
+      adapter_cleanup_pending?(state.monitors, issue_id) ->
+        %{state | running_issue_ids: MapSet.put(state.running_issue_ids, issue_id)}
 
-    {:noreply,
-     %{
-       state
-       | monitors: monitors,
-         running_issue_ids: running_issue_ids
-     }}
+      live_orchestrator?(issue_id) ->
+        {ref, ids} =
+          state.tracking_retry ||
+            {:erlang.start_timer(@adapter_ledger_retry_ms, self(), :retry_issue_tracking),
+             MapSet.new()}
+
+        %{
+          state
+          | running_issue_ids: MapSet.put(state.running_issue_ids, issue_id),
+            tracking_retry: {ref, MapSet.put(ids, issue_id)}
+        }
+
+      true ->
+        remove_issue_tracking(state, issue_id)
+    end
+  end
+
+  defp recheck_existing(issue_id, %State{} = state) do
+    if MapSet.member?(state.running_issue_ids, issue_id) do
+      reconcile_issue_tracking(state, issue_id)
+    else
+      remove_issue_tracking(state, issue_id)
+    end
+  end
+
+  defp remove_issue_tracking(%State{} = state, issue_id) do
+    tracking_retry =
+      case state.tracking_retry do
+        nil -> nil
+        {ref, ids} -> {ref, MapSet.delete(ids, issue_id)}
+      end
+
+    %{
+      state
+      | running_issue_ids: MapSet.delete(state.running_issue_ids, issue_id),
+        running_classes: Map.delete(state.running_classes, issue_id),
+        tracking_retry: tracking_retry
+    }
   end
 
   defp safe_stop_issue_for_retry(issue_id, reason) do
@@ -1639,27 +1610,57 @@ defmodule Cympho.Orchestrator.Dispatcher do
   end
 
   defp do_reconcile_running(%State{running_issue_ids: running} = state) do
-    # One lightweight id-only query instead of a fully-preloaded get_issue
-    # per running issue per poll.
-    stopped_ids =
+    controllers = Map.new(running, fn issue_id -> {issue_id, Orchestrator.whereis(issue_id)} end)
+
+    stopped_issues =
       Cympho.Repo.all(
         from i in Issue,
-          where: i.id in ^MapSet.to_list(running) and i.status in ^@terminal_states,
-          select: i.id
+          where: i.id in ^MapSet.to_list(running) and i.status in ^@terminal_states
       )
 
-    Enum.each(stopped_ids, &Orchestrator.stop(&1, :issue_terminal))
-
-    case stopped_ids do
-      [] ->
-        state
-
-      ids ->
-        new_running = MapSet.difference(state.running_issue_ids, MapSet.new(ids))
-        new_classes = Map.drop(state.running_classes, ids)
-        %{state | running_issue_ids: new_running, running_classes: new_classes}
-    end
+    Enum.reduce(stopped_issues, state, fn issue, acc ->
+      _ = stop_terminal_owner(issue, Map.get(controllers, issue.id))
+      reconcile_issue_tracking(acc, issue.id)
+    end)
   end
+
+  defp stop_terminal_owner(%Issue{id: issue_id} = snapshot, pid) when is_pid(pid) do
+    with ^pid <- Orchestrator.whereis(issue_id),
+         %{issue_id: ^issue_id, agent_id: agent_id, run_id: run_id} <-
+           GenServer.call(pid, :get_session_state, 5_000),
+         {:ok, true} <-
+           Cympho.Repo.transaction(fn ->
+             current =
+               Cympho.Repo.one(
+                 from i in Issue, where: i.id == ^issue_id, lock: "FOR UPDATE SKIP LOCKED"
+               )
+
+             current == snapshot and current.status in @terminal_states and
+               (current.assignee_id == agent_id or
+                  (is_nil(current.assignee_id) and is_nil(current.checkout_run_id) and
+                     is_nil(current.checked_out_at))) and
+               is_binary(agent_id) and
+               (is_nil(current.checkout_run_id) or current.checkout_run_id == run_id) and
+               Orchestrator.whereis(issue_id) == pid
+           end) do
+      Orchestrator.stop_owned(pid, agent_id, run_id, :issue_terminal)
+    else
+      _ -> :ok
+    end
+  catch
+    :exit, {:timeout, {GenServer, :call, [^pid, :get_session_state, 5_000]}} ->
+      Logger.warning("[Dispatcher] controller of a finished task did not answer; stop skipped",
+        component: "dispatcher",
+        issue_id: issue_id
+      )
+
+      :ok
+
+    :exit, _ ->
+      :ok
+  end
+
+  defp stop_terminal_owner(_snapshot, _pid), do: :ok
 
   defp fetch_and_dispatch(%State{} = state, company_id) do
     admission_server = runtime_admission_server(state)

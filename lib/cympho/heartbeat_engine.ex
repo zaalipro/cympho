@@ -110,17 +110,24 @@ defmodule Cympho.HeartbeatEngine do
       when status in @active_run_statuses do
     run
     |> finalize_terminal_run(@active_run_statuses, fn current ->
-      attrs =
+      failure_attrs =
         AdapterError.run_attrs(error_reason, current.run_metadata || %{},
           adapter: current.adapter,
           detail: current.log_excerpt
         )
         |> Map.take([:error_reason, :log_excerpt, :run_metadata])
-        |> Map.merge(
-          Map.take(usage_attrs, [:input_tokens, :output_tokens, :cost_usd, :cached_input_tokens])
-        )
 
-      Run.fail_changeset(current, settle_usage(attrs, current))
+      usage =
+        Map.take(usage_attrs, [:input_tokens, :output_tokens, :cost_usd, :cached_input_tokens])
+
+      attrs =
+        if usage_reported?(usage) do
+          settle_usage(Map.merge(failure_attrs, usage), current)
+        else
+          failure_attrs
+        end
+
+      Run.fail_changeset(current, attrs)
     end)
     |> tap_ok(fn updated ->
       release_terminal_run_checkout(updated)
@@ -159,9 +166,20 @@ defmodule Cympho.HeartbeatEngine do
   """
   @spec record_late_usage(Run.t(), map()) :: {:ok, Run.t()} | {:error, term()}
   def record_late_usage(%Run{} = run, usage_attrs) do
+    record_reported_usage(run, usage_attrs, @terminal_run_statuses)
+  end
+
+  @doc false
+  @spec record_stopped_turn_usage(Run.t(), map()) :: {:ok, Run.t()} | {:error, term()}
+  def record_stopped_turn_usage(%Run{} = run, usage_attrs) do
+    statuses = Enum.uniq(@terminal_run_statuses ++ @active_run_statuses)
+    record_reported_usage(run, usage_attrs, statuses)
+  end
+
+  defp record_reported_usage(run, usage_attrs, expected_statuses) do
     if usage_reported?(usage_attrs) do
       run
-      |> finalize_run_only(@terminal_run_statuses, fn current ->
+      |> finalize_run_only(expected_statuses, fn current ->
         settled = current |> merge_reported_usage(usage_attrs) |> settle_usage(current)
 
         change(
@@ -1610,7 +1628,7 @@ defmodule Cympho.HeartbeatEngine do
         :ok
 
       {:error, reason} ->
-        Logger.error("HeartbeatEngine: failed to persist runtime usage; watchdog will retry",
+        Logger.error("HeartbeatEngine: ledger write failed; only terminal runs are reconciled",
           run_id: run.id,
           company_id: run.company_id,
           error: inspect(reason)
@@ -1620,7 +1638,7 @@ defmodule Cympho.HeartbeatEngine do
     :ok
   rescue
     error ->
-      Logger.error("HeartbeatEngine: runtime usage persistence raised; watchdog will retry",
+      Logger.error("HeartbeatEngine: ledger write raised; only terminal runs are reconciled",
         run_id: run.id,
         company_id: run.company_id,
         error: inspect(error)

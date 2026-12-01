@@ -9,6 +9,7 @@ defmodule Cympho.Orchestrator.Dispatcher.State do
           monitors: %{
             reference() => String.t() | {:adapter_cleanup, String.t(), term(), :stop | :crash}
           },
+          tracking_retry: {reference(), MapSet.t(String.t())} | nil,
           poll_timer: reference() | nil,
           poll_token: reference() | nil,
           poll_cursor: non_neg_integer(),
@@ -31,6 +32,7 @@ defmodule Cympho.Orchestrator.Dispatcher.State do
     :retry_attempts,
     running_classes: %{},
     monitors: %{},
+    tracking_retry: nil,
     poll_timer: nil,
     poll_token: nil,
     poll_cursor: 0,

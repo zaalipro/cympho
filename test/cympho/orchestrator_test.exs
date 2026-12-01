@@ -2898,10 +2898,14 @@ defmodule Cympho.OrchestratorTest do
       agent: agent,
       issue: issue
     } do
-      session_id = "session-company-paused-tick"
-      run_id = Ecto.UUID.generate()
+      shutdown_suspend_app_dispatcher!()
+      session_id = "session-company-paused-tick-#{issue.id}"
       parent = self()
       now = DateTime.utc_now() |> DateTime.truncate(:second)
+      cwd = Path.join("/tmp", "cympho-company-pause-#{System.unique_integer([:positive])}")
+      on_exit(fn -> File.rm_rf!(cwd) end)
+      File.mkdir_p!(cwd)
+      assert Cympho.Workspace.safe_host_cwd?(cwd)
 
       {:ok, checked_out} =
         Issues.update_issue(issue, %{
@@ -2913,55 +2917,49 @@ defmodule Cympho.OrchestratorTest do
 
       with_mocks([
         {Cympho.Adapters, [],
-         [
-           resolve: fn _ -> {:ok, Cympho.Adapters.ClaudeCodeAdapter, %{}} end
-         ]},
-        {Cympho.HeartbeatEngine, [:passthrough],
-         [
-           create_run: fn _ -> {:ok, %{id: run_id}} end,
-           get_run: fn ^run_id -> {:ok, %{id: run_id, status: "running"}} end,
-           start_run: fn _ -> :ok end,
-           record_heartbeat: fn _ -> {:ok, %{id: run_id}} end,
-           cancel_run: fn run ->
-             send(parent, :run_cancelled)
-             {:ok, Map.put(run, :status, "cancelled")}
-           end
-         ]},
+         [resolve: fn _ -> {:ok, Cympho.Adapters.ClaudeCodeAdapter, %{}} end]},
         {Cympho.AgentRunner, [],
          [
-           run: fn _issue, _agent_id, recipient_pid, _opts ->
-             _worker =
-               Cympho.AdapterSessions.spawn_registered(session_id, fn ->
-                 receive do
-                   {:cancel_session, ^session_id, reason} ->
-                     send(parent, {:adapter_session_cancelled, reason})
-                 end
-               end)
+           run: fn _issue, _agent_id, recipient_pid, opts ->
+             Cympho.AdapterSessions.spawn_registered(session_id, opts, fn ->
+               receive do
+                 {:cancel_session, ^session_id, reason} ->
+                   send(parent, {:adapter_session_cancelled, reason})
+               end
+             end)
 
              send(recipient_pid, {:session_started, session_id})
              session_id
            end
          ]}
       ]) do
-        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, agent.id)
-        assert wait_for_session_id(pid, session_id)
-        assert eventually_adapter_session_registered?(session_id)
+        with_shutdown_controller(checked_out, agent.id, cwd, session_id, fn pid ->
+          bound = Issues.get_issue!(issue.id)
+          run_id = bound.checkout_run_id
+          assert is_binary(run_id)
+          assert bound.status == :in_progress
+          assert bound.assignee_id == agent.id
+          refute is_nil(bound.checked_out_at)
+          assert Repo.get!(Run, run_id).status == "running"
 
-        {:ok, _paused} = Companies.execute_company_update(company, %{status: "paused"})
+          monitor_ref = Process.monitor(pid)
+          {:ok, _} = Agents.update_agent_status(Repo.get!(Agent, agent.id), %{status: :running})
+          assert Repo.get!(Agent, agent.id).status == :running
+          {:ok, _paused} = Companies.execute_company_update(company, %{status: "paused"})
+          send(pid, :heartbeat_tick)
 
-        monitor_ref = Process.monitor(pid)
-        send(pid, :heartbeat_tick)
+          assert_receive {:DOWN, ^monitor_ref, :process, ^pid, {:shutdown, :company_paused}},
+                         5_000
 
-        assert_receive {:DOWN, ^monitor_ref, :process, ^pid, {:shutdown, :company_paused}},
-                       1_000
-
-        # terminate/2 must cancel both the adapter session and the run —
-        # stopping :normal used to leak the CLI process and leave the run
-        # "running" until the watchdog swept it.
-        assert_receive {:adapter_session_cancelled, {:shutdown, :company_paused}}, 1_000
-        assert_receive :run_cancelled, 1_000
-
-        assert Issues.get_issue!(issue.id).status == :todo
+          assert_receive {:adapter_session_cancelled, {:shutdown, :company_paused}}, 1_000
+          assert Repo.get!(Run, run_id).status == "cancelled"
+          assert Repo.get!(Agent, agent.id).status == :running
+          released = Issues.get_issue!(issue.id)
+          assert released.status == :todo
+          assert released.assignee_id == agent.id
+          assert is_nil(released.checkout_run_id)
+          assert is_nil(released.checked_out_at)
+        end)
       end
     end
 
@@ -5190,6 +5188,853 @@ defmodule Cympho.OrchestratorTest do
     end
   end
 
+  describe "shutdown environment ownership" do
+    setup %{company: company} do
+      shutdown_suspend_app_dispatcher!()
+      cwd = Path.join("/tmp", "cympho-shutdown-#{System.unique_integer([:positive])}")
+      File.mkdir_p!(cwd)
+      on_exit(fn -> File.rm_rf!(cwd) end)
+      assert Cympho.Workspace.safe_host_cwd?(cwd)
+
+      stop = fn pid, reason ->
+        if reason == {:shutdown, :company_paused} do
+          # Exercise the heartbeat branch, not just terminate/2 with its reason.
+          ref = Process.monitor(pid)
+          {:ok, _} = Companies.execute_company_update(company, %{status: "paused"})
+          send(pid, :heartbeat_tick)
+          assert_receive {:DOWN, ^ref, :process, ^pid, ^reason}, 5_000
+          :ok
+        else
+          GenServer.stop(pid, reason)
+        end
+      end
+
+      %{shutdown_cwd: cwd, shutdown_stop: stop}
+    end
+
+    for old_active? <- [false, true],
+        reason <- [
+          {:shutdown, "Hands-off run ended: spend_limit"},
+          {:shutdown, :company_paused},
+          {:runtime_stop, "operator stop"},
+          :shutdown_test_failure
+        ] do
+      test "shutdown preserves successor Fake workspace; " <>
+             "old heartbeat active=#{old_active?}, reason=#{inspect(reason)}",
+           %{agent: agent, shutdown_stop: stop} = ctx do
+        old_active? = unquote(old_active?)
+        reason = unquote(Macro.escape(reason))
+        ordinary? = reason == {:runtime_stop, "operator stop"}
+
+        with_shutdown_workspace_session(ctx, ordinary?, fn pid, bound, _pw, workspace, handle ->
+          old_run = Repo.get!(Run, bound.checkout_run_id)
+
+          if not old_active? do
+            # Seed terminal status without the engine's checkout and workspace side effects.
+            old_run
+            |> Run.fail_changeset(%{error_reason: "manual_test_failure"})
+            |> Repo.update!()
+          end
+
+          successor_run =
+            Cympho.GoalRunsFixtures.agent_run!(agent, bound, %{
+              status: "running",
+              started_at: DateTime.utc_now() |> DateTime.truncate(:second),
+              completed_at: nil
+            })
+
+          {:ok, successor_checkout} =
+            bound
+            |> Cympho.Issues.Issue.changeset(%{checkout_run_id: successor_run.id})
+            |> Repo.update()
+
+          assert successor_checkout.execution_workspace_id == workspace.id
+          assert successor_checkout.checked_out_at == bound.checked_out_at
+          assert successor_checkout.lock_version == bound.lock_version
+
+          if reason == {:shutdown, :company_paused} do
+            assert {:ok, %Agent{status: :running}} =
+                     Agents.update_agent_status(agent, %{status: :running})
+          end
+
+          :ok = stop.(pid, reason)
+
+          if reason == {:shutdown, :company_paused} do
+            assert Repo.get!(Agent, agent.id).status == :running
+          end
+
+          assert {:ok, _} = Cympho.Workspaces.Drivers.Fake.execute(handle, "echo ok", %{})
+
+          assert Cympho.Workspaces.get_execution_workspace!(workspace.id).provider_ref ==
+                   handle.provider_ref
+
+          current = Issues.get_issue!(bound.id)
+          assert current.status == :in_progress
+          assert current.checkout_run_id == successor_run.id
+          assert current.assignee_id == agent.id
+          assert current.execution_workspace_id == workspace.id
+          assert current.checked_out_at == successor_checkout.checked_out_at
+          assert current.lock_version == successor_checkout.lock_version
+          assert Repo.get!(Run, successor_run.id).status == "running"
+          settled = Repo.get!(Run, old_run.id)
+          assert settled.status == if(old_active?, do: "running", else: "failed")
+          assert settled.input_tokens == 1_200
+          assert settled.output_tokens == 300
+          assert Decimal.eq?(settled.cost_usd, Decimal.new("0.42"))
+          assert [ledger] = Cympho.Finances.list_token_usages(bound.company_id)
+          assert ledger.heartbeat_run_id == old_run.id
+          assert ledger.total_tokens == 1_500
+          assert Decimal.eq?(ledger.cost_usd, Decimal.new("0.42"))
+          assert Decimal.eq?(Repo.get!(Run, successor_run.id).cost_usd, Decimal.new("0"))
+        end)
+      end
+    end
+
+    test "shutdown preserves a changed Fake workspace on the same active checkout",
+         %{shutdown_stop: stop} = ctx do
+      with_shutdown_workspace_session(ctx, false, fn pid, bound, pw, old_workspace, _handle ->
+        {new_workspace, new_handle} = shutdown_fake_workspace!(bound, pw, "Workspace B")
+        refute new_workspace.id == old_workspace.id
+
+        {:ok, replacement} =
+          bound
+          |> Cympho.Issues.Issue.changeset(%{execution_workspace_id: new_workspace.id})
+          |> Repo.update()
+
+        assert replacement.checkout_run_id == bound.checkout_run_id
+        assert replacement.checked_out_at == bound.checked_out_at
+        assert replacement.lock_version == bound.lock_version
+        :ok = stop.(pid, {:runtime_stop, "operator stop"})
+
+        assert {:ok, _} = Cympho.Workspaces.Drivers.Fake.execute(new_handle, "echo ok", %{})
+
+        assert Cympho.Workspaces.get_execution_workspace!(new_workspace.id).provider_ref ==
+                 new_handle.provider_ref
+
+        current = Issues.get_issue!(bound.id)
+        assert current.status == :in_progress
+        assert current.company_id == bound.company_id
+        assert current.assignee_id == bound.assignee_id
+        assert current.checkout_run_id == bound.checkout_run_id
+        assert current.checked_out_at == bound.checked_out_at
+        assert current.lock_version == bound.lock_version
+        assert current.execution_workspace_id == new_workspace.id
+        assert Repo.get!(Run, bound.checkout_run_id).status == "running"
+      end)
+    end
+
+    test "shutdown preserves the Fake workspace and heartbeat when only the assignee changed",
+         %{company: company, shutdown_stop: stop} = ctx do
+      with_shutdown_workspace_session(ctx, false, fn pid, bound, _pw, workspace, handle ->
+        {:ok, other} =
+          Agents.create_agent(%{
+            name: "Reassigned Engineer",
+            role: "engineer",
+            company_id: company.id,
+            adapter: :claude_code,
+            adapter_type: "claude_code"
+          })
+
+        {:ok, reassigned} =
+          bound
+          |> Cympho.Issues.Issue.changeset(%{assignee_id: other.id})
+          |> Repo.update()
+
+        # Nothing but the assignee differs from the session's snapshot.
+        assert reassigned.checkout_run_id == bound.checkout_run_id
+        assert reassigned.checked_out_at == bound.checked_out_at
+        assert reassigned.lock_version == bound.lock_version
+        assert reassigned.execution_workspace_id == workspace.id
+        :ok = stop.(pid, {:runtime_stop, "operator stop"})
+
+        assert {:ok, _} = Cympho.Workspaces.Drivers.Fake.execute(handle, "echo ok", %{})
+
+        assert Cympho.Workspaces.get_execution_workspace!(workspace.id).provider_ref ==
+                 handle.provider_ref
+
+        current = Issues.get_issue!(bound.id)
+        assert current.status == :in_progress
+        assert current.assignee_id == other.id
+        assert current.checkout_run_id == bound.checkout_run_id
+        assert current.checked_out_at == bound.checked_out_at
+        assert current.lock_version == bound.lock_version
+        assert current.execution_workspace_id == workspace.id
+        assert Repo.get!(Run, bound.checkout_run_id).status == "running"
+      end)
+    end
+
+    for {old_active?, release_fails?, live_worker?} <- [
+          {false, false, false},
+          {true, false, false},
+          {true, true, false},
+          {true, false, true},
+          {false, false, true},
+          {false, true, false}
+        ],
+        reason <- [
+          {:shutdown, "Hands-off run ended: spend_limit"},
+          {:shutdown, :company_paused},
+          {:runtime_stop, "operator stop"},
+          :shutdown_test_failure
+        ],
+        old_active? or not (release_fails? or live_worker?) or
+          reason == {:runtime_stop, "operator stop"} do
+      test "owned shutdown; old heartbeat active=#{old_active?}, " <>
+             "environment release fails=#{release_fails?}, " <>
+             "live issue worker=#{live_worker?}, reason=#{inspect(reason)}",
+           %{shutdown_stop: stop} = ctx do
+        old_active? = unquote(old_active?)
+        release_fails? = unquote(release_fails?)
+        live_worker? = unquote(live_worker?)
+        reason = unquote(Macro.escape(reason))
+        terminal_status = if reason == :shutdown_test_failure, do: "failed", else: "cancelled"
+
+        with_shutdown_workspace_session(ctx, false, fn pid, snapshot, _pw, own_ew, own_handle ->
+          issue_id = snapshot.id
+          old_run_id = snapshot.checkout_run_id
+          old_run = Repo.get!(Run, old_run_id)
+
+          before_stop =
+            if old_active? do
+              old_run
+            else
+              # Change the status, not the checkout or the provider state.
+              old_run |> Ecto.Changeset.change(status: terminal_status) |> Repo.update!()
+            end
+
+          # This worker belongs to the issue, but not to the controller's session.
+          extra_worker =
+            if live_worker? do
+              Cympho.AdapterSessions.spawn_registered(
+                make_ref(),
+                [runtime_issue_id: issue_id],
+                fn ->
+                  receive do
+                    :finish_cleanup -> :ok
+                  end
+                end
+              )
+            end
+
+          try do
+            if release_fails? do
+              parent = self()
+
+              with_mock Cympho.Workspaces, [:passthrough],
+                cancel_and_release_for_issue: fn current, _opts ->
+                  billed = Repo.get!(Run, old_run_id).input_tokens
+                  rows = length(Cympho.Finances.list_token_usages(current.company_id))
+
+                  send(
+                    parent,
+                    {:release_attempt, current, Repo.in_transaction?(), {billed, rows}}
+                  )
+
+                  {:error, :release_failed}
+                end do
+                options = [
+                  format: "[$level] $metadata$message\n",
+                  metadata: [:component, :company_id, :issue_id, :agent_id, :run_id, :reason],
+                  colors: [enabled: false]
+                ]
+
+                assert {:ok, log} =
+                         ExUnit.CaptureLog.with_log(options, fn -> stop.(pid, reason) end)
+
+                assert_received {:release_attempt, attempted, in_transaction?, billed}
+
+                # The stopped turn's bill and its ledger row exist before the first release attempt.
+                assert billed == {1_200, 1}
+
+                assert %Cympho.Issues.Issue{id: ^issue_id, checkout_run_id: ^old_run_id} =
+                         attempted
+
+                assert in_transaction?
+                refute_received {:release_attempt, _, _, _}
+                assert :meck.validate(Cympho.Workspaces)
+
+                assert [warning] =
+                         log
+                         |> String.split("\n")
+                         |> Enum.filter(&String.contains?(&1, "shutdown cleanup incomplete"))
+
+                assert warning =~ "[warning]"
+                assert warning =~ "component=orchestrator "
+                assert warning =~ "company_id=#{snapshot.company_id} "
+                assert warning =~ "issue_id=#{issue_id} "
+                assert warning =~ "agent_id=#{snapshot.assignee_id} "
+                assert warning =~ "run_id=#{old_run_id} "
+                assert warning =~ "reason=:release_failed "
+              end
+            else
+              :ok = stop.(pid, reason)
+            end
+
+            refute Process.alive?(pid)
+
+            if live_worker? do
+              assert Process.alive?(extra_worker)
+              assert {:ok, [^extra_worker]} = Cympho.AdapterSessions.owners_for_issue(issue_id)
+              assert {:messages, messages} = Process.info(extra_worker, :messages)
+              refute Enum.any?(messages, &match?({:cancel_session, _, _}, &1))
+            end
+
+            vetoed? = release_fails? or live_worker?
+            current = Issues.get_issue!(issue_id)
+            settled = Repo.get!(Run, old_run_id)
+            assert current.assignee_id == snapshot.assignee_id
+            assert current.execution_workspace_id == snapshot.execution_workspace_id
+
+            if old_active? and not vetoed? do
+              assert current.status == :todo
+              assert is_nil(current.checkout_run_id)
+              assert is_nil(current.checked_out_at)
+              assert settled.status == terminal_status
+            else
+              # Even a successful terminal cancelling fallback releases only the environment.
+              assert current.status == snapshot.status
+              assert current.checkout_run_id == old_run_id
+              assert current.checked_out_at == snapshot.checked_out_at
+              assert current.lock_version == snapshot.lock_version
+              assert settled.status == before_stop.status
+              assert settled.completed_at == before_stop.completed_at
+            end
+
+            provider_ref = Cympho.Workspaces.get_execution_workspace!(own_ew.id).provider_ref
+
+            if vetoed? or (not old_active? and reason == :shutdown_test_failure) do
+              assert {:ok, _} =
+                       Cympho.Workspaces.Drivers.Fake.execute(own_handle, "echo retained", %{})
+
+              assert provider_ref == own_handle.provider_ref
+            else
+              assert {:error, :released} =
+                       Cympho.Workspaces.Drivers.Fake.execute(own_handle, "echo gone", %{})
+
+              assert is_nil(provider_ref)
+            end
+
+            assert settled.input_tokens == 1_200
+            assert settled.output_tokens == 300
+            assert Decimal.eq?(settled.cost_usd, Decimal.new("0.42"))
+            assert [ledger] = Cympho.Finances.list_token_usages(snapshot.company_id)
+            assert ledger.heartbeat_run_id == old_run_id
+            assert ledger.total_tokens == 1_500
+            assert Decimal.eq?(ledger.cost_usd, Decimal.new("0.42"))
+          after
+            if extra_worker do
+              ref = Process.monitor(extra_worker)
+              send(extra_worker, :finish_cleanup)
+              assert_receive {:DOWN, ^ref, :process, ^extra_worker, exit_reason}, 5_000
+              assert exit_reason in [:normal, :noproc]
+            end
+          end
+        end)
+      end
+    end
+
+    # These two guards call the real callback with no adapter worker or report. The only
+    # preliminary get_run/1 is the shutdown lookup, and no accounting lock enters the trace.
+    defp shutdown_guard_fixture!(%{company: company, agent: agent, shutdown_cwd: cwd}) do
+      {:ok, project} =
+        Cympho.Projects.create_project(%{
+          name: "Owned Proj",
+          prefix: "ENVO",
+          company_id: company.id
+        })
+
+      {:ok, pw} =
+        Cympho.Workspaces.create_project_workspace(%{
+          name: "Owned PW #{System.unique_integer([:positive])}",
+          company_id: company.id,
+          project_id: project.id,
+          default_ref: "main",
+          is_primary: true,
+          source_type: "local",
+          cwd: cwd
+        })
+
+      {:ok, task} =
+        Issues.create_issue(%{
+          title: "Owned shutdown",
+          status: :todo,
+          company_id: company.id,
+          project_id: project.id,
+          assignee_id: agent.id,
+          assigned_role: "engineer"
+        })
+
+      {workspace, handle} = shutdown_fake_workspace!(task, pw, "Owned EW")
+      {:ok, task} = Issues.update_issue(task, %{execution_workspace_id: workspace.id})
+      {:ok, checked_out} = Issues.checkout_issue(task, agent.id)
+
+      run =
+        Cympho.GoalRunsFixtures.agent_run!(agent, checked_out, %{
+          status: "running",
+          completed_at: nil
+        })
+
+      {:ok, bound} = Issues.bind_checkout_run(task.id, agent.id, run.id)
+      assert bound.status == :in_progress
+      assert bound.assignee_id == agent.id
+      assert bound.checkout_run_id == run.id
+      refute is_nil(bound.checked_out_at)
+      assert bound.execution_workspace_id == workspace.id
+      assert is_nil(Orchestrator.whereis(task.id))
+      assert {:ok, []} = Cympho.AdapterSessions.owners_for_issue(task.id)
+      {%Orchestrator{issue: bound, agent_id: agent.id, run_id: run.id}, run, workspace, handle}
+    end
+
+    test "non-cancelling shutdown skips the workspace when the locked heartbeat is terminal",
+         ctx do
+      {session, active, workspace, handle} = shutdown_guard_fixture!(ctx)
+      run_id = active.id
+      caller = self()
+      assert active.status == "running"
+
+      with_mocks([
+        {Cympho.HeartbeatEngine, [:passthrough],
+         [
+           get_run: fn
+             ^run_id when self() == caller ->
+               active
+               |> Run.fail_changeset(%{error_reason: "manual_test_failure"})
+               |> Repo.update!()
+
+               {:ok, active}
+
+             other_id ->
+               :meck.passthrough([other_id])
+           end
+         ]},
+        {Cympho.Workspaces, [:passthrough], []}
+      ]) do
+        assert :ok = Orchestrator.terminate(:shutdown_test_failure, session)
+        assert :meck.num_calls(Cympho.HeartbeatEngine, :get_run, [run_id], caller) == 1
+        refute :meck.called(Cympho.Workspaces, :cancel_and_release_for_issue, [:_, :_], caller)
+      end
+
+      assert {:ok, _} = Cympho.Workspaces.Drivers.Fake.execute(handle, "echo retained", %{})
+
+      assert Cympho.Workspaces.get_execution_workspace!(workspace.id).provider_ref ==
+               handle.provider_ref
+
+      current = Issues.get_issue!(session.issue.id)
+      assert current.status == session.issue.status
+      assert current.assignee_id == session.issue.assignee_id
+      assert current.checkout_run_id == run_id
+      assert current.checked_out_at == session.issue.checked_out_at
+      assert current.lock_version == session.issue.lock_version
+      assert current.execution_workspace_id == workspace.id
+      terminal = Repo.get!(Run, run_id)
+      assert terminal.status == "failed"
+      assert terminal.error_reason == "manual_test_failure"
+    end
+
+    test "owned shutdown locks the issue then its heartbeat before the first workspace call",
+         ctx do
+      {session, active, _workspace, _handle} = shutdown_guard_fixture!(ctx)
+      issue_id = session.issue.id
+      company_id = session.issue.company_id
+      run_id = active.id
+      caller = self()
+      tag = make_ref()
+      on_exit(fn -> :telemetry.detach(tag) end)
+
+      :ok =
+        :telemetry.attach(
+          tag,
+          [:cympho, :repo, :query],
+          fn _, _, metadata, _ ->
+            if self() == caller do
+              sql = String.upcase(metadata.query)
+
+              cond do
+                metadata.source in ["issues", "heartbeat_runs"] and
+                  String.starts_with?(sql, "SELECT ") and String.ends_with?(sql, " FOR UPDATE") ->
+                  send(caller, {tag, {:lock, metadata.source, metadata.cast_params}})
+
+                String.starts_with?(sql, ["COMMIT", "ROLLBACK", "RELEASE SAVEPOINT"]) ->
+                  send(caller, {tag, :transaction_ended})
+
+                true ->
+                  :ok
+              end
+            end
+          end,
+          nil
+        )
+
+      try do
+        with_mock Cympho.Workspaces, [:passthrough],
+          cancel_and_release_for_issue: fn current, opts ->
+            send(caller, {tag, {:workspace, current, opts, Repo.in_transaction?()}})
+            {:error, :release_failed}
+          end do
+          assert :ok = Orchestrator.terminate(:shutdown_test_failure, session)
+        end
+      after
+        :telemetry.detach(tag)
+      end
+
+      # Read the next tagged event, not three selective receives that could match out of order.
+      events =
+        for _ <- 1..3 do
+          assert_received {^tag, event}
+          event
+        end
+
+      assert [
+               {:lock, "issues", [^issue_id]},
+               {:lock, "heartbeat_runs", [^run_id]},
+               {:workspace, %Cympho.Issues.Issue{id: ^issue_id, checkout_run_id: ^run_id},
+                %{reason: "orchestrator_shutdown", company_id: ^company_id}, true}
+             ] = events
+
+      assert Repo.get!(Run, run_id).status == "running"
+      current = Issues.get_issue!(issue_id)
+      assert current.status == :in_progress
+      assert current.checkout_run_id == run_id
+      assert current.checked_out_at == session.issue.checked_out_at
+      assert current.lock_version == session.issue.lock_version
+    end
+
+    for {reason, seeded, status} <- [
+          {:issue_deleted, "running", "failed"},
+          {:shutdown, "running", "cancelled"},
+          {:shutdown, "failed", "failed"}
+        ] do
+      test "shutdown ends only the active run of a deleted task; " <>
+             "reason=#{inspect(reason)}, heartbeat=#{seeded}",
+           ctx do
+        seeded = unquote(seeded)
+        {session, run, _workspace, _handle} = shutdown_guard_fixture!(ctx)
+
+        if seeded == "failed" do
+          run |> Run.fail_changeset(%{error_reason: "manual_test_failure"}) |> Repo.update!()
+        end
+
+        :ok = Issues.delete_issue(session.issue)
+        before = Repo.get!(Run, run.id)
+        assert %Run{status: ^seeded, issue_id: nil} = before
+
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            assert :ok = Orchestrator.terminate(unquote(reason), session)
+          end)
+
+        refute log =~ "shutdown cleanup incomplete"
+        ended = Repo.get!(Run, run.id)
+        assert ended.status == unquote(status)
+        refute is_nil(ended.completed_at)
+        if seeded == "failed", do: assert(ended == before)
+      end
+    end
+
+    test "shutdown with run_id nil releases only when unbound checkout " <>
+           "and lock_version still match",
+         %{shutdown_stop: stop} = ctx do
+      with_nil_run_checkout(ctx, :exact, fn pid, _current, workspace, handle ->
+        :ok = stop.(pid, :shutdown)
+        assert {:error, :released} = Cympho.Workspaces.Drivers.Fake.execute(handle, "echo x", %{})
+        assert is_nil(Cympho.Workspaces.get_execution_workspace!(workspace.id).provider_ref)
+      end)
+    end
+
+    for mismatch <- [:version, :bound, :time] do
+      test "nil-run shutdown preserves the Fake workspace on a #{mismatch} mismatch",
+           %{shutdown_stop: stop} = ctx do
+        with_nil_run_checkout(ctx, unquote(mismatch), fn pid, _current, workspace, handle ->
+          with_mock Cympho.Workspaces, [:passthrough], [] do
+            log = ExUnit.CaptureLog.capture_log(fn -> :ok = stop.(pid, :shutdown) end)
+            refute log =~ "shutdown cleanup incomplete"
+            refute called(Cympho.Workspaces.cancel_and_release_for_issue(:_, :_))
+          end
+
+          assert {:ok, _} = Cympho.Workspaces.Drivers.Fake.execute(handle, "echo ok", %{})
+
+          assert Cympho.Workspaces.get_execution_workspace!(workspace.id).provider_ref ==
+                   handle.provider_ref
+        end)
+      end
+    end
+
+    test "an exact unbound shutdown logs a returned release error once",
+         %{shutdown_stop: stop} = ctx do
+      with_nil_run_checkout(ctx, :exact, fn pid, current, workspace, handle ->
+        parent = self()
+        issue_id = current.id
+        company_id = current.company_id
+
+        with_mock Cympho.Workspaces, [:passthrough],
+          cancel_and_release_for_issue: fn issue_or_id, opts ->
+            send(parent, {:unbound_release_attempt, issue_or_id, opts})
+            {:error, :release_failed}
+          end do
+          log =
+            ExUnit.CaptureLog.capture_log(
+              [
+                level: :warning,
+                format: {__MODULE__, :format_unbound_cleanup_log},
+                metadata: :all,
+                colors: [enabled: false]
+              ],
+              fn -> :ok = stop.(pid, :shutdown) end
+            )
+
+          assert_received {:unbound_release_attempt, %{id: ^issue_id, checkout_run_id: nil},
+                           %{reason: "orchestrator_shutdown", company_id: ^company_id}}
+
+          refute_received {:unbound_release_attempt, _, _}
+
+          assert [warning] =
+                   log
+                   |> String.split("\n")
+                   |> Enum.filter(&String.contains?(&1, "shutdown cleanup incomplete"))
+
+          metadata = %{
+            agent_id: current.assignee_id,
+            company_id: company_id,
+            component: "orchestrator",
+            issue_id: issue_id,
+            reason: ":release_failed",
+            run_id: nil
+          }
+
+          assert warning == "warning shutdown cleanup incomplete #{inspect(metadata)}"
+        end
+
+        assert {:ok, _} = Cympho.Workspaces.Drivers.Fake.execute(handle, "echo ok", %{})
+
+        assert Cympho.Workspaces.get_execution_workspace!(workspace.id).provider_ref ==
+                 handle.provider_ref
+      end)
+    end
+
+    test "nil-run shutdown on a failure exit leaves its exactly owned Fake workspace alone",
+         %{shutdown_stop: stop} = ctx do
+      with_nil_run_checkout(ctx, :exact, fn pid, _current, workspace, handle ->
+        with_mock Cympho.Workspaces, [:passthrough], [] do
+          log =
+            ExUnit.CaptureLog.capture_log(fn -> :ok = stop.(pid, :shutdown_test_failure) end)
+
+          refute log =~ "shutdown cleanup incomplete"
+          refute called(Cympho.Workspaces.cancel_and_release_for_issue(:_, :_))
+        end
+
+        assert {:ok, _} = Cympho.Workspaces.Drivers.Fake.execute(handle, "echo ok", %{})
+
+        assert Cympho.Workspaces.get_execution_workspace!(workspace.id).provider_ref ==
+                 handle.provider_ref
+      end)
+    end
+
+    test "an exact unbound shutdown locks the issue before the workspace call",
+         %{shutdown_stop: stop} = ctx do
+      with_nil_run_checkout(ctx, :exact, fn pid, current, _workspace, _handle ->
+        parent = self()
+        issue_id = current.id
+        tag = make_ref()
+        on_exit(fn -> :telemetry.detach(tag) end)
+
+        :ok =
+          :telemetry.attach(
+            tag,
+            [:cympho, :repo, :query],
+            fn _, _, metadata, _ ->
+              if self() == pid do
+                sql = String.upcase(metadata.query)
+
+                cond do
+                  metadata.source == "issues" and String.starts_with?(sql, "SELECT ") and
+                      String.ends_with?(sql, " FOR UPDATE") ->
+                    send(parent, {tag, {:lock, metadata.cast_params}})
+
+                  String.starts_with?(sql, ["COMMIT", "ROLLBACK", "RELEASE SAVEPOINT"]) ->
+                    send(parent, {tag, :transaction_ended})
+
+                  true ->
+                    :ok
+                end
+              end
+            end,
+            nil
+          )
+
+        try do
+          with_mock Cympho.Workspaces, [:passthrough],
+            cancel_and_release_for_issue: fn issue, _opts ->
+              send(parent, {tag, {:workspace, issue.id, Repo.in_transaction?()}})
+              {:error, :release_failed}
+            end do
+            ExUnit.CaptureLog.capture_log(fn -> :ok = stop.(pid, :shutdown) end)
+          end
+        after
+          :telemetry.detach(tag)
+        end
+
+        events =
+          Stream.repeatedly(fn ->
+            receive do
+              {^tag, event} -> event
+            after
+              0 -> nil
+            end
+          end)
+          |> Enum.take_while(& &1)
+
+        # The tagged event right before the one workspace call is this issue's row lock,
+        # with no transaction end between them.
+        assert [{:workspace, ^issue_id, true}] =
+                 Enum.filter(events, &match?({:workspace, _, _}, &1))
+
+        at = Enum.find_index(events, &match?({:workspace, _, _}, &1))
+        assert at > 0
+        assert Enum.at(events, at - 1) == {:lock, [issue_id]}
+      end)
+    end
+
+    test "normal shutdown drains a stopped worker's report without finalizing its active run", %{
+      company: company,
+      agent: agent,
+      issue: issue
+    } do
+      {:ok, checked_out} = Issues.checkout_issue(issue, agent.id)
+
+      run =
+        Cympho.GoalRunsFixtures.agent_run!(agent, checked_out, %{
+          status: "running",
+          started_at: DateTime.utc_now() |> DateTime.truncate(:second),
+          completed_at: nil
+        })
+
+      {:ok, bound} = Issues.bind_checkout_run(issue.id, agent.id, run.id)
+      assert bound.status == :in_progress
+      assert bound.assignee_id == agent.id
+      assert bound.checkout_run_id == run.id
+      refute is_nil(bound.checked_out_at)
+      assert Repo.get!(Run, run.id).input_tokens == 0
+      assert Cympho.Finances.list_token_usages(company.id) == []
+      assert Cympho.Finances.list_finance_events(company.id) == []
+
+      session_id = "session-normal-stopped-#{run.id}"
+
+      session = %Orchestrator{
+        issue: bound,
+        agent_id: agent.id,
+        session_id: session_id,
+        run_id: run.id
+      }
+
+      parent = self()
+
+      try do
+        worker =
+          Cympho.AdapterSessions.spawn_registered(session_id, [runtime_issue_id: issue.id], fn ->
+            receive do
+              :finish_turn ->
+                result = %{
+                  "usage" => %{"input_tokens" => 1_200, "output_tokens" => 300},
+                  "total_cost_usd" => 0.42
+                }
+
+                send(parent, {:turn_completed, session_id, result})
+
+              {:cancel_session, ^session_id, _reason} ->
+                :ok
+            end
+          end)
+
+        ref = Process.monitor(worker)
+        send(worker, :finish_turn)
+        assert_receive {:DOWN, ^ref, :process, ^worker, :normal}, 5_000
+        assert :ok = Orchestrator.terminate(:normal, session)
+      after
+        :ok = Cympho.AdapterSessions.cancel_and_wait(session_id, :shutdown, 5_000)
+      end
+
+      settled = Repo.get!(Run, run.id)
+      assert settled.status == "running"
+      assert is_nil(settled.completed_at)
+      assert settled.input_tokens == 1_200
+      assert settled.output_tokens == 300
+      assert Decimal.eq?(settled.cost_usd, Decimal.new("0.42"))
+      fields = [:status, :assignee_id, :checkout_run_id, :checked_out_at, :lock_version]
+      assert Map.take(Issues.get_issue!(issue.id), fields) == Map.take(bound, fields)
+
+      assert [usage] = Cympho.Finances.list_token_usages(company.id)
+      assert usage.heartbeat_run_id == run.id
+      assert {usage.input_tokens, usage.output_tokens, usage.total_tokens} == {1_200, 300, 1_500}
+      assert Decimal.eq?(usage.cost_usd, Decimal.new("0.42"))
+      assert [event] = Cympho.Finances.list_finance_events(company.id)
+      assert event.event_type == "token_usage"
+      assert event.token_usage_id == usage.id
+      assert Decimal.eq?(event.amount_usd, Decimal.new("0.42"))
+    end
+
+    for {failure, logged} <- [
+          {:returned, ":boom"},
+          {:raised, "%RuntimeError{message: \"boom\"}"},
+          {:exited, "{:exit, :boom}"}
+        ] do
+      test "a failed usage drain is logged once and the shutdown cleanup still runs; " <>
+             "failure=#{failure}",
+           ctx do
+        failure = unquote(failure)
+        {session, run, workspace, handle} = shutdown_guard_fixture!(ctx)
+        run_id = run.id
+        session_id = "session-drain-failure-#{run_id}"
+        session = %{session | session_id: session_id}
+        report = %{"usage" => %{"input_tokens" => 1_200, "output_tokens" => 300}}
+        send(self(), {:turn_completed, session_id, report})
+
+        options = [
+          level: :warning,
+          format: "[$level] $metadata$message\n",
+          metadata: [:run_id, :reason],
+          colors: [enabled: false]
+        ]
+
+        with_mock Cympho.HeartbeatEngine, [:passthrough],
+          record_stopped_turn_usage: fn %Run{id: ^run_id}, _attrs ->
+            case failure do
+              :returned -> {:error, :boom}
+              :raised -> raise "boom"
+              :exited -> exit(:boom)
+            end
+          end do
+          assert {:ok, log} =
+                   ExUnit.CaptureLog.with_log(options, fn ->
+                     Orchestrator.terminate(:shutdown, session)
+                   end)
+
+          assert [warning] =
+                   log
+                   |> String.split("\n")
+                   |> Enum.filter(&String.contains?(&1, "failed to settle stopped-turn usage"))
+
+          assert warning =~ "[warning]"
+          assert warning =~ "run_id=#{run_id} "
+          assert warning =~ "reason=#{unquote(logged)} "
+        end
+
+        # The report was consumed, and the guarded finalization ran after the failed drain.
+        refute_received {:turn_completed, ^session_id, _}
+        settled = Repo.get!(Run, run_id)
+        assert settled.status == "cancelled"
+        assert settled.input_tokens == 0
+        current = Issues.get_issue!(session.issue.id)
+        assert is_nil(current.checkout_run_id)
+        assert is_nil(current.checked_out_at)
+
+        assert {:error, :released} =
+                 Cympho.Workspaces.Drivers.Fake.execute(handle, "echo gone", %{})
+
+        assert is_nil(Cympho.Workspaces.get_execution_workspace!(workspace.id).provider_ref)
+      end
+    end
+  end
+
   defp budget_wake!(agent_id, issue_id, reason) do
     assert {:ok, %{status: "pending"} = wake} =
              Wakes.do_wake_agent(agent_id, issue_id, reason, "system", nil, %{"source" => "test"})
@@ -5736,5 +6581,186 @@ defmodule Cympho.OrchestratorTest do
       :telemetry.detach(tag)
       MockAdapter.clear(agent_id, checked_out.id)
     end
+  end
+
+  defp shutdown_suspend_app_dispatcher! do
+    case Process.whereis(Cympho.Orchestrator.Dispatcher) do
+      nil ->
+        :ok
+
+      dispatcher ->
+        on_exit(fn ->
+          if Process.alive?(dispatcher) do
+            :sys.resume(dispatcher)
+            _ = GenServer.call(dispatcher, :state)
+          end
+        end)
+
+        :ok = :sys.suspend(dispatcher)
+    end
+  end
+
+  defp with_shutdown_controller(checked_out, agent_id, cwd, session_id, check) do
+    try do
+      {:ok, pid} = Orchestrator.start_and_run(checked_out, agent_id, cwd: cwd)
+
+      try do
+        assert wait_for_session_id(pid, session_id)
+        assert eventually_adapter_session_registered?(session_id)
+        check.(pid)
+      after
+        if Process.alive?(pid), do: GenServer.stop(pid, :shutdown)
+      end
+    after
+      :ok = Cympho.AdapterSessions.cancel_and_wait(session_id, :shutdown, 5_000)
+    end
+  end
+
+  defp shutdown_fake_workspace!(task, pw, name) do
+    {:ok, handle} = Cympho.Workspaces.Drivers.Fake.acquire(%{company_id: task.company_id}, %{})
+    on_exit(fn -> Cympho.Workspaces.Drivers.Fake.release(handle) end)
+
+    {:ok, workspace} =
+      Cympho.Workspaces.create_execution_workspace(%{
+        name: name,
+        status: "open",
+        company_id: task.company_id,
+        project_id: task.project_id,
+        project_workspace_id: pw.id,
+        source_issue_id: task.id,
+        provider_type: "fake",
+        provider_ref: handle.provider_ref
+      })
+
+    {workspace, handle}
+  end
+
+  defp with_shutdown_workspace_session(ctx, ordinary?, check) do
+    %{company: company, agent_id: agent_id, shutdown_cwd: cwd} = ctx
+    {:ok, goal} = Cympho.Goals.create_goal(%{title: "Shutdown goal", company_id: company.id})
+
+    {:ok, project} =
+      Cympho.Projects.create_project(%{name: "Env Proj", prefix: "ENVS", company_id: company.id})
+
+    {:ok, pw} =
+      Cympho.Workspaces.create_project_workspace(%{
+        name: "Env PW #{System.unique_integer([:positive])}",
+        company_id: company.id,
+        project_id: project.id,
+        default_ref: "main",
+        is_primary: true,
+        source_type: "local",
+        cwd: cwd
+      })
+
+    goal_id = if ordinary?, do: nil, else: goal.id
+
+    task =
+      Cympho.GoalRunsFixtures.goal_task!(company, goal, %{
+        goal_id: goal_id,
+        project_id: project.id,
+        assignee_id: agent_id,
+        assigned_role: "engineer"
+      })
+
+    assert task.goal_id == goal_id
+    {workspace, handle} = shutdown_fake_workspace!(task, pw, "Workspace A")
+    {:ok, task} = Issues.update_issue(task, %{execution_workspace_id: workspace.id})
+    {:ok, checked_out} = Issues.checkout_issue(task, agent_id)
+    session_id = "session-shutdown-successor-#{task.id}"
+
+    with_mocks([
+      {Cympho.Adapters, [], [resolve: fn _ -> {:ok, Cympho.Adapters.ClaudeCodeAdapter, %{}} end]},
+      {Cympho.AgentRunner, [],
+       [
+         run: fn _issue, _aid, recipient_pid, opts ->
+           Cympho.AdapterSessions.spawn_registered(session_id, opts, fn ->
+             receive do
+               {:cancel_session, ^session_id, _reason} ->
+                 result = %{
+                   "result" => "Stopped billed turn",
+                   "usage" => %{"input_tokens" => 1_200, "output_tokens" => 300},
+                   "total_cost_usd" => 0.42
+                 }
+
+                 send(recipient_pid, {:turn_completed, session_id, result})
+             end
+           end)
+
+           send(recipient_pid, {:session_started, session_id})
+           session_id
+         end
+       ]}
+    ]) do
+      with_shutdown_controller(checked_out, agent_id, cwd, session_id, fn pid ->
+        %{issue: captured, run_id: run_id} = :sys.get_state(pid)
+        assert captured.execution_workspace_id == workspace.id
+        bound = Issues.get_issue!(task.id)
+        assert bound.execution_workspace_id == workspace.id
+        assert bound.assignee_id == agent_id
+        assert bound.status == :in_progress
+        assert bound.checkout_run_id == run_id
+        refute is_nil(bound.checked_out_at)
+        assert Repo.get!(Run, run_id).status == "running"
+
+        # Binding stamped the row after init captured the issue. Start both controls
+        # with that exact bound snapshot so neither its time nor its version can veto release.
+        :sys.replace_state(pid, fn session -> %{session | issue: bound} end)
+        check.(pid, bound, pw, workspace, handle)
+      end)
+    end
+  end
+
+  defp with_nil_run_checkout(ctx, mismatch, check) do
+    with_shutdown_workspace_session(ctx, false, fn pid, bound, _pw, workspace, handle ->
+      unbound = %{bound | checkout_run_id: nil}
+
+      current =
+        if mismatch == :bound do
+          bound
+        else
+          bound |> Cympho.Issues.Issue.changeset(%{checkout_run_id: nil}) |> Repo.update!()
+        end
+
+      {snapshot, current} =
+        case mismatch do
+          :version ->
+            {:ok, newer} = Issues.update_issue(current, %{title: "Lock version bumped"})
+            assert newer.lock_version == current.lock_version + 1
+            {unbound, newer}
+
+          :time ->
+            {%{unbound | checked_out_at: DateTime.add(unbound.checked_out_at, -1, :second)},
+             current}
+
+          _ ->
+            {unbound, current}
+        end
+
+      same = [:id, :company_id, :status, :assignee_id, :execution_workspace_id]
+      assert Map.take(snapshot, same) == Map.take(current, same)
+      assert current.checkout_run_id != nil == (mismatch == :bound)
+      assert current.lock_version != snapshot.lock_version == (mismatch == :version)
+      assert current.checked_out_at != snapshot.checked_out_at == (mismatch == :time)
+      :sys.replace_state(pid, fn session -> %{session | run_id: nil, issue: snapshot} end)
+
+      fields = same ++ [:checkout_run_id, :checked_out_at, :lock_version]
+      lifecycle = [:status, :started_at, :last_heartbeat_at, :completed_at]
+      run_before = Map.take(Repo.get!(Run, bound.checkout_run_id), lifecycle)
+      assert run_before.status == "running"
+      assert {:ok, _} = Cympho.Workspaces.Drivers.Fake.execute(handle, "echo ok", %{})
+
+      assert Cympho.Workspaces.get_execution_workspace!(workspace.id).provider_ref ==
+               handle.provider_ref
+
+      check.(pid, current, workspace, handle)
+      assert Map.take(Issues.get_issue!(bound.id), fields) == Map.take(current, fields)
+      assert Map.take(Repo.get!(Run, bound.checkout_run_id), lifecycle) == run_before
+    end)
+  end
+
+  def format_unbound_cleanup_log(level, message, _time, metadata) do
+    keys = [:company_id, :issue_id, :agent_id, :run_id, :component, :reason]
+    [Atom.to_string(level), " ", message, " ", inspect(Map.take(Map.new(metadata), keys)), "\n"]
   end
 end
