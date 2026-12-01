@@ -86,6 +86,9 @@ defmodule Cympho.Orchestrator do
   @stop_timeout 5_000
   @adapter_failure_circuit_breaker_threshold 3
   @no_progress_circuit_breaker_threshold 3
+  # Hands-off goal runs (spec 5.7): failed agent runs in a row, none a
+  # provider failure, after which a goal task is blocked instead of released.
+  @goal_run_failed_runs_to_block 4
   @completion_contract_blocker_keys MapSet.new([
                                       :agent_note,
                                       :owner_summary,
@@ -646,42 +649,62 @@ defmodule Cympho.Orchestrator do
     case Issues.get_issue(issue.id) do
       {:ok, latest} ->
         if session_still_owns_failure_path?(latest, session) do
-          release_result =
-            case Issues.clear_checkout_lock(latest, :todo) do
-              {:ok, _} = ok ->
-                ok
+          disposition =
+            cond do
+              not goal_run_task?(latest) or not goal_run_failed_streak?(latest.id) ->
+                {:release, latest}
 
-              {:error, _} ->
-                Issues.update_issue(latest, %{
-                  status: :todo,
-                  checkout_run_id: nil,
-                  checked_out_at: nil
-                })
+              session_owns_exact_checkout?(latest, session) ->
+                block_reason =
+                  "Blocked after #{@goal_run_failed_runs_to_block} failed runs in a row " <>
+                    "on this task. No retry was queued."
+
+                goal_run_block_if_owned(session, latest, block_reason)
+
+              true ->
+                :ok
             end
 
-          case release_result do
-            {:ok, released} ->
-              create_agent_comment(
-                released,
-                agent_id,
-                "No usable adapter output released for redispatch. Reason: #{format_no_work_reason(reason)}."
-              )
+          with {:release, owned} <- disposition do
+            release_result =
+              case Issues.clear_checkout_lock(owned, :todo) do
+                {:ok, _} = ok ->
+                  ok
 
-              _ =
-                Cympho.Orchestrator.Dispatcher.enqueue_wake(
-                  released.id,
-                  "runtime_retry",
-                  %{"attempts" => max(session.no_work_retry_count, 1)}
+                {:error, _} ->
+                  Issues.update_issue(owned, %{
+                    status: :todo,
+                    checkout_run_id: nil,
+                    checked_out_at: nil
+                  })
+              end
+
+            case release_result do
+              {:ok, released} ->
+                create_agent_comment(
+                  released,
+                  agent_id,
+                  "No usable adapter output released for redispatch. " <>
+                    "Reason: #{format_no_work_reason(reason)}."
                 )
 
-            {:error, _} ->
-              :ok
+                _ =
+                  Cympho.Orchestrator.Dispatcher.enqueue_wake(
+                    released.id,
+                    "runtime_retry",
+                    %{"attempts" => max(session.no_work_retry_count, 1)}
+                  )
+
+              {:error, _} ->
+                :ok
+            end
           end
         else
           _ = maybe_clear_session_owned_checkout(session, latest)
 
           Logger.info(
-            "[Orchestrator] finish_retriable_no_work_session skipped release — ownership already moved",
+            "[Orchestrator] finish_retriable_no_work_session skipped release — " <>
+              "ownership already moved",
             issue_id: issue.id,
             agent_id: agent_id,
             current_assignee_id: latest.assignee_id,
@@ -2161,6 +2184,108 @@ defmodule Cympho.Orchestrator do
         )
     end
   end
+
+  # Only block the observed goal's task, still owned at the issue lock.
+  defp goal_run_block_if_owned(%__MODULE__{} = session, %Issue{} = latest, block_reason) do
+    issue_id = latest.id
+
+    result =
+      Cympho.Repo.transaction(fn ->
+        query = from(i in Issue, where: i.id == ^issue_id, lock: "FOR UPDATE")
+
+        case Cympho.Repo.one(query) do
+          %Issue{} = current ->
+            cond do
+              not session_owns_exact_checkout?(current, session) ->
+                {:skipped, current}
+
+              current.goal_id != latest.goal_id ->
+                {:release, current}
+
+              true ->
+                case Issues.update_issue(current, %{
+                       status: :blocked,
+                       assignee_id: nil,
+                       checkout_run_id: nil,
+                       checked_out_at: nil
+                     }) do
+                  {:ok, blocked} -> {:blocked, blocked}
+                  {:error, reason} -> Cympho.Repo.rollback(reason)
+                end
+            end
+
+          nil ->
+            :not_found
+        end
+      end)
+
+    case result do
+      {:ok, {:blocked, blocked}} ->
+        create_system_comment(blocked, block_reason)
+
+      {:ok, {:release, current}} ->
+        {:release, current}
+
+      {:ok, {:skipped, current}} ->
+        _ = maybe_clear_session_owned_checkout(session, current)
+
+        Logger.info(
+          "[Orchestrator] finish_retriable_no_work_session skipped block — " <>
+            "ownership already moved",
+          issue_id: issue_id,
+          agent_id: session.agent_id,
+          current_assignee_id: current.assignee_id,
+          current_status: current.status,
+          checkout_run_id: current.checkout_run_id,
+          company_id: current.company_id,
+          component: "goal_runs"
+        )
+
+      {:ok, :not_found} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "[Orchestrator] Failed to block goal task",
+          issue_id: issue_id,
+          agent_id: session.agent_id,
+          company_id: session.issue.company_id,
+          component: "goal_runs",
+          reason: inspect(reason)
+        )
+
+        :ok
+    end
+  end
+
+  # The task's newest agent runs all failed, none a provider failure (those
+  # wait out the provider instead, Task 5.9).
+  defp goal_run_failed_streak?(issue_id) do
+    runs =
+      from(r in HeartbeatEngine.Run,
+        where: r.issue_id == ^issue_id,
+        order_by: [
+          desc_nulls_last: r.creation_ordinal,
+          desc: r.inserted_at,
+          desc_nulls_last: r.started_at,
+          desc_nulls_last: r.completed_at,
+          desc: r.id
+        ],
+        limit: @goal_run_failed_runs_to_block,
+        select: {r.status, r.run_metadata}
+      )
+      |> Cympho.Repo.all()
+
+    length(runs) == @goal_run_failed_runs_to_block and
+      Enum.all?(runs, fn {status, metadata} ->
+        status == "failed" and not goal_run_provider_category?(metadata)
+      end)
+  end
+
+  defp goal_run_provider_category?(%{"adapter_error" => %{"category" => category}}),
+    do: category in ~w(quota_exceeded rate_limited provider_unavailable)
+
+  defp goal_run_provider_category?(_metadata), do: false
 
   defp start_engine_run(%__MODULE__{run_id: nil}, _resolved_metadata), do: :ok
 

@@ -4800,6 +4800,394 @@ defmodule Cympho.OrchestratorTest do
                &(&1.body =~ "could not pause the agent automatically")
              )
     end
+
+    test "a goal task with 4 failed runs in a row is blocked", %{
+      company: company,
+      goal: goal,
+      agent: agent,
+      agent_id: agent_id,
+      issue: sibling
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+
+      task =
+        Cympho.GoalRunsFixtures.goal_task!(company, goal, %{
+          assignee_id: agent_id,
+          assigned_role: "engineer"
+        })
+
+      {:ok, earlier_agent} =
+        Agents.create_agent(%{name: "Earlier engineer", role: "engineer", company_id: company.id})
+
+      goal_run_failed_runs!(agent, task, ["rate_limited"])
+      Cympho.GoalRunsFixtures.agent_run!(earlier_agent, task, %{status: "failed"})
+      goal_run_failed_runs!(agent, task, ["no_output"])
+      Cympho.GoalRunsFixtures.agent_run!(agent, sibling)
+
+      MockAdapter.script(agent_id, task.id, [
+        %{error: {:parse_error, "missing text content"}},
+        %{error: :no_output}
+      ])
+
+      {:ok, checked_out} = Issues.checkout_issue(task, agent_id)
+      goal_run_mock_session!(checked_out, agent_id)
+
+      blocked = Issues.get_issue!(task.id)
+      assert blocked.status == :blocked
+      assert is_nil(blocked.assignee_id)
+      assert is_nil(blocked.checkout_run_id)
+      assert is_nil(blocked.checked_out_at)
+      refute goal_run_runtime_retry?(task.id)
+
+      comments = Comments.list_comments(task.id)
+
+      block_comment = "Blocked after 4 failed runs in a row on this task. No retry was queued."
+      assert [%{author_type: "system"}] = Enum.filter(comments, &(&1.body == block_comment))
+
+      refute Enum.any?(comments, &(&1.body =~ "released for redispatch"))
+    end
+
+    test "a provider failure among the last 4 runs keeps the goal task released", %{
+      company: company,
+      goal: goal,
+      agent: agent,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+
+      for category <- ~w(quota_exceeded rate_limited provider_unavailable) do
+        task =
+          Cympho.GoalRunsFixtures.goal_task!(company, goal, %{
+            assignee_id: agent_id,
+            assigned_role: "engineer"
+          })
+
+        goal_run_failed_runs!(agent, task, ["no_output", "no_output", category])
+        checked_out = goal_run_parse_checkout!(task, agent_id)
+        goal_run_mock_session!(checked_out, agent_id)
+        goal_run_assert_released!(task.id, agent_id)
+      end
+    end
+
+    test "a short history or a completed run inside the last four keeps the task released", %{
+      company: company,
+      goal: goal,
+      agent: agent,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+
+      for history <- [:short, "completed", "cancelled"] do
+        task =
+          Cympho.GoalRunsFixtures.goal_task!(company, goal, %{
+            assignee_id: agent_id,
+            assigned_role: "engineer"
+          })
+
+        goal_run_failed_runs!(agent, task, ["no_output"])
+
+        if history != :short do
+          goal_run_failed_runs!(agent, task, ["no_output"])
+          Cympho.GoalRunsFixtures.agent_run!(agent, task, %{status: history})
+        end
+
+        checked_out = goal_run_parse_checkout!(task, agent_id)
+        goal_run_mock_session!(checked_out, agent_id)
+        goal_run_assert_released!(task.id, agent_id)
+      end
+    end
+
+    test "with no run, a goal task with 4 failed runs is released to todo, as today", %{
+      company: company,
+      goal: goal,
+      agent: agent,
+      agent_id: agent_id
+    } do
+      checked_out = goal_run_block_checkout!(company, goal, agent)
+      goal_run_mock_session!(checked_out, agent_id)
+      goal_run_assert_released!(checked_out.id, agent_id)
+    end
+
+    test "four failures on an ordinary task or a paused run's task still queue a retry", %{
+      company: company,
+      goal: goal,
+      agent: agent,
+      agent_id: agent_id
+    } do
+      run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      ordinary = goal_run_block_checkout!(company, goal, agent, %{goal_id: nil})
+      goal_run_mock_session!(ordinary, agent_id)
+      goal_run_assert_released!(ordinary.id, agent_id)
+
+      run |> Ecto.Changeset.change(status: :paused) |> Repo.update!()
+      paused = goal_run_block_checkout!(company, goal, agent)
+      goal_run_mock_session!(paused, agent_id)
+      goal_run_assert_released!(paused.id, agent_id)
+    end
+
+    test "a successor claim between the first read and blocking survives with its environment", %{
+      company: company,
+      goal: goal,
+      agent: agent,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      {:ok, project} =
+        Cympho.Projects.create_project(%{
+          name: "Block Race Proj #{System.unique_integer([:positive])}",
+          prefix: "BLK",
+          company_id: company.id
+        })
+
+      {:ok, pw} =
+        Cympho.Workspaces.create_project_workspace(%{
+          name: "Block Race PW #{System.unique_integer([:positive])}",
+          company_id: company.id,
+          project_id: project.id,
+          cwd: File.cwd!(),
+          default_ref: "main",
+          is_primary: true,
+          source_type: "local"
+        })
+
+      checked_out = goal_run_block_checkout!(company, goal, agent, %{project_id: project.id})
+
+      {:ok, successor_handle} =
+        Cympho.Workspaces.Drivers.Fake.acquire(%{company_id: company.id}, %{})
+
+      try do
+        {claim, successor_run, successor_ew} =
+          goal_run_at_block_attempt!(checked_out, agent_id, fn _pid ->
+            {:ok, successor_ew} =
+              Cympho.Workspaces.create_execution_workspace(%{
+                name: "Block Race Successor EW",
+                status: "open",
+                company_id: company.id,
+                project_id: project.id,
+                project_workspace_id: pw.id,
+                source_issue_id: checked_out.id,
+                provider_type: "fake",
+                provider_ref: successor_handle.provider_ref
+              })
+
+            successor_run =
+              Cympho.GoalRunsFixtures.agent_run!(agent, checked_out, %{
+                status: "running",
+                started_at: now,
+                completed_at: nil
+              })
+
+            {:ok, bound} = Issues.bind_checkout_run(checked_out.id, agent_id, successor_run.id)
+            {:ok, claim} = Issues.update_issue(bound, %{execution_workspace_id: successor_ew.id})
+            {claim, successor_run, successor_ew}
+          end)
+
+        current = Issues.get_issue!(checked_out.id)
+        assert current.status == :in_progress
+        assert current.checkout_run_id == successor_run.id
+        assert current.assignee_id == agent_id
+        assert current.checked_out_at == claim.checked_out_at
+        assert current.lock_version == claim.lock_version
+        assert current.execution_workspace_id == successor_ew.id
+        assert Repo.get!(Run, successor_run.id).status == "running"
+        assert {:ok, _} = Cympho.Workspaces.Drivers.Fake.execute(successor_handle, "echo ok", %{})
+
+        assert Cympho.Workspaces.get_execution_workspace!(successor_ew.id).provider_ref ==
+                 successor_handle.provider_ref
+
+        goal_run_assert_no_block_or_retry!(checked_out.id)
+      after
+        :ok = Cympho.Workspaces.Drivers.Fake.release(successor_handle, %{})
+      end
+    end
+
+    test "the block leaves a new same-agent checkout alone before its run binds", %{
+      company: company,
+      goal: goal,
+      agent: agent,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      checked_out = goal_run_block_checkout!(company, goal, agent)
+
+      claim =
+        goal_run_at_block_attempt!(checked_out, agent_id, fn _pid ->
+          released = Issues.get_issue!(checked_out.id)
+          assert released.status == :todo
+          assert is_nil(released.checked_out_at)
+          {:ok, claim} = Issues.checkout_issue(released, agent_id)
+          assert claim.status == :in_progress
+          assert %DateTime{} = claim.checked_out_at
+          assert is_nil(claim.checkout_run_id)
+          claim
+        end)
+
+      current = Issues.get_issue!(checked_out.id)
+      assert current.status == :in_progress
+      assert current.assignee_id == agent_id
+      assert is_nil(current.checkout_run_id)
+      assert current.checked_out_at == claim.checked_out_at
+      assert current.lock_version == claim.lock_version
+      goal_run_assert_no_block_or_retry!(checked_out.id)
+    end
+
+    test "the block respects an intervening block or removal of the assignee", %{
+      company: company,
+      goal: goal,
+      agent: agent,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+
+      # The positive test uses the released {:todo, agent_id}. Change each dimension
+      # alone, then check the real blocked-and-unassigned shape against both neighbours.
+      for {status, assignee} <- [{:blocked, agent_id}, {:todo, nil}, {:blocked, nil}] do
+        checked_out = goal_run_block_checkout!(company, goal, agent)
+
+        changed =
+          goal_run_at_block_attempt!(checked_out, agent_id, fn _pid ->
+            released = Issues.get_issue!(checked_out.id)
+            assert {released.status, released.assignee_id} == {:todo, agent_id}
+            assert is_nil(released.checkout_run_id) and is_nil(released.checked_out_at)
+            attrs = %{status: status, assignee_id: assignee}
+            {:ok, changed} = Issues.update_issue(released, attrs)
+            changed
+          end)
+
+        current = Issues.get_issue!(checked_out.id)
+        assert {current.status, current.assignee_id} == {status, assignee}
+        assert is_nil(current.checkout_run_id) and is_nil(current.checked_out_at)
+        assert current.lock_version == changed.lock_version
+        goal_run_assert_no_block_or_retry!(checked_out.id)
+      end
+    end
+
+    test "moving only the goal before the locked block takes the ordinary release", %{
+      company: company,
+      goal: goal,
+      agent: agent,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      {:ok, other} = Cympho.Goals.create_goal(%{title: "Other goal", company_id: company.id})
+      checked_out = goal_run_block_checkout!(company, goal, agent)
+
+      goal_run_at_block_attempt!(checked_out, agent_id, fn _pid ->
+        released = Issues.get_issue!(checked_out.id)
+        assert released.goal_id == goal.id
+        assert released.assignee_id == agent_id
+        refute goal_run_runtime_retry?(released.id)
+        {:ok, _} = Issues.update_issue(released, %{goal_id: other.id})
+      end)
+
+      assert Issues.get_issue!(checked_out.id).goal_id == other.id
+      goal_run_assert_released!(checked_out.id, agent_id)
+    end
+
+    test "a goal move on a rebound checkout releases the row read under the lock", %{
+      company: company,
+      goal: goal,
+      agent: agent,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      {:ok, other} = Cympho.Goals.create_goal(%{title: "Other goal", company_id: company.id})
+      checked_out = goal_run_block_checkout!(company, goal, agent)
+      issue_id = checked_out.id
+
+      goal_run_at_block_attempt!(checked_out, agent_id, fn _pid ->
+        failed_id =
+          Repo.one!(
+            from(r in Run,
+              where: r.issue_id == ^issue_id,
+              order_by: [desc: r.creation_ordinal],
+              limit: 1,
+              select: r.id
+            )
+          )
+
+        {:ok, bound} = Issues.bind_checkout_run(issue_id, agent_id, failed_id)
+        {:ok, _} = Issues.update_issue(bound, %{goal_id: other.id})
+      end)
+
+      assert Issues.get_issue!(issue_id).goal_id == other.id
+      goal_run_assert_released!(issue_id, agent_id)
+    end
+
+    test "the block locks the exact issue before its write in the transaction", %{
+      company: company,
+      goal: goal,
+      agent: agent,
+      agent_id: agent_id
+    } do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      checked_out = goal_run_block_checkout!(company, goal, agent)
+      issue_id = checked_out.id
+      {:ok, dumped_id} = Ecto.UUID.dump(issue_id)
+      parent = self()
+      tag = make_ref()
+      on_exit(fn -> :telemetry.detach(tag) end)
+
+      try do
+        goal_run_at_block_attempt!(checked_out, agent_id, fn pid ->
+          # Same agent and a bound checkout as in the successor test; only the run is ours.
+          failed_id =
+            Repo.one!(
+              from(r in Run,
+                where: r.issue_id == ^issue_id,
+                order_by: [desc: r.creation_ordinal],
+                limit: 1,
+                select: r.id
+              )
+            )
+
+          {:ok, _} = Issues.bind_checkout_run(issue_id, agent_id, failed_id)
+
+          :ok =
+            :telemetry.attach(
+              tag,
+              [:cympho, :repo, :query],
+              fn _event, _measurements, meta, _config ->
+                if self() == pid do
+                  target? = issue_id in (meta.cast_params || []) or dumped_id in meta.params
+
+                  case Regex.run(~r/\bFOR (?:NO KEY )?UPDATE\b/, meta.query) do
+                    [mode] ->
+                      send(parent, {tag, {meta.source, mode, target?, Repo.in_transaction?()}})
+
+                    nil ->
+                      cond do
+                        meta.source == "issues" and target? and
+                            String.starts_with?(meta.query, "UPDATE ") ->
+                          send(parent, {tag, {:write, Repo.in_transaction?()}})
+
+                        Regex.match?(~r/^(?:commit|rollback|release savepoint)\b/i, meta.query) ->
+                          send(parent, {tag, :transaction_end})
+
+                        true ->
+                          :ok
+                      end
+                  end
+                end
+              end,
+              nil
+            )
+        end)
+
+        # Read the stream in order, not by selectively receiving a lock and then a write.
+        assert_receive {^tag, first}, 0
+        assert first == {"issues", "FOR UPDATE", true, true}
+        assert_receive {^tag, second}, 0
+        assert second == {:write, true}
+        blocked = Issues.get_issue!(issue_id)
+        assert blocked.status == :blocked
+        assert is_nil(blocked.checkout_run_id) and is_nil(blocked.checked_out_at)
+      after
+        :telemetry.detach(tag)
+      end
+    end
   end
 
   defp budget_wake!(agent_id, issue_id, reason) do
@@ -5216,5 +5604,137 @@ defmodule Cympho.OrchestratorTest do
     assert pause ==
              "Provider circuit breaker paused this agent and kept its queue and wakes " <>
                "for the hands-off run. #{agent.pause_reason}"
+  end
+
+  # Earlier failed agent runs on `issue`, one per adapter error category.
+  defp goal_run_failed_runs!(agent, issue, categories) do
+    for category <- categories do
+      Cympho.GoalRunsFixtures.agent_run!(agent, issue, %{
+        status: "failed",
+        run_metadata: %{"adapter_error" => %{"category" => category}}
+      })
+    end
+  end
+
+  defp goal_run_parse_checkout!(task, agent_id) do
+    refute goal_run_runtime_retry?(task.id)
+
+    MockAdapter.script(agent_id, task.id, [
+      %{error: {:parse_error, "missing text content"}},
+      %{error: {:parse_error, "missing text content"}}
+    ])
+
+    {:ok, checked_out} = Issues.checkout_issue(task, agent_id)
+    checked_out
+  end
+
+  defp goal_run_block_checkout!(company, goal, agent, attrs \\ %{}) do
+    task =
+      Cympho.GoalRunsFixtures.goal_task!(
+        company,
+        goal,
+        Map.merge(%{assignee_id: agent.id, assigned_role: "engineer"}, attrs)
+      )
+
+    goal_run_failed_runs!(agent, task, ["no_output", "no_output"])
+    goal_run_parse_checkout!(task, agent.id)
+  end
+
+  defp goal_run_runtime_retry?(issue_id) do
+    Enum.any?(Wakes.list_issue_wakes(issue_id), &(&1.reason == "runtime_retry"))
+  end
+
+  defp goal_run_assert_released!(issue_id, agent_id) do
+    reloaded = Issues.get_issue!(issue_id)
+    assert reloaded.status == :todo
+    assert reloaded.assignee_id == agent_id
+    assert is_nil(reloaded.checkout_run_id) and is_nil(reloaded.checked_out_at)
+    comments = Comments.list_comments(issue_id)
+    assert Enum.any?(comments, &(&1.body =~ "released for redispatch"))
+    refute Enum.any?(comments, &(&1.body =~ "Blocked after 4 failed runs in a row"))
+
+    assert Enum.any?(Wakes.list_issue_wakes(issue_id), fn wake ->
+             wake.reason == "runtime_retry" and wake.agent_id == agent_id
+           end)
+  end
+
+  defp goal_run_assert_no_block_or_retry!(issue_id) do
+    refute goal_run_runtime_retry?(issue_id)
+
+    refute Enum.any?(Comments.list_comments(issue_id), fn comment ->
+             comment.body =~ "Blocked after 4 failed runs in a row" or
+               comment.body =~ "released for redispatch"
+           end)
+  end
+
+  # The real streak SELECT has completed, outside a transaction. Mutate in the test
+  # process and return its result only after the captured controller has stopped normally.
+  defp goal_run_at_block_attempt!(checked_out, agent_id, at_attempt) do
+    parent = self()
+    tag = make_ref()
+    on_exit(fn -> :telemetry.detach(tag) end)
+
+    :ok =
+      :telemetry.attach(
+        tag,
+        [:cympho, :repo, :query],
+        fn _event, _measurements, meta, _config ->
+          four_rows? =
+            match?({:ok, %{columns: ["status", "run_metadata"], num_rows: 4}}, meta.result)
+
+          if meta.source == "heartbeat_runs" and four_rows? and
+               checked_out.id in (meta.cast_params || []) and
+               self() == Orchestrator.whereis(checked_out.id) and
+               not Repo.in_transaction?() do
+            owner = Process.monitor(parent)
+            send(parent, {:before_block_attempt, tag, self()})
+
+            receive do
+              {:continue_block_attempt, ^tag} -> :ok
+              {:DOWN, ^owner, :process, ^parent, _reason} -> :ok
+            end
+
+            Process.demonitor(owner, [:flush])
+          end
+        end,
+        nil
+      )
+
+    try do
+      key = {to_string(agent_id), to_string(checked_out.id)}
+      [{^key, turns}] = :ets.take(:cympho_mock_adapter_scripts, key)
+      :ok = MockAdapter.script(agent_id, checked_out.id, [:silent])
+
+      with_mock Cympho.Adapters, [:passthrough],
+        resolve: fn %{config: config} -> {:ok, MockAdapter, config} end do
+        goal_run_start_and_wait!(checked_out, agent_id, fn pid ->
+          try do
+            Enum.reduce(turns, nil, fn %{error: reason}, previous ->
+              session_id =
+                wait_until(fn ->
+                  id = :sys.get_state(pid).session_id
+                  assert id not in [nil, previous]
+                  id
+                end)
+
+              send(pid, {:turn_ended_with_error, session_id, reason})
+              assert :ok = finish_synthetic_worker(session_id)
+              session_id
+            end)
+
+            assert_receive {:before_block_attempt, ^tag, ^pid}, 5_000
+            send(parent, {tag, at_attempt.(pid)})
+          after
+            send(pid, {:continue_block_attempt, tag})
+          end
+        end)
+
+        assert_received {^tag, result}
+        result
+      end
+    after
+      :telemetry.detach(tag)
+      MockAdapter.clear(agent_id, checked_out.id)
+    end
   end
 end
