@@ -2319,7 +2319,9 @@ defmodule Cympho.Orchestrator.Dispatcher do
                    where:
                      w.issue_id == parent_as(:issue).id and
                        w.status == "pending" and
-                       w.reason in ^["escalation_from_subordinate", "issue_children_completed"]
+                       w.reason in ^["escalation_from_subordinate", "issue_children_completed"] and
+                       (is_nil(parent_as(:issue).assignee_id) or
+                          w.agent_id == parent_as(:issue).assignee_id)
                )),
         where: not is_nil(i.company_id) and c.status == "active",
         where: is_nil(i.goal_id) or i.goal_id not in subquery(closed_goal_ids),
@@ -2361,13 +2363,20 @@ defmodule Cympho.Orchestrator.Dispatcher do
   # Blocked issues are only dispatcher-eligible when a resume wake is pending
   # (escalation to a manager, or children-completed after soft-park).
   # Do not include runtime_retry here — those issues are released to :todo.
+  # An assigned issue needs its own assignee's wake: the turn goes to the
+  # assignee and consumes only that agent's wakes, so a previous assignee's
+  # wake would admit the issue again after every turn. `candidate_query/1` and
+  # `BacklogPlanner.moving_goal_work_query/2` carry the same condition.
   defp pending_blocked_resume_wake?(issue_id) when is_binary(issue_id) do
     Cympho.Repo.exists?(
       from w in AgentWake,
+        join: i in Cympho.Issues.Issue,
+        on: i.id == w.issue_id,
         where:
           w.issue_id == ^issue_id and
             w.status == "pending" and
-            w.reason in ^["escalation_from_subordinate", "issue_children_completed"]
+            w.reason in ^["escalation_from_subordinate", "issue_children_completed"] and
+            (is_nil(i.assignee_id) or w.agent_id == i.assignee_id)
     )
   end
 

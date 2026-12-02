@@ -321,6 +321,50 @@ defmodule Cympho.Orchestrator.BacklogPlannerTest do
       end
     end
 
+    test "a previous assignee's resume wake does not make a blocked goal task count as moving",
+         %{company: company, goal: goal, ceo: ceo} do
+      GoalRunsFixtures.goal_run!(company, goal)
+
+      {:ok, other} =
+        Agents.create_agent(%{name: "Other engineer", role: "engineer", company_id: company.id})
+
+      blocked =
+        GoalRunsFixtures.goal_task!(company, goal, %{status: :blocked, assignee_id: ceo.id})
+
+      moving? = fn ->
+        company.id
+        |> BacklogPlanner.moving_goal_work_query(goal.id)
+        |> where([i], i.id == ^blocked.id)
+        |> Repo.exists?()
+      end
+
+      for reason <- ["issue_children_completed", "escalation_from_subordinate"] do
+        {:ok, wake} = Wakes.do_wake_agent(ceo.id, blocked.id, reason, "system", nil, %{})
+        assert moving?.()
+
+        # Reassigned: the CEO's wake is still pending but is not the assignee's.
+        {:ok, _} = Issues.update_issue(Issues.get_issue!(blocked.id), %{assignee_id: other.id})
+        assert Repo.get!(AgentWake, wake.id).status == "pending"
+        refute moving?.()
+
+        # Unassigned, any pending resume wake counts, as before.
+        {:ok, _} = Issues.update_issue(Issues.get_issue!(blocked.id), %{assignee_id: nil})
+        assert moving?.()
+
+        {:ok, _} = Issues.update_issue(Issues.get_issue!(blocked.id), %{assignee_id: ceo.id})
+        assert moving?.()
+
+        wake
+        |> AgentWake.changeset(%{
+          status: "consumed",
+          consumed_at: DateTime.utc_now() |> DateTime.truncate(:second)
+        })
+        |> Repo.update!()
+
+        refute moving?.()
+      end
+    end
+
     test "each run gets its own planning task", %{company: company, goal: goal} do
       first_run = GoalRunsFixtures.goal_run!(company, goal)
       assert %{waked: 1} = BacklogPlanner.plan_one_company(company.id, cooldown_ms: 0)

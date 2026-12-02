@@ -6220,8 +6220,8 @@ defmodule Cympho.GoalRunsTest do
   defp resume_reason(:provider),
     do:
       "Provider circuit breaker paused this agent after provider rate limiting. " <>
-        "The hands-off run retries it automatically; check credentials, quota or fallback " <>
-        "profiles if it keeps happening."
+        "The hands-off run resumes this agent automatically; check credentials, quota or " <>
+        "fallback profiles if it keeps happening."
 
   defp resume_reason(:no_progress),
     do:
@@ -6892,8 +6892,8 @@ defmodule Cympho.GoalRunsRecoveryConcurrencyTest do
     |> Ecto.Changeset.change(
       pause_reason:
         "Provider circuit breaker paused this agent after provider rate limiting. " <>
-          "The hands-off run retries it automatically; check credentials, quota or fallback " <>
-          "profiles if it keeps happening."
+          "The hands-off run resumes this agent automatically; check credentials, quota or " <>
+          "fallback profiles if it keeps happening."
     )
     |> Repo.update!()
 

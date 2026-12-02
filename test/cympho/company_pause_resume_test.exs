@@ -404,6 +404,49 @@ defmodule Cympho.CompanyPauseResumeTest do
       assert resumed.paused_by_user_id == nil
     end
 
+    test "an agent resumed by hand during the pause loses the company-pause marker", %{
+      company: company
+    } do
+      [first, second] = Agents.list_agents_by_company(company.id)
+
+      for agent <- [first, second] do
+        agent
+        |> Ecto.Changeset.change(%{runtime_config: %{"kept" => "setting"}})
+        |> Repo.update!()
+      end
+
+      {:ok, _} = Companies.pause_company(company, "setup pause")
+
+      for agent <- [first, second] do
+        marker = Repo.get!(Agent, agent.id).runtime_config["company_runtime_pause"]
+        assert marker["source"] == "global_runtime_control"
+      end
+
+      assert {:ok, resumed} = Agents.resume_agent(Repo.get!(Agent, first.id))
+      assert resumed.runtime_config == %{"kept" => "setting"}
+
+      assert {:ok, governed} = Cympho.AgentGovernance.resume_agent(second.id, "Ready again", nil)
+      assert governed.runtime_config == %{"kept" => "setting"}
+
+      {:ok, _} = Companies.resume_company(Companies.get_company!(company.id))
+
+      # A later breaker pause is read as a breaker pause, not as a company pause.
+      for agent <- [first, second] do
+        assert {:ok, _} =
+                 Agents.pause_agent(
+                   agent.id,
+                   "No-progress circuit breaker paused this agent after 3 consecutive " <>
+                     "no-progress turns. Fix its instructions, runtime profile, or model " <>
+                     "choice, then resume the agent.",
+                   rehome?: false
+                 )
+
+        reloaded = Repo.get!(Agent, agent.id)
+        refute Map.has_key?(reloaded.runtime_config, "company_runtime_pause")
+        assert Cympho.GoalRuns.breaker_pause_kind(reloaded) == :breaker
+      end
+    end
+
     test "broadcasts company_resumed event", %{company: company} do
       {:ok, _} = Companies.pause_company(company, "setup pause")
 

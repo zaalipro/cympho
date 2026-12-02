@@ -1478,6 +1478,12 @@ defmodule Cympho.Agents do
   (a breaker or a hard stop) and becomes an owner item. The new pause still
   sets `paused_at`, `pause_reason` and `governance_reasoning`.
 
+  One exception: an automatic pause (no `paused_by_user_id:`) that is not itself
+  a budget hard stop leaves alone an agent that a budget hard stop has already
+  paused. The stop's reason and time stay, and nothing is rehomed, broadcast or
+  notified a second time. Only a person lifts a budget hard stop, so a breaker
+  must not relabel it.
+
   `rehome?: false` leaves the agent's assigned work and its wakes where they
   are. It does not stop running issue controllers, log rehome activity, wake
   a manager or nudge dispatch. The pause broadcast, owner-attention update and
@@ -1498,24 +1504,31 @@ defmodule Cympho.Agents do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
 
     with_nonterminated_agent(agent, fn locked ->
-      paused_by_user_id =
-        case Keyword.get(opts, :paused_by_user_id) do
-          nil -> locked.paused_by_user_id
-          id -> id
-        end
+      if budget_hard_stop_stands?(locked, reason, opts) do
+        {:kept, locked}
+      else
+        paused_by_user_id =
+          case Keyword.get(opts, :paused_by_user_id) do
+            nil -> locked.paused_by_user_id
+            id -> id
+          end
 
-      locked
-      |> Ecto.Changeset.change(%{
-        status: :paused,
-        governance_status: "paused",
-        governance_reasoning: reason,
-        paused_at: now,
-        pause_reason: reason,
-        paused_by_user_id: paused_by_user_id
-      })
-      |> Repo.update()
+        locked
+        |> Ecto.Changeset.change(%{
+          status: :paused,
+          governance_status: "paused",
+          governance_reasoning: reason,
+          paused_at: now,
+          pause_reason: reason,
+          paused_by_user_id: paused_by_user_id
+        })
+        |> Repo.update()
+      end
     end)
     |> case do
+      {:kept, kept} ->
+        {:ok, kept}
+
       {:ok, updated} ->
         if Keyword.get(opts, :rehome?, true) do
           _ = Cympho.Issues.RehomePaused.rehome_for_paused_agent(updated, reason: reason)
@@ -1553,6 +1566,21 @@ defmodule Cympho.Agents do
     end
   end
 
+  # A budget hard stop in `Finances` pauses with this reason prefix. Only a
+  # person lifts it: a later automatic pause must not replace the reason with a
+  # breaker's, which `GoalRuns.breaker_pause_kind/1` would read as liftable.
+  # Another budget hard stop is not kept out: `Finances` repeats its stop and
+  # relies on the rehome that comes with it. Either pause field counts: a racing
+  # status write can set `status` back while the stop still holds.
+  defp budget_hard_stop_stands?(%Agent{} = locked, reason, opts) do
+    budget_hard_stop?(locked.pause_reason) and not budget_hard_stop?(reason) and
+      (locked.status == :paused or locked.governance_status == "paused") and
+      is_nil(Keyword.get(opts, :paused_by_user_id))
+  end
+
+  defp budget_hard_stop?("Budget hard stop" <> _rest), do: true
+  defp budget_hard_stop?(_reason), do: false
+
   @doc """
   Resumes a paused agent by setting status to :idle.
   """
@@ -1565,7 +1593,11 @@ defmodule Cympho.Agents do
         governance_reasoning: nil,
         paused_at: nil,
         pause_reason: nil,
-        paused_by_user_id: nil
+        paused_by_user_id: nil,
+        # A resume by hand ends a company pause for this agent: without the
+        # marker of `Companies.pause_company/2` the row is not read as
+        # company-paused after the company itself resumes.
+        runtime_config: Map.delete(locked.runtime_config || %{}, "company_runtime_pause")
       })
       |> Repo.update()
     end)

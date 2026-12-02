@@ -3964,8 +3964,8 @@ defmodule Cympho.OrchestratorTest do
 
       assert agent.pause_reason ==
                "Provider circuit breaker paused this agent after provider rate limiting. " <>
-                 "The hands-off run retries it automatically; check credentials, quota or " <>
-                 "fallback profiles if it keeps happening."
+                 "The hands-off run resumes this agent automatically; check credentials, " <>
+                 "quota or fallback profiles if it keeps happening."
 
       assert Enum.any?(Comments.list_comments(issue.id), fn c ->
                c.author_type == "system" and
@@ -4125,6 +4125,32 @@ defmodule Cympho.OrchestratorTest do
       assert reloaded.lock_version == bound.lock_version + 1
       assert_goal_run_provider_queues(queues, agent_id, "pending")
       assert_goal_run_provider_pause(task.id, agent_id, reason, "provider rate limiting")
+    end
+
+    test "a provider limit on a budget-stopped agent leaves the stop and posts no breaker comment",
+         %{company: company, goal: goal, agent_id: agent_id} do
+      _run = Cympho.GoalRunsFixtures.goal_run!(company, goal)
+      {task, _queues} = goal_run_provider_case!(company, goal, agent_id)
+      reason = {:provider_failure, :rate_limited, "HTTP 429 Too Many Requests"}
+
+      budget_stop =
+        "Budget hard stop 00000000-0000-0000-0000-000000000001: agent spend 101.00 USD " <>
+          "exceeded 100.00 USD. Raise or resolve the budget before resuming."
+
+      # The turn's bill crossed the agent's hard limit just before its provider failure.
+      goal_run_provider_session!(task, agent_id, reason, fn bound ->
+        assert {:ok, _stopped} = Agents.pause_agent(agent_id, budget_stop, rehome?: false)
+        bound
+      end)
+
+      agent = Repo.get!(Agent, agent_id)
+      assert agent.status == :paused
+      assert agent.pause_reason == budget_stop
+      assert Cympho.GoalRuns.breaker_pause_kind(agent) == nil
+
+      refute Enum.any?(Comments.list_comments(task.id), fn c ->
+               c.author_type == "system" and c.body =~ "Provider circuit breaker"
+             end)
     end
 
     test "a provider outage on a goal task releases it and pauses the agent with the provider reason",
@@ -6436,7 +6462,7 @@ defmodule Cympho.OrchestratorTest do
 
     assert agent.pause_reason ==
              "Provider circuit breaker paused this agent after #{label}. " <>
-               "The hands-off run retries it automatically; check credentials, " <>
+               "The hands-off run resumes this agent automatically; check credentials, " <>
                "quota or fallback profiles if it keeps happening."
 
     {agent_comments, others} =

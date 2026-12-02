@@ -778,7 +778,7 @@ defmodule Cympho.Oversight.PatrolTest do
 
   defp provider_breaker_reason do
     "Provider circuit breaker paused this agent after provider rate limiting. " <>
-      "The hands-off run retries it automatically; check credentials, quota or fallback " <>
-      "profiles if it keeps happening."
+      "The hands-off run resumes this agent automatically; check credentials, quota or " <>
+      "fallback profiles if it keeps happening."
   end
 end

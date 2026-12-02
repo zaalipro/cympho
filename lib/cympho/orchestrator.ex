@@ -1658,8 +1658,8 @@ defmodule Cympho.Orchestrator do
     reason_text =
       if keep_queue? do
         "Provider circuit breaker paused this agent after #{provider_limit_label(reason)}. " <>
-          "The hands-off run retries it automatically; check credentials, quota or fallback " <>
-          "profiles if it keeps happening."
+          "The hands-off run resumes this agent automatically; check credentials, quota or " <>
+          "fallback profiles if it keeps happening."
       else
         "Provider circuit breaker paused this agent after #{provider_limit_label(reason)}. " <>
           "Fix credentials, quota, or fallback profiles, then resume the agent."
@@ -1677,8 +1677,13 @@ defmodule Cympho.Orchestrator do
       end
 
     case Agents.pause_agent(agent_id, reason_text, rehome?: not keep_queue?) do
-      {:ok, _agent} ->
+      {:ok, %{pause_reason: ^reason_text}} ->
         create_system_comment(issue, comment_body)
+
+      # A budget hard stop already holds the agent and stands (`Agents.pause_agent/3`):
+      # this breaker paused nothing, so it announces nothing.
+      {:ok, _budget_stop_stands} ->
+        :ok
 
       {:error, error} ->
         Logger.warning("[Orchestrator] Failed to pause agent after provider circuit breaker trip",

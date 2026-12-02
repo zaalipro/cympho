@@ -2174,6 +2174,67 @@ defmodule Cympho.Orchestrator.DispatcherDbTest do
     assert Dispatcher.runnable_candidate?(preloaded)
   end
 
+  test "a previous assignee's resume wake does not admit a blocked issue", %{
+    company: company,
+    agent: agent
+  } do
+    {:ok, other} =
+      Agents.create_agent(%{
+        name: "Second Agent",
+        role: "engineer",
+        status: :idle,
+        company_id: company.id,
+        adapter: :claude_code
+      })
+
+    for reason <- ["issue_children_completed", "escalation_from_subordinate"] do
+      {:ok, issue} =
+        Issues.create_issue(%{
+          title: "Reassigned blocked #{reason}",
+          status: :blocked,
+          company_id: company.id,
+          assignee_id: agent.id,
+          assigned_role: "engineer"
+        })
+
+      {:ok, wake} = Cympho.Wakes.do_wake_agent(agent.id, issue.id, reason, "system", nil, %{})
+
+      # Both Dispatcher checks must agree: the query that selects candidates and
+      # the per-issue check behind runnable_candidate?/1.
+      admitted? = fn id ->
+        row = Issues.get_issue!(id) |> Cympho.Repo.preload([:blocked_by, :company])
+        selected? = id in Dispatcher.candidate_ids(company.id)
+        assert Dispatcher.runnable_candidate?(row) == selected?
+        selected?
+      end
+
+      assert admitted?.(issue.id)
+
+      # Reassigned: the previous assignee's wake stays pending and no longer counts.
+      {:ok, _} = Issues.update_issue(Issues.get_issue!(issue.id), %{assignee_id: other.id})
+      assert Cympho.Wakes.get_agent_wake!(wake.id).status == "pending"
+      refute admitted?.(issue.id)
+
+      # The new assignee's own wake admits it again.
+      {:ok, _} = Cympho.Wakes.do_wake_agent(other.id, issue.id, reason, "system", nil, %{})
+      assert admitted?.(issue.id)
+
+      # An unassigned blocked issue is admitted by any pending resume wake, as before.
+      {:ok, unassigned} =
+        Issues.create_issue(%{
+          title: "Unassigned blocked #{reason}",
+          status: :blocked,
+          company_id: company.id,
+          assigned_role: "engineer"
+        })
+
+      {:ok, _} =
+        Cympho.Wakes.do_wake_agent(agent.id, unassigned.id, reason, "system", nil, %{})
+
+      assert admitted?.(unassigned.id)
+    end
+  end
+
   test "one tenant's backlog does not starve another tenant", %{
     company: company,
     agent: agent,

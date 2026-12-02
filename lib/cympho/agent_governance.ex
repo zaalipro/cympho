@@ -44,7 +44,9 @@ defmodule Cympho.AgentGovernance do
           governance_reasoning: reason,
           paused_at: nil,
           pause_reason: nil,
-          paused_by_user_id: nil
+          paused_by_user_id: nil,
+          # As in `Agents.resume_agent/1`: drop the company-pause marker.
+          runtime_config: Map.delete(locked.runtime_config || %{}, "company_runtime_pause")
         })
         |> Repo.update()
       else

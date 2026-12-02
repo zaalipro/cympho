@@ -169,7 +169,9 @@ defmodule Cympho.Orchestrator.BacklogPlanner do
                from w in Cympho.Wakes.AgentWake,
                  where:
                    w.issue_id == parent_as(:issue).id and w.status == "pending" and
-                     w.reason in ^@blocked_resume_wake_reasons
+                     w.reason in ^@blocked_resume_wake_reasons and
+                     (is_nil(parent_as(:issue).assignee_id) or
+                        w.agent_id == parent_as(:issue).assignee_id)
              ))
   end
 

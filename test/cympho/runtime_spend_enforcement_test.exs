@@ -124,6 +124,49 @@ defmodule Cympho.RuntimeSpendEnforcementTest do
     assert persisted_run.status == "completed"
   end
 
+  test "a breaker's pause after the hard stop leaves the budget stop in place" do
+    %{company: company, agent: agent, issue: issue} = runtime_fixture("hard-stop-then-breaker")
+
+    {:ok, _policy} =
+      Finances.create_budget_policy(%{
+        company_id: company.id,
+        scope: "agent",
+        scope_id: agent.id,
+        period: "monthly",
+        budget_limit_usd: Decimal.new("1.00"),
+        warning_threshold_pct: Decimal.new("80"),
+        action_on_exceed: "block"
+      })
+
+    {:ok, started_run} = create_started_run(company, agent, issue)
+
+    # The turn's bill crosses the limit and the same turn ends in a provider failure:
+    # the hard stop pauses first, the provider breaker's pause follows.
+    assert {:ok, _failed_run} =
+             HeartbeatEngine.fail_run(
+               started_run,
+               {:provider_failure, :rate_limited, "HTTP 429 Too Many Requests"},
+               %{input_tokens: 1_200, output_tokens: 300, cost_usd: Decimal.new("1.25")}
+             )
+
+    stopped = Repo.get!(Cympho.Agents.Agent, agent.id)
+    assert stopped.status == :paused
+    assert stopped.pause_reason =~ "Budget hard stop"
+
+    assert {:ok, _kept} =
+             Agents.pause_agent(
+               agent.id,
+               "Provider circuit breaker paused this agent after provider rate limiting. " <>
+                 "The hands-off run resumes this agent automatically; check credentials, " <>
+                 "quota or fallback profiles if it keeps happening.",
+               rehome?: false
+             )
+
+    kept = Repo.get!(Cympho.Agents.Agent, agent.id)
+    assert kept.pause_reason == stopped.pause_reason
+    assert Cympho.GoalRuns.breaker_pause_kind(kept) == nil
+  end
+
   test "spend exactly at a hard limit commits an incident and blocks future runs" do
     %{company: company, agent: agent, issue: issue} = runtime_fixture("exact-limit")
 

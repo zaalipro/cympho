@@ -303,6 +303,122 @@ defmodule Cympho.AgentsTest do
     end
   end
 
+  describe "pause_agent/3 over a budget hard stop" do
+    setup [:create_company, :create_agent]
+
+    @budget_stop_reason "Budget hard stop 00000000-0000-0000-0000-000000000001: agent spend " <>
+                          "101.00 USD exceeded 100.00 USD. Raise or resolve the budget " <>
+                          "before resuming."
+
+    @provider_pause_reason "Provider circuit breaker paused this agent after provider rate " <>
+                             "limiting. The hands-off run resumes this agent automatically; " <>
+                             "check credentials, quota or fallback profiles if it keeps " <>
+                             "happening."
+
+    test "a breaker's pause leaves a budget hard stop in place", %{
+      company: company,
+      agent: agent
+    } do
+      assert {:ok, _stopped} = Agents.pause_agent(agent, @budget_stop_reason)
+
+      # An older time on the row shows that the breaker's pause does not set its own.
+      earlier = ~U[2026-01-01 00:00:00Z]
+
+      Repo.get!(Agent, agent.id)
+      |> Ecto.Changeset.change(%{paused_at: earlier})
+      |> Repo.update!()
+
+      Phoenix.PubSub.subscribe(Cympho.PubSub, "company:#{company.id}:agents")
+
+      assert {:ok, kept} = Agents.pause_agent(agent, @provider_pause_reason, rehome?: false)
+      assert kept.pause_reason == @budget_stop_reason
+
+      stored = Repo.get!(Agent, agent.id)
+      assert stored.status == :paused
+      assert stored.governance_status == "paused"
+      assert stored.pause_reason == @budget_stop_reason
+      assert stored.governance_reasoning == @budget_stop_reason
+      assert stored.paused_at == earlier
+      assert Cympho.GoalRuns.breaker_pause_kind(stored) == nil
+      refute_received {:agent_paused, _agent}
+    end
+
+    test "a budget hard stop replaces a breaker's pause", %{agent: agent} do
+      assert {:ok, _paused} = Agents.pause_agent(agent, @provider_pause_reason, rehome?: false)
+      assert Cympho.GoalRuns.breaker_pause_kind(Repo.get!(Agent, agent.id)) == :provider
+
+      assert {:ok, stopped} = Agents.pause_agent(agent, @budget_stop_reason)
+      assert stopped.pause_reason == @budget_stop_reason
+      assert Cympho.GoalRuns.breaker_pause_kind(Repo.get!(Agent, agent.id)) == nil
+    end
+
+    test "a person's pause still replaces a budget hard stop", %{agent: agent} do
+      assert {:ok, _stopped} = Agents.pause_agent(agent, @budget_stop_reason)
+      user_id = Ecto.UUID.generate()
+
+      assert {:ok, paused} =
+               Agents.pause_agent(agent, "Agent paused", paused_by_user_id: user_id)
+
+      assert paused.pause_reason == "Agent paused"
+      assert Repo.get!(Agent, agent.id).paused_by_user_id == user_id
+    end
+
+    test "a leftover budget reason on a row that is not paused does not stop a breaker", %{
+      agent: agent
+    } do
+      Repo.get!(Agent, agent.id)
+      |> Ecto.Changeset.change(%{pause_reason: @budget_stop_reason})
+      |> Repo.update!()
+
+      assert {:ok, paused} = Agents.pause_agent(agent, @provider_pause_reason, rehome?: false)
+      assert paused.status == :paused
+      assert paused.pause_reason == @provider_pause_reason
+    end
+
+    test "another budget hard stop still takes over and rehomes what is left", %{
+      company: company,
+      agent: agent
+    } do
+      {:ok, todo} =
+        Cympho.Issues.create_issue(%{
+          title: "Still assigned",
+          company_id: company.id,
+          status: :todo,
+          assignee_id: agent.id
+        })
+
+      # A stop whose rehome did not finish: the task is still the agent's.
+      assert {:ok, _stopped} = Agents.pause_agent(agent, @budget_stop_reason, rehome?: false)
+      assert Cympho.Issues.get_issue!(todo.id).assignee_id == agent.id
+
+      second_stop = String.replace(@budget_stop_reason, "000000000001", "000000000002")
+      assert {:ok, stopped} = Agents.pause_agent(agent, second_stop)
+
+      assert stopped.pause_reason == second_stop
+      assert Repo.get!(Agent, agent.id).pause_reason == second_stop
+      assert Cympho.Issues.get_issue!(todo.id).assignee_id == nil
+    end
+
+    test "a budget hard stop still holds when only the governance pause is left", %{
+      agent: agent
+    } do
+      assert {:ok, _stopped} = Agents.pause_agent(agent, @budget_stop_reason)
+
+      # A racing status write can set the runtime status back while the stop still holds.
+      Repo.get!(Agent, agent.id)
+      |> Ecto.Changeset.change(%{status: :idle})
+      |> Repo.update!()
+
+      assert {:ok, kept} = Agents.pause_agent(agent, @provider_pause_reason, rehome?: false)
+      assert kept.pause_reason == @budget_stop_reason
+
+      stored = Repo.get!(Agent, agent.id)
+      assert stored.status == :idle
+      assert stored.governance_status == "paused"
+      assert stored.pause_reason == @budget_stop_reason
+    end
+  end
+
   describe "dispatch eligibility" do
     setup [:create_company]
 
