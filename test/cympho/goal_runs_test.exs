@@ -4350,7 +4350,7 @@ defmodule Cympho.GoalRunsTest do
         spend_limit: "Stopped at the spending limit",
         run_limit: "Stopped at the run limit",
         deadline: "Stopped on the stop date",
-        stalled: "Stopped: no progress for 3 hours",
+        stalled: "Stopped: no progress",
         no_capacity: "Stopped: the server ran out of memory",
         ceo_unrecoverable: "Stopped: the CEO could not recover",
         provider_limit: "Stopped: the model provider refused work for 24 hours",
