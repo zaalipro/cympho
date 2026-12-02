@@ -6061,6 +6061,390 @@ defmodule Cympho.OrchestratorTest do
     end
   end
 
+  describe "settled end-alert" do
+    alias Cympho.{AgentActions, GoalRuns, GoalRunsFixtures, HeartbeatEngine, Notifications, Users}
+    alias Cympho.GoalRuns.GoalRun
+
+    test "complete_goal constructs the end alert after closing-turn spend and run settle" do
+      test_pid = self()
+      MockAdapter.clear()
+      on_exit(fn -> MockAdapter.clear() end)
+
+      %{planning: planning, checked_out: checked_out, run: run, done: done, ctx: ctx} =
+        settled_alert_fixture!()
+
+      GoalRunsFixtures.spend!(done, ctx.ceo, "0.75")
+      user_id = ctx.user.id
+      run_id = run.id
+      goal_id = ctx.goal.id
+      action = settled_complete_action(goal_id, done)
+
+      closing_result = %{
+        "total_cost_usd" => "2.50",
+        "usage" => %{"input_tokens" => 120, "output_tokens" => 35},
+        "content" => [
+          %{
+            "type" => "text",
+            "text" => """
+            Wrapping up the run.
+
+            ```cympho-actions
+            #{Jason.encode!(%{"actions" => [action]})}
+            ```
+            """
+          }
+        ]
+      }
+
+      MockAdapter.script(ctx.ceo.id, planning.id, [%{result: closing_result}])
+
+      with_mocks([
+        {Cympho.Adapters, [], [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]},
+        {Notifications, [:passthrough],
+         [
+           notify_async: fn subject, body, target_user_id, metadata ->
+             [hb] = HeartbeatEngine.list_runs_for_issue(planning.id)
+             usage = Repo.get_by(Cympho.Finances.TokenUsage, heartbeat_run_id: hb.id)
+             observed = {hb.status, usage && usage.cost_usd}
+             send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata, observed})
+             {:ok, self()}
+           end
+         ]}
+      ]) do
+        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, ctx.ceo.id)
+        ref = Process.monitor(pid)
+
+        try do
+          assert :ok = wait_until_stopped(pid)
+        after
+          needs_kill? = Process.alive?(pid)
+          if needs_kill?, do: Process.exit(pid, :kill)
+          assert_receive {:DOWN, ^ref, :process, ^pid, reason}, 5_000
+          unless needs_kill?, do: assert(reason in [:normal, :noproc])
+        end
+
+        assert_receive {:notify_enqueued, ^user_id, "Hands-off run ended: Goal met", body,
+                        %{type: "goal_run_ended", goal_run_id: ^run_id, goal_id: ^goal_id},
+                        {"completed", %Decimal{} = cost}},
+                       2_000
+
+        assert Decimal.equal?(cost, Decimal.new("2.50"))
+        refute_received {:notify_enqueued, _, _, _, _, _}
+
+        assert body ==
+                 "#{ctx.company.name}: #{ctx.goal.title}\n" <>
+                   "Goal met.\n" <>
+                   "Recorded spend $3.25 of $1,500 and used 1 of 400 runs.\n" <>
+                   "No task under this goal is left open.\n" <>
+                   "Open the report: #{CymphoWeb.Endpoint.url()}/goals/#{goal_id}/run"
+      end
+    end
+
+    test "rolled-back batch and turn-finalization crash leave no leaked alert ids" do
+      test_pid = self()
+      MockAdapter.clear()
+      on_exit(fn -> MockAdapter.clear() end)
+
+      %{planning: _planning, checked_out: checked_out, run: run, done: done, ctx: ctx} =
+        settled_alert_fixture!()
+
+      user_id = ctx.user.id
+      run_id = run.id
+      goal_id = ctx.goal.id
+      complete = settled_complete_action(goal_id, done)
+      key = :cympho_goal_run_end_alerts
+      assert Process.get(key, :absent) == :absent
+
+      with_mock Notifications, [:passthrough],
+        notify_async: fn subject, body, target_user_id, metadata ->
+          send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+          {:ok, self()}
+        end do
+        try do
+          # Try the same rollback outside a turn and with an open, empty turn scope.
+          for initial <- [:absent, []] do
+            if initial == [], do: Process.put(key, [])
+
+            # Action 0 stages the finish; action 1's required-body error rolls it back.
+            assert {:error, %Ecto.Changeset{} = cs} =
+                     AgentActions.execute(checked_out, ctx.ceo, [
+                       complete,
+                       %{"type" => "comment", "body" => []}
+                     ])
+
+            assert Process.get(key, :absent) == initial
+            assert %Cympho.Comments.Comment{} = cs.data
+            assert {"can't be blank", [validation: :required]} = Keyword.fetch!(cs.errors, :body)
+            assert Repo.get!(GoalRun, run.id).status == :running
+            refute_received {:notify_enqueued, _, _, _, _}
+          end
+
+          assert :ok = GoalRuns.flush_end_alerts()
+          assert Process.get(key, :absent) == :absent
+          refute_received {:notify_enqueued, _, _, _, _}
+
+          assert {:ok, _} = AgentActions.execute(checked_out, ctx.ceo, [complete])
+
+          assert_received {:notify_enqueued, ^user_id, "Hands-off run ended: Goal met", _body,
+                           %{goal_run_id: ^run_id}}
+
+          refute_received {:notify_enqueued, _, _, _, _}
+
+          # Two queued copies of this ended ID still mean one hand-over.
+          Process.put(key, [run_id, run_id])
+          assert :ok = GoalRuns.flush_end_alerts()
+          assert Process.get(key, :absent) == :absent
+
+          assert_received {:notify_enqueued, ^user_id, "Hands-off run ended: Goal met", _body,
+                           %{goal_run_id: ^run_id}}
+
+          refute_received {:notify_enqueued, _, _, _, _}
+        after
+          Process.delete(key)
+        end
+      end
+
+      # Crash during Orchestrator finalization after commit abandons queued alerts without leaking.
+      %{planning: planning2, checked_out: checked_out2, run: run2, done: done2, ctx: ctx2} =
+        settled_alert_fixture!()
+
+      crash_result = settled_alert_result(ctx2, done2)
+      MockAdapter.script(ctx2.ceo.id, planning2.id, [%{result: crash_result}])
+
+      log_options = [
+        format: "$message $metadata\n",
+        metadata: :all,
+        colors: [enabled: false]
+      ]
+
+      log =
+        ExUnit.CaptureLog.capture_log(log_options, fn ->
+          with_mocks([
+            {Cympho.Adapters, [],
+             [resolve: fn %{config: config} -> {:ok, MockAdapter, config} end]},
+            {HeartbeatEngine, [:passthrough],
+             [complete_run: fn _hb_run, _attrs -> exit(:finalize_boom) end]},
+            {Notifications, [:passthrough],
+             [
+               notify_async: fn subject, body, target_user_id, metadata ->
+                 send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+                 {:ok, self()}
+               end
+             ]}
+          ]) do
+            assert {:ok, pid2} = Orchestrator.start_and_run(checked_out2, ctx2.ceo.id)
+            ref2 = Process.monitor(pid2)
+
+            try do
+              assert :ok = wait_until_stopped(pid2)
+            after
+              needs_kill? = Process.alive?(pid2)
+              if needs_kill?, do: Process.exit(pid2, :kill)
+              assert_receive {:DOWN, ^ref2, :process, ^pid2, reason}, 5_000
+              unless needs_kill?, do: assert(reason in [:finalize_boom, :noproc])
+            end
+          end
+        end)
+
+      # The separate OTP crash report can contain the exit reason; check the discard warning.
+      assert_discarded = fn captured, agent_id, goal_run_id ->
+        message = "GoalRuns: discarded queued end alerts on turn error"
+
+        assert [warning] =
+                 captured |> String.split("\n") |> Enum.filter(&String.starts_with?(&1, message))
+
+        assert warning =~ "goal_run_id=#{goal_run_id} "
+        assert warning =~ "agent_id=#{agent_id} "
+        assert warning =~ "error_kind=exit "
+        refute warning =~ "error="
+        refute warning =~ "finalize_boom"
+      end
+
+      assert_discarded.(log, ctx2.ceo.id, run2.id)
+      assert Repo.get!(GoalRun, run2.id).status == :ended
+      refute_received {:notify_enqueued, _, _, _, _}
+
+      # Both callbacks run here with the earlier, deliverable ID in the enclosing scope.
+      try do
+        Process.put(key, [run_id])
+
+        for outcome <- [:exit, :ok] do
+          %{checked_out: checked_out_cb, run: run_cb, done: done_cb, ctx: ctx_cb} =
+            settled_alert_fixture!()
+
+          hb_cb =
+            GoalRunsFixtures.agent_run!(ctx_cb.ceo, checked_out_cb, %{
+              status: "running",
+              started_at: DateTime.utc_now() |> DateTime.truncate(:second),
+              completed_at: nil
+            })
+
+          cb_session = %Orchestrator{
+            issue: checked_out_cb,
+            agent_id: ctx_cb.ceo.id,
+            run_id: hb_cb.id,
+            session_id: "cb-session-#{System.unique_integer([:positive])}"
+          }
+
+          turn = {:turn_completed, cb_session.session_id, settled_alert_result(ctx_cb, done_cb)}
+
+          with_mock Notifications, [:passthrough],
+            notify_async: fn subject, body, target_user_id, metadata ->
+              send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+              {:ok, self()}
+            end do
+            if outcome == :exit do
+              cb_log =
+                ExUnit.CaptureLog.capture_log(log_options, fn ->
+                  with_mock HeartbeatEngine, [:passthrough],
+                    complete_run: fn _hb_run, _attrs -> exit(:finalize_boom) end do
+                    assert :finalize_boom = catch_exit(Orchestrator.handle_info(turn, cb_session))
+                  end
+                end)
+
+              assert_discarded.(cb_log, ctx_cb.ceo.id, run_cb.id)
+            else
+              assert {:stop, :normal, _} = Orchestrator.handle_info(turn, cb_session)
+              assert Repo.get!(Run, hb_cb.id).status == "completed"
+              cb_user_id = ctx_cb.user.id
+              cb_run_id = run_cb.id
+
+              assert_received {:notify_enqueued, ^cb_user_id, "Hands-off run ended: Goal met",
+                               _body, %{goal_run_id: ^cb_run_id}}
+            end
+
+            assert Repo.get!(GoalRun, run_cb.id).status == :ended
+            assert Process.get(key, :absent) == [run_id]
+            refute_received {:notify_enqueued, _, _, _, _}
+          end
+        end
+      after
+        Process.delete(key)
+      end
+
+      # A throw with no enclosing scope: the discard is logged with its kind and the key is removed.
+      %{checked_out: checked_out_t, run: run_t, done: done_t, ctx: ctx_t} =
+        settled_alert_fixture!()
+
+      hb_t =
+        GoalRunsFixtures.agent_run!(ctx_t.ceo, checked_out_t, %{
+          status: "running",
+          started_at: DateTime.utc_now() |> DateTime.truncate(:second),
+          completed_at: nil
+        })
+
+      session_t = %Orchestrator{
+        issue: checked_out_t,
+        agent_id: ctx_t.ceo.id,
+        run_id: hb_t.id,
+        session_id: "throw-session-#{System.unique_integer([:positive])}"
+      }
+
+      turn_t = {:turn_completed, session_t.session_id, settled_alert_result(ctx_t, done_t)}
+      assert Process.get(key, :absent) == :absent
+
+      throw_log =
+        ExUnit.CaptureLog.capture_log(log_options, fn ->
+          with_mocks([
+            {Notifications, [:passthrough],
+             [
+               notify_async: fn s, b, t, m ->
+                 send(test_pid, {:notify_enqueued, t, s, b, m})
+                 {:ok, self()}
+               end
+             ]},
+            {HeartbeatEngine, [:passthrough],
+             [complete_run: fn _hb, _attrs -> throw(:finalize_boom) end]}
+          ]) do
+            assert :finalize_boom = catch_throw(Orchestrator.handle_info(turn_t, session_t))
+          end
+        end)
+
+      assert [warning] =
+               throw_log
+               |> String.split("\n")
+               |> Enum.filter(
+                 &String.starts_with?(&1, "GoalRuns: discarded queued end alerts on turn error")
+               )
+
+      assert warning =~ "goal_run_id=#{run_t.id} "
+      assert warning =~ "error_kind=throw "
+      assert warning =~ "company_id=#{ctx_t.company.id} "
+      assert warning =~ "issue_id=#{checked_out_t.id} "
+      assert Process.get(key, :absent) == :absent
+      assert Repo.get!(GoalRun, run_t.id).status == :ended
+      refute_received {:notify_enqueued, _, _, _, _}
+    end
+
+    defp settled_complete_action(goal_id, done) do
+      %{
+        "type" => "complete_goal",
+        "goal_id" => goal_id,
+        "evidence" => "#{done.identifier} is live."
+      }
+    end
+
+    defp settled_alert_result(ctx, done) do
+      action = settled_complete_action(ctx.goal.id, done)
+
+      %{
+        "total_cost_usd" => "1.00",
+        "content" => [
+          %{
+            "type" => "text",
+            "text" => """
+            ```cympho-actions
+            #{Jason.encode!(%{"actions" => [action]})}
+            ```
+            """
+          }
+        ]
+      }
+    end
+
+    defp settled_alert_fixture! do
+      ctx = GoalRunsFixtures.mission_company!()
+      Users.ensure_default_prefs(ctx.user.id)
+
+      for seed <- ctx.seed_issues do
+        {:ok, _} = Issues.transition_issue(seed, :cancelled)
+      end
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      done = GoalRunsFixtures.goal_task!(ctx.company, ctx.goal, %{title: "Delivered milestone"})
+      {:ok, done} = Issues.transition_issue(done, :in_progress)
+      {:ok, done} = Issues.transition_issue(done, :done)
+
+      planning =
+        GoalRunsFixtures.goal_task!(ctx.company, ctx.goal, %{
+          title: "Mission Planning",
+          status: :todo,
+          description:
+            "Synthetic planning issue. Cympho re-uses this issue whenever the company is " <>
+              "idle but has live mission goals — the CEO operates on it to seed the next " <>
+              "initiatives. Do NOT close this issue manually; the planner will clear and " <>
+              "re-use it.",
+          priority: "high",
+          project_id: ctx.project.id,
+          origin_type: "backlog_planner",
+          origin_id: ctx.company.id,
+          assignee_id: ctx.ceo.id,
+          assigned_role: "ceo",
+          actor_type: "system",
+          actor_id: nil
+        })
+
+      run =
+        GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{
+          planning_issue_id: planning.id,
+          started_at: DateTime.add(now, -60, :second)
+        })
+
+      {:ok, checked_out} = Issues.checkout_issue(planning, ctx.ceo, :ceo)
+      %{ctx: ctx, done: done, planning: planning, checked_out: checked_out, run: run}
+    end
+  end
+
   defp budget_wake!(agent_id, issue_id, reason) do
     assert {:ok, %{status: "pending"} = wake} =
              Wakes.do_wake_agent(agent_id, issue_id, reason, "system", nil, %{"source" => "test"})

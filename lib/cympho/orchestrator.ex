@@ -380,13 +380,14 @@ defmodule Cympho.Orchestrator do
 
     create_agent_comment(issue, agent_id, body)
 
-    action_result = handle_agent_actions(issue, agent_id, body, session.run_id)
-
-    finalize_engine_run_for_action_result(
-      %{session | tool_traces: updated_tool_traces},
-      result,
-      action_result
-    )
+    action_result =
+      run_turn_actions_and_finalize(
+        %{session | tool_traces: updated_tool_traces},
+        issue,
+        agent_id,
+        body,
+        result
+      )
 
     maybe_queue_completion_contract_nudge(issue, agent_id, action_result)
 
@@ -554,6 +555,46 @@ defmodule Cympho.Orchestrator do
     )
 
     {:noreply, state}
+  end
+
+  defp run_turn_actions_and_finalize(session, issue, agent_id, body, result) do
+    previous = Process.get(:cympho_goal_run_end_alerts, :absent)
+    Process.put(:cympho_goal_run_end_alerts, [])
+
+    try do
+      action_result = handle_agent_actions(issue, agent_id, body, session.run_id)
+      finalize_engine_run_for_action_result(session, result, action_result)
+      Cympho.GoalRuns.flush_end_alerts()
+      action_result
+    catch
+      kind, reason ->
+        case Process.delete(:cympho_goal_run_end_alerts) do
+          [_ | _] = abandoned_ids ->
+            abandoned_ids
+            |> Enum.reverse()
+            |> Enum.uniq()
+            |> Enum.each(fn run_id ->
+              Logger.warning("GoalRuns: discarded queued end alerts on turn error",
+                component: "goal_runs",
+                company_id: issue.company_id,
+                issue_id: issue.id,
+                agent_id: agent_id,
+                goal_run_id: run_id,
+                error_kind: kind
+              )
+            end)
+
+          _ ->
+            :ok
+        end
+
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    after
+      case previous do
+        :absent -> Process.delete(:cympho_goal_run_end_alerts)
+        ids -> Process.put(:cympho_goal_run_end_alerts, ids)
+      end
+    end
   end
 
   defp handle_heartbeat_tick(%__MODULE__{run_id: run_id} = session, timer_fired?)

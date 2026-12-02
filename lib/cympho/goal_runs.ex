@@ -685,7 +685,8 @@ defmodule Cympho.GoalRuns do
     # (3) Best-effort audit after commit; a lost callback can leave no ended audit row.
     effect(run, :audit, fn -> audit(run, "goal_run_ended", actor) end)
 
-    # (4) the end message: part 4 adds alert_ended(run) here.
+    # (4) Spec 5.6: the goal_run_ended message, at most one hand-over per eligible member (part 4).
+    alert_ended(run)
 
     # (5) Home and Inbox show the ended run; run pages refresh.
     effect(run, :notify_changed, fn -> OwnerAttention.notify_changed(run.company_id) end)
@@ -2159,4 +2160,191 @@ defmodule Cympho.GoalRuns do
     |> Enum.reject(fn {_kind, stamps} -> stamps == [] end)
     |> Map.new()
   end
+
+  # ── Tick and alerts ──
+  #
+  # Part 4: spec 5.5 (the tick) and 5.6 (the message). Private helpers use
+  # the `tick_` and `alert_` prefixes, except `@doc false` `flush_end_alerts/0`
+  # called by Orchestrator after turn settlement.
+
+  @end_alerts_key :cympho_goal_run_end_alerts
+
+  @doc false
+  def flush_end_alerts do
+    case Process.delete(@end_alerts_key) do
+      ids when is_list(ids) ->
+        # Key deleted first so alert_ended/1 sends immediately and cannot requeue.
+        ids
+        |> Enum.reverse()
+        |> Enum.uniq()
+        |> Enum.each(&alert_ended/1)
+
+      _ ->
+        :ok
+    end
+  end
+
+  # Effect (4) of a winning finish: inside an Orchestrator completed turn scope, queue the run
+  # id until after settlement; everywhere else, attempt the hand-over when the callback runs.
+  # Exceptions and exits are logged and never block effect (5).
+  #
+  # Precondition: `finish/3` is called outside a transaction, or inside one that set the
+  # deferral marker `:cympho_agent_actions_defer_terminal_effects` (part 2's action batch,
+  # part 5's `resume_finish/3`). Inside a plain `Repo.transaction` part 1's `after_commit/1`
+  # runs the effects at once, so the message would be handed over before the outer commit and
+  # would stand if that transaction rolled back. No planned library code does this.
+  defp alert_ended(%GoalRun{id: run_id}), do: alert_ended(run_id)
+
+  defp alert_ended(run_id) when is_binary(run_id) do
+    case Process.get(@end_alerts_key) do
+      queued when is_list(queued) ->
+        Process.put(@end_alerts_key, [run_id | queued])
+        :ok
+
+      _ ->
+        alert_deliver_ended(run_id)
+    end
+  end
+
+  defp alert_deliver_ended(run_id) do
+    run = Repo.get!(GoalRun, run_id)
+    alert_deliver_ended_run(run)
+  rescue
+    error ->
+      Logger.warning("GoalRuns: could not send the run-ended alert",
+        component: "goal_runs",
+        goal_run_id: run_id,
+        error: Exception.message(error)
+      )
+
+      :ok
+  catch
+    :exit, reason ->
+      Logger.warning("GoalRuns: run-ended alert exited",
+        component: "goal_runs",
+        goal_run_id: run_id,
+        error: inspect(reason)
+      )
+
+      :ok
+  end
+
+  defp alert_deliver_ended_run(%GoalRun{} = run) do
+    open = task_counts(run.goal_id).open
+    label = GoalRun.reason_label(run.stop_reason, open)
+    url = CymphoWeb.Endpoint.url() <> "/goals/#{run.goal_id}/run"
+
+    body =
+      Enum.join(
+        [
+          alert_title_line(run),
+          label <> ".",
+          alert_usage_line(run, usage(run)),
+          alert_open_line(open),
+          "Open the report: #{url}"
+        ],
+        "\n"
+      )
+
+    alert_send(run, "Hands-off run ended: " <> label, body)
+  rescue
+    error ->
+      Logger.warning("GoalRuns: could not send the run-ended alert",
+        component: "goal_runs",
+        company_id: run.company_id,
+        goal_run_id: run.id,
+        error: Exception.message(error)
+      )
+
+      :ok
+  catch
+    :exit, reason ->
+      Logger.warning("GoalRuns: run-ended alert exited",
+        component: "goal_runs",
+        company_id: run.company_id,
+        goal_run_id: run.id,
+        error: inspect(reason)
+      )
+
+      :ok
+  end
+
+  # Members of the run's company with an enabled channel that allows the
+  # event (the default is on, `Users.default_event_config/0`). Filtering here
+  # spawns no task when nobody would get it; the Dispatcher checks again.
+  # Each member is checked and handed over on its own: a preference that
+  # cannot be read, or a hand-over that fails, is logged and the next member
+  # is tried.
+  defp alert_send(%GoalRun{} = run, subject, body) do
+    metadata = %{type: "goal_run_ended", goal_run_id: run.id, goal_id: run.goal_id}
+
+    from(p in Cympho.Notifications.NotificationPreference,
+      join: m in Cympho.Companies.CompanyMembership,
+      on: m.user_id == p.user_id,
+      where: m.company_id == ^run.company_id and p.enabled == true
+    )
+    |> Repo.all()
+    |> Enum.filter(&alert_allowed?(run, &1))
+    |> Enum.map(& &1.user_id)
+    |> Enum.uniq()
+    |> Enum.each(&alert_enqueue(run, subject, body, &1, metadata))
+  end
+
+  defp alert_allowed?(%GoalRun{} = run, pref) do
+    Cympho.Notifications.Dispatcher.event_allowed?(pref, "goal_run_ended")
+  rescue
+    error ->
+      Logger.warning("GoalRuns: skipped an unreadable alert preference",
+        component: "goal_runs",
+        company_id: run.company_id,
+        goal_run_id: run.id,
+        user_id: pref.user_id,
+        error: Exception.message(error)
+      )
+
+      false
+  end
+
+  defp alert_enqueue(%GoalRun{} = run, subject, body, user_id, metadata) do
+    case Cympho.Notifications.notify_async(subject, body, user_id, metadata) do
+      {:ok, _pid} -> :ok
+      other -> alert_enqueue_failed(run, user_id, inspect(other))
+    end
+  rescue
+    error -> alert_enqueue_failed(run, user_id, Exception.message(error))
+  catch
+    :exit, reason -> alert_enqueue_failed(run, user_id, inspect(reason))
+  end
+
+  defp alert_enqueue_failed(%GoalRun{} = run, user_id, error) do
+    Logger.warning("GoalRuns: could not enqueue a run alert",
+      component: "goal_runs",
+      company_id: run.company_id,
+      goal_run_id: run.id,
+      user_id: user_id,
+      error: error
+    )
+
+    :ok
+  end
+
+  # First line of both messages: which company, which goal. The goal is read
+  # inside the run's own company (`Goals.get_company_goal/2`); a run row that
+  # points at another company's goal does not match here, the caller's rescue
+  # logs it and no message is sent.
+  defp alert_title_line(%GoalRun{} = run) do
+    {:ok, goal} = Cympho.Goals.get_company_goal(run.company_id, run.goal_id)
+    company = Cympho.Companies.get_company!(run.company_id)
+    "#{company.name}: #{goal.title}"
+  end
+
+  defp alert_usage_line(%GoalRun{} = run, usage) do
+    "Recorded spend #{CymphoWeb.Format.money(usage.spent)} of " <>
+      "#{CymphoWeb.Format.money(run.spend_limit_usd)} " <>
+      "and used #{usage.runs} of #{run.max_runs} runs."
+  end
+
+  defp alert_open_line(0), do: "No task under this goal is left open."
+  defp alert_open_line(1), do: "1 task under this goal is left open."
+  defp alert_open_line(count), do: "#{count} tasks under this goal are left open."
 end
