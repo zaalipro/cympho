@@ -1,8 +1,9 @@
 defmodule Cympho.Notifications.AlertEventsTest do
   @moduledoc """
-  B6: the five alert events of Settings' "Tell me when…". The four new ones are
+  B6: the alert events of Settings' "Tell me when…". The four B6 events are
   opt-in, so nobody gets a surprise email; each is sent to the members of the
-  company it happened in who chose it.
+  company it happened in who chose it. The hands-off run event
+  (`goal_run_ended`) is on by default, like approvals.
   """
   use Cympho.DataCase, async: false
 
@@ -43,14 +44,31 @@ defmodule Cympho.Notifications.AlertEventsTest do
       assert Dispatcher.event_allowed?(%NotificationPreference{config: nil}, "issue_assigned")
     end
 
-    test "the default event config lists all five events, only the approval one on" do
+    test "the default event config lists all six events, approvals and hands-off runs on" do
       assert Users.default_event_config() == %{
                "human_approval_required" => true,
                "agent_question" => false,
                "review_ready" => false,
                "work_stopped" => false,
-               "spend_threshold" => false
+               "spend_threshold" => false,
+               "goal_run_ended" => true
              }
+
+      assert Dispatcher.event_allowed?(%NotificationPreference{config: %{}}, "goal_run_ended")
+
+      refute Dispatcher.event_allowed?(
+               %NotificationPreference{config: %{"events" => %{"goal_run_ended" => false}}},
+               "goal_run_ended"
+             )
+
+      for channel_type <- ~w(email telegram) do
+        pref = %NotificationPreference{
+          channel_type: channel_type,
+          config: %{"events" => %{"human_approval_required" => false}}
+        }
+
+        assert Dispatcher.event_allowed?(pref, "goal_run_ended")
+      end
     end
   end
 
