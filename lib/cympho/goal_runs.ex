@@ -2190,6 +2190,8 @@ defmodule Cympho.GoalRuns do
   # All company-policy hard stops use this prefix, regardless of period. By
   # spec, a manual reason beginning with the same text is classified identically.
   @tick_budget_stop_prefix "Budget hard stop"
+  @tick_stall_seconds 180 * 60
+  @tick_zero_progress_stop 2
 
   @doc """
   One tick of one open run: spec 5.5 steps in order; the first match ends the
@@ -2227,7 +2229,7 @@ defmodule Cympho.GoalRuns do
           tick_finish(run, :deadline)
 
         true ->
-          tick_limits(run)
+          tick_limits(run, now)
       end
     end
 
@@ -2296,16 +2298,123 @@ defmodule Cympho.GoalRuns do
     end
   end
 
-  # Steps 5 and 6. Same thresholds as part 3's gate (`>=`); the gate also
-  # counts runs it has reserved and not started, the tick does not.
-  defp tick_limits(run) do
+  # Steps 5 to 7. Same thresholds as part 3's gate (`>=`); the gate also
+  # counts runs it has reserved and not started, the tick does not. A
+  # paused run stops here.
+  defp tick_limits(run, now) do
     usage = usage(run)
 
     cond do
       Decimal.gte?(usage.spent, run.spend_limit_usd) -> tick_finish(run, :spend_limit)
       usage.runs >= run.max_runs -> tick_finish(run, :run_limit)
-      true -> :ok
+      run.status == :paused -> :ok
+      true -> tick_progress(run, now)
     end
+  end
+
+  # Step 8, bounded recovery (part 5, which can skip or end the run itself).
+  # On `:ok`, reload from the database before checking zero-progress cycles or
+  # stall time (contract C.5, D9).
+  defp tick_progress(run, now) do
+    case Cympho.GoalRuns.auto_resume(run, now) do
+      :skipped ->
+        :ok
+
+      {:ended, _reason} ->
+        :ok
+
+      :ok ->
+        case Repo.get(GoalRun, run.id) do
+          %GoalRun{status: :running} = fresh ->
+            tick_after_resume(fresh, now)
+
+          _ ->
+            :ok
+        end
+    end
+  end
+
+  # Step 9, two seeds in a row with nothing new.
+  defp tick_after_resume(run, now) do
+    if run.zero_progress_cycles >= @tick_zero_progress_stop,
+      do: tick_finish(run, :stalled, expected: tick_expected(run)),
+      else: tick_stall_clock(run, now)
+  end
+
+  # Step 10. 180 minutes with no completed agent run on a goal task. The
+  # reason costs a look-up, so a task that finished meanwhile is looked for
+  # once more, last, right before the ending; if there is one, this tick
+  # does nothing and the next tick moves the clock.
+  defp tick_stall_clock(run, now) do
+    case tick_idle_since(run, now) do
+      {:ok, run, idle_since} ->
+        if DateTime.diff(now, idle_since, :second) > @tick_stall_seconds do
+          reason = tick_stall_reason()
+
+          if tick_last_completion(run, idle_since),
+            do: :ok,
+            else: tick_finish(run, reason, expected: tick_expected(run))
+        else
+          :ok
+        end
+
+      :stale ->
+        :ok
+    end
+  end
+
+  # The clock moves to the newest completed agent run on a goal task since
+  # it (contract A.1: status completed or succeeded, completed_at set). While
+  # an agent's provider retry time lies ahead (part 5's
+  # `provider_wait_until/2`) the clock is held at the tick's time. It is
+  # never moved backwards, and an overdue wait does not hold it.
+  defp tick_idle_since(run, now) do
+    clock = run.idle_since || run.started_at
+
+    clock =
+      case tick_last_completion(run, clock) do
+        %DateTime{} = completed_at -> completed_at
+        nil -> clock
+      end
+
+    clock =
+      case Cympho.GoalRuns.provider_wait_until(run, now) do
+        %DateTime{} = until ->
+          if DateTime.compare(until, now) == :gt and DateTime.compare(now, clock) == :gt,
+            do: now,
+            else: clock
+
+        nil ->
+          clock
+      end
+
+    if clock != run.idle_since do
+      case tick_put_idle_since(run, clock) do
+        {:ok, updated} -> {:ok, updated, updated.idle_since || clock}
+        :stale -> :stale
+      end
+    else
+      {:ok, run, clock}
+    end
+  end
+
+  defp tick_last_completion(run, since) do
+    from(r in Cympho.HeartbeatEngine.Run,
+      join: i in Cympho.Issues.Issue,
+      on: i.id == r.issue_id,
+      where:
+        r.company_id == ^run.company_id and i.company_id == ^run.company_id and
+          i.goal_id == ^run.goal_id and
+          r.status in ["completed", "succeeded"] and not is_nil(r.completed_at) and
+          r.completed_at > ^since,
+      select: max(r.completed_at)
+    )
+    |> Repo.one()
+  end
+
+  # A memory denial in the last 10 minutes names the stall `no_capacity`.
+  defp tick_stall_reason do
+    if memory_denied?(Cympho.RuntimeAdmission.snapshot()), do: :no_capacity, else: :stalled
   end
 
   defp tick_put_idle_since(run, at) do
