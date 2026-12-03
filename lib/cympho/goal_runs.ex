@@ -2193,9 +2193,35 @@ defmodule Cympho.GoalRuns do
   @tick_stall_seconds 180 * 60
   @tick_zero_progress_stop 2
   @tick_warning_percent 80
+  @tick_redrive_seconds 15 * 60
 
   @doc """
-  One tick of one open run: spec 5.5 steps in order; the first match ends the
+  Ticks every open run, and every run that ended in the last 15 minutes and
+  is not acknowledged (the re-drive, spec 5.6). Called by the Watchdog's
+  `:goal_run_tick`, which asks for a sweep every 60 seconds. Each run has
+  its own rescue and catch, so one failing run is logged and the others are
+  still ticked.
+  """
+  @spec tick_all(DateTime.t()) :: :ok
+  def tick_all(now \\ DateTime.utc_now()) do
+    now = DateTime.truncate(now, :second)
+    redrive_from = DateTime.add(now, -@tick_redrive_seconds, :second)
+
+    from(r in GoalRun,
+      where:
+        r.status in [:running, :paused] or
+          (r.status == :ended and is_nil(r.acknowledged_at) and r.ended_at >= ^redrive_from and
+             r.ended_at <= ^now),
+      order_by: [asc: r.started_at, asc: r.id]
+    )
+    |> Repo.all()
+    |> Enum.each(&tick_safely(&1, now))
+  end
+
+  @doc """
+  One tick of one run.
+
+  An open run goes through spec 5.5 steps in order; the first match ends the
   tick. Step 1 writes `last_ticked_at` and, when the previous tick is more
   than 10 minutes old, restarts the stall clock (downtime is not a stall).
   The tick never pauses or resumes the run itself. When it ends a run, part
@@ -2207,8 +2233,26 @@ defmodule Cympho.GoalRuns do
   cleanup stamp their own wall-clock time, not `now`. Pass a run as it was
   loaded: step 1 skips the tick when one of the five observed values no
   longer matches the stored row.
+
+  An ended run only gets the re-drive (spec 5.6), when its unacknowledged
+  end is 0 to 15 minutes old at `now`, inclusive. Part 1's `stop_goal_tasks/1`
+  rechecks under lock: still ended and unacknowledged, wall-clock age at most
+  15 minutes, and no newer run of the same goal. It retries stopping goal work
+  without cancelling its wakes; cancelling the run's own planning task also
+  cancels that task's pending and running wakes. The re-drive does not send
+  the end message, even if the finish effects never ran.
   """
   @spec tick(%GoalRun{}, DateTime.t()) :: :ok
+  def tick(%GoalRun{status: :ended} = run, now) do
+    age = DateTime.diff(now, run.ended_at, :second)
+
+    if is_nil(run.acknowledged_at) and age >= 0 and age <= @tick_redrive_seconds do
+      stop_goal_tasks(run)
+    end
+
+    :ok
+  end
+
   def tick(%GoalRun{status: status} = run, now) when status in [:running, :paused] do
     now = DateTime.truncate(now, :second)
 
@@ -2476,6 +2520,27 @@ defmodule Cympho.GoalRuns do
       {:ok, _ended} -> :ok
       {:error, reason} when reason in [:already_ended, :stale_state] -> :ok
     end
+  end
+
+  defp tick_safely(run, now) do
+    tick(run, now)
+  rescue
+    error ->
+      Logger.error("GoalRuns: tick failed for a run, will retry next tick",
+        component: "goal_runs",
+        company_id: run.company_id,
+        goal_run_id: run.id,
+        error: Exception.format(:error, error, __STACKTRACE__)
+      )
+  catch
+    kind, reason ->
+      Logger.error("GoalRuns: tick aborted for a run, will retry next tick",
+        component: "goal_runs",
+        company_id: run.company_id,
+        goal_run_id: run.id,
+        kind: kind,
+        error: inspect(reason)
+      )
   end
 
   # Effect (4) of a winning finish: inside an Orchestrator completed turn scope, queue the run

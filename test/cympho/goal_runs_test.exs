@@ -7366,6 +7366,717 @@ defmodule Cympho.GoalRunsTest do
     end
   end
 
+  describe "tick_all/1" do
+    import Cympho.GoalRunsFixtures
+    import Mock
+
+    alias Cympho.{GoalRuns, HeartbeatEngine, Issues}
+    alias Cympho.GoalRuns.GoalRun
+
+    test "a company with no run is left as it is", ctx do
+      now = tick_now()
+      fields = [:status, :assignee_id, :checked_out_at, :checkout_run_id, :lock_version]
+      company_id = ctx.company.id
+      agent_ids = Enum.map(ctx.agents, & &1.id)
+      wakes = from(w in Cympho.Wakes.AgentWake, where: w.agent_id in ^agent_ids)
+      activities = from(a in Cympho.Activities.Activity, where: a.company_id == ^company_id)
+      issues = from(i in Issue, where: i.company_id == ^company_id)
+
+      snapshot = fn ->
+        company = Cympho.Companies.get_company!(company_id)
+
+        %{
+          company: Map.take(company, Cympho.Companies.Company.__schema__(:fields)),
+          seed_issues: Enum.map(ctx.seed_issues, &Map.take(Issues.get_issue!(&1.id), fields)),
+          runs: Repo.aggregate(from(r in GoalRun, where: r.company_id == ^company_id), :count),
+          issues: Repo.aggregate(issues, :count),
+          wakes: Repo.aggregate(wakes, :count),
+          activities: Repo.aggregate(activities, :count)
+        }
+      end
+
+      before = snapshot.()
+      assert before.runs == 0
+      assert before.company.status == "active"
+      assert :ok = GoalRuns.tick_all(now)
+      assert snapshot.() == before
+    end
+
+    test "one failing run is logged and the other runs are still ticked", ctx do
+      now = tick_now()
+      other = mission_company!()
+      third = mission_company!()
+
+      # The failing run starts earlier than either healthy run, regardless of UUID order.
+      failing =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: tick_ago(now, 120),
+          stop_on: tick_ago(now, 1)
+        })
+
+      passing =
+        goal_run!(other.company, other.goal, %{
+          status: :paused,
+          started_at: tick_ago(now, 60),
+          paused_at: tick_ago(now, 10),
+          stop_on: tick_ago(now, 1)
+        })
+
+      passing_after_exit =
+        goal_run!(third.company, third.goal, %{
+          started_at: tick_ago(now, 60),
+          stop_on: tick_ago(now, 1)
+        })
+
+      failing_company_id = ctx.company.id
+
+      raise_log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          with_mock Cympho.Companies, [:passthrough],
+            get_company!: fn
+              ^failing_company_id -> raise "boom"
+              id -> :meck.passthrough([id])
+            end do
+            assert :ok = GoalRuns.tick_all(now)
+          end
+        end)
+
+      assert raise_log =~ "GoalRuns: tick failed for a run, will retry next tick"
+      assert Repo.get!(GoalRun, failing.id).status == :running
+      assert %GoalRun{status: :ended, stop_reason: :deadline} = Repo.get!(GoalRun, passing.id)
+
+      assert %GoalRun{status: :ended, stop_reason: :deadline} =
+               Repo.get!(GoalRun, passing_after_exit.id)
+
+      for abort <- [fn -> exit(:boom) end, fn -> throw(:boom) end] do
+        passing_after_exit
+        |> Repo.reload!()
+        |> Ecto.Changeset.change(status: :running, stop_reason: nil, ended_at: nil)
+        |> Repo.update!()
+
+        assert Repo.get!(GoalRun, passing_after_exit.id).status == :running
+
+        abort_log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            with_mock Cympho.Companies, [:passthrough],
+              get_company!: fn
+                ^failing_company_id -> abort.()
+                id -> :meck.passthrough([id])
+              end do
+              assert :ok = GoalRuns.tick_all(now)
+            end
+          end)
+
+        assert abort_log =~ "GoalRuns: tick aborted for a run, will retry next tick"
+        assert Repo.get!(GoalRun, failing.id).status == :running
+
+        assert %GoalRun{status: :ended, stop_reason: :deadline} =
+                 Repo.get!(GoalRun, passing_after_exit.id)
+      end
+    end
+
+    test "tick_all/1 ticks outside a transaction using the supplied clock", ctx do
+      now = tick_now()
+      future = DateTime.add(now, 300, :second)
+      company_id = ctx.company.id
+      test_pid = self()
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: tick_ago(now, 60),
+          last_ticked_at: tick_ago(now, 5),
+          idle_since: tick_ago(now, 5),
+          stop_on: DateTime.add(now, 120, :second)
+        })
+
+      with_mock Cympho.Companies, [:passthrough],
+        get_company!: fn
+          ^company_id ->
+            send(test_pid, {:in_transaction, Repo.in_transaction?()})
+            :meck.passthrough([company_id])
+
+          id ->
+            :meck.passthrough([id])
+        end do
+        assert :ok = GoalRuns.tick_all(future)
+      end
+
+      assert_received {:in_transaction, false}
+      ended = Repo.get!(GoalRun, run.id)
+      assert ended.status == :ended
+      assert ended.stop_reason == :deadline
+      assert ended.last_ticked_at == future
+    end
+
+    test "failure and abort logs emit error level with run identifiers and details", ctx do
+      now = tick_now()
+      company_id = ctx.company.id
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: tick_ago(now, 60),
+          stop_on: tick_ago(now, 1)
+        })
+
+      run_id = run.id
+
+      log_opts = [
+        format: "[$level] $message $metadata\n",
+        metadata: [:component, :company_id, :goal_run_id, :kind, :error]
+      ]
+
+      raise_log =
+        capture_log(log_opts, fn ->
+          with_mock Cympho.Companies, [:passthrough],
+            get_company!: fn
+              ^company_id -> raise "tick boom"
+              id -> :meck.passthrough([id])
+            end do
+            assert :ok = GoalRuns.tick_all(now)
+          end
+        end)
+
+      assert raise_log =~ "[error] GoalRuns: tick failed for a run, will retry next tick"
+      assert raise_log =~ "component=goal_runs"
+      assert raise_log =~ "company_id=#{company_id}"
+      assert raise_log =~ "goal_run_id=#{run_id}"
+      assert raise_log =~ "tick boom"
+      assert raise_log =~ "goal_runs.ex"
+
+      for {abort, expected_kind} <- [
+            {fn -> exit(:boom_exit) end, "exit"},
+            {fn -> throw(:boom_throw) end, "throw"}
+          ] do
+        abort_log =
+          capture_log(log_opts, fn ->
+            with_mock Cympho.Companies, [:passthrough],
+              get_company!: fn
+                ^company_id -> abort.()
+                id -> :meck.passthrough([id])
+              end do
+              assert :ok = GoalRuns.tick_all(now)
+            end
+          end)
+
+        assert abort_log =~ "[error] GoalRuns: tick aborted for a run, will retry next tick"
+        assert abort_log =~ "component=goal_runs"
+        assert abort_log =~ "company_id=#{company_id}"
+        assert abort_log =~ "goal_run_id=#{run_id}"
+        assert abort_log =~ "kind=#{expected_kind}"
+        assert abort_log =~ ":boom_#{expected_kind}"
+      end
+    end
+
+    test "for 15 minutes after the end, goal work, planning task, and manual checkouts are stopped",
+         ctx do
+      now = tick_now()
+      ended_at = tick_ago(now, 5)
+      before_end = tick_ago(now, 6)
+      engineer = tick_engineer(ctx)
+
+      task =
+        goal_task!(ctx.company, ctx.goal, %{
+          assignee_id: engineer.id,
+          assigned_role: "engineer"
+        })
+
+      {:ok, checked_out} = Issues.checkout_issue(task, engineer)
+
+      checked_out =
+        checked_out
+        |> Ecto.Changeset.change(
+          inserted_at: before_end,
+          started_at: before_end,
+          checked_out_at: before_end,
+          updated_at: before_end
+        )
+        |> Repo.update!()
+
+      assert checked_out.status == :in_progress
+      assert checked_out.assignee_id == engineer.id
+      assert checked_out.checkout_run_id == nil
+      assert DateTime.compare(checked_out.checked_out_at, ended_at) == :lt
+
+      {:ok, planning} =
+        Issues.create_issue(%{
+          title: "Mission Planning",
+          description:
+            "Synthetic planning issue. Cympho re-uses this issue whenever the company " <>
+              "is idle but has live mission goals — the CEO operates on it to seed the " <>
+              "next initiatives. Do NOT close this issue manually; the planner will " <>
+              "clear and re-use it.",
+          company_id: ctx.company.id,
+          project_id: ctx.project.id,
+          goal_id: ctx.goal.id,
+          origin_type: "backlog_planner",
+          origin_id: ctx.company.id,
+          assignee_id: ctx.ceo.id,
+          assigned_role: "ceo",
+          priority: "high",
+          actor_type: "system",
+          status: :todo
+        })
+
+      planning =
+        planning
+        |> Ecto.Changeset.change(inserted_at: before_end, updated_at: before_end)
+        |> Repo.update!()
+
+      assert planning.status == :todo
+      assert DateTime.compare(planning.inserted_at, ended_at) == :lt
+
+      %{id: run_id} =
+        goal_run!(ctx.company, ctx.goal, %{
+          status: :ended,
+          stop_reason: :spend_limit,
+          started_at: tick_ago(now, 60),
+          last_ticked_at: before_end,
+          idle_since: before_end,
+          ended_at: ended_at,
+          planning_issue_id: planning.id
+        })
+
+      Cympho.Users.ensure_default_prefs(ctx.user.id)
+      test_pid = self()
+
+      with_mock Cympho.Notifications, [:passthrough],
+        notify_async: fn subject, body, target_user_id, metadata ->
+          send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+          {:ok, self()}
+        end do
+        assert :ok = GoalRuns.tick_all(now)
+
+        released = Issues.get_issue!(task.id)
+        assert released.status == :todo
+        assert released.assignee_id == nil
+        assert released.checked_out_at == nil
+        assert released.checkout_run_id == nil
+        assert released.lock_version == checked_out.lock_version + 1
+        cancelled = Issues.get_issue!(planning.id)
+        assert cancelled.status == :cancelled
+        assert cancelled.lock_version > planning.lock_version
+
+        # Re-driving while unacknowledged within 15 min also stops a manual checkout (D37).
+        {:ok, manual} = Issues.checkout_issue(released, engineer)
+        assert manual.status == :in_progress
+        assert manual.assignee_id == engineer.id
+        assert manual.checkout_run_id == nil
+        assert DateTime.compare(manual.checked_out_at, ended_at) == :gt
+
+        assert :ok = GoalRuns.tick_all(DateTime.add(ended_at, 14 * 60, :second))
+        released = Issues.get_issue!(task.id)
+        assert released.status == :todo
+        assert released.assignee_id == nil
+        assert released.checked_out_at == nil
+        assert released.checkout_run_id == nil
+        assert released.lock_version == manual.lock_version + 1
+      end
+
+      refute_received {:notify_enqueued, _, _, _, %{goal_run_id: ^run_id}}
+    end
+
+    test "an acknowledged run, or one that ended over 15 minutes ago, is left alone", ctx do
+      now = tick_now()
+      ended_at = tick_ago(now, 5)
+      engineer = tick_engineer(ctx)
+      fields = [:status, :assignee_id, :checked_out_at, :checkout_run_id, :lock_version]
+
+      task =
+        goal_task!(ctx.company, ctx.goal, %{
+          assignee_id: engineer.id,
+          assigned_role: "engineer"
+        })
+
+      {:ok, checked_out} = Issues.checkout_issue(task, engineer)
+      assert checked_out.status == :in_progress
+      assert checked_out.assignee_id == engineer.id
+      assert %DateTime{} = checked_out.checked_out_at
+      assert checked_out.checkout_run_id == nil
+      before = Map.take(checked_out, fields)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          status: :ended,
+          stop_reason: :spend_limit,
+          started_at: tick_ago(now, 60),
+          ended_at: ended_at
+        })
+
+      # Still recent on part 1's wall clock; only the supplied tick time is outside the window.
+      late = DateTime.add(ended_at, 16 * 60, :second)
+      assert :ok = GoalRuns.tick_all(late)
+      assert Map.take(Issues.get_issue!(task.id), fields) == before
+      assert :ok = GoalRuns.tick(run, late)
+      assert Map.take(Issues.get_issue!(task.id), fields) == before
+
+      # Same row and checkout: exactly 15 minutes, unlike 16, is eligible.
+      edge = DateTime.add(ended_at, 15 * 60, :second)
+      assert :ok = GoalRuns.tick_all(edge)
+      released = Issues.get_issue!(task.id)
+      assert released.status == :todo
+      assert released.assignee_id == nil
+      assert released.checked_out_at == nil
+      assert released.checkout_run_id == nil
+      assert released.lock_version == checked_out.lock_version + 1
+
+      run
+      |> Ecto.Changeset.change(acknowledged_at: tick_ago(now, 1))
+      |> Repo.update!()
+
+      {:ok, manual} = Issues.checkout_issue(released, engineer)
+      assert manual.status == :in_progress
+      assert :ok = GoalRuns.tick_all(edge)
+      assert Map.take(Issues.get_issue!(task.id), fields) == Map.take(manual, fields)
+    end
+
+    test "an end one minute after the tick is left alone until its end time", ctx do
+      engineer = tick_engineer(ctx)
+      task = goal_task!(ctx.company, ctx.goal, %{assignee_id: engineer.id})
+      {:ok, checked_out} = Issues.checkout_issue(task, engineer)
+      ended_at = tick_now()
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          status: :ended,
+          stop_reason: :spend_limit,
+          started_at: tick_ago(ended_at, 60),
+          ended_at: ended_at
+        })
+
+      fields = [:status, :assignee_id, :checked_out_at, :checkout_run_id, :lock_version]
+      assert checked_out.status == :in_progress
+      assert checked_out.assignee_id == engineer.id
+      assert %DateTime{} = checked_out.checked_out_at
+      assert checked_out.checkout_run_id == nil
+      before = Map.take(checked_out, fields)
+      early = tick_ago(ended_at, 1)
+
+      assert :ok = GoalRuns.tick(run, early)
+      assert Map.take(Issues.get_issue!(task.id), fields) == before
+      assert :ok = GoalRuns.tick_all(early)
+      assert Map.take(Issues.get_issue!(task.id), fields) == before
+
+      assert :ok = GoalRuns.tick_all(ended_at)
+      released = Issues.get_issue!(task.id)
+      assert released.status == :todo
+      assert released.assignee_id == nil
+      assert released.checked_out_at == nil
+      assert released.checkout_run_id == nil
+      assert released.lock_version == checked_out.lock_version + 1
+    end
+
+    test "re-drive excludes one second before end and one second past 15 minutes", ctx do
+      ended_at = tick_now()
+      before_end = DateTime.add(ended_at, -60, :second)
+      engineer = tick_engineer(ctx)
+      fields = [:status, :assignee_id, :checked_out_at, :checkout_run_id, :lock_version]
+
+      task =
+        goal_task!(ctx.company, ctx.goal, %{
+          assignee_id: engineer.id,
+          assigned_role: "engineer"
+        })
+
+      {:ok, checked_out} = Issues.checkout_issue(task, engineer)
+      before = Map.take(checked_out, fields)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          status: :ended,
+          stop_reason: :spend_limit,
+          started_at: tick_ago(ended_at, 60),
+          last_ticked_at: before_end,
+          idle_since: before_end,
+          ended_at: ended_at
+        })
+
+      too_early = DateTime.add(ended_at, -1, :second)
+      too_late = DateTime.add(ended_at, 901, :second)
+      edge = DateTime.add(ended_at, 900, :second)
+
+      assert :ok = GoalRuns.tick(run, too_early)
+      assert Map.take(Issues.get_issue!(task.id), fields) == before
+      assert :ok = GoalRuns.tick_all(too_early)
+      assert Map.take(Issues.get_issue!(task.id), fields) == before
+
+      assert :ok = GoalRuns.tick(run, too_late)
+      assert Map.take(Issues.get_issue!(task.id), fields) == before
+      assert :ok = GoalRuns.tick_all(too_late)
+      assert Map.take(Issues.get_issue!(task.id), fields) == before
+
+      assert :ok = GoalRuns.tick_all(edge)
+      released = Issues.get_issue!(task.id)
+      assert released.status == :todo
+      assert released.assignee_id == nil
+      assert released.checked_out_at == nil
+      assert released.checkout_run_id == nil
+      assert released.lock_version == checked_out.lock_version + 1
+    end
+
+    test "a stale ended snapshot after acknowledge or replacement start leaves new work untouched",
+         ctx do
+      now = tick_now()
+      engineer = tick_engineer(ctx)
+
+      stale_ended =
+        goal_run!(ctx.company, ctx.goal, %{
+          status: :ended,
+          stop_reason: :spend_limit,
+          started_at: tick_ago(now, 120),
+          ended_at: tick_ago(now, 5)
+        })
+
+      {:ok, _acked} = GoalRuns.acknowledge(stale_ended, ctx.user)
+
+      acked_task =
+        goal_task!(ctx.company, ctx.goal, %{
+          assignee_id: engineer.id,
+          assigned_role: "engineer"
+        })
+
+      fields = [:status, :assignee_id, :checked_out_at, :checkout_run_id, :lock_version]
+      {:ok, acked_checkout} = Issues.checkout_issue(acked_task, engineer)
+      assert acked_checkout.status == :in_progress
+      assert :ok = GoalRuns.tick(stale_ended, now)
+
+      assert Map.take(Issues.get_issue!(acked_task.id), fields) ==
+               Map.take(acked_checkout, fields)
+
+      other = mission_company!()
+      other_engineer = tick_engineer(other)
+
+      # Even without acknowledged_at, a newer run of this goal disqualifies the ended run.
+      unacked_stale =
+        goal_run!(other.company, other.goal, %{
+          status: :ended,
+          stop_reason: :spend_limit,
+          started_at: tick_ago(now, 120),
+          ended_at: tick_ago(now, 5)
+        })
+
+      _replacement =
+        goal_run!(other.company, other.goal, %{
+          status: :running,
+          started_at: tick_ago(now, 1),
+          stop_on: DateTime.add(now, 14 * 86_400, :second)
+        })
+
+      new_task =
+        goal_task!(other.company, other.goal, %{
+          assignee_id: other_engineer.id,
+          assigned_role: "engineer"
+        })
+
+      {:ok, checkout} = Issues.checkout_issue(new_task, other_engineer)
+
+      successor =
+        agent_run!(other_engineer, new_task, %{
+          status: "running",
+          started_at: checkout.checked_out_at,
+          completed_at: nil
+        })
+
+      {:ok, bound} = Issues.bind_checkout_run(new_task.id, other_engineer.id, successor.id)
+      assert bound.status == :in_progress
+      assert bound.checkout_run_id == successor.id
+      assert :ok = GoalRuns.tick(unacked_stale, now)
+      assert Map.take(Issues.get_issue!(new_task.id), fields) == Map.take(bound, fields)
+      assert Repo.get!(HeartbeatEngine.Run, successor.id).status == "running"
+    end
+
+    test "re-drive retains a live planning worker then retries release and cancellation", ctx do
+      planning =
+        goal_task!(ctx.company, ctx.goal, %{
+          title: "Mission Planning",
+          description:
+            "Synthetic planning issue. Cympho re-uses this issue whenever the company " <>
+              "is idle but has live mission goals — the CEO operates on it to seed the " <>
+              "next initiatives. Do NOT close this issue manually; the planner will " <>
+              "clear and re-use it.",
+          project_id: ctx.project.id,
+          origin_type: "backlog_planner",
+          origin_id: ctx.company.id,
+          assignee_id: ctx.ceo.id,
+          assigned_role: "ceo",
+          priority: "high",
+          actor_type: "system",
+          status: :todo
+        })
+
+      {:ok, checkout} = Issues.checkout_issue(planning, ctx.ceo)
+
+      heartbeat =
+        agent_run!(ctx.ceo, planning, %{
+          status: "running",
+          started_at: checkout.checked_out_at,
+          completed_at: nil
+        })
+
+      {:ok, snapshot} = Issues.bind_checkout_run(planning.id, ctx.ceo.id, heartbeat.id)
+      ended_at = tick_now()
+      now = DateTime.add(ended_at, 5 * 60, :second)
+
+      goal_run!(ctx.company, ctx.goal, %{
+        status: :ended,
+        stop_reason: :deadline,
+        started_at: tick_ago(ended_at, 60),
+        ended_at: ended_at,
+        planning_issue_id: planning.id
+      })
+
+      audit_opts = [event_type: "goal_run_ended"]
+      assert {[], 0} = Cympho.AuditTrail.list_company_events(ctx.company.id, audit_opts)
+
+      worker =
+        Cympho.AdapterSessions.spawn_registered(make_ref(), [runtime_issue_id: planning.id], fn ->
+          receive do
+            :finish -> :ok
+          end
+        end)
+
+      on_exit(fn ->
+        cleanup_ref = Process.monitor(worker)
+        Process.exit(worker, :kill)
+        assert_receive {:DOWN, ^cleanup_ref, :process, ^worker, _reason}, 1_000
+      end)
+
+      ref = Process.monitor(worker)
+      fields = [:status, :assignee_id, :checkout_run_id, :checked_out_at, :lock_version]
+      test_pid = self()
+      planning_id = planning.id
+      heartbeat_id = heartbeat.id
+
+      with_mock Cympho.Workspaces, [:passthrough],
+        cancel_and_release_for_issue: fn issue, _opts ->
+          send(test_pid, {:release_attempt, issue.id})
+          {:error, :release_failed}
+        end do
+        ExUnit.CaptureLog.capture_log(fn -> assert :ok = GoalRuns.tick_all(now) end)
+        refute_received {:release_attempt, ^planning_id}
+        assert Map.take(Repo.get!(Issue, planning_id), fields) == Map.take(snapshot, fields)
+        assert Repo.get!(HeartbeatEngine.Run, heartbeat_id).status == "running"
+
+        send(worker, :finish)
+        assert_receive {:DOWN, ^ref, :process, ^worker, :normal}, 1_000
+
+        ExUnit.CaptureLog.capture_log(fn -> assert :ok = GoalRuns.tick_all(now) end)
+        assert_received {:release_attempt, ^planning_id}
+        assert Map.take(Repo.get!(Issue, planning_id), fields) == Map.take(snapshot, fields)
+        assert Repo.get!(HeartbeatEngine.Run, heartbeat_id).status == "running"
+      end
+
+      with_mock HeartbeatEngine, [:passthrough],
+        cancel_run: fn run ->
+          send(test_pid, {:cancel_attempt, run.id})
+          {:error, :cancel_failed}
+        end do
+        ExUnit.CaptureLog.capture_log(fn -> assert :ok = GoalRuns.tick_all(now) end)
+        assert_received {:cancel_attempt, ^heartbeat_id}
+        assert Map.take(Repo.get!(Issue, planning_id), fields) == Map.take(snapshot, fields)
+        assert Repo.get!(HeartbeatEngine.Run, heartbeat_id).status == "running"
+      end
+
+      # Exactly 15 minutes old to the sweep, but still recent on part 1's wall clock.
+      assert :ok = GoalRuns.tick_all(DateTime.add(ended_at, 15 * 60, :second))
+      cancelled = Repo.get!(Issue, planning_id)
+      assert cancelled.status == :cancelled
+      assert cancelled.assignee_id == ctx.ceo.id
+      assert cancelled.checkout_run_id == nil
+      assert cancelled.checked_out_at == nil
+      assert cancelled.lock_version > snapshot.lock_version
+      assert Repo.get!(HeartbeatEngine.Run, heartbeat_id).status == "cancelled"
+      assert {[], 0} = Cympho.AuditTrail.list_company_events(ctx.company.id, audit_opts)
+    end
+
+    test "one failing cleanup call does not skip the remaining goal tasks", ctx do
+      engineer = tick_engineer(ctx)
+
+      task1 =
+        goal_task!(ctx.company, ctx.goal, %{
+          assignee_id: engineer.id,
+          assigned_role: "engineer"
+        })
+
+      hb_run1 = agent_run!(engineer, task1, %{status: "running", completed_at: nil})
+      {:ok, bound1} = Issues.bind_checkout_run(task1.id, engineer.id, hb_run1.id)
+
+      task2 =
+        goal_task!(ctx.company, ctx.goal, %{
+          assignee_id: ctx.cto.id,
+          assigned_role: "cto"
+        })
+
+      hb_run2 = agent_run!(ctx.cto, task2, %{status: "running", completed_at: nil})
+      {:ok, bound2} = Issues.bind_checkout_run(task2.id, ctx.cto.id, hb_run2.id)
+      ended_at = tick_now()
+      now = DateTime.add(ended_at, 5 * 60, :second)
+
+      goal_run!(ctx.company, ctx.goal, %{
+        status: :ended,
+        stop_reason: :spend_limit,
+        started_at: tick_ago(ended_at, 60),
+        ended_at: ended_at
+      })
+
+      {:ok, seen} = Elixir.Agent.start_link(fn -> [] end)
+
+      try do
+        log_opts = [format: "$message $metadata\n", metadata: [:error]]
+
+        log =
+          ExUnit.CaptureLog.capture_log(log_opts, fn ->
+            with_mock HeartbeatEngine, [:passthrough],
+              cancel_run: fn %HeartbeatEngine.Run{id: id} = hb_run ->
+                call_index =
+                  Elixir.Agent.get_and_update(seen, fn ids -> {length(ids), ids ++ [id]} end)
+
+                if call_index == 0, do: raise("boom"), else: :meck.passthrough([hb_run])
+              end do
+              assert :ok = GoalRuns.tick_all(now)
+            end
+          end)
+
+        assert Enum.any?(String.split(log, "\n"), fn line ->
+                 line =~ "goal run effect failed" and line =~ "boom"
+               end)
+
+        assert [failed_run_id, cleaned_run_id] = Elixir.Agent.get(seen, & &1)
+        assert failed_run_id != cleaned_run_id
+
+        bound_issues = %{hb_run1.id => bound1, hb_run2.id => bound2}
+        failed_snapshot = Map.fetch!(bound_issues, failed_run_id)
+        cleaned_snapshot = Map.fetch!(bound_issues, cleaned_run_id)
+
+        assert Repo.get!(HeartbeatEngine.Run, failed_run_id).status == "running"
+        assert Repo.get!(HeartbeatEngine.Run, cleaned_run_id).status == "cancelled"
+        cleaned = Issues.get_issue!(cleaned_snapshot.id)
+        assert cleaned.status == :todo
+        assert cleaned.checkout_run_id == nil
+        assert cleaned.checked_out_at == nil
+        assert cleaned.assignee_id == cleaned_snapshot.assignee_id
+        assert cleaned.lock_version > cleaned_snapshot.lock_version
+        retained = Issues.get_issue!(failed_snapshot.id)
+        assert retained.status == :in_progress
+        assert retained.checkout_run_id == failed_run_id
+        assert retained.checked_out_at == failed_snapshot.checked_out_at
+        assert retained.assignee_id == failed_snapshot.assignee_id
+        assert retained.lock_version == failed_snapshot.lock_version
+
+        # Next re-drive tick retries cancelling the active run and moves its issue back to :todo.
+        assert :ok = GoalRuns.tick_all(now)
+        assert Repo.get!(HeartbeatEngine.Run, failed_run_id).status == "cancelled"
+        retried = Issues.get_issue!(failed_snapshot.id)
+        assert retried.status == :todo
+        assert retried.checkout_run_id == nil
+        assert retried.checked_out_at == nil
+        assert retried.assignee_id == failed_snapshot.assignee_id
+        assert retried.lock_version > failed_snapshot.lock_version
+      after
+        if Process.alive?(seen), do: Elixir.Agent.stop(seen)
+      end
+    end
+  end
+
   defp tick_now, do: DateTime.utc_now() |> DateTime.truncate(:second)
   defp tick_ago(now, minutes), do: DateTime.add(now, -minutes * 60, :second)
 
