@@ -2192,6 +2192,7 @@ defmodule Cympho.GoalRuns do
   @tick_budget_stop_prefix "Budget hard stop"
   @tick_stall_seconds 180 * 60
   @tick_zero_progress_stop 2
+  @tick_warning_percent 80
 
   @doc """
   One tick of one open run: spec 5.5 steps in order; the first match ends the
@@ -2308,14 +2309,14 @@ defmodule Cympho.GoalRuns do
       Decimal.gte?(usage.spent, run.spend_limit_usd) -> tick_finish(run, :spend_limit)
       usage.runs >= run.max_runs -> tick_finish(run, :run_limit)
       run.status == :paused -> :ok
-      true -> tick_progress(run, now)
+      true -> tick_progress(run, usage, now)
     end
   end
 
   # Step 8, bounded recovery (part 5, which can skip or end the run itself).
-  # On `:ok`, reload from the database before checking zero-progress cycles or
-  # stall time (contract C.5, D9).
-  defp tick_progress(run, now) do
+  # On `:ok`, reload from the database before checking zero-progress cycles,
+  # stall time, or the 80 % warning (contract C.5, D9).
+  defp tick_progress(run, usage, now) do
     case Cympho.GoalRuns.auto_resume(run, now) do
       :skipped ->
         :ok
@@ -2326,7 +2327,7 @@ defmodule Cympho.GoalRuns do
       :ok ->
         case Repo.get(GoalRun, run.id) do
           %GoalRun{status: :running} = fresh ->
-            tick_after_resume(fresh, now)
+            tick_after_resume(fresh, usage, now)
 
           _ ->
             :ok
@@ -2335,17 +2336,17 @@ defmodule Cympho.GoalRuns do
   end
 
   # Step 9, two seeds in a row with nothing new.
-  defp tick_after_resume(run, now) do
+  defp tick_after_resume(run, usage, now) do
     if run.zero_progress_cycles >= @tick_zero_progress_stop,
       do: tick_finish(run, :stalled, expected: tick_expected(run)),
-      else: tick_stall_clock(run, now)
+      else: tick_stall_clock(run, usage, now)
   end
 
   # Step 10. 180 minutes with no completed agent run on a goal task. The
   # reason costs a look-up, so a task that finished meanwhile is looked for
   # once more, last, right before the ending; if there is one, this tick
   # does nothing and the next tick moves the clock.
-  defp tick_stall_clock(run, now) do
+  defp tick_stall_clock(run, usage, now) do
     case tick_idle_since(run, now) do
       {:ok, run, idle_since} ->
         if DateTime.diff(now, idle_since, :second) > @tick_stall_seconds do
@@ -2355,7 +2356,7 @@ defmodule Cympho.GoalRuns do
             do: :ok,
             else: tick_finish(run, reason, expected: tick_expected(run))
         else
-          :ok
+          tick_warn(run, usage, now)
         end
 
       :stale ->
@@ -2415,6 +2416,44 @@ defmodule Cympho.GoalRuns do
   # A memory denial in the last 10 minutes names the stall `no_capacity`.
   defp tick_stall_reason do
     if memory_denied?(Cympho.RuntimeAdmission.snapshot()), do: :no_capacity, else: :stalled
+  end
+
+  # Step 11. At most once per run, when a tick sees the run at or above 80 %
+  # of the spend or the run limit while it is running. Claims warned_at only
+  # while status is :running and warned_at is nil. The page refresh goes
+  # through part 1's `effect/3`, so a failed broadcast is logged and the
+  # separate warning attempt still runs (contract B.2, C.5, D9).
+  defp tick_warn(%GoalRun{status: :running, warned_at: nil} = run, usage, now) do
+    if tick_near_limit?(run, usage) do
+      {count, _} =
+        from(r in GoalRun,
+          where: r.id == ^run.id and r.status == ^:running and is_nil(r.warned_at)
+        )
+        |> Repo.update_all(set: [warned_at: now])
+
+      if count == 1 do
+        effect(run, :broadcast, fn ->
+          Cympho.PubSubGuard.company_broadcast(
+            run.company_id,
+            "goal_runs",
+            {:goal_run_changed, run.id}
+          )
+        end)
+
+        alert_near_limit_if_running(run, usage)
+      end
+    end
+
+    :ok
+  end
+
+  defp tick_warn(_run, _usage, _now), do: :ok
+
+  defp tick_near_limit?(run, usage) do
+    Decimal.gte?(
+      Decimal.mult(usage.spent, 100),
+      Decimal.mult(run.spend_limit_usd, @tick_warning_percent)
+    ) or usage.runs * 100 >= run.max_runs * @tick_warning_percent
   end
 
   defp tick_put_idle_since(run, at) do
@@ -2522,6 +2561,61 @@ defmodule Cympho.GoalRuns do
       )
 
       :ok
+  end
+
+  # The text is built first, from the figures the tick decided on. The run
+  # row is then locked FOR UPDATE only for the hand-over, so a run the
+  # locked check finds ended or paused gets no warning (D9).
+  defp alert_near_limit_if_running(%GoalRun{id: run_id, company_id: company_id} = run, usage) do
+    {subject, body} = alert_near_limit_message(run, usage)
+
+    Repo.transaction(fn ->
+      case from(r in GoalRun, where: r.id == ^run_id, lock: "FOR UPDATE") |> Repo.one() do
+        %GoalRun{status: :running} = fresh -> alert_send(fresh, subject, body)
+        _ -> :ok
+      end
+    end)
+
+    :ok
+  rescue
+    error ->
+      Logger.warning("GoalRuns: could not send the 80 percent warning",
+        component: "goal_runs",
+        company_id: company_id,
+        goal_run_id: run_id,
+        error: Exception.message(error)
+      )
+
+      :ok
+  catch
+    :exit, reason ->
+      Logger.warning("GoalRuns: 80 percent warning exited",
+        component: "goal_runs",
+        company_id: company_id,
+        goal_run_id: run_id,
+        error: inspect(reason)
+      )
+
+      :ok
+  end
+
+  defp alert_near_limit_message(%GoalRun{} = run, usage) do
+    url = CymphoWeb.Endpoint.url() <> "/goals/#{run.goal_id}/run"
+
+    body =
+      Enum.join(
+        [
+          alert_title_line(run),
+          alert_usage_line(run, usage),
+          "It stops at the first of: goal met, " <>
+            "#{CymphoWeb.Format.money(run.spend_limit_usd)} spent, " <>
+            "#{run.max_runs} runs, #{Calendar.strftime(run.stop_on, "%a %-d %b")}.",
+          "Open the control room: #{url}"
+        ],
+        "\n"
+      )
+
+    {"A hands-off run is near a limit", body}
   end
 
   # Members of the run's company with an enabled channel that allows the

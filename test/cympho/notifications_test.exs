@@ -112,6 +112,8 @@ defmodule Cympho.NotificationsGoalRunTest do
     Users
   }
 
+  alias Cympho.GoalRuns.GoalRun
+
   setup do
     ctx = GoalRunsFixtures.mission_company!(budget_monthly_cents: 200_000)
     Users.ensure_default_prefs(ctx.user.id)
@@ -432,6 +434,807 @@ defmodule Cympho.NotificationsGoalRunTest do
 
       assert log =~ "could not send the run-ended alert"
       refute_received {:notify_enqueued, _, _}
+    end
+  end
+
+  describe "the 80 % warning" do
+    test "80 % of the spend limit delivers one warning email and stays silent on stale re-ticks",
+         ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      control_room_url = "#{CymphoWeb.Endpoint.url()}/goals/#{ctx.goal.id}/run"
+
+      test_pid = self()
+      user_id = ctx.user.id
+
+      run =
+        GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{
+          spend_limit_usd: Decimal.new("10"),
+          last_ticked_at: DateTime.add(now, -1, :second)
+        })
+
+      task = GoalRunsFixtures.goal_task!(ctx.company, ctx.goal)
+      GoalRunsFixtures.spend!(task, ctx.ceo, "8")
+      run_id = run.id
+      goal_id = ctx.goal.id
+      :ok = GoalRuns.subscribe(ctx.company.id)
+
+      with_mocks([
+        {Cympho.PubSubGuard, [:passthrough],
+         [
+           company_broadcast: fn
+             company_id, "goal_runs", {:goal_run_changed, ^run_id} = msg ->
+               result = :meck.passthrough([company_id, "goal_runs", msg])
+               GoalRunsFixtures.spend!(task, ctx.ceo, "1")
+               result
+
+             company_id, suffix, msg ->
+               :meck.passthrough([company_id, suffix, msg])
+           end
+         ]},
+        {Notifications, [:passthrough],
+         [
+           notify_async: fn subject, body, target_user_id, metadata ->
+             {:ok, pid} = :meck.passthrough([subject, body, target_user_id, metadata])
+
+             on_exit(fn ->
+               ref = Process.monitor(pid)
+               assert_receive {:DOWN, ^ref, :process, ^pid, reason}, 10_000
+               assert reason in [:normal, :noproc]
+             end)
+
+             send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+             {:ok, pid}
+           end
+         ]}
+      ]) do
+        assert :ok = GoalRuns.tick(run, now)
+      end
+
+      assert_received {:notify_enqueued, ^user_id, "A hands-off run is near a limit",
+                       warning_body,
+                       %{type: "goal_run_ended", goal_run_id: ^run_id, goal_id: ^goal_id}}
+
+      refute_received {:notify_enqueued, _, _, _, _}
+      body = assert_email(ctx.user, "A hands-off run is near a limit")
+      date = Calendar.strftime(run.stop_on, "%a %-d %b")
+
+      expected_body =
+        Enum.join(
+          [
+            "#{ctx.company.name}: #{ctx.goal.title}",
+            "Recorded spend $8 of $10 and used 0 of 400 runs.",
+            "It stops at the first of: goal met, $10 spent, 400 runs, #{date}.",
+            "Open the control room: #{control_room_url}"
+          ],
+          "\n"
+        )
+
+      assert body == expected_body
+      assert warning_body == expected_body
+      assert_receive {:goal_run_changed, ^run_id}
+      assert Decimal.equal?(GoalRuns.usage(run).spent, Decimal.new("9"))
+
+      warned = Repo.get!(GoalRun, run.id)
+      assert warned.status == :running
+      assert warned.warned_at == now
+
+      with_mock Notifications, [:passthrough],
+        notify_async: fn subject, body, target_user_id, metadata ->
+          send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+          {:ok, self()}
+        end do
+        # Both the original stale `run` (`warned_at: nil`) and a stale struct with matching
+        # `last_ticked_at` produce zero additional enqueues.
+        assert :ok = GoalRuns.tick(run, now)
+        assert :ok = GoalRuns.tick(%{run | last_ticked_at: now}, now)
+        later = DateTime.add(now, 60, :second)
+        assert :ok = GoalRuns.tick(Repo.get!(GoalRun, run_id), later)
+        fresh = Repo.get!(GoalRun, run_id)
+        assert fresh.last_ticked_at == later
+        assert fresh.warned_at == now
+        refute_received {:notify_enqueued, _, _, _, _}
+        refute_received {:goal_run_changed, _}
+      end
+    end
+
+    test "a concurrent warned_at claim keeps its timestamp and sends nothing", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      earlier = DateTime.add(now, -5, :second)
+      test_pid = self()
+      run = GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{spend_limit_usd: Decimal.new(10)})
+      task = GoalRunsFixtures.goal_task!(ctx.company, ctx.goal)
+      GoalRunsFixtures.spend!(task, ctx.ceo, "8")
+      :ok = GoalRuns.subscribe(ctx.company.id)
+
+      with_mocks([
+        {GoalRuns, [:passthrough],
+         [
+           provider_wait_until: fn r, _now ->
+             Repo.update!(Ecto.Changeset.change(Repo.get!(GoalRun, r.id), warned_at: earlier))
+             send(test_pid, :warn_claim_raced)
+             nil
+           end
+         ]},
+        {Notifications, [:passthrough],
+         [
+           notify_async: fn subject, body, user_id, metadata ->
+             send(test_pid, {:notify_enqueued, user_id, subject, body, metadata})
+             {:ok, self()}
+           end
+         ]}
+      ]) do
+        assert :ok = GoalRuns.tick(run, now)
+      end
+
+      assert_received :warn_claim_raced
+      assert Repo.get!(GoalRun, run.id).warned_at == earlier
+      refute_received {:goal_run_changed, _}
+      refute_received {:notify_enqueued, _, _, _, _}
+    end
+
+    test "80 % of the run limit enqueues once for allowed recipients and ignores disabled ones",
+         ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      test_pid = self()
+      user_id = ctx.user.id
+      eligible = member!(ctx.company, "eligible")
+      Users.ensure_default_prefs(eligible.id)
+      {:ok, _} = Users.upsert_notification_pref(eligible.id, "telegram", %{enabled: true})
+      slug = "other-#{System.unique_integer([:positive])}"
+      {:ok, other} = Companies.create_company(%{name: "Other", slug: slug})
+      outsider = member!(other, "eligible-elsewhere")
+      Users.ensure_default_prefs(outsider.id)
+
+      run =
+        GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{
+          started_by_user_id: ctx.user.id,
+          max_runs: 5,
+          spend_limit_usd: Decimal.new("1000"),
+          started_at: DateTime.add(now, -3600, :second)
+        })
+
+      run_id = run.id
+      task = GoalRunsFixtures.goal_task!(ctx.company, ctx.goal)
+      at = task.inserted_at
+
+      for _ <- 1..4,
+          do: GoalRunsFixtures.agent_run!(ctx.ceo, task, %{started_at: at, completed_at: at})
+
+      GoalRunsFixtures.spend!(task, ctx.ceo, "3.68")
+      :ok = GoalRuns.subscribe(ctx.company.id)
+
+      subject = "A hands-off run is near a limit"
+      metadata = %{type: "goal_run_ended", goal_run_id: run.id, goal_id: ctx.goal.id}
+      date = Calendar.strftime(run.stop_on, "%a %-d %b")
+
+      body =
+        Enum.join(
+          [
+            "#{ctx.company.name}: #{ctx.goal.title}",
+            "Recorded spend $3.68 of $1,000 and used 4 of 5 runs.",
+            "It stops at the first of: goal met, $1,000 spent, 5 runs, #{date}.",
+            "Open the control room: #{CymphoWeb.Endpoint.url()}/goals/#{ctx.goal.id}/run"
+          ],
+          "\n"
+        )
+
+      tag = make_ref()
+      on_exit(fn -> :telemetry.detach(tag) end)
+
+      :ok =
+        :telemetry.attach(
+          tag,
+          [:cympho, :repo, :query],
+          fn _, _, meta, _ ->
+            if self() == test_pid and meta[:source] == "goal_runs" and
+                 Regex.match?(~r/^SELECT\b.*\bFOR UPDATE\b/s, meta.query) do
+              send(test_pid, {tag, :locked})
+            end
+          end,
+          nil
+        )
+
+      with_mock Notifications, [:passthrough],
+        notify_async: fn s, b, user_id, m ->
+          send(test_pid, {tag, {:enqueue, Repo.in_transaction?(), user_id, s, b, m}})
+          {:ok, self()}
+        end do
+        assert :ok = GoalRuns.tick(run, now)
+        # Select by tag alone: an enqueue before the lock must not be skipped over.
+        assert_received {^tag, first}
+        assert first == :locked
+
+        for id <- [user_id, eligible.id] do
+          assert_received {^tag, {:enqueue, true, ^id, ^subject, ^body, ^metadata}}
+        end
+
+        refute_received {^tag, {:enqueue, _, _, _, _, _}}
+        assert_receive {:goal_run_changed, ^run_id}
+        warned = Repo.get!(GoalRun, run_id)
+        assert warned.status == :running
+        assert warned.warned_at == now
+
+        later = DateTime.add(now, 60, :second)
+        assert :ok = GoalRuns.tick(warned, later)
+        fresh = Repo.get!(GoalRun, run_id)
+        assert fresh.last_ticked_at == later
+        assert fresh.warned_at == now
+        refute_received {^tag, {:enqueue, _, _, _, _, _}}
+        refute_received {:goal_run_changed, _}
+      end
+    end
+
+    test "under 80 % nothing is claimed or enqueued", ctx do
+      test_pid = self()
+      user_id = ctx.user.id
+      task = GoalRunsFixtures.goal_task!(ctx.company, ctx.goal)
+      prior_start = task.inserted_at
+      prior_end = DateTime.add(prior_start, 1, :second)
+      start = DateTime.add(prior_end, 1, :second)
+      now = DateTime.add(start, 1, :second)
+
+      GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{
+        status: :ended,
+        stop_reason: :owner_stopped,
+        started_at: prior_start,
+        idle_since: prior_start,
+        last_ticked_at: prior_end,
+        ended_at: prior_end,
+        acknowledged_at: start,
+        inserted_at: prior_start,
+        updated_at: start
+      })
+
+      # This goal's lifetime spend crosses 80 %; the new run's own spend does not.
+      GoalRunsFixtures.spend!(task, ctx.ceo, "0.02")
+      |> Ecto.Changeset.change(inserted_at: prior_end, updated_at: prior_end)
+      |> Repo.update!()
+
+      run =
+        GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{
+          started_at: start,
+          idle_since: start,
+          last_ticked_at: start,
+          inserted_at: start,
+          updated_at: start,
+          spend_limit_usd: Decimal.new("10")
+        })
+
+      run_id = run.id
+
+      GoalRunsFixtures.spend!(task, ctx.ceo, "7.99")
+      |> Ecto.Changeset.change(inserted_at: now, updated_at: now)
+      |> Repo.update!()
+
+      :ok = GoalRuns.subscribe(ctx.company.id)
+
+      with_mock Notifications, [:passthrough],
+        notify_async: fn subject, body, target_user_id, metadata ->
+          send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+          {:ok, self()}
+        end do
+        assert :ok = GoalRuns.tick(run, now)
+        fresh = Repo.get!(GoalRun, run_id)
+        assert fresh.status == :running
+        assert is_nil(fresh.warned_at)
+        refute_received {:notify_enqueued, _, _, _, _}
+        refute_received {:goal_run_changed, _}
+
+        later = DateTime.add(now, 60, :second)
+
+        GoalRunsFixtures.spend!(task, ctx.ceo, "0.02")
+        |> Ecto.Changeset.change(inserted_at: later, updated_at: later)
+        |> Repo.update!()
+
+        assert :ok = GoalRuns.tick(fresh, later)
+
+        assert_received {:notify_enqueued, ^user_id, "A hands-off run is near a limit", _,
+                         %{goal_run_id: ^run_id}}
+
+        refute_received {:notify_enqueued, _, _, _, _}
+        assert_receive {:goal_run_changed, ^run_id}
+        refute_received {:goal_run_changed, _}
+        assert Repo.get!(GoalRun, run_id).warned_at == later
+      end
+    end
+
+    test "a jump past 80 % of runs warns once even if spend crosses next", ctx do
+      task = GoalRunsFixtures.goal_task!(ctx.company, ctx.goal)
+      now = task.inserted_at
+      later = DateTime.add(now, 60, :second)
+      test_pid = self()
+      user_id = ctx.user.id
+
+      run =
+        GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{
+          started_at: DateTime.add(now, -3600, :second),
+          max_runs: 6,
+          spend_limit_usd: Decimal.new("10")
+        })
+
+      run_id = run.id
+
+      for _ <- 1..4,
+          do: GoalRunsFixtures.agent_run!(ctx.ceo, task, %{started_at: now, completed_at: now})
+
+      :ok = GoalRuns.subscribe(ctx.company.id)
+
+      with_mock Notifications, [:passthrough],
+        notify_async: fn subject, body, target_user_id, metadata ->
+          send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+          {:ok, self()}
+        end do
+        assert :ok = GoalRuns.tick(run, now)
+        fresh = Repo.get!(GoalRun, run_id)
+        assert is_nil(fresh.warned_at)
+        refute_received {:goal_run_changed, _}
+        refute_received {:notify_enqueued, _, _, _, _}
+
+        GoalRunsFixtures.agent_run!(ctx.ceo, task, %{started_at: now, completed_at: later})
+        assert :ok = GoalRuns.tick(fresh, later)
+
+        assert_received {:notify_enqueued, ^user_id, "A hands-off run is near a limit", _,
+                         %{goal_run_id: ^run_id}}
+
+        refute_received {:notify_enqueued, _, _, _, _}
+        assert_receive {:goal_run_changed, ^run_id}
+        warned = Repo.get!(GoalRun, run_id)
+        assert warned.warned_at == later
+
+        third = DateTime.add(later, 60, :second)
+
+        GoalRunsFixtures.spend!(task, ctx.ceo, "8.01")
+        |> Ecto.Changeset.change(inserted_at: third, updated_at: third)
+        |> Repo.update!()
+
+        assert :ok = GoalRuns.tick(warned, third)
+        fresh = Repo.get!(GoalRun, run_id)
+        assert fresh.last_ticked_at == third
+        assert fresh.warned_at == later
+        refute_received {:goal_run_changed, _}
+        refute_received {:notify_enqueued, _, _, _, _}
+      end
+    end
+
+    test "runs warn from exactly 80 %, only this run is claimed, and the text keeps the tick's figures",
+         ctx do
+      task = GoalRunsFixtures.goal_task!(ctx.company, ctx.goal)
+      now = task.inserted_at
+      later = DateTime.add(now, 60, :second)
+      test_pid = self()
+      user_id = ctx.user.id
+      other = GoalRunsFixtures.mission_company!()
+      other_run = GoalRunsFixtures.goal_run!(other.company, other.goal)
+
+      run =
+        GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{
+          started_at: DateTime.add(now, -3600, :second),
+          max_runs: 24,
+          stop_on: ~U[2099-01-05 12:00:00Z]
+        })
+
+      run_id = run.id
+
+      for _ <- 1..19,
+          do: GoalRunsFixtures.agent_run!(ctx.ceo, task, %{started_at: now, completed_at: now})
+
+      GoalRunsFixtures.spend!(task, ctx.ceo, "8")
+      :ok = GoalRuns.subscribe(ctx.company.id)
+
+      # Each tick's provider look-up comes after the tick read its usage; it records one more dollar.
+      with_mocks([
+        {GoalRuns, [:passthrough],
+         [
+           provider_wait_until: fn _r, _now ->
+             GoalRunsFixtures.spend!(task, ctx.ceo, "1")
+             nil
+           end
+         ]},
+        {Notifications, [:passthrough],
+         [
+           notify_async: fn subject, body, target_user_id, metadata ->
+             send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+             {:ok, self()}
+           end
+         ]}
+      ]) do
+        # 19 of 24 runs is 79.2 %: no claim.
+        assert :ok = GoalRuns.tick(run, now)
+        fresh = Repo.get!(GoalRun, run_id)
+        assert is_nil(fresh.warned_at)
+        refute_received {:goal_run_changed, _}
+        refute_received {:notify_enqueued, _, _, _, _}
+
+        # 20 of 24 runs is 83.3 %: one warning, with the $9 this tick read.
+        GoalRunsFixtures.agent_run!(ctx.ceo, task, %{started_at: now, completed_at: later})
+        assert :ok = GoalRuns.tick(fresh, later)
+      end
+
+      body =
+        Enum.join(
+          [
+            "#{ctx.company.name}: #{ctx.goal.title}",
+            "Recorded spend $9 of $1,500 and used 20 of 24 runs.",
+            "It stops at the first of: goal met, $1,500 spent, 24 runs, Mon 5 Jan.",
+            "Open the control room: #{CymphoWeb.Endpoint.url()}/goals/#{ctx.goal.id}/run"
+          ],
+          "\n"
+        )
+
+      assert_received {:notify_enqueued, ^user_id, "A hands-off run is near a limit", ^body,
+                       %{goal_run_id: ^run_id}}
+
+      refute_received {:notify_enqueued, _, _, _, _}
+      assert_receive {:goal_run_changed, ^run_id}
+      assert Repo.get!(GoalRun, run_id).warned_at == later
+      assert is_nil(Repo.get!(GoalRun, other_run.id).warned_at)
+      assert Decimal.equal?(GoalRuns.usage(run).spent, Decimal.new("10"))
+    end
+
+    test "a stale running input cannot warn after a finish", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      test_pid = self()
+      user_id = ctx.user.id
+      run = GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{spend_limit_usd: Decimal.new(10)})
+      run_id = run.id
+      GoalRunsFixtures.spend!(GoalRunsFixtures.goal_task!(ctx.company, ctx.goal), ctx.ceo, "8")
+
+      with_mock Notifications, [:passthrough],
+        notify_async: fn subject, body, target_user_id, metadata ->
+          send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+          {:ok, self()}
+        end do
+        assert {:ok, _} = GoalRuns.finish(run, :owner_stopped)
+
+        assert_received {:notify_enqueued, ^user_id, "Hands-off run ended: Stopped by you", _,
+                         %{goal_run_id: ^run_id}}
+
+        :ok = GoalRuns.subscribe(ctx.company.id)
+        assert :ok = GoalRuns.tick(run, now)
+        refute_received {:notify_enqueued, _, _, _, _}
+      end
+
+      refute_received {:goal_run_changed, _}
+      assert is_nil(Repo.get!(GoalRun, run_id).warned_at)
+    end
+
+    test "finish after the running reread prevents the warning claim", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      test_pid = self()
+      user_id = ctx.user.id
+      run = GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{spend_limit_usd: Decimal.new(10)})
+      run_id = run.id
+      GoalRunsFixtures.spend!(GoalRunsFixtures.goal_task!(ctx.company, ctx.goal), ctx.ceo, "8")
+      :ok = GoalRuns.subscribe(ctx.company.id)
+
+      with_mocks([
+        {GoalRuns, [:passthrough],
+         [
+           provider_wait_until: fn r, _now ->
+             {:ok, _} =
+               Task.async(fn -> GoalRuns.finish(r.id, :owner_stopped) end) |> Task.await()
+
+             nil
+           end
+         ]},
+        {Notifications, [:passthrough],
+         [
+           notify_async: fn subject, body, target_user_id, metadata ->
+             send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+             {:ok, self()}
+           end
+         ]}
+      ]) do
+        assert :ok = GoalRuns.tick(run, now)
+      end
+
+      fresh = Repo.get!(GoalRun, run_id)
+      assert fresh.status == :ended
+      assert is_nil(fresh.warned_at)
+      assert_receive {:goal_run_changed, ^run_id}
+      refute_received {:goal_run_changed, _}
+
+      assert_received {:notify_enqueued, ^user_id, "Hands-off run ended: Stopped by you", _,
+                       %{goal_run_id: ^run_id}}
+
+      refute_received {:notify_enqueued, _, _, _, _}
+    end
+
+    test "warning is skipped if finish wins before claim or between claim and locked check",
+         ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      test_pid = self()
+      user_id = ctx.user.id
+      run = GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{spend_limit_usd: Decimal.new(10)})
+      run_id = run.id
+      GoalRunsFixtures.spend!(GoalRunsFixtures.goal_task!(ctx.company, ctx.goal), ctx.ceo, "8")
+      :ok = GoalRuns.subscribe(ctx.company.id)
+      fired = make_ref()
+
+      try do
+        with_mocks([
+          {Cympho.PubSubGuard, [:passthrough],
+           [
+             company_broadcast: fn
+               company_id, "goal_runs", {:goal_run_changed, ^run_id} = msg ->
+                 result = :meck.passthrough([company_id, "goal_runs", msg])
+
+                 unless Process.put(fired, true) do
+                   row = Repo.get!(GoalRun, run_id)
+                   send(test_pid, {:before_finish, row.status, row.warned_at})
+                   {:ok, _} = GoalRuns.finish(run_id, :owner_stopped)
+                 end
+
+                 result
+
+               company_id, suffix, msg ->
+                 :meck.passthrough([company_id, suffix, msg])
+             end
+           ]},
+          {Notifications, [:passthrough],
+           [
+             notify_async: fn subject, body, target_user_id, metadata ->
+               send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+               {:ok, self()}
+             end
+           ]}
+        ]) do
+          assert :ok = GoalRuns.tick(run, now)
+        end
+      after
+        Process.delete(fired)
+      end
+
+      assert_received {:before_finish, :running, ^now}
+      ended = Repo.get!(GoalRun, run_id)
+      assert ended.status == :ended
+      assert ended.warned_at == now
+      assert_receive {:goal_run_changed, ^run_id}
+      assert_receive {:goal_run_changed, ^run_id}
+      refute_received {:goal_run_changed, _}
+
+      assert_received {:notify_enqueued, ^user_id, "Hands-off run ended: Stopped by you", _,
+                       %{goal_run_id: ^run_id}}
+
+      refute_received {:notify_enqueued, _, _, _, _}
+    end
+
+    test "Pause after the running reread prevents the warning claim", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      test_pid = self()
+      run = GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{spend_limit_usd: Decimal.new(10)})
+      run_id = run.id
+      GoalRunsFixtures.spend!(GoalRunsFixtures.goal_task!(ctx.company, ctx.goal), ctx.ceo, "8")
+      :ok = GoalRuns.subscribe(ctx.company.id)
+
+      with_mocks([
+        {GoalRuns, [:passthrough],
+         [
+           provider_wait_until: fn r, _now ->
+             {:ok, _} = Task.async(fn -> GoalRuns.pause(r, ctx.user) end) |> Task.await()
+             nil
+           end
+         ]},
+        {Notifications, [:passthrough],
+         [
+           notify_async: fn subject, body, target_user_id, metadata ->
+             send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+             {:ok, self()}
+           end
+         ]}
+      ]) do
+        assert :ok = GoalRuns.tick(run, now)
+      end
+
+      paused = Repo.get!(GoalRun, run_id)
+      assert paused.status == :paused
+      assert is_nil(paused.warned_at)
+      assert_receive {:goal_run_changed, ^run_id}
+      refute_received {:goal_run_changed, _}
+      refute_received {:notify_enqueued, _, _, _, _}
+    end
+
+    test "Pause after the warning claim suppresses the hand-over", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      test_pid = self()
+      run = GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{spend_limit_usd: Decimal.new(10)})
+      run_id = run.id
+      GoalRunsFixtures.spend!(GoalRunsFixtures.goal_task!(ctx.company, ctx.goal), ctx.ceo, "8")
+      :ok = GoalRuns.subscribe(ctx.company.id)
+      fired = make_ref()
+
+      try do
+        with_mocks([
+          {Cympho.PubSubGuard, [:passthrough],
+           [
+             company_broadcast: fn
+               company_id, "goal_runs", {:goal_run_changed, ^run_id} = msg ->
+                 result = :meck.passthrough([company_id, "goal_runs", msg])
+
+                 unless Process.put(fired, true) do
+                   {:ok, _} = GoalRuns.pause(run, ctx.user)
+                 end
+
+                 result
+
+               company_id, suffix, msg ->
+                 :meck.passthrough([company_id, suffix, msg])
+             end
+           ]},
+          {Notifications, [:passthrough],
+           [
+             notify_async: fn subject, body, target_user_id, metadata ->
+               send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+               {:ok, self()}
+             end
+           ]}
+        ]) do
+          assert :ok = GoalRuns.tick(run, now)
+        end
+      after
+        Process.delete(fired)
+      end
+
+      paused = Repo.get!(GoalRun, run_id)
+      assert paused.status == :paused
+      assert paused.warned_at == now
+      assert_receive {:goal_run_changed, ^run_id}
+      assert_receive {:goal_run_changed, ^run_id}
+      refute_received {:goal_run_changed, _}
+      refute_received {:notify_enqueued, _, _, _, _}
+    end
+
+    test "warning exceptions and exits do not stop the run broadcast or fail tick/2", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      :ok = GoalRuns.subscribe(ctx.company.id)
+      task = GoalRunsFixtures.goal_task!(ctx.company, ctx.goal)
+      run = GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{spend_limit_usd: Decimal.new(10)})
+      run_id = run.id
+      GoalRunsFixtures.spend!(task, ctx.ceo, "8")
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          with_mock Notifications, [:passthrough],
+            notify_async: fn _subject, _body, _user_id, _metadata -> raise "boom" end do
+            assert :ok = GoalRuns.tick(run, now)
+          end
+        end)
+
+      assert log =~ "GoalRuns: could not enqueue a run alert"
+      refute log =~ "could not send the 80 percent warning"
+      assert_receive {:goal_run_changed, ^run_id}
+      refute_received {:goal_run_changed, _}
+      warned = Repo.get!(GoalRun, run_id)
+      assert warned.status == :running
+      assert warned.warned_at == now
+    end
+
+    test "an exit building the warning does not undo its broadcast or claim", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      test_pid = self()
+      company_id = ctx.company.id
+      goal_id = ctx.goal.id
+      :ok = GoalRuns.subscribe(company_id)
+      task = GoalRunsFixtures.goal_task!(ctx.company, ctx.goal)
+      run = GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{spend_limit_usd: Decimal.new(10)})
+      run_id = run.id
+      GoalRunsFixtures.spend!(task, ctx.ceo, "8")
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          with_mocks([
+            {Cympho.Goals, [:passthrough],
+             [get_company_goal: fn ^company_id, ^goal_id -> exit(:boom) end]},
+            {Notifications, [:passthrough],
+             [
+               notify_async: fn subject, body, user_id, metadata ->
+                 send(test_pid, {:notify_enqueued, user_id, subject, body, metadata})
+                 {:ok, self()}
+               end
+             ]}
+          ]) do
+            assert :ok = GoalRuns.tick(run, now)
+          end
+        end)
+
+      assert log =~ "GoalRuns: 80 percent warning exited"
+      assert_receive {:goal_run_changed, ^run_id}
+      refute_received {:goal_run_changed, _}
+      assert Repo.get!(GoalRun, run_id).warned_at == now
+      refute_received {:notify_enqueued, _, _, _, _}
+    end
+
+    test "an exception building the warning is logged outside the lock and keeps its claim and refresh",
+         ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      test_pid = self()
+      :ok = GoalRuns.subscribe(ctx.company.id)
+      task = GoalRunsFixtures.goal_task!(ctx.company, ctx.goal)
+      run = GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{spend_limit_usd: Decimal.new(10)})
+      run_id = run.id
+      GoalRunsFixtures.spend!(task, ctx.ceo, "8")
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          with_mocks([
+            {Cympho.Goals, [:passthrough],
+             [
+               get_company_goal: fn _company_id, _goal_id ->
+                 send(test_pid, {:building, Repo.in_transaction?()})
+                 raise "boom"
+               end
+             ]},
+            {Notifications, [:passthrough],
+             [
+               notify_async: fn subject, body, user_id, metadata ->
+                 send(test_pid, {:notify_enqueued, user_id, subject, body, metadata})
+                 {:ok, self()}
+               end
+             ]}
+          ]) do
+            assert :ok = GoalRuns.tick(run, now)
+          end
+        end)
+
+      assert_received {:building, false}
+      assert log =~ "GoalRuns: could not send the 80 percent warning"
+      assert_receive {:goal_run_changed, ^run_id}
+      refute_received {:goal_run_changed, _}
+      assert Repo.get!(GoalRun, run_id).warned_at == now
+      refute_received {:notify_enqueued, _, _, _, _}
+    end
+
+    test "a failed warning broadcast still hands over the warning once", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      test_pid = self()
+      user_id = ctx.user.id
+      company_id = ctx.company.id
+      task = GoalRunsFixtures.goal_task!(ctx.company, ctx.goal)
+      run = GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{spend_limit_usd: Decimal.new(10)})
+      run_id = run.id
+      GoalRunsFixtures.spend!(task, ctx.ceo, "8")
+
+      with_mocks([
+        {Cympho.PubSubGuard, [:passthrough],
+         [
+           company_broadcast: fn
+             ^company_id, "goal_runs", {:goal_run_changed, ^run_id} ->
+               send(test_pid, :warning_refresh_attempt)
+               raise "refresh unavailable"
+
+             id, suffix, msg ->
+               :meck.passthrough([id, suffix, msg])
+           end
+         ]},
+        {Notifications, [:passthrough],
+         [
+           notify_async: fn subject, body, target_user_id, metadata ->
+             send(test_pid, {:notify_enqueued, target_user_id, subject, body, metadata})
+             {:ok, self()}
+           end
+         ]}
+      ]) do
+        log = ExUnit.CaptureLog.capture_log(fn -> assert :ok = GoalRuns.tick(run, now) end)
+        assert log =~ "goal run effect failed"
+        assert_received :warning_refresh_attempt
+        refute_received :warning_refresh_attempt
+
+        assert_received {:notify_enqueued, ^user_id, "A hands-off run is near a limit", _,
+                         %{goal_run_id: ^run_id}}
+
+        refute_received {:notify_enqueued, _, _, _, _}
+        warned = Repo.get!(GoalRun, run_id)
+        assert warned.status == :running
+        assert warned.warned_at == now
+
+        later = DateTime.add(now, 60, :second)
+        assert :ok = GoalRuns.tick(warned, later)
+        fresh = Repo.get!(GoalRun, run_id)
+        assert fresh.last_ticked_at == later
+        assert fresh.warned_at == now
+        refute_received :warning_refresh_attempt
+        refute_received {:notify_enqueued, _, _, _, _}
+      end
     end
   end
 
