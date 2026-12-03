@@ -6251,6 +6251,502 @@ defmodule Cympho.GoalRunsTest do
   end
 
   defp resume_minutes_ago(now, minutes), do: DateTime.add(now, -minutes * 60, :second)
+
+  describe "tick/2" do
+    import Cympho.GoalRunsFixtures
+
+    alias Cympho.{Goals, GoalRuns}
+    alias Cympho.GoalRuns.GoalRun
+
+    test "writes last_ticked_at and keeps the stall clock between close ticks", ctx do
+      now = tick_now()
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: tick_ago(now, 90),
+          last_ticked_at: DateTime.add(now, -600, :second),
+          idle_since: tick_ago(now, 30)
+        })
+
+      assert :ok = GoalRuns.tick(run, now)
+
+      ticked = Repo.get!(GoalRun, run.id)
+      assert ticked.status == :running
+      assert ticked.last_ticked_at == now
+      assert ticked.idle_since == tick_ago(now, 30)
+    end
+
+    test "a gap of more than 10 minutes since the last tick restarts the stall clock", ctx do
+      now = tick_now()
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: tick_ago(now, 90),
+          last_ticked_at: DateTime.add(now, -601, :second),
+          idle_since: tick_ago(now, 30)
+        })
+
+      assert :ok = GoalRuns.tick(run, now)
+
+      ticked = Repo.get!(GoalRun, run.id)
+      assert ticked.last_ticked_at == now
+      assert ticked.idle_since == now
+    end
+
+    test "a first tick measures the gap from started_at, and its stale snapshot is skipped",
+         ctx do
+      now = tick_now()
+      idle = tick_ago(now, 5)
+
+      for {fixture, age, expected_idle} <- [{ctx, 600, idle}, {mission_company!(), 601, now}] do
+        run =
+          goal_run!(fixture.company, fixture.goal, %{
+            started_at: DateTime.add(now, -age, :second),
+            last_ticked_at: nil,
+            idle_since: idle
+          })
+
+        assert :ok = GoalRuns.tick(run, now)
+
+        assert %GoalRun{last_ticked_at: ^now, idle_since: ^expected_idle} =
+                 Repo.get!(GoalRun, run.id)
+
+        assert :ok = GoalRuns.tick(run, DateTime.add(now, 60, :second))
+        assert Repo.get!(GoalRun, run.id).last_ticked_at == now
+      end
+    end
+
+    test "a run past its stop date ends as :deadline", ctx do
+      task = goal_task!(ctx.company, ctx.goal)
+      now = tick_now()
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: tick_ago(now, 90),
+          last_ticked_at: tick_ago(now, 5),
+          stop_on: now,
+          spend_limit_usd: Decimal.new("10"),
+          max_runs: 1
+        })
+
+      spend!(task, ctx.ceo, "10")
+      agent_run!(ctx.ceo, task, %{started_at: now, completed_at: now})
+
+      assert :ok = GoalRuns.tick(run, now)
+
+      assert %GoalRun{status: :ended, stop_reason: :deadline, last_ticked_at: ^now} =
+               Repo.get!(GoalRun, run.id)
+    end
+
+    test "a tick that loses its ending to another finisher returns :ok and keeps that ending",
+         ctx do
+      now = tick_now()
+      run = goal_run!(ctx.company, ctx.goal, %{started_at: tick_ago(now, 90), stop_on: now})
+
+      with_mock Companies, [:passthrough],
+        get_company!: fn id ->
+          _ = GoalRuns.finish(run.id, :owner_stopped)
+          Repo.get!(Cympho.Companies.Company, id)
+        end do
+        assert :ok = GoalRuns.tick(run, now)
+      end
+
+      assert %GoalRun{status: :ended, stop_reason: :owner_stopped} = Repo.get!(GoalRun, run.id)
+    end
+
+    test "goal spend at the limit ends as :spend_limit", ctx do
+      task = goal_task!(ctx.company, ctx.goal)
+      now = tick_now()
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: tick_ago(now, 60),
+          spend_limit_usd: Decimal.new("10"),
+          max_runs: 1
+        })
+
+      spend!(task, ctx.ceo, "10")
+      agent_run!(ctx.ceo, task, %{started_at: now, completed_at: now})
+      {:ok, paused} = GoalRuns.pause(run, ctx.user)
+
+      assert :ok = GoalRuns.tick(paused, tick_now())
+
+      assert %GoalRun{status: :ended, stop_reason: :spend_limit} = Repo.get!(GoalRun, run.id)
+    end
+
+    test "agent runs on goal tasks at the limit end as :run_limit", ctx do
+      task = goal_task!(ctx.company, ctx.goal)
+      now = tick_now()
+      run = goal_run!(ctx.company, ctx.goal, %{max_runs: 2, started_at: tick_ago(now, 60)})
+      agent_run!(ctx.ceo, task, %{started_at: now, completed_at: now})
+      agent_run!(ctx.ceo, task, %{started_at: now, completed_at: now})
+      {:ok, paused} = GoalRuns.pause(run, ctx.user)
+
+      assert :ok = GoalRuns.tick(paused, tick_now())
+
+      assert %GoalRun{status: :ended, stop_reason: :run_limit} = Repo.get!(GoalRun, run.id)
+    end
+
+    test "a running run stays open below the caps and stops at or above either cap", ctx do
+      for {fixture, spent, started, expected} <- [
+            {ctx, "9.99", 1, {:running, nil}},
+            {mission_company!(), "10", 1, {:ended, :spend_limit}},
+            {mission_company!(), "10.01", 1, {:ended, :spend_limit}},
+            {mission_company!(), "9.99", 2, {:ended, :run_limit}},
+            {mission_company!(), "9.99", 3, {:ended, :run_limit}}
+          ] do
+        task = goal_task!(fixture.company, fixture.goal)
+        now = tick_now()
+
+        run =
+          goal_run!(fixture.company, fixture.goal, %{
+            started_at: tick_ago(now, 60),
+            spend_limit_usd: Decimal.new("10"),
+            max_runs: 2
+          })
+
+        spend!(task, fixture.ceo, spent)
+
+        for _ <- 1..started do
+          agent_run!(fixture.ceo, task, %{started_at: now, completed_at: now})
+        end
+
+        assert :ok = GoalRuns.tick(run, tick_now())
+        ticked = Repo.get!(GoalRun, run.id)
+        assert {ticked.status, ticked.stop_reason} == expected
+      end
+    end
+
+    test "a goal completed or cancelled by hand ends as :owner_stopped", ctx do
+      for {fixture, status} <- [{ctx, "completed"}, {mission_company!(), "cancelled"}] do
+        run = goal_run!(fixture.company, fixture.goal)
+        {:ok, _goal} = Goals.update_goal(fixture.goal, %{status: status})
+
+        if status == "cancelled" do
+          fixture.ceo
+          |> Ecto.Changeset.change(governance_status: "terminated")
+          |> Repo.update!()
+
+          assert {:error, :not_found} = GoalRuns.ceo(fixture.company.id)
+        end
+
+        assert :ok = GoalRuns.tick(run, tick_now())
+
+        assert %GoalRun{status: :ended, stop_reason: :owner_stopped} =
+                 Repo.get!(GoalRun, run.id)
+      end
+    end
+
+    test "a company with no CEO ends as :ceo_unrecoverable", ctx do
+      now = tick_now()
+      run = goal_run!(ctx.company, ctx.goal)
+      refute ctx.ceo.status == :terminated
+
+      ctx.ceo
+      |> Ecto.Changeset.change(governance_status: "terminated")
+      |> Repo.update!()
+
+      assert :ok = GoalRuns.tick(run, now)
+
+      assert %GoalRun{status: :ended, stop_reason: :ceo_unrecoverable} =
+               Repo.get!(GoalRun, run.id)
+    end
+
+    test "a CEO terminated by status alone ends the run as :ceo_unrecoverable", ctx do
+      now = tick_now()
+      run = goal_run!(ctx.company, ctx.goal)
+
+      ctx.ceo
+      |> Ecto.Changeset.change(status: :terminated, governance_status: "active")
+      |> Repo.update!()
+
+      assert :ok = GoalRuns.tick(run, now)
+
+      assert %GoalRun{status: :ended, stop_reason: :ceo_unrecoverable} =
+               Repo.get!(GoalRun, run.id)
+    end
+
+    test "a company stopped by its own spending limit ends the run as :company_spend_limit",
+         ctx do
+      now = tick_now()
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: tick_ago(now, 60),
+          stop_on: tick_ago(now, 1)
+        })
+
+      assert {:error, :budget_blocked} =
+               Cympho.Finances.record_token_usage(%{
+                 company_id: ctx.company.id,
+                 provider: "test",
+                 model: "test",
+                 cost_usd: Decimal.new("100")
+               })
+
+      assert Cympho.Companies.get_company!(ctx.company.id).status == "paused"
+      assert :ok = GoalRuns.tick(run, now)
+
+      assert %GoalRun{status: :ended, stop_reason: :company_spend_limit} =
+               Repo.get!(GoalRun, run.id)
+    end
+
+    test "a not-active company ends the run only with no CEO or a reason that starts with the budget stop",
+         ctx do
+      budget =
+        "Budget hard stop p1: company spend 100 USD reached 100 USD. Raise or resolve the budget before resuming."
+
+      for {fixture, status, reason, ceo?, expected} <- [
+            {ctx, "paused", budget, true, {:ended, :company_spend_limit}},
+            {mission_company!(), "paused", "Paused from dashboard", false,
+             {:ended, :ceo_unrecoverable}},
+            {mission_company!(), "archived", nil, true, {:running, nil}},
+            {mission_company!(), "paused", "Owner note after a Budget hard stop", true,
+             {:running, nil}}
+          ] do
+        run = goal_run!(fixture.company, fixture.goal)
+        now = tick_now()
+
+        unless ceo? do
+          fixture.ceo |> Ecto.Changeset.change(governance_status: "terminated") |> Repo.update!()
+        end
+
+        fixture.company
+        |> Ecto.Changeset.change(status: status, paused_at: reason && now, paused_reason: reason)
+        |> Repo.update!()
+
+        assert :ok = GoalRuns.tick(run, now)
+        ticked = Repo.get!(GoalRun, run.id)
+        assert {ticked.status, ticked.stop_reason} == expected
+      end
+    end
+
+    test "a paused company with work waiting for 181 minutes is not ended", ctx do
+      waiting = goal_task!(ctx.company, ctx.goal)
+      assert waiting.status == :todo
+      now = tick_now()
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: tick_ago(now, 300),
+          idle_since: tick_ago(now, 181),
+          last_ticked_at: tick_ago(now, 5),
+          stop_on: DateTime.add(now, 1, :second),
+          spend_limit_usd: Decimal.new("10"),
+          max_runs: 1
+        })
+
+      spend!(waiting, ctx.ceo, "10")
+      agent_run!(ctx.ceo, waiting, %{status: "failed", started_at: now, completed_at: now})
+
+      ctx.company
+      |> Ecto.Changeset.change(
+        status: "paused",
+        paused_at: now,
+        paused_reason: "Paused from dashboard"
+      )
+      |> Repo.update!()
+
+      assert :ok = GoalRuns.tick(run, now)
+
+      ticked = Repo.get!(GoalRun, run.id)
+      assert ticked.status == :running
+      assert ticked.stop_reason == nil
+      assert ticked.last_ticked_at == now
+      assert ticked.idle_since == now
+
+      assert :ok = GoalRuns.tick(ticked, DateTime.add(now, 2, :second))
+
+      assert %GoalRun{status: :ended, stop_reason: :deadline} = Repo.get!(GoalRun, run.id)
+    end
+
+    test "a paused company's clock hold leaves a run changed during the tick alone", ctx do
+      now = tick_now()
+      old_idle = tick_ago(now, 30)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: tick_ago(now, 90),
+          last_ticked_at: tick_ago(now, 5),
+          idle_since: old_idle
+        })
+
+      ctx.company
+      |> Ecto.Changeset.change(
+        status: "paused",
+        paused_at: now,
+        paused_reason: "Paused from dashboard"
+      )
+      |> Repo.update!()
+
+      with_mock Companies, [:passthrough],
+        get_company!: fn id ->
+          _ = GoalRuns.pause(run, ctx.user)
+          Repo.get!(Cympho.Companies.Company, id)
+        end do
+        assert :ok = GoalRuns.tick(run, now)
+      end
+
+      assert %GoalRun{status: :paused, last_ticked_at: ^now, idle_since: ^old_idle} =
+               Repo.get!(GoalRun, run.id)
+    end
+
+    test "a paused company still ends on the stop date", ctx do
+      now = tick_now()
+      run = goal_run!(ctx.company, ctx.goal, %{started_at: tick_ago(now, 60), stop_on: now})
+
+      ctx.company
+      |> Ecto.Changeset.change(
+        status: "paused",
+        paused_at: now,
+        paused_reason: "Paused from dashboard"
+      )
+      |> Repo.update!()
+
+      assert :ok = GoalRuns.tick(run, now)
+
+      assert %GoalRun{status: :ended, stop_reason: :deadline} = Repo.get!(GoalRun, run.id)
+    end
+
+    test "a paused run still ends at its limits", ctx do
+      now = tick_now()
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          status: :paused,
+          started_at: tick_ago(now, 90),
+          paused_at: tick_ago(now, 10),
+          stop_on: tick_ago(now, 1)
+        })
+
+      assert :ok = GoalRuns.tick(run, now)
+
+      assert %GoalRun{status: :ended, stop_reason: :deadline} = Repo.get!(GoalRun, run.id)
+    end
+
+    test "a second tick with an old last_ticked_at skips an otherwise due deadline", ctx do
+      now = tick_now()
+      old_tick = tick_ago(now, 1)
+      stop_on = DateTime.add(now, 1, :second)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: tick_ago(now, 90),
+          last_ticked_at: old_tick,
+          idle_since: old_tick,
+          stop_on: stop_on
+        })
+
+      assert :ok = GoalRuns.tick(run, now)
+
+      assert %GoalRun{status: :running, last_ticked_at: ^now, idle_since: ^old_tick} =
+               Repo.get!(GoalRun, run.id)
+
+      assert :ok = GoalRuns.tick(run, stop_on)
+
+      assert %GoalRun{status: :running, last_ticked_at: ^now, stop_reason: nil} =
+               Repo.get!(GoalRun, run.id)
+    end
+
+    test "stale run snapshots after pause, resume, or changed seed count skip tick_touch", ctx do
+      now = tick_now()
+      old_tick = tick_ago(now, 20)
+      old_idle = tick_ago(now, 30)
+
+      stale =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: tick_ago(now, 90),
+          last_ticked_at: old_tick,
+          idle_since: old_idle,
+          zero_progress_cycles: 0
+        })
+
+      {:ok, paused} = GoalRuns.pause(stale, ctx.user)
+      assert :ok = GoalRuns.tick(stale, now)
+
+      reloaded = Repo.get!(GoalRun, stale.id)
+      assert reloaded.status == :paused
+      assert reloaded.last_ticked_at == paused.last_ticked_at
+      assert reloaded.idle_since == paused.idle_since
+
+      # Pause normally changes two fields together. Alter just one observed value
+      # per probe; the database row stays exactly as the real Pause wrote it.
+      for snapshot <- [
+            %{paused | status: stale.status},
+            %{paused | paused_at: tick_ago(now, 1)}
+          ] do
+        assert :ok = GoalRuns.tick(snapshot, now)
+        assert Repo.get!(GoalRun, paused.id).last_ticked_at == old_tick
+      end
+
+      {:ok, resumed} = GoalRuns.resume(paused, ctx.user)
+
+      # The pre-resume snapshot and the pre-pause snapshot with the old idle clock are stale.
+      assert :ok = GoalRuns.tick(paused, now)
+      assert :ok = GoalRuns.tick(stale, now)
+
+      after_ticks = Repo.get!(GoalRun, stale.id)
+      assert after_ticks.status == :running
+      assert after_ticks.paused_at == nil
+      assert after_ticks.last_ticked_at == resumed.last_ticked_at
+      assert after_ticks.idle_since == resumed.idle_since
+
+      # Of the five observed fields, a duplicate-only seed changes just the counter.
+      recorded = tick_record_seed!(resumed, false)
+      assert recorded.zero_progress_cycles == 1
+
+      assert :ok = GoalRuns.tick(resumed, now)
+
+      after_seed = Repo.get!(GoalRun, resumed.id)
+      assert after_seed.status == :running
+      assert after_seed.last_ticked_at == old_tick
+      assert after_seed.idle_since == resumed.idle_since
+      assert after_seed.zero_progress_cycles == recorded.zero_progress_cycles
+    end
+  end
+
+  defp tick_now, do: DateTime.utc_now() |> DateTime.truncate(:second)
+  defp tick_ago(now, minutes), do: DateTime.add(now, -minutes * 60, :second)
+
+  defp tick_record_seed!(run, new_task?) do
+    marker = Process.get(:cympho_agent_actions_defer_terminal_effects, :absent)
+    effects = HeartbeatEngine.deferred_terminal_effects_snapshot()
+    HeartbeatEngine.clear_deferred_terminal_effects()
+    Process.put(:cympho_agent_actions_defer_terminal_effects, true)
+
+    try do
+      assert {:ok, {:ok, recorded}} =
+               Repo.transaction(fn ->
+                 Repo.one!(
+                   from(c in Cympho.Companies.Company,
+                     where: c.id == ^run.company_id,
+                     lock: "FOR NO KEY UPDATE"
+                   )
+                 )
+
+                 locked =
+                   Repo.one!(
+                     from(r in GoalRun,
+                       where: r.id == ^run.id and r.company_id == ^run.company_id,
+                       lock: "FOR UPDATE"
+                     )
+                   )
+
+                 GoalRuns.record_seed(locked, new_task?)
+               end)
+
+      Process.delete(:cympho_agent_actions_defer_terminal_effects)
+      HeartbeatEngine.flush_deferred_terminal_effects()
+      recorded
+    after
+      HeartbeatEngine.restore_deferred_terminal_effects(effects)
+
+      case marker do
+        :absent -> Process.delete(:cympho_agent_actions_defer_terminal_effects)
+        value -> Process.put(:cympho_agent_actions_defer_terminal_effects, value)
+      end
+    end
+  end
 end
 
 defmodule Cympho.GoalRunsAcknowledgementLockTest do

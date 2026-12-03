@@ -2184,6 +2184,152 @@ defmodule Cympho.GoalRuns do
     end
   end
 
+  # Spec 5.5 values (judgement values, spec A49; the soak, item 1.18, decides
+  # whether any needs a config override).
+  @tick_gap_seconds 10 * 60
+  # All company-policy hard stops use this prefix, regardless of period. By
+  # spec, a manual reason beginning with the same text is classified identically.
+  @tick_budget_stop_prefix "Budget hard stop"
+
+  @doc """
+  One tick of one open run: spec 5.5 steps in order; the first match ends the
+  tick. Step 1 writes `last_ticked_at` and, when the previous tick is more
+  than 10 minutes old, restarts the stall clock (downtime is not a stall).
+  The tick never pauses or resumes the run itself. When it ends a run, part
+  1's finish effects try to stop the goal's work; if they cancel the run's
+  own planning task, that task's pending and running wakes are cancelled
+  with it (D49).
+
+  `now` is the tick's observation time. `finish/3`, `pause/2` and the
+  cleanup stamp their own wall-clock time, not `now`. Pass a run as it was
+  loaded: step 1 skips the tick when one of the five observed values no
+  longer matches the stored row.
+  """
+  @spec tick(%GoalRun{}, DateTime.t()) :: :ok
+  def tick(%GoalRun{status: status} = run, now) when status in [:running, :paused] do
+    now = DateTime.truncate(now, :second)
+
+    with {:ok, run} <- tick_touch(run, now) do
+      goal = Repo.get!(Cympho.Goals.Goal, run.goal_id)
+      company = Cympho.Companies.get_company!(run.company_id)
+
+      cond do
+        goal.status in ["completed", "cancelled"] ->
+          tick_finish(run, :owner_stopped)
+
+        ceo(run.company_id) == {:error, :not_found} ->
+          tick_finish(run, :ceo_unrecoverable)
+
+        not Cympho.Companies.active?(company) ->
+          tick_company_inactive(run, company, now)
+
+        DateTime.compare(now, run.stop_on) != :lt ->
+          tick_finish(run, :deadline)
+
+        true ->
+          tick_limits(run)
+      end
+    end
+
+    :ok
+  end
+
+  # Step 1. Writes only observed-row bookkeeping at tick entry (contract B.2,
+  # D37: failures later in the tick can leave `last_ticked_at` fresh) and
+  # returns the persisted row via RETURNING; a lost predicate skips this tick
+  # (D9). No broadcast (contract C.5).
+  defp tick_touch(%GoalRun{status: status} = run, now) when status in [:running, :paused] do
+    previous = run.last_ticked_at || run.started_at
+
+    changes =
+      if DateTime.diff(now, previous, :second) > @tick_gap_seconds,
+        do: [last_ticked_at: now, idle_since: now],
+        else: [last_ticked_at: now]
+
+    from(r in GoalRun, where: r.id == ^run.id and r.status in [:running, :paused], select: r)
+    |> tick_match_expected(tick_expected(run))
+    |> Repo.update_all(set: changes)
+    |> case do
+      {1, [persisted]} -> {:ok, persisted}
+      {0, []} -> :skipped
+    end
+  end
+
+  defp tick_expected(%GoalRun{} = run) do
+    [
+      status: run.status,
+      paused_at: run.paused_at,
+      idle_since: run.idle_since,
+      last_ticked_at: run.last_ticked_at,
+      zero_progress_cycles: run.zero_progress_cycles
+    ]
+  end
+
+  defp tick_match_expected(query, expected) do
+    Enum.reduce(expected, query, fn
+      {:status, value}, q -> where(q, [r], r.status == ^value)
+      {:paused_at, nil}, q -> where(q, [r], is_nil(r.paused_at))
+      {:paused_at, value}, q -> where(q, [r], r.paused_at == ^value)
+      {:idle_since, nil}, q -> where(q, [r], is_nil(r.idle_since))
+      {:idle_since, value}, q -> where(q, [r], r.idle_since == ^value)
+      {:last_ticked_at, nil}, q -> where(q, [r], is_nil(r.last_ticked_at))
+      {:last_ticked_at, value}, q -> where(q, [r], r.last_ticked_at == ^value)
+      {:zero_progress_cycles, value}, q -> where(q, [r], r.zero_progress_cycles == ^value)
+    end)
+  end
+
+  # Step 3. All company-policy hard stops use this prefix, regardless of
+  # period. By spec, a manual reason beginning with the same text is
+  # classified identically. Any other pause holds the stall clock and only the
+  # date is checked; the run goes on when the owner resumes the company.
+  defp tick_company_inactive(run, company, now) do
+    cond do
+      String.starts_with?(company.paused_reason || "", @tick_budget_stop_prefix) ->
+        tick_finish(run, :company_spend_limit)
+
+      DateTime.compare(now, run.stop_on) != :lt ->
+        tick_finish(run, :deadline)
+
+      true ->
+        _ = tick_put_idle_since(run, now)
+        :ok
+    end
+  end
+
+  # Steps 5 and 6. Same thresholds as part 3's gate (`>=`); the gate also
+  # counts runs it has reserved and not started, the tick does not.
+  defp tick_limits(run) do
+    usage = usage(run)
+
+    cond do
+      Decimal.gte?(usage.spent, run.spend_limit_usd) -> tick_finish(run, :spend_limit)
+      usage.runs >= run.max_runs -> tick_finish(run, :run_limit)
+      true -> :ok
+    end
+  end
+
+  defp tick_put_idle_since(run, at) do
+    from(r in GoalRun, where: r.id == ^run.id, select: r)
+    |> tick_match_expected(tick_expected(run))
+    |> Repo.update_all(set: [idle_since: at])
+    |> case do
+      {1, [updated]} -> {:ok, updated}
+      {0, []} -> :stale
+    end
+  end
+
+  # finish/3 is one statement, and part 1 logs the end. The six early
+  # endings pass no `expected:`: they claim a paused run too, on purpose, and
+  # can only answer {:error, :already_ended} (another ending won, or the row
+  # is gone). Only the two stall endings pass `expected:` and can answer
+  # {:error, :stale_state}. Either way nothing more happens.
+  defp tick_finish(run, reason, opts \\ []) do
+    case Cympho.GoalRuns.finish(run, reason, opts) do
+      {:ok, _ended} -> :ok
+      {:error, reason} when reason in [:already_ended, :stale_state] -> :ok
+    end
+  end
+
   # Effect (4) of a winning finish: inside an Orchestrator completed turn scope, queue the run
   # id until after settlement; everywhere else, attempt the hand-over when the callback runs.
   # Exceptions and exits are logged and never block effect (5).
