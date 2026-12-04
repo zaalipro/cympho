@@ -720,6 +720,199 @@ defmodule Cympho.HeartbeatEngine.WatchdogTest do
     end
   end
 
+  describe "goal run tick" do
+    alias Cympho.GoalRuns.GoalRun
+    alias Cympho.GoalRunsFixtures
+
+    test "a raising check does not stop the tick from ending a run past its stop date" do
+      pid = Process.whereis(Watchdog)
+      test_pid = self()
+
+      if ref = Map.get(:sys.get_state(pid), :goal_run_tick_ref) do
+        assert is_integer(Process.cancel_timer(ref))
+      end
+
+      ctx = GoalRunsFixtures.mission_company!()
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      run =
+        GoalRunsFixtures.goal_run!(ctx.company, ctx.goal, %{
+          started_at: DateTime.add(now, -120, :second),
+          stop_on: DateTime.add(now, -60, :second)
+        })
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          with_mock Cympho.Recovery, [:passthrough],
+            process_due: fn _opts ->
+              send(test_pid, {:process_due_entered, self()})
+              raise "boom"
+            end do
+            assert :ok = Watchdog.check_now()
+            _ = :sys.get_state(pid, :infinity)
+            assert_received {:process_due_entered, ^pid}
+            assert %GoalRun{status: :running} = Repo.get!(GoalRun, run.id)
+
+            send(pid, :goal_run_tick)
+            _ = :sys.get_state(pid, :infinity)
+          end
+        end)
+
+      assert log =~ "check failed"
+      assert Process.alive?(pid)
+      assert %GoalRun{status: :ended, stop_reason: :deadline} = Repo.get!(GoalRun, run.id)
+    end
+
+    test "init schedules the first tick in 30 s and each tick re-arms at 60 s, even on failure" do
+      pid = Process.whereis(Watchdog)
+
+      init_ref = :sys.get_state(pid).goal_run_tick_ref
+      assert is_reference(init_ref)
+      assert Process.read_timer(init_ref) in 25_001..30_000
+
+      with_mock Cympho.GoalRuns, [:passthrough], tick_all: fn -> :ok end do
+        send(pid, :goal_run_tick)
+        ok_ref = :sys.get_state(pid).goal_run_tick_ref
+        assert Process.read_timer(init_ref) == false
+        assert is_reference(ok_ref)
+        assert ok_ref != init_ref
+        assert Process.read_timer(ok_ref) in 55_001..60_000
+      end
+
+      for {failure, phrase} <- [
+            {fn -> raise "boom" end, "Watchdog: goal run tick failed, will retry next tick"},
+            {fn -> exit(:boom) end, "Watchdog: goal run tick aborted, will retry next tick"},
+            {fn -> throw(:boom) end, "Watchdog: goal run tick aborted, will retry next tick"}
+          ] do
+        previous_ref = :sys.get_state(pid).goal_run_tick_ref
+
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            with_mock Cympho.GoalRuns, [:passthrough], tick_all: failure do
+              send(pid, :goal_run_tick)
+              ref = :sys.get_state(pid).goal_run_tick_ref
+              assert Process.read_timer(previous_ref) == false
+              assert is_reference(ref)
+              assert ref != previous_ref
+              assert Process.read_timer(ref) in 55_001..60_000
+            end
+          end)
+
+        assert log =~ phrase
+      end
+
+      assert Process.alive?(pid)
+    end
+
+    test "tick cancels and re-arms before sweeping once, and stays separate from ordinary checks" do
+      pid = Process.whereis(Watchdog)
+      test_pid = self()
+
+      with_mock Cympho.GoalRuns, [:passthrough],
+        tick_all: fn ->
+          send(test_pid, {:tick_all_called, self()})
+          :ok
+        end do
+        assert :ok = Watchdog.check_now()
+        _ = :sys.get_state(pid, :infinity)
+        send(pid, :check)
+        _ = :sys.get_state(pid, :infinity)
+        refute_received {:tick_all_called, _}, "ordinary check must not call GoalRuns.tick_all/0"
+
+        send(pid, :goal_run_tick)
+        _ = :sys.get_state(pid, :infinity)
+        assert_received {:tick_all_called, ^pid}
+        refute_received {:tick_all_called, _}, "goal_run_tick must call GoalRuns.tick_all/0 once"
+      end
+
+      before_state = :sys.get_state(pid, :infinity)
+      live_ref = before_state.goal_run_tick_ref
+      assert before_state.check_count >= 2
+      assert before_state.last_results != %{}
+      assert is_integer(Process.read_timer(live_ref))
+
+      with_mock Cympho.GoalRuns, [:passthrough],
+        tick_all: fn ->
+          entered_ms = System.monotonic_time(:millisecond)
+          old_remaining = Process.read_timer(live_ref)
+          Process.sleep(300)
+          send(test_pid, {:tick_entered, self(), old_remaining, entered_ms})
+          :ok
+        end do
+        send(pid, :goal_run_tick)
+        after_state = :sys.get_state(pid, :infinity)
+        t_before_read = System.monotonic_time(:millisecond)
+        new_remaining = Process.read_timer(after_state.goal_run_tick_ref)
+
+        assert_received {:tick_entered, ^pid, false, entered_ms}
+
+        refute_received {:tick_entered, _, _, _},
+                        "goal_run_tick must call GoalRuns.tick_all/0 once"
+
+        assert after_state.goal_run_tick_ref != live_ref
+        assert is_integer(new_remaining)
+        assert t_before_read + new_remaining <= entered_ms + 60_050
+        assert after_state.check_count == before_state.check_count
+        assert after_state.last_results == before_state.last_results
+      end
+    end
+
+    test "tick failure and abort logs emit error level with goal_runs metadata" do
+      pid = Process.whereis(Watchdog)
+
+      log_opts = [
+        format: "[$level] $message $metadata\n",
+        metadata: [:component, :kind, :error]
+      ]
+
+      raise_log =
+        ExUnit.CaptureLog.capture_log(log_opts, fn ->
+          with_mock Cympho.GoalRuns, [:passthrough], tick_all: fn -> raise "tick boom" end do
+            send(pid, :goal_run_tick)
+            _ = :sys.get_state(pid, :infinity)
+          end
+        end)
+
+      assert raise_log =~ "[error] Watchdog: goal run tick failed, will retry next tick"
+      assert raise_log =~ "component=goal_runs"
+      assert raise_log =~ "error="
+      assert raise_log =~ "tick boom"
+
+      for {abort, expected_kind} <- [
+            {fn -> exit(:boom_exit) end, "exit"},
+            {fn -> throw(:boom_throw) end, "throw"}
+          ] do
+        abort_log =
+          ExUnit.CaptureLog.capture_log(log_opts, fn ->
+            with_mock Cympho.GoalRuns, [:passthrough], tick_all: abort do
+              send(pid, :goal_run_tick)
+              _ = :sys.get_state(pid, :infinity)
+            end
+          end)
+
+        assert abort_log =~ "[error] Watchdog: goal run tick aborted, will retry next tick"
+        assert abort_log =~ "component=goal_runs"
+        assert abort_log =~ "kind=#{expected_kind}"
+        assert abort_log =~ "error=:boom_#{expected_kind}"
+      end
+
+      assert Process.alive?(pid)
+    end
+
+    test "the tick is its own message, not an unexpected one" do
+      pid = Process.whereis(Watchdog)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          send(pid, :goal_run_tick)
+          _ = :sys.get_state(pid, :infinity)
+        end)
+
+      assert Process.alive?(pid)
+      refute log =~ "unexpected message"
+    end
+  end
+
   defp enqueue_stale_running_wake!(agent_id, issue_id) do
     {:ok, _wake} =
       Cympho.HeartbeatEngine.WakeupQueue.enqueue(%{
