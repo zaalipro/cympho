@@ -1439,3 +1439,60 @@ defmodule Cympho.OwnerAttentionTest do
     |> Repo.insert!()
   end
 end
+
+defmodule Cympho.OwnerAttentionGoalRunTest do
+  @moduledoc """
+  Spec 1.13: the owner's queue during and after a hands-off run. While a run
+  is open its own problems are the run's business and leave the queue;
+  questions stay. The ended run is an owner item until it is acknowledged.
+  """
+  use Cympho.DataCase, async: false
+
+  import Cympho.GoalRunsFixtures
+
+  alias Cympho.Issues
+  alias Cympho.Wakes
+  alias Cympho.Wakes.AgentWake
+
+  setup do
+    ctx = mission_company!()
+    Map.put(ctx, :engineer, Enum.find(ctx.agents, &(&1.role == :engineer)))
+  end
+
+  describe "bare rows carry the goal" do
+    test "the human-action and review rows a count reads carry the task's goal", ctx do
+      %{company: company, goal: goal, user: user, cto: cto, engineer: engineer} = ctx
+
+      blocked = goal_task!(company, goal, %{status: :blocked})
+      review = goal_task!(company, goal, %{assignee_id: engineer.id})
+      insert_wake!(cto, review, "final_review_required")
+
+      assert [%{goal_id: blocked_goal}] =
+               company.id
+               |> Issues.list_human_action_memberships(user.id)
+               |> Enum.filter(&(&1.id == blocked.id))
+
+      assert blocked_goal == goal.id
+
+      assert [%{issue: %{goal_id: review_goal}}] =
+               {:company, company.id}
+               |> Wakes.list_review_queue_memberships(company_id: company.id)
+               |> Enum.filter(&(&1.issue.id == review.id))
+
+      assert review_goal == goal.id
+    end
+  end
+
+  defp insert_wake!(agent, issue, reason) do
+    %AgentWake{}
+    |> AgentWake.changeset(%{
+      agent_id: agent.id,
+      issue_id: issue.id,
+      reason: reason,
+      status: "pending",
+      triggered_by_type: "system",
+      triggered_by_id: "test"
+    })
+    |> Repo.insert!()
+  end
+end

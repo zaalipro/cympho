@@ -88,14 +88,18 @@ defmodule Cympho.Issues do
 
   @doc """
   Every issue of `list_human_action_issues/3`, bare: only the fields owner
-  attention counts, dedups and attributes by, and no associations, so counting
-  a large backlog never loads its comment histories.
+  attention counts, dedups, attributes and filters by (the goal, while a
+  hands-off run is open), and no associations, so counting a large backlog
+  never loads its comment histories.
   """
   def list_human_action_memberships(company_id, user_id)
       when is_binary(company_id) and is_binary(user_id) do
     Issue
     |> human_action_query(company_id, user_id)
-    |> select([i], struct(i, [:id, :status, :priority, :assignee_id, :inserted_at, :updated_at]))
+    |> select(
+      [i],
+      struct(i, [:id, :status, :priority, :assignee_id, :goal_id, :inserted_at, :updated_at])
+    )
     |> Repo.all()
   end
 
