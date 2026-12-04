@@ -917,6 +917,76 @@ defmodule Cympho.OwnerAttentionTest do
       assert items |> OwnerAttention.owner_order() |> Enum.map(& &1.id) ==
                ~w(stopped newer-problem older-problem q1 q2 review older-approval hire)
     end
+
+    test "ended run: met goal is a review, any other end a problem after stopped" do
+      assert OwnerAttention.owner_kind(%{kind: :goal_run_ended, stop_reason: :goal_met}) ==
+               :review
+
+      t = fn minutes -> DateTime.add(~U[2026-11-24 16:40:00Z], -minutes * 60) end
+
+      items = [
+        %{id: "review", kind: :review_queue, inserted_at: t.(129)},
+        %{id: "met", kind: :goal_run_ended, stop_reason: :goal_met, inserted_at: t.(300)},
+        %{id: "older-review", kind: :review_queue, inserted_at: t.(500)},
+        %{id: "newer-problem", kind: :failed_run, inserted_at: t.(1)},
+        %{
+          id: "stopped",
+          kind: :budget_incident,
+          event_type: "budget_exceeded",
+          inserted_at: t.(5)
+        }
+      ]
+
+      for stop_reason <- Cympho.GoalRuns.GoalRun.stop_reasons() -- [:goal_met] do
+        run = %{id: "run", kind: :goal_run_ended, stop_reason: stop_reason, inserted_at: t.(400)}
+
+        assert OwnerAttention.owner_kind(run) == :problem
+
+        assert ["stopped", "run", "newer-problem" | review_ids] =
+                 [run | items] |> OwnerAttention.owner_order() |> Enum.map(& &1.id)
+
+        assert review_ids == ~w(older-review met review)
+      end
+    end
+
+    test "list_items/3 with order: :owner applies owner order before limit", context do
+      %{company: company, user: user} = context
+      older = DateTime.utc_now() |> DateTime.add(-3600, :second) |> DateTime.truncate(:second)
+      policy = insert_budget_policy!(company)
+
+      incident =
+        policy
+        |> insert_budget_incident!("budget_exceeded", %{spend_usd: "100", threshold_pct: "100"})
+        |> Ecto.Changeset.change(inserted_at: older)
+        |> Repo.update!()
+
+      for n <- 1..3 do
+        {:ok, _} =
+          Issues.create_issue(%{
+            title: "Newer critical #{n}",
+            company_id: company.id,
+            status: :blocked,
+            priority: :critical
+          })
+      end
+
+      default_items = OwnerAttention.list_items(company.id, user, limit: 2)
+
+      [%{kind: :human_action, issue_id: first_issue_id} | _] =
+        Enum.filter(default_items, &(&1.kind == :human_action))
+
+      refute Enum.any?(default_items, &(&1.source_id == incident.id))
+
+      owner_items = OwnerAttention.list_items(company.id, user, limit: 2, order: :owner)
+
+      assert [
+               %{source_id: first_id},
+               %{kind: :human_action, issue_id: second_issue_id}
+             ] = owner_items
+
+      assert first_id == incident.id
+      assert second_issue_id == first_issue_id
+    end
   end
 
   describe "counts/2" do

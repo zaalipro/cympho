@@ -89,20 +89,29 @@ defmodule Cympho.OwnerAttention do
 
   def maybe_notify_human_action_membership(_previous, _current), do: :ok
 
-  @doc "Returns unresolved owner-attention items, highest severity and newest first."
+  @doc """
+  Returns unresolved owner-attention items, highest severity and newest first by default.
+  Pass `order: :owner` to take the top items in Next-step / Needs-you order
+  before `limit`; non-goal-met ended runs rank ahead of ordinary problems.
+  """
   def list_items(company_id, user, opts \\ [])
 
   def list_items(company_id, user, opts) when is_binary(company_id) do
     agent_id = Keyword.get(opts, :agent_id)
     limit = opts |> Keyword.get(:limit, @default_limit) |> normalize_limit()
+    order = Keyword.get(opts, :order, :severity)
 
     company_id
     |> membership_items(user, agent_id)
+    |> apply_order(order)
     |> Enum.take(limit)
     |> hydrate(company_id, user)
   end
 
   def list_items(_company_id, _user, _opts), do: []
+
+  defp apply_order(items, :owner), do: owner_order(items)
+  defp apply_order(items, _severity), do: items
 
   @doc """
   Returns items shown in the Inbox `Needs you` / action lane.
@@ -223,7 +232,14 @@ defmodule Cympho.OwnerAttention do
   defp decision_action("approval_requested_changes"), do: :sent_back
   defp decision_action("status_changed"), do: :cancelled
 
-  @doc "The owner's word for an item: `:stopped`, `:problem`, `:question`, `:review` or `:approval`."
+  @doc """
+  The owner's word for an item: `:stopped`, `:problem`, `:question`, `:review`
+  or `:approval`. An ended hands-off run is a review when its goal was met and
+  a problem otherwise; it is never `:stopped`, which Tasks and Team read as a
+  stopped company.
+  """
+  def owner_kind(%{kind: :goal_run_ended, stop_reason: :goal_met}), do: :review
+  def owner_kind(%{kind: :goal_run_ended}), do: :problem
   def owner_kind(%{kind: :budget_incident, event_type: "budget_exceeded"}), do: :stopped
   def owner_kind(%{kind: kind}) when kind in @problem_kinds, do: :problem
   def owner_kind(%{kind: :interaction}), do: :question
@@ -231,9 +247,11 @@ defmodule Cympho.OwnerAttention do
   def owner_kind(%{kind: kind}) when kind in [:approval, :board_approval], do: :approval
 
   @doc """
-  Display order for the Next step and Needs you: stopped, problems newest first,
-  then questions, reviews and approvals oldest first. `list_items/3` keeps its
-  severity order; this only reorders what a page shows.
+  Display order for the Next step and Needs you: stopped, then an ended
+  hands-off run that did not meet its goal, problems newest first, then
+  questions, reviews (a met goal among them) and approvals oldest first.
+  `list_items/3` defaults to severity order; `order: :owner` applies this order
+  before its limit. Goal-met runs remain reviews.
   """
   def owner_order(items) when is_list(items) do
     Enum.sort_by(items, fn item ->
@@ -241,12 +259,17 @@ defmodule Cympho.OwnerAttention do
       age = timestamp(Map.get(item, :inserted_at))
 
       {
-        Map.fetch!(@owner_rank, owner_kind),
+        owner_rank(item, owner_kind),
         if(owner_kind == :problem, do: -age, else: age),
         to_string(Map.get(item, :id, ""))
       }
     end)
   end
+
+  # Spec 8.5: an ended run that did not meet its goal ranks first with a
+  # stopped company, right after it, before every other problem.
+  defp owner_rank(%{kind: :goal_run_ended}, :problem), do: {0, 1}
+  defp owner_rank(_item, owner_kind), do: {Map.fetch!(@owner_rank, owner_kind), 0}
 
   defp empty_kind_counts, do: Map.new(Map.keys(@owner_rank), &{&1, 0})
 
