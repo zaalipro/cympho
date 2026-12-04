@@ -1492,3 +1492,219 @@ defmodule CymphoWeb.DashboardLiveTest do
     |> String.trim()
   end
 end
+
+defmodule CymphoWeb.DashboardLiveGoalRunTest do
+  @moduledoc """
+  Home and Inbox with a hands-off run (spec 1.16, 8.5): the ended run as the
+  Next step, Simple and Advanced Inbox rendering, the Hands-off band while a
+  run is open, and the team block's Working words from running agent runs (N1).
+  """
+  use CymphoWeb.LiveCase, async: false
+
+  import Cympho.GoalRunsFixtures
+  import CymphoWeb.R3PageHelpers
+
+  alias Cympho.Finances.BudgetIncident
+  alias Cympho.Finances.BudgetPolicy
+  alias Cympho.GoalRuns
+  alias Cympho.Issues
+  alias Cympho.Repo
+
+  setup do
+    ctx = mission_company!()
+
+    ctx
+    |> Map.put(:engineer, Enum.find(ctx.agents, &(&1.role == :engineer)))
+    |> Map.put(:conn, live_session_conn(Phoenix.ConnTest.build_conn(), ctx.user, ctx.company))
+  end
+
+  describe "an ended run" do
+    test "is Home's Next step, with Open the report as the one primary", ctx do
+      %{company: company, goal: goal} = ctx
+      {:ok, _ended} = company |> goal_run!(goal) |> GoalRuns.finish(:spend_limit)
+
+      {:ok, view, _html} = live(ctx.conn, "/")
+      doc = main_doc(view)
+
+      assert_r3_page(doc, page: "home", h1: "Home", kind: :root, primaries: 1)
+      assert text(doc, ".next .paper .eyebrow") =~ "Run ended"
+      assert text(doc, ".next .paper .nt") == "Raise this goal's spending limit"
+      assert text(doc, ".next .paper .obj") == "Stopped at the spending limit."
+      assert "This hands-off run has ended." in texts(doc, ".next .ink .conseq li")
+      assert [primary] = Floki.find(doc, ".pw")
+      assert squish(Floki.text(primary)) == "Open the report"
+      assert Floki.attribute(primary, "href") == ["/goals/#{goal.id}/run?from=/"]
+    end
+
+    test "shows in Inbox Simple Next step and Advanced list without fallback", ctx do
+      %{company: company, goal: goal, ceo: ceo} = ctx
+      run = goal_run!(company, goal)
+      report = "/goals/#{goal.id}/run?from=/inbox"
+      {:ok, view, _html} = live(ctx.conn, "/inbox")
+      refute has_element?(view, "a", "Open the report")
+
+      {:ok, ended} = GoalRuns.finish(run, :spend_limit)
+
+      wait_until(fn ->
+        assert has_element?(view, ".next .ink .pw[href='#{report}']", "Open the report")
+      end)
+
+      simple = view |> main_doc() |> Floki.filter_out(".ui-advanced-only")
+      assert text(simple, ".next .paper .nt") == "Raise this goal's spending limit"
+      assert [primary] = Floki.find(simple, ".next .ink .pw")
+      assert squish(Floki.text(primary)) == "Open the report"
+      assert Floki.attribute(primary, "href") == [report]
+      assert [footer] = Floki.find(simple, ".next .paper .pf a.ul")
+      assert squish(Floki.text(footer)) == "Open the goal"
+      assert Floki.attribute(footer, "href") == ["/goals/#{goal.id}?from=/inbox"]
+
+      {:ok, met_goal} =
+        Cympho.Goals.create_goal(%{company_id: company.id, title: "Second mission"})
+
+      planning =
+        goal_task!(company, met_goal, %{
+          title: "Mission Planning",
+          origin_type: "backlog_planner",
+          origin_id: company.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      met =
+        goal_run!(company, met_goal, %{
+          started_at: ended.ended_at,
+          planning_issue_id: planning.id
+        })
+
+      {:ok, done} = company |> goal_task!(met_goal) |> Issues.update_issue(%{status: :done})
+      {:ok, _} = Cympho.Goals.update_goal(met_goal, %{status: "completed"})
+      {:ok, _} = Issues.update_issue(planning, %{status: :done, assignee_id: nil})
+
+      {:ok, _} =
+        GoalRuns.finish(met, :goal_met,
+          summary: "#{done.identifier} is live.",
+          actor: {:agent, ceo.id}
+        )
+
+      doc = view |> render_patch("/inbox?density=detailed") |> main_doc()
+      assert [advanced] = Floki.find(doc, "section.ui-advanced-only[aria-label='Inbox lanes']")
+      refute Floki.text(advanced) =~ "Issue removed"
+      focus = texts(advanced, "[data-testid='inbox-command'] span")
+      assert "Stopped at the spending limit" in focus
+
+      for {id, chip, title} <- [
+            {ended.id, "Run needs attention", goal.title},
+            {met.id, "Your review", met_goal.title}
+          ] do
+        row = "#inbox-list #inbox_items-goal-run-#{id}"
+        assert chip in texts(advanced, "#{row} span.ui-advanced-only")
+        assert text(advanced, "#{row} p.pn-wrap") == title
+      end
+
+      links = Floki.find(advanced, "#inbox-list a[href='#{report}']")
+      link_texts = Enum.map(links, &squish(Floki.text(&1)))
+      assert "Stopped at the spending limit" in link_texts
+      assert "Open the report" in link_texts
+    end
+
+    test "as a closed Inbox row behind a budget-exceeded Inbox item, reads Run ended and opens in place",
+         ctx do
+      %{company: company, goal: goal} = ctx
+
+      {:ok, ended} =
+        company
+        |> goal_run!(goal, %{stop_on: DateTime.utc_now(:second)})
+        |> GoalRuns.finish(:deadline)
+
+      {:ok, policy} =
+        %BudgetPolicy{}
+        |> BudgetPolicy.changeset(%{
+          company_id: company.id,
+          scope: "company",
+          period: "monthly",
+          budget_limit_usd: "100",
+          warning_threshold_pct: "80",
+          action_on_exceed: "warn"
+        })
+        |> Repo.insert()
+
+      {:ok, _incident} =
+        %BudgetIncident{}
+        |> BudgetIncident.changeset(%{
+          budget_policy_id: policy.id,
+          company_id: company.id,
+          event_type: "budget_exceeded",
+          spend_usd: "120",
+          budget_limit_usd: "100",
+          threshold_pct: "120"
+        })
+        |> Repo.insert()
+
+      {:ok, view, _html} = live(ctx.conn, "/inbox")
+      doc = main_doc(view)
+
+      assert text(doc, ".next .paper .nt") == "Raise the spending limit"
+      assert [row] = Floki.find(doc, "section[aria-labelledby='ny-t'] li.row")
+      assert text(row, ".rt") == "Stopped on the stop date"
+      assert text(row, ".rm") =~ "Run ended"
+      assert text(row, ".rm .pn-wrap") == goal.title
+      assert [go] = Floki.find(row, "a.go")
+      assert squish(Floki.text(go)) == "Open"
+
+      view |> element("section[aria-labelledby='ny-t'] a.go") |> render_click()
+      assert_patch(view, "/inbox?item=goal-run-#{ended.id}")
+      assert text(main_doc(view), ".next .paper .nt") == "Set a new stop date"
+    end
+
+    test "with over 200 newer critical items, still shows the ended run on Home and Inbox",
+         ctx do
+      %{company: company, goal: goal} = ctx
+      older = DateTime.utc_now() |> DateTime.add(-3600, :second) |> DateTime.truncate(:second)
+      started = DateTime.add(older, -60, :second)
+
+      _ended =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :owner_stopped,
+          started_at: started,
+          inserted_at: started,
+          idle_since: older,
+          last_ticked_at: older,
+          ended_at: older,
+          updated_at: older
+        })
+
+      for n <- 1..205 do
+        {:ok, _} =
+          Issues.create_issue(%{
+            title: "Home Inbox overload #{n}",
+            company_id: company.id,
+            status: :blocked,
+            priority: :critical
+          })
+      end
+
+      {:ok, home_view, _html} = live(ctx.conn, "/")
+      home = main_doc(home_view)
+      assert text(home, ".next .paper .nt") == "Choose what happens next"
+      assert Floki.attribute(home, ".next .ink .pw", "href") == ["/goals/#{goal.id}/run?from=/"]
+
+      {:ok, inbox_view, _html} = live(ctx.conn, "/inbox")
+      inbox = main_doc(inbox_view)
+      assert text(inbox, ".next .paper .nt") == "Choose what happens next"
+
+      assert Floki.attribute(inbox, ".next .ink .pw", "href") == [
+               "/goals/#{goal.id}/run?from=/inbox"
+             ]
+    end
+  end
+
+  defp squish(text), do: text |> String.split() |> Enum.join(" ")
+
+  defp live_session_conn(conn, user, company) do
+    conn
+    |> Plug.Test.init_test_session(%{})
+    |> Plug.Conn.put_session("user_id", user.id)
+    |> Plug.Conn.put_session("company_id", company.id)
+  end
+end

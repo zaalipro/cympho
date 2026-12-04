@@ -1518,9 +1518,14 @@ defmodule Cympho.OwnerAttentionGoalRunTest do
   """
   use Cympho.DataCase, async: false
 
+  import Mock
   import Cympho.GoalRunsFixtures
 
+  alias Cympho.Comments
+  alias Cympho.GoalRuns
+  alias Cympho.Goals
   alias Cympho.Issues
+  alias Cympho.OwnerAttention
   alias Cympho.Wakes
   alias Cympho.Wakes.AgentWake
 
@@ -1550,6 +1555,270 @@ defmodule Cympho.OwnerAttentionGoalRunTest do
                |> Enum.filter(&(&1.issue.id == review.id))
 
       assert review_goal == goal.id
+    end
+  end
+
+  describe "the ended run" do
+    test "a company with no ended run has no run item", ctx do
+      _open = goal_run!(ctx.company, ctx.goal)
+
+      refute Enum.any?(
+               OwnerAttention.list_items(ctx.company.id, ctx.user),
+               &(&1.kind == :goal_run_ended)
+             )
+    end
+
+    test "counts include an ended run without list hydration", ctx do
+      %{company: company, goal: goal, user: user} = ctx
+      before_count = OwnerAttention.unresolved_count(company.id, user)
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      _ended =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          ended_at: now,
+          stop_on: now
+        })
+
+      with_mock GoalRuns, [:passthrough],
+        usage: fn _run -> flunk("owner counts must not read usage") end do
+        counts = OwnerAttention.counts(company.id, user)
+
+        assert counts.total == before_count + 1
+        assert counts.by_kind.problem >= 1
+        assert OwnerAttention.unresolved_count(company.id, user) == before_count + 1
+        assert_not_called(GoalRuns.usage(:_))
+        assert_not_called(GoalRuns.task_counts(:_))
+        assert_not_called(GoalRuns.latest_ceo_update(:_))
+      end
+    end
+
+    test "a stopped run is listed first, with what its Next step draws", ctx do
+      %{company: company, goal: goal, user: user, ceo: ceo} = ctx
+      run = goal_run!(company, goal)
+      blocked = goal_task!(company, goal, %{status: :blocked})
+      spend!(blocked, ceo, "412.60")
+
+      {:ok, _ended} = GoalRuns.finish(run, :spend_limit)
+
+      items = OwnerAttention.list_items(company.id, user, order: :owner)
+
+      assert [%{kind: :goal_run_ended} = item | _] = items
+      assert item.id == "goal-run-#{run.id}"
+      assert item.source_id == run.id
+      assert item.stop_reason == :spend_limit
+      assert item.title == "Stopped at the spending limit"
+      assert item.target_path == "/goals/#{goal.id}/run"
+      assert item.severity == :critical
+      assert item.run.goal.id == goal.id
+      assert item.issue == nil and item.agent_id == nil
+      assert Decimal.equal?(item.spent, Decimal.new("412.60"))
+      assert item.open_count == GoalRuns.task_counts(goal.id).open
+      assert item.quote == nil
+      assert OwnerAttention.owner_kind(item) == :problem
+
+      assert OwnerAttention.unresolved_count(company.id, user) ==
+               length(OwnerAttention.list_items(company.id, user))
+
+      assert OwnerAttention.counts(company.id, user).by_kind.problem >= 2
+    end
+
+    test "a met goal is a review, and quotes the CEO's summary", ctx do
+      %{company: company, goal: goal, user: user, ceo: ceo} = ctx
+
+      planning =
+        goal_task!(company, goal, %{
+          title: "Mission Planning",
+          origin_type: "backlog_planner",
+          origin_id: company.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      run = goal_run!(company, goal, %{planning_issue_id: planning.id})
+      [backlog, done | rest] = ctx.seed_issues
+      {:ok, _} = Issues.update_issue(backlog, %{status: :backlog})
+
+      for seed <- [done | rest] do
+        {:ok, finished} = Issues.update_issue(seed, %{status: :done})
+        assert DateTime.compare(finished.completed_at, run.started_at) == :gt
+      end
+
+      {:ok, outside} = Issues.create_issue(%{title: "Outside the goal", company_id: company.id})
+      {:ok, _} = Issues.update_issue(outside, %{status: :blocked})
+
+      {:ok, _} =
+        Comments.create_comment(%{
+          issue_id: planning.id,
+          author_type: "agent",
+          author_id: ceo.id,
+          body: "Pricing page v2 is live; the switch guide is next."
+        })
+
+      {:ok, _} = Goals.update_goal(goal, %{status: "completed"})
+      {:ok, _} = Issues.update_issue(planning, %{status: :done, assignee_id: nil})
+      assert is_binary(done.identifier)
+      summary = "#{done.identifier}: Win rate is 36% over the last 50 deals."
+      {:ok, _ended} = GoalRuns.finish(run, :goal_met, summary: summary, actor: {:agent, ceo.id})
+
+      items = OwnerAttention.list_items(company.id, user, order: :owner)
+      item = Enum.find(items, &(&1.source_id == run.id))
+      assert %{kind: :goal_run_ended} = item
+
+      assert item.severity == :medium
+      assert OwnerAttention.owner_kind(item) == :review
+      assert item.quote == summary
+      assert item.open_count == 1
+      assert item.title == "Goal met, 1 task left open"
+
+      ids = Enum.map(items, & &1.id)
+
+      assert Enum.find_index(ids, &(&1 == item.id)) >
+               Enum.find_index(items, &(&1.issue_id == outside.id))
+    end
+
+    test "a stopped run quotes the CEO's latest update on the planning task", ctx do
+      %{company: company, goal: goal, user: user, ceo: ceo} = ctx
+
+      planning =
+        goal_task!(company, goal, %{
+          title: "Mission Planning",
+          origin_type: "backlog_planner",
+          origin_id: company.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      stop_on = DateTime.utc_now(:second)
+      run = goal_run!(company, goal, %{planning_issue_id: planning.id, stop_on: stop_on})
+
+      {:ok, older} =
+        Comments.create_comment(%{
+          issue_id: planning.id,
+          author_type: "agent",
+          author_id: ceo.id,
+          body: "Pricing page v2 is still in review."
+        })
+
+      {:ok, newer} =
+        Comments.create_comment(%{
+          issue_id: planning.id,
+          author_type: "agent",
+          author_id: ceo.id,
+          body: "Pricing page v2 is live; the switch guide is next."
+        })
+
+      Repo.update!(change(older, inserted_at: DateTime.add(newer.inserted_at, -1, :microsecond)))
+      {:ok, _ended} = GoalRuns.finish(run, :deadline)
+
+      item =
+        company.id
+        |> OwnerAttention.list_items(user)
+        |> Enum.find(&(&1.kind == :goal_run_ended))
+
+      assert item.quote == "Pricing page v2 is live; the switch guide is next."
+    end
+
+    test "acknowledging the run clears its item", ctx do
+      %{company: company, goal: goal, user: user} = ctx
+      {:ok, goal_b} = Goals.create_goal(%{title: "Second mission", company_id: company.id})
+      {:ok, ended_a} = company |> goal_run!(goal) |> GoalRuns.finish(:run_limit)
+
+      run_b =
+        goal_run!(company, goal_b, %{
+          started_at: ended_a.ended_at,
+          stop_on: DateTime.utc_now(:second)
+        })
+
+      reports = fn ->
+        for %{kind: :goal_run_ended, source_id: id, dedup_key: key} <-
+              OwnerAttention.list_items(company.id, user),
+            do: {id, key}
+      end
+
+      a = {ended_a.id, "goal-run:#{ended_a.id}"}
+      b = {run_b.id, "goal-run:#{run_b.id}"}
+      assert reports.() == [a]
+
+      {:ok, _ended_b} = GoalRuns.finish(run_b, :deadline)
+      assert Enum.sort(reports.()) == Enum.sort([a, b])
+
+      {:ok, _acknowledged} = GoalRuns.acknowledge(ended_a, user)
+      assert reports.() == [b]
+    end
+
+    test "another company's ended run is never listed, nor in a list for one agent", ctx do
+      %{company: company, goal: goal, user: user, ceo: ceo} = ctx
+      kept = goal_task!(company, goal, %{status: :blocked, assignee_id: ceo.id})
+      other = mission_company!()
+
+      {:ok, _} =
+        other.company
+        |> goal_run!(other.goal, %{stop_on: DateTime.utc_now(:second)})
+        |> GoalRuns.finish(:deadline)
+
+      {:ok, _} =
+        company
+        |> goal_run!(goal, %{stop_on: DateTime.utc_now(:second)})
+        |> GoalRuns.finish(:deadline)
+
+      items = OwnerAttention.list_items(company.id, user)
+
+      assert [%{run: %{company_id: company_id}}] =
+               Enum.filter(items, &(&1.kind == :goal_run_ended))
+
+      assert company_id == company.id
+
+      agent_items = OwnerAttention.list_items(company.id, user, agent_id: ceo.id)
+      refute Enum.any?(agent_items, &(&1.kind == :goal_run_ended))
+      assert Enum.any?(agent_items, &(&1.issue_id == kept.id))
+    end
+
+    test "with over 200 newer critical items, order: :owner keeps the ended run first", ctx do
+      %{company: company, goal: goal, user: user} = ctx
+      older = DateTime.utc_now() |> DateTime.add(-3600, :second) |> DateTime.truncate(:second)
+      started = DateTime.add(older, -60, :second)
+
+      ended =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :owner_stopped,
+          started_at: started,
+          inserted_at: started,
+          idle_since: older,
+          last_ticked_at: older,
+          ended_at: older,
+          updated_at: older
+        })
+
+      critical_ids =
+        for n <- 1..205, into: MapSet.new() do
+          {:ok, issue} =
+            Issues.create_issue(%{
+              title: "Critical overload #{n}",
+              company_id: company.id,
+              status: :blocked,
+              priority: :critical
+            })
+
+          issue.id
+        end
+
+      default_items = OwnerAttention.list_items(company.id, user)
+      owner_items = OwnerAttention.list_items(company.id, user, order: :owner)
+      assert length(default_items) == 200
+      refute Enum.any?(default_items, &(&1.kind == :goal_run_ended))
+      assert length(owner_items) == 200
+
+      assert [%{kind: :goal_run_ended, source_id: run_id, inserted_at: ^older} | problems] =
+               owner_items
+
+      assert Enum.all?(problems, &(&1.kind == :human_action and &1.severity == :critical))
+      ids = MapSet.new(problems, & &1.issue_id)
+      assert MapSet.size(ids) == 199
+      assert MapSet.subset?(ids, critical_ids)
+      assert run_id == ended.id
     end
   end
 

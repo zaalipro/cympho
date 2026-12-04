@@ -368,7 +368,7 @@ defmodule CymphoWeb.DashboardLive.Index do
 
         items =
           company_id
-          |> OwnerAttention.list_items(user)
+          |> OwnerAttention.list_items(user, order: :owner)
           |> with_signoff(socket.assigns[:owner_signoff_decision])
           |> OwnerAttention.owner_order()
 

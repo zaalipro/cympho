@@ -15,6 +15,8 @@ defmodule Cympho.OwnerAttention do
   alias Cympho.BoardApprovals
   alias Cympho.Budgets
   alias Cympho.Finances.BudgetIncident
+  alias Cympho.GoalRuns
+  alias Cympho.GoalRuns.GoalRun
   alias Cympho.HeartbeatEngine.Run
   alias Cympho.Issues
   alias Cympho.Issues.Issue
@@ -318,7 +320,12 @@ defmodule Cympho.OwnerAttention do
   end
 
   defp source_items(company_id, user, agent_id) do
-    human_action_items(company_id, user) ++
+    # An ended run belongs to no agent: a list for one agent leaves it out,
+    # as it leaves out approvals that agent did not request.
+    run_items = if is_binary(agent_id), do: [], else: goal_run_items(company_id)
+
+    run_items ++
+      human_action_items(company_id, user) ++
       review_items(company_id, agent_id) ++
       approval_items(company_id, agent_id) ++
       board_approval_items(company_id, agent_id) ++
@@ -382,8 +389,11 @@ defmodule Cympho.OwnerAttention do
   end
 
   # The full records (issue preloads, wake agent and task) of the bare
-  # human-action and review rows a list shows, in the same order. A row
-  # resolved since the membership read is dropped.
+  # human-action and review rows a list shows, in the same order, and what an
+  # ended run's Next step draws. Human-action and review rows resolved before
+  # their hydration query are dropped; ended-run membership is as of the source
+  # read, so an acknowledgement or replacement can leave the old row visible
+  # until the next refresh.
   defp hydrate(items, company_id, user) do
     issues =
       case for(%{kind: :human_action, issue_id: id} <- items, do: id) do
@@ -413,6 +423,9 @@ defmodule Cympho.OwnerAttention do
 
       %{kind: :review_queue, wake_id: id} ->
         for review <- List.wrap(reviews[id]), do: review_item(review)
+
+      %{kind: :goal_run_ended} = item ->
+        [hydrate_goal_run(item)]
 
       item ->
         [item]
@@ -659,6 +672,57 @@ defmodule Cympho.OwnerAttention do
     attempts = if length(streak) == 1, do: "attempt", else: "attempts"
     timed_out = if latest.status == "timed_out", do: " — timed out", else: ""
     "#{name} stopped after #{length(streak)} failed #{attempts}#{timed_out}."
+  end
+
+  # Spec 8.5: "Open the report" opens the goal's run page. It shows this
+  # report only while this run is the goal's newest and unacknowledged.
+  # The item has no task or agent: Tasks, Team and Agent skip it after the
+  # list's cut, and the "for you" chips do not count it.
+  defp goal_run_items(company_id) do
+    company_id
+    |> GoalRuns.ended_unacknowledged()
+    |> Enum.filter(&match?(%{goal: %{company_id: ^company_id}}, &1))
+    |> Enum.map(fn run ->
+      attention_item(%{
+        id: "goal-run-#{run.id}",
+        dedup_key: "goal-run:#{run.id}",
+        kind: :goal_run_ended,
+        source_id: run.id,
+        run: run,
+        stop_reason: run.stop_reason,
+        target_label_text: "Owner",
+        title: GoalRun.reason_label(run.stop_reason),
+        summary: run.goal.title,
+        target_path: "/goals/#{run.goal_id}/run",
+        target_label: "Open the report",
+        severity: if(run.stop_reason == :goal_met, do: :medium, else: :critical),
+        inserted_at: run.ended_at
+      })
+    end)
+  end
+
+  # Only for runs left after the list's order and limit: the goal's spend, its
+  # open work (which completes "Goal met, 3 tasks left open") and the CEO's words.
+  defp hydrate_goal_run(%{run: run} = item) do
+    open_count = GoalRuns.task_counts(run.goal_id).open
+
+    Map.merge(item, %{
+      title: GoalRun.reason_label(run.stop_reason, open_count),
+      spent: GoalRuns.usage(run).spent,
+      open_count: open_count,
+      quote: goal_run_quote(run)
+    })
+  end
+
+  # Spec 8.4: the CEO's summary when the goal was met, else its latest update.
+  # The shared card falls back to the stop reason for nil or whitespace-only text.
+  defp goal_run_quote(%GoalRun{stop_reason: :goal_met, summary: summary}), do: summary
+
+  defp goal_run_quote(run) do
+    case GoalRuns.latest_ceo_update(run) do
+      %{body: body} -> body
+      nil -> nil
+    end
   end
 
   defp attention_item(attrs) do

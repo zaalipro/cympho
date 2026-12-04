@@ -391,7 +391,7 @@
             <%= cond do %>
               <% owner_decision_item?(item) -> %>
                 <.app_link
-                  navigate={item.target_path}
+                  navigate={owner_decision_path(item)}
                   class="block min-w-0 text-base font-590 leading-6 text-text-primary hover:text-brand"
                 >
                   {item.title}
@@ -405,7 +405,8 @@
                   :if={item.summary not in [nil, ""]}
                   class={[
                     "mt-1.5 max-w-3xl text-sm leading-6 text-text-tertiary",
-                    item_kind(item) == :failure && "ui-advanced-only"
+                    item_kind(item) == :failure && "ui-advanced-only",
+                    Map.get(item, :kind) == :goal_run_ended && "pn-wrap"
                   ]}
                 >
                   {item.summary}
@@ -684,7 +685,7 @@
                 owner_decision_item?(item) && is_binary(item.target_path) &&
                   Map.get(item, :kind) != :budget_incident
               }
-              navigate={item.target_path}
+              navigate={owner_decision_path(item)}
               class={"rounded-lg border border-border bg-surface text-xs font-510 text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary #{if @digest_density == "compact", do: "px-2.5 py-1.5", else: "px-3 py-2"}"}
             >
               {owner_decision_label(item)}
