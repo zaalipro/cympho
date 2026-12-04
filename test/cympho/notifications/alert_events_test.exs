@@ -13,6 +13,7 @@ defmodule Cympho.Notifications.AlertEventsTest do
     Finances,
     HeartbeatEngine,
     IssueThreadInteractions,
+    Notifications,
     Users,
     Wakes
   }
@@ -90,6 +91,27 @@ defmodule Cympho.Notifications.AlertEventsTest do
         agent: agent,
         issue: issue
       }
+    end
+
+    test "creating default preferences refreshes a cached empty preference list" do
+      unique = System.unique_integer([:positive])
+
+      {:ok, user} =
+        Users.create_user(%{email: "new-user-#{unique}@example.com", name: "New User #{unique}"})
+
+      assert Users.list_notification_prefs(user.id) == []
+      subject = "Hands-off run ended"
+      body = "Open the run report."
+      metadata = %{type: "goal_run_ended"}
+      address = user.email
+
+      assert :ok = Notifications.notify(subject, body, user.id, metadata)
+      refute_received {:email, %{to: [{_, ^address}]}}
+
+      Users.ensure_default_prefs(user.id)
+
+      assert :ok = Notifications.notify(subject, body, user.id, metadata)
+      assert_email(user, subject)
     end
 
     test "an agent's question emails the members who chose it", ctx do

@@ -184,12 +184,17 @@ defmodule Cympho.GoalRuns do
   (nil-safe subset of `[:status, :paused_at, :idle_since, :last_ticked_at,
   :zero_progress_cycles]`).
 
-  Effects, after commit (standalone or in a marked transaction; otherwise at once): exact-owner
-  controllers and orphan goal work in progress are stopped without cancelling
-  goal-work wakes or successor checkouts; the captured planning task is cancelled
-  when still owned and open, including its pending/running wakes. One audit row
-  when the finish effects run and the best-effort insert succeeds; a process death
-  between commit and effects can leave the ended run without it (contract H.1).
+  Call this outside a transaction or in one that defers effects until commit.
+  In a plain `Repo.transaction`, the effects run before the outer commit.
+
+  Effects after commit: exact-owner controllers and orphan goal work in progress
+  are stopped without cancelling goal-work wakes or successor checkouts; the
+  captured planning task is cancelled when still owned and open, including its
+  pending/running wakes. One audit row when the finish effects run and the
+  best-effort insert succeeds; a process death between commit and effects can
+  leave the ended run without it (contract H.1).
+  Effect (4) tries to hand over the `goal_run_ended` message when the effects run.
+  In an Orchestrator turn, it queues the run ID until the turn is settled.
   Then `OwnerAttention.notify_changed/1` and the broadcast. Each effect is isolated
   so one failure never skips later steps.
   """
@@ -2163,9 +2168,9 @@ defmodule Cympho.GoalRuns do
 
   # ── Tick and alerts ──
   #
-  # Part 4: spec 5.5 (the tick) and 5.6 (the message). Private helpers use
-  # the `tick_` and `alert_` prefixes, except `@doc false` `flush_end_alerts/0`
-  # called by Orchestrator after turn settlement.
+  # Part 4: `tick_all/1` sweeps runs and `tick/2` ticks one run (spec 5.5).
+  # `flush_end_alerts/0` hands over queued end messages after Orchestrator
+  # settles the turn (spec 5.6).
 
   @end_alerts_key :cympho_goal_run_end_alerts
 
@@ -2193,7 +2198,6 @@ defmodule Cympho.GoalRuns do
   @tick_stall_seconds 180 * 60
   @tick_zero_progress_stop 2
   @tick_warning_percent 80
-  @tick_redrive_seconds 15 * 60
 
   @doc """
   Ticks every open run, and every run that ended in the last 15 minutes and
@@ -2205,7 +2209,7 @@ defmodule Cympho.GoalRuns do
   @spec tick_all(DateTime.t()) :: :ok
   def tick_all(now \\ DateTime.utc_now()) do
     now = DateTime.truncate(now, :second)
-    redrive_from = DateTime.add(now, -@tick_redrive_seconds, :second)
+    redrive_from = DateTime.add(now, -@redrive_window_seconds, :second)
 
     from(r in GoalRun,
       where:
@@ -2246,7 +2250,7 @@ defmodule Cympho.GoalRuns do
   def tick(%GoalRun{status: :ended} = run, now) do
     age = DateTime.diff(now, run.ended_at, :second)
 
-    if is_nil(run.acknowledged_at) and age >= 0 and age <= @tick_redrive_seconds do
+    if is_nil(run.acknowledged_at) and age >= 0 and age <= @redrive_window_seconds do
       stop_goal_tasks(run)
     end
 
@@ -2294,7 +2298,7 @@ defmodule Cympho.GoalRuns do
         else: [last_ticked_at: now]
 
     from(r in GoalRun, where: r.id == ^run.id and r.status in [:running, :paused], select: r)
-    |> tick_match_expected(tick_expected(run))
+    |> filter_expected(tick_expected(run), @expected_finish_fields)
     |> Repo.update_all(set: changes)
     |> case do
       {1, [persisted]} -> {:ok, persisted}
@@ -2310,19 +2314,6 @@ defmodule Cympho.GoalRuns do
       last_ticked_at: run.last_ticked_at,
       zero_progress_cycles: run.zero_progress_cycles
     ]
-  end
-
-  defp tick_match_expected(query, expected) do
-    Enum.reduce(expected, query, fn
-      {:status, value}, q -> where(q, [r], r.status == ^value)
-      {:paused_at, nil}, q -> where(q, [r], is_nil(r.paused_at))
-      {:paused_at, value}, q -> where(q, [r], r.paused_at == ^value)
-      {:idle_since, nil}, q -> where(q, [r], is_nil(r.idle_since))
-      {:idle_since, value}, q -> where(q, [r], r.idle_since == ^value)
-      {:last_ticked_at, nil}, q -> where(q, [r], is_nil(r.last_ticked_at))
-      {:last_ticked_at, value}, q -> where(q, [r], r.last_ticked_at == ^value)
-      {:zero_progress_cycles, value}, q -> where(q, [r], r.zero_progress_cycles == ^value)
-    end)
   end
 
   # Step 3. All company-policy hard stops use this prefix, regardless of
@@ -2502,7 +2493,7 @@ defmodule Cympho.GoalRuns do
 
   defp tick_put_idle_since(run, at) do
     from(r in GoalRun, where: r.id == ^run.id, select: r)
-    |> tick_match_expected(tick_expected(run))
+    |> filter_expected(tick_expected(run), @expected_finish_fields)
     |> Repo.update_all(set: [idle_since: at])
     |> case do
       {1, [updated]} -> {:ok, updated}

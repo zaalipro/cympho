@@ -733,6 +733,9 @@ defmodule Cympho.HeartbeatEngine.WatchdogTest do
       end
 
       ctx = GoalRunsFixtures.mission_company!()
+      user_id = ctx.user.id
+      Cympho.Users.ensure_default_prefs(user_id)
+      subject = "Hands-off run ended: " <> GoalRun.reason_label(:deadline)
       now = DateTime.utc_now() |> DateTime.truncate(:second)
 
       run =
@@ -743,11 +746,22 @@ defmodule Cympho.HeartbeatEngine.WatchdogTest do
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
-          with_mock Cympho.Recovery, [:passthrough],
-            process_due: fn _opts ->
-              send(test_pid, {:process_due_entered, self()})
-              raise "boom"
-            end do
+          with_mocks([
+            {Cympho.Recovery, [:passthrough],
+             [
+               process_due: fn _opts ->
+                 send(test_pid, {:process_due_entered, self()})
+                 raise "boom"
+               end
+             ]},
+            {Cympho.Notifications, [:passthrough],
+             [
+               notify_async: fn notification_subject, _body, target_user_id, _metadata ->
+                 send(test_pid, {:notify_enqueued, target_user_id, notification_subject})
+                 {:ok, self()}
+               end
+             ]}
+          ]) do
             assert :ok = Watchdog.check_now()
             _ = :sys.get_state(pid, :infinity)
             assert_received {:process_due_entered, ^pid}
@@ -758,6 +772,8 @@ defmodule Cympho.HeartbeatEngine.WatchdogTest do
           end
         end)
 
+      assert_received {:notify_enqueued, ^user_id, ^subject}
+      refute_received {:notify_enqueued, _, _}
       assert log =~ "check failed"
       assert Process.alive?(pid)
       assert %GoalRun{status: :ended, stop_reason: :deadline} = Repo.get!(GoalRun, run.id)

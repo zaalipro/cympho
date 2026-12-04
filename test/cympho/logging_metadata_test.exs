@@ -32,6 +32,14 @@ defmodule Cympho.LoggingMetadataTest do
       end
     end
 
+    test "the hands-off run metadata keys are allowlisted" do
+      allowlist = formatter_config()[:metadata] || []
+
+      for key <- [:goal_run_id, :kind, :error_kind] do
+        assert key in allowlist
+      end
+    end
+
     test "the allowlist excludes free-form payloads that could carry tenant data" do
       allowlist = formatter_config()[:metadata] || []
 

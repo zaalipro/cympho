@@ -221,6 +221,9 @@ defmodule Cympho.Users do
       end
     end
 
+    # Invalidate ETS cache so Dispatcher picks up newly created defaults
+    Dispatcher.invalidate_cache(user_id)
+
     list_notification_prefs(user_id)
   end
 

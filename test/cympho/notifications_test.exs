@@ -142,7 +142,20 @@ defmodule Cympho.NotificationsGoalRunTest do
       open_count = length(ctx.seed_issues)
       report_url = "#{CymphoWeb.Endpoint.url()}/goals/#{ctx.goal.id}/run"
 
-      assert {:ok, _ended} = GoalRuns.finish(run, :spend_limit)
+      with_mock Notifications, [:passthrough],
+        notify_async: fn subject, body, target_user_id, metadata ->
+          {:ok, pid} = :meck.passthrough([subject, body, target_user_id, metadata])
+
+          on_exit(fn ->
+            ref = Process.monitor(pid)
+            assert_receive {:DOWN, ^ref, :process, ^pid, reason}, 10_000
+            assert reason in [:normal, :noproc]
+          end)
+
+          {:ok, pid}
+        end do
+        assert {:ok, _ended} = GoalRuns.finish(run, :spend_limit)
+      end
 
       subject = "Hands-off run ended: Stopped at the spending limit"
       body = assert_email(ctx.user, subject)

@@ -8,7 +8,7 @@ defmodule Cympho.HeartbeatEngine.Watchdog do
     - Fails interrupted running work and cancels never-started orphan work
     - Optionally re-queues the associated issue for another agent
     - Sweeps hands-off goal runs every 60 seconds on its own message, `:goal_run_tick`
-      (`Cympho.GoalRuns.tick_all/1`)
+      (`Cympho.GoalRuns.tick_all/0`)
   """
 
   use GenServer, restart: :permanent
