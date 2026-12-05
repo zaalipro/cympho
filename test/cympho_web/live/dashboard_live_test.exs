@@ -1506,6 +1506,7 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
   import CymphoWeb.R3PageHelpers
 
   alias Cympho.Agents
+  alias Cympho.Companies
   alias Cympho.Finances.BudgetIncident
   alias Cympho.Finances.BudgetPolicy
   alias Cympho.GoalRuns
@@ -2012,6 +2013,282 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
       Repo.update!(Ecto.Changeset.change(paused, resumed))
       Cympho.PubSubGuard.company_broadcast(company.id, "company", {:company_resumed, company})
       wait_until(fn -> assert text(main_doc(view), word) == "Idle" end)
+    end
+  end
+
+  @provider_pause_reason "Provider circuit breaker paused this agent after a provider outage. " <>
+                           "The hands-off run resumes this agent automatically; check credentials, " <>
+                           "quota or fallback profiles if it keeps happening."
+
+  describe "the Hands-off band's states" do
+    test "paused: shows the pause time and Resume run instead of Pause run", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      started_at = DateTime.add(now, -10, :minute)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          status: :paused,
+          started_at: started_at,
+          inserted_at: started_at,
+          idle_since: started_at,
+          last_ticked_at: DateTime.add(now, -6, :minute),
+          paused_at: DateTime.add(now, -5, :minute)
+        })
+
+      {:ok, view, _html} = live(ctx.conn, "/")
+      [band] = Floki.find(main_doc(view), "section#hands-off")
+
+      assert texts(band, ".hof-st") == ["Paused at #{Calendar.strftime(run.paused_at, "%H:%M")}"]
+      assert [_] = Floki.find(band, ".hof-st svg.g.c-stop")
+      assert texts(band, ".hof-acts .pl") == ["Resume run", "Stop run"]
+    end
+
+    test "waiting for the model provider: the next try", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      started_at = DateTime.add(now, -10, :minute)
+
+      goal_run!(ctx.company, ctx.goal, %{
+        started_at: started_at,
+        inserted_at: started_at,
+        idle_since: started_at,
+        last_ticked_at: DateTime.add(started_at, 1, :minute),
+        auto_resumes: %{}
+      })
+
+      {:ok, worker} =
+        Agents.create_agent(%{
+          name: "Temp Worker",
+          role: :engineer,
+          status: :idle,
+          company_id: ctx.company.id,
+          config: %{"temporary" => true}
+        })
+
+      queued = goal_task!(ctx.company, ctx.goal, %{assignee_id: worker.id})
+      {:ok, paused} = Agents.pause_agent(worker, @provider_pause_reason, rehome?: false)
+      assert Issues.get_issue!(queued.id).assignee_id == worker.id
+
+      paused_at = DateTime.add(now, -5, :minute)
+
+      paused =
+        paused
+        |> Ecto.Changeset.change(inserted_at: started_at, paused_at: paused_at)
+        |> Repo.update!()
+
+      next_try = paused.paused_at |> DateTime.add(15, :minute) |> Calendar.strftime("%H:%M")
+
+      snapshot =
+        Map.merge(Cympho.RuntimeAdmission.snapshot(), %{
+          last_denial_reason: :host_memory_low,
+          last_denial_age_ms: 0
+        })
+
+      with_mock Cympho.RuntimeAdmission, [:passthrough], snapshot: fn -> snapshot end do
+        {:ok, view, _html} = live(ctx.conn, "/")
+        [band] = Floki.find(main_doc(view), "section#hands-off")
+
+        assert texts(band, ".hof-st") == [
+                 "Waiting for the model provider. Next try #{next_try}."
+               ]
+
+        assert [_] = Floki.find(band, ".hof-st svg.g.c-wait")
+      end
+    end
+
+    test "waiting for memory", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      started_at = DateTime.add(now, -30, :minute)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: started_at,
+          inserted_at: started_at,
+          idle_since: started_at,
+          last_ticked_at: DateTime.add(now, -5, :minute)
+        })
+
+      {:ok, paused} = Agents.pause_agent(ctx.engineer, @provider_pause_reason, rehome?: false)
+
+      paused_at = DateTime.add(now, -16, :minute)
+
+      paused =
+        paused
+        |> Ecto.Changeset.change(inserted_at: started_at, paused_at: paused_at)
+        |> Repo.update!()
+
+      due = DateTime.add(paused.paused_at, 15, :minute)
+      assert GoalRuns.provider_wait_until(run, now) == due
+      assert DateTime.compare(due, now) == :lt
+
+      snapshot =
+        Map.put(Cympho.RuntimeAdmission.snapshot(), :last_denial_reason, :host_memory_low)
+
+      for {age, expected} <- [{600_001, []}, {0, ["New runs are waiting for memory."]}] do
+        with_mock Cympho.RuntimeAdmission, [:passthrough],
+          snapshot: fn -> %{snapshot | last_denial_age_ms: age} end do
+          {:ok, view, _html} = live(ctx.conn, "/")
+          [band] = Floki.find(main_doc(view), "section#hands-off")
+          assert texts(band, ".hof-st") == expected
+          assert length(Floki.find(band, ".hof-st svg.g.c-wait")) == length(expected)
+        end
+      end
+    end
+
+    test "a provider estimate due at the page clock falls through to memory", ctx do
+      goal_run!(ctx.company, ctx.goal)
+
+      snapshot =
+        Map.merge(Cympho.RuntimeAdmission.snapshot(), %{
+          last_denial_reason: :host_memory_low,
+          last_denial_age_ms: 0
+        })
+
+      # The page captures its own now; return that very instant at the estimate boundary.
+      with_mocks([
+        {GoalRuns, [:passthrough], [provider_wait_until: fn _run, now -> now end]},
+        {Cympho.RuntimeAdmission, [:passthrough], [snapshot: fn -> snapshot end]}
+      ]) do
+        {:ok, view, _html} = live(ctx.conn, "/")
+        assert texts(main_doc(view), "#hands-off .hof-st") == ["New runs are waiting for memory."]
+      end
+    end
+
+    test "the company pause takes precedence until the company resumes", ctx do
+      goal_run!(ctx.company, ctx.goal)
+      {:ok, paused} = Agents.pause_agent(ctx.cto, @provider_pause_reason, rehome?: false)
+      next_try = paused.paused_at |> DateTime.add(15, :minute) |> Calendar.strftime("%H:%M")
+      provider_line = "Waiting for the model provider. Next try #{next_try}."
+      company_line = "#{ctx.company.name} is paused."
+      engineer_word = ".team-m a[href='/agents/#{ctx.engineer.id}'] .m-word"
+      {:ok, view, _html} = live(ctx.conn, "/")
+
+      assert_home = fn state, word ->
+        wait_until(fn ->
+          doc = main_doc(view)
+          assert texts(doc, "#hands-off .hof-st") == [state]
+          assert texts(doc, engineer_word) == [word]
+        end)
+      end
+
+      assert_home.(provider_line, "Idle")
+
+      company_id = ctx.company.id
+
+      # Render the early update before the agent writes. Only then let Pause/Resume
+      # finish and publish the completion message that must redraw the team.
+      with_mock Cympho.PubSubGuard, [:passthrough],
+        company_broadcast: fn
+          ^company_id, "company", {:company_updated, changed} = message ->
+            result = :meck.passthrough([company_id, "company", message])
+
+            case changed.status do
+              "paused" -> assert_home.(company_line, "Idle")
+              "active" -> assert_home.(provider_line, "Paused")
+            end
+
+            result
+
+          id, topic, message ->
+            :meck.passthrough([id, topic, message])
+        end do
+        {:ok, paused_company} = Companies.pause_company(ctx.company, "Paused from the test")
+        assert_home.(company_line, "Paused")
+        assert [_] = Floki.find(main_doc(view), "#hands-off .hof-st svg.g.c-stop")
+
+        {:ok, _active} = Companies.resume_company(paused_company)
+        assert_home.(provider_line, "Idle")
+      end
+
+      {:ok, _archived} = Companies.execute_company_update(ctx.company, %{status: "archived"})
+      {:ok, archived_view, _html} = live(ctx.conn, "/")
+      assert texts(main_doc(archived_view), "#hands-off .hof-st") == [provider_line]
+    end
+
+    test "checks late: a Stopped line says limit checks have not run", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      ticked = DateTime.add(now, -20, :minute)
+      started_at = DateTime.add(ticked, -1, :minute)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: started_at,
+          inserted_at: started_at,
+          idle_since: started_at,
+          last_ticked_at: ticked
+        })
+
+      assert GoalRuns.checks_late?(run, now)
+
+      snapshot = %{
+        Cympho.RuntimeAdmission.snapshot()
+        | last_denial_reason: nil,
+          last_denial_age_ms: nil
+      }
+
+      with_mock Cympho.RuntimeAdmission, [:passthrough], snapshot: fn -> snapshot end do
+        {:ok, view, _html} = live(ctx.conn, "/")
+        [band] = Floki.find(main_doc(view), "section#hands-off")
+
+        assert texts(band, ".hof-st") == [
+                 "Limit checks have not run for 20 min. Nothing new starts past a limit."
+               ]
+
+        assert [_] = Floki.find(band, ".hof-st svg.g.c-stop")
+      end
+    end
+
+    test "checks late while paused: shows both lines and keeps Resume run and Stop run", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      started_at = DateTime.add(now, -30, :minute)
+      ticked = DateTime.add(now, -20, :minute)
+      paused_at = DateTime.add(ticked, 1, :minute)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          status: :paused,
+          started_at: started_at,
+          inserted_at: started_at,
+          idle_since: started_at,
+          last_ticked_at: ticked,
+          paused_at: paused_at
+        })
+
+      assert GoalRuns.checks_late?(run, now)
+      {:ok, _paused_company} = Companies.pause_company(ctx.company, "Paused from the test")
+      {:ok, view, _html} = live(ctx.conn, "/")
+      [band] = Floki.find(main_doc(view), "section#hands-off")
+
+      assert texts(band, ".hof-st") == [
+               "Paused at #{Calendar.strftime(run.paused_at, "%H:%M")}",
+               "Limit checks have not run for 20 min. Nothing new starts past a limit."
+             ]
+
+      assert texts(band, ".hof-acts .pl") == ["Resume run", "Stop run"]
+      assert [_] = Floki.find(band, ".hof-acts button[phx-click='resume_run']:not([disabled])")
+      assert [_] = Floki.find(band, ".hof-acts button[phx-click='stop_run']:not([disabled])")
+    end
+
+    test "before the first watchdog tick the late line counts from Start", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      started_at = DateTime.add(now, -37, :minute)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          status: :paused,
+          started_at: started_at,
+          inserted_at: started_at,
+          idle_since: started_at,
+          last_ticked_at: nil,
+          paused_at: DateTime.add(now, -3, :minute)
+        })
+
+      assert GoalRuns.checks_late?(run, now)
+      {:ok, view, _html} = live(ctx.conn, "/")
+
+      assert texts(main_doc(view), "#hands-off .hof-st") == [
+               "Paused at #{Calendar.strftime(run.paused_at, "%H:%M")}",
+               "Limit checks have not run for 37 min. Nothing new starts past a limit."
+             ]
     end
   end
 

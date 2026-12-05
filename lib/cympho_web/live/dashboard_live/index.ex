@@ -12,6 +12,7 @@ defmodule CymphoWeb.DashboardLive.Index do
   alias Cympho.IssueThreadInteractions
   alias Cympho.Orchestrator.Dispatcher
   alias Cympho.OwnerAttention
+  alias Cympho.RuntimeAdmission
   alias Cympho.RuntimeOperations
   alias CymphoWeb.Events
   alias CymphoWeb.NextStep
@@ -109,6 +110,10 @@ defmodule CymphoWeb.DashboardLive.Index do
 
   def handle_info({:company_resumed, _company}, socket),
     do: {:noreply, schedule_home(socket)}
+
+  # Company Pause also announces its runtime stop; :company_paused already redraws Home.
+  def handle_info({:company_runtime_stopped, _company, _runtime_stop}, socket),
+    do: {:noreply, socket}
 
   def handle_info(:refresh_home, socket),
     do: {:noreply, socket |> assign(:home_refresh, nil) |> assign_home()}
@@ -465,10 +470,37 @@ defmodule CymphoWeb.DashboardLive.Index do
     end
   end
 
-  # Task 7.8 gives the band its state lines; a running run has none.
-  defp hands_off_state(_run, _company, _now), do: nil
+  # The band's state line (spec 8.5), at most one: the run's pause, a paused
+  # company, a future provider estimate, or a recent memory denial.
+  defp hands_off_state(%{status: :paused, paused_at: paused_at}, _company, _now),
+    do: {:stopped, "Paused at #{Calendar.strftime(paused_at, "%H:%M")}"}
 
-  defp hands_off_late(_run, _now), do: nil
+  defp hands_off_state(_run, %{status: "paused"} = company, _now),
+    do: {:stopped, "#{company.name} is paused."}
+
+  defp hands_off_state(run, _company, now) do
+    next_try = GoalRuns.provider_wait_until(run, now)
+
+    cond do
+      not is_nil(next_try) and DateTime.compare(next_try, now) == :gt ->
+        {:waiting,
+         "Waiting for the model provider. Next try #{Calendar.strftime(next_try, "%H:%M")}."}
+
+      GoalRuns.memory_denied?(RuntimeAdmission.snapshot()) ->
+        {:waiting, "New runs are waiting for memory."}
+
+      true ->
+        nil
+    end
+  end
+
+  # Spec 8.3 "Checks late": no tick start recorded for over 15 minutes.
+  defp hands_off_late(run, now) do
+    if GoalRuns.checks_late?(run, now) do
+      minutes = DateTime.diff(now, run.last_ticked_at || run.started_at, :minute)
+      "Limit checks have not run for #{minutes} min. Nothing new starts past a limit."
+    end
+  end
 
   # Owner-attention messages and team changes can come in bursts.
   defp schedule_home(%{assigns: %{home_refresh: nil}} = socket) do
