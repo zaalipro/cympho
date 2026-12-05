@@ -93,7 +93,7 @@ defmodule CymphoWeb.Components.CompanyRail do
         label="Stop company"
         detail="Agents stop and the queue is cleared."
         current_path={@current_path}
-        confirm="Stop your agents and clear the queue?"
+        confirm="Stop your agents and clear the queue? An open hands-off run ends too."
       />
     </div>
     """

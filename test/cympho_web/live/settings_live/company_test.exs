@@ -298,7 +298,7 @@ defmodule CymphoWeb.SettingsLive.CompanyTest do
                [
                  "Switch to low power? Only urgent work keeps running.",
                  "Pause your agents? Queued work is saved for later.",
-                 "Stop your agents and clear the queue?"
+                 "Stop your agents and clear the queue? An open hands-off run ends too."
                ]
     end
 

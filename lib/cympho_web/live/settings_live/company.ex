@@ -264,7 +264,7 @@ defmodule CymphoWeb.SettingsLive.Company do
         action: "/runtime-control/stop",
         button: "Stop company",
         tone: "stop",
-        confirm: "Stop your agents and clear the queue?"
+        confirm: "Stop your agents and clear the queue? An open hands-off run ends too."
       }
     ]
     |> Enum.filter(& &1)
