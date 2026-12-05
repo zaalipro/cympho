@@ -228,6 +228,22 @@ defmodule CymphoWeb.DashboardLive.Index do
     end
   end
 
+  def handle_event("pause_run", %{"id" => id}, socket) do
+    run_control(
+      socket,
+      id,
+      &GoalRuns.pause/2,
+      "Run paused. Work in flight finishes; nothing new starts under this goal."
+    )
+  end
+
+  def handle_event("resume_run", %{"id" => id}, socket),
+    do: run_control(socket, id, &GoalRuns.resume/2, "Run resumed.")
+
+  def handle_event("stop_run", %{"id" => id}, socket) do
+    run_control(socket, id, &GoalRuns.stop/2, "Run stopped.")
+  end
+
   def handle_event("respond_questions", params, socket) do
     with {:ok, id, answer} <- NextStep.answer_from_params(params),
          {:ok, interaction} <- scoped_question(socket, id),
@@ -539,6 +555,29 @@ defmodule CymphoWeb.DashboardLive.Index do
       {:ok, interaction}
     else
       _ -> {:error, :not_found}
+    end
+  end
+
+  # The Hands-off band's controls act only on the company's open run with this
+  # id; GoalRuns checks the user may control runtime (CompanyRBAC.manager?/2).
+  defp run_control(socket, id, fun, message) do
+    with %{id: company_id} <- socket.assigns[:current_company],
+         %{id: _} = user <- socket.assigns[:current_user],
+         %{id: ^id} = run <- GoalRuns.active_run(company_id),
+         {:ok, _run} <- fun.(run, user) do
+      {:noreply,
+       socket
+       |> assign_home()
+       |> push_event("toast", %{message: message, type: "success"})}
+    else
+      {:error, :forbidden} ->
+        deny_runtime_control(socket)
+
+      _ ->
+        {:noreply,
+         socket
+         |> assign_home()
+         |> push_event("toast", %{message: "Could not change the run.", type: "error"})}
     end
   end
 

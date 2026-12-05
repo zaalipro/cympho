@@ -1502,6 +1502,7 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
   use CymphoWeb.LiveCase, async: false
 
   import Mock
+  import Ecto.Query, only: [from: 2]
   import Cympho.GoalRunsFixtures
   import CymphoWeb.R3PageHelpers
 
@@ -2292,7 +2293,156 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
     end
   end
 
+  describe "Pause run and Stop run" do
+    test "Pause run pauses the run and Resume run resumes it", ctx do
+      _run = goal_run!(ctx.company, ctx.goal)
+      {:ok, view, _html} = live(ctx.conn, "/")
+
+      view |> element("#hands-off .hof-acts .pl", "Pause run") |> render_click()
+
+      assert GoalRuns.latest_run(ctx.goal.id).status == :paused
+
+      assert_push_event(view, "toast", %{
+        message: "Run paused. Work in flight finishes; nothing new starts under this goal.",
+        type: "success"
+      })
+
+      view |> element("#hands-off .hof-acts .pl", "Resume run") |> render_click()
+
+      assert GoalRuns.latest_run(ctx.goal.id).status == :running
+      assert_push_event(view, "toast", %{message: "Run resumed.", type: "success"})
+    end
+
+    test "Stop run ends the run; the band goes and the run is the Next step", ctx do
+      goal_run!(ctx.company, ctx.goal)
+      other = mission_company!()
+      run = goal_run!(other.company, other.goal)
+      assert {:ok, %{status: :paused}} = GoalRuns.pause(run, other.user)
+      paused_conn = live_session_conn(Phoenix.ConnTest.build_conn(), other.user, other.company)
+
+      for {conn, goal} <- [{ctx.conn, ctx.goal}, {paused_conn, other.goal}] do
+        {:ok, view, _html} = live(conn, "/")
+        html = view |> element("#hands-off button.pl.warn", "Stop run") |> render_click()
+        assert_push_event(view, "toast", %{message: "Run stopped.", type: "success"})
+
+        ended = GoalRuns.latest_run(goal.id)
+        assert ended.status == :ended
+        assert ended.stop_reason == :owner_stopped
+
+        doc = main_doc(html)
+        assert Floki.find(doc, "section#hands-off") == []
+        assert text(doc, ".next .paper .nt") == "Choose what happens next"
+        assert [primary] = Floki.find(doc, ".pw")
+        assert squish(Floki.text(primary)) == "Open the report"
+        assert Floki.attribute(primary, "href") == ["/goals/#{goal.id}/run?from=/"]
+      end
+    end
+
+    test "a stale or unknown run id changes nothing", ctx do
+      run = goal_run!(ctx.company, ctx.goal)
+      other = mission_company!()
+      foreign = goal_run!(other.company, other.goal)
+
+      {:ok, _} =
+        Companies.create_membership(%{
+          user_id: ctx.user.id,
+          company_id: other.company.id,
+          role: "admin",
+          is_board_member: false
+        })
+
+      {:ok, view, _html} = live(ctx.conn, "/")
+
+      for id <- [Ecto.UUID.generate(), foreign.id] do
+        render_click(view, "stop_run", %{"id" => id})
+        assert_push_event(view, "toast", %{message: "Could not change the run.", type: "error"})
+        assert GoalRuns.latest_run(ctx.goal.id).status == :running
+        assert GoalRuns.latest_run(other.goal.id).status == :running
+      end
+
+      stop = "#hands-off button.pl.warn[phx-value-id='#{run.id}']"
+      assert has_element?(view, stop, "Stop run")
+
+      # End the displayed row without broadcasting; the click must refresh the band itself.
+      now = DateTime.utc_now(:second)
+      open = from(r in Cympho.GoalRuns.GoalRun, where: r.id == ^run.id and r.status == ^:running)
+
+      {1, _} =
+        Repo.update_all(open,
+          set: [status: :ended, stop_reason: :owner_stopped, ended_at: now, updated_at: now]
+        )
+
+      doc = view |> element(stop, "Stop run") |> render_click() |> main_doc()
+      assert_push_event(view, "toast", %{message: "Could not change the run.", type: "error"})
+      assert Floki.find(doc, "section#hands-off") == []
+    end
+
+    test "a member sees the band without its controls and cannot forge one", ctx do
+      for {mission, event, status} <- [
+            {ctx, "stop_run", :running},
+            {mission_company!(), "pause_run", :running},
+            {mission_company!(), "resume_run", :paused}
+          ] do
+        run = goal_run!(mission.company, mission.goal)
+
+        if status == :paused do
+          assert {:ok, %{status: :paused}} = GoalRuns.pause(run, mission.user)
+        end
+
+        {:ok, view, _html} = live(member_conn(mission.company), "/")
+        assert has_element?(view, "section#hands-off")
+        refute has_element?(view, "#hands-off .hof-acts")
+
+        render_click(view, event, %{"id" => run.id})
+
+        assert_push_event(view, "toast", %{
+          message: "Only owners, admins, or board members can control runtime.",
+          type: "error"
+        })
+
+        assert GoalRuns.latest_run(mission.goal.id).status == status
+      end
+    end
+
+    test "an admin without a board seat and a writable board member can stop a run", ctx do
+      for {mission, attrs} <- [
+            {ctx, %{role: "admin", is_board_member: false}},
+            {mission_company!(), %{role: "member", is_board_member: true}}
+          ] do
+        goal_run!(mission.company, mission.goal)
+        {:ok, view, _html} = live(member_conn(mission.company, attrs), "/")
+
+        view |> element("#hands-off button.pl.warn", "Stop run") |> render_click()
+        assert_push_event(view, "toast", %{message: "Run stopped.", type: "success"})
+
+        assert %{status: :ended, stop_reason: :owner_stopped} =
+                 GoalRuns.latest_run(mission.goal.id)
+      end
+    end
+  end
+
   defp squish(text), do: text |> String.split() |> Enum.join(" ")
+
+  defp member_conn(company, attrs \\ %{}) do
+    unique = System.unique_integer([:positive])
+
+    {:ok, user} =
+      Cympho.Users.create_user(%{
+        email: "hands-off-member-#{unique}@example.com",
+        name: "Hands-off Member",
+        password: "password1234"
+      })
+
+    {:ok, _} =
+      Companies.create_membership(%{
+        user_id: user.id,
+        company_id: company.id,
+        role: Map.get(attrs, :role, "member"),
+        is_board_member: Map.get(attrs, :is_board_member, false)
+      })
+
+    live_session_conn(Phoenix.ConnTest.build_conn(), user, company)
+  end
 
   defp live_session_conn(conn, user, company) do
     conn
