@@ -151,4 +151,142 @@ defmodule CymphoWeb.TeamRailTest do
       cost_usd: Decimal.new(spent)
     })
   end
+
+  describe "N1 status and D28 working scope" do
+    test "status reads Working from running runs, Paused first, Terminated for legacy rows", %{
+      company: company,
+      issue: issue
+    } do
+      theo = Repo.get_by!(Agents.Agent, company_id: company.id, name: "Theo")
+      setup_run = Repo.get_by!(Run, agent_id: theo.id, issue_id: issue.id, status: "running")
+      Repo.delete!(setup_run)
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      {:ok, nora} =
+        Agents.create_agent(%{
+          name: "Nora",
+          role: :engineer,
+          status: :idle,
+          company_id: company.id
+        })
+
+      {:ok, mira} =
+        Agents.create_agent(%{
+          name: "Mira",
+          role: :engineer,
+          status: :paused,
+          company_id: company.id
+        })
+
+      {:ok, gone} =
+        Agents.create_agent(%{
+          name: "Gone",
+          role: :engineer,
+          status: :terminated,
+          company_id: company.id
+        })
+
+      {:ok, error_agent} =
+        Agents.create_agent(%{
+          name: "Error",
+          role: :engineer,
+          status: :error,
+          company_id: company.id
+        })
+
+      running! = fn agent ->
+        Repo.insert!(%Run{
+          company_id: company.id,
+          agent_id: agent.id,
+          issue_id: issue.id,
+          status: "running",
+          adapter: "claude_code",
+          started_at: now
+        })
+      end
+
+      Enum.each([nora, mira, error_agent], running!)
+      by_name = Map.new(TeamRail.rows(company.id, nil), &{&1.name, &1})
+
+      assert %{kind: :working, word: "Working"} = by_name[nora.name]
+      assert %{kind: :stopped, word: "Paused"} = by_name[mira.name]
+      assert %{kind: :stopped, word: "Stopped"} = by_name[error_agent.name]
+      assert %{kind: :idle, word: "Terminated"} = by_name[gone.name]
+      assert %{kind: :working, word: "Working"} = by_name["Theo"]
+
+      running!.(gone)
+      rows = TeamRail.rows(company.id, nil)
+      assert %{kind: :idle, word: "Terminated"} = Enum.find(rows, &(&1.id == gone.id))
+      assert Enum.count(rows, &(&1.kind == :working)) == 2
+    end
+
+    test "excludes temporary workers and counts working CEO beside a paused agent", %{
+      company: company,
+      issue: issue
+    } do
+      {:ok, ceo} =
+        Agents.create_agent(%{name: "CEO", role: :ceo, status: :idle, company_id: company.id})
+
+      {:ok, idle_engineer} =
+        Agents.create_agent(%{
+          name: "IdleEng",
+          role: :engineer,
+          status: :idle,
+          company_id: company.id
+        })
+
+      variants = [
+        %{config: %{"temporary" => true}},
+        %{runtime_config: %{"temporary" => true}},
+        %{runtime_config: %{"one_time" => true}}
+      ]
+
+      temps =
+        for {flags, index} <- Enum.with_index(variants, 1) do
+          {:ok, temp} =
+            Agents.create_agent(
+              Map.merge(flags, %{
+                name: "TempBot #{index}",
+                role: :engineer,
+                status: :idle,
+                company_id: company.id
+              })
+            )
+
+          temp
+        end
+
+      {:ok, paused} =
+        Agents.create_agent(%{
+          name: "PausedEng",
+          role: :engineer,
+          status: :paused,
+          company_id: company.id
+        })
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      for agent <- [ceo, paused] ++ temps do
+        Repo.insert!(%Run{
+          company_id: company.id,
+          agent_id: agent.id,
+          issue_id: issue.id,
+          status: "running",
+          adapter: "claude_code",
+          started_at: now
+        })
+      end
+
+      rows = TeamRail.rows(company.id, nil)
+      by_name = Map.new(rows, &{&1.name, &1})
+
+      for temp <- temps, do: refute(Map.has_key?(by_name, temp.name))
+      assert %{kind: :working, word: "Working"} = by_name[ceo.name]
+      assert %{kind: :stopped, word: "Paused"} = by_name[paused.name]
+      assert %{kind: :idle, word: "Idle"} = by_name[idle_engineer.name]
+      assert Enum.count(rows, &(&1.kind == :working)) == 2
+      assert Cympho.GoalRuns.seats_filled(company.id) == 3
+    end
+  end
 end

@@ -117,6 +117,46 @@ defmodule CymphoWeb.TeamRailLiveTest do
     assert %{word: "Sleeping", pin: false} = html |> rows() |> Enum.find(&(&1.name == "Nia"))
   end
 
+  test "Working comes from a running agent run, whatever the stored status", %{
+    conn: conn,
+    company: company
+  } do
+    agent_id = fn name -> Repo.get_by!(Agents.Agent, company_id: company.id, name: name).id end
+    {:ok, issue} = Cympho.Issues.create_issue(%{title: "On the rail", company_id: company.id})
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    run! = fn name, status ->
+      Repo.insert!(%Cympho.HeartbeatEngine.Run{
+        company_id: company.id,
+        agent_id: agent_id.(name),
+        issue_id: issue.id,
+        status: status,
+        adapter: "claude_code",
+        started_at: if(status != "queued", do: now),
+        completed_at: if(status == "completed", do: now)
+      })
+    end
+
+    run!.("Mira", "running")
+    run!.("Ada", "completed")
+    run!.("Ravi", "queued")
+
+    {:ok, view, html} = live_isolated(conn, TeamRailLive, session: session(conn, company.id))
+    assert %{word: "Idle"} = html |> rows() |> Enum.find(&(&1.name == "Priya"))
+
+    run = run!.("Priya", "running")
+    CymphoWeb.Events.broadcast_run_progress(issue, run.id, %{bytes: 1, chunks: 1})
+
+    wait_until(fn ->
+      words = view |> render() |> rows() |> Map.new(&{&1.name, &1.word})
+      assert words["Priya"] == "Working"
+      assert words["Mira"] == "Paused"
+      assert words["Ada"] == "Idle"
+      assert words["Theo"] == "Working"
+      assert words["Ravi"] == "Idle"
+    end)
+  end
+
   test "the for-you chips add up to the Inbox count", %{conn: conn, company: company} do
     {:ok, _view, html} = live_isolated(conn, TeamRailLive, session: session(conn, company.id))
 

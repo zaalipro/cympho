@@ -1501,6 +1501,7 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
   """
   use CymphoWeb.LiveCase, async: false
 
+  import Mock
   import Cympho.GoalRunsFixtures
   import CymphoWeb.R3PageHelpers
 
@@ -1696,6 +1697,37 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
       assert Floki.attribute(inbox, ".next .ink .pw", "href") == [
                "/goals/#{goal.id}/run?from=/inbox"
              ]
+    end
+  end
+
+  describe "the team block" do
+    test "an idle agent with a running agent run shows Working and its task", ctx do
+      %{company: company, goal: goal, engineer: engineer} = ctx
+      task = goal_task!(company, goal, %{assignee_id: engineer.id})
+      agent_run!(engineer, task, %{status: "running", completed_at: nil})
+      later_task = goal_task!(company, goal, %{assignee_id: engineer.id})
+      later_now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      agent_run!(engineer, later_task, %{
+        status: "completed",
+        started_at: later_now,
+        completed_at: later_now
+      })
+
+      with_mock Cympho.HeartbeatEngine, [:passthrough],
+        get_active_run_for_agent: fn _agent_id -> {:error, :not_found} end do
+        {:ok, view, _html} = live(ctx.conn, "/")
+        [team] = Floki.find(main_doc(view), "section.team-m")
+
+        row =
+          team
+          |> Floki.find(".roster li")
+          |> Enum.find(&(text(&1, ".m-name") == engineer.name))
+
+        [word | detail] = String.split(text(row, ".m-word"), " · ")
+        assert word == "Working"
+        assert detail == ["on #{task.identifier}", "2 min"]
+      end
     end
   end
 

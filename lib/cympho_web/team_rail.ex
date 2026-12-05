@@ -8,24 +8,30 @@ defmodule CymphoWeb.TeamRail do
   alias Cympho.Costs
   alias Cympho.HeartbeatEngine
   alias Cympho.OwnerAttention
-  alias Cympho.Repo
+  alias CymphoWeb.AgentLive.Parts
 
   @doc """
   One row per active agent of the company, ordered: stopped or paused agents
   first, then agents with items for you, then the rest, each alphabetical.
+  The word comes from `AgentLive.Parts.status/2`. Stored `:error` and `:paused`
+  take precedence. Otherwise a running heartbeat means Working; without one, the
+  stored status decides, including Working for `:running` or `:active`. TeamRail
+  passes no running heartbeat for stored `:terminated`, so it reads `Terminated`.
 
-  `detail: true` adds what a Working agent is doing (one run lookup per
-  Working agent); the rail does not show it, Home's phone team block does.
+  `detail: true` adds what a Working agent is doing from that selected run's
+  preloaded issue and `started_at`; the rail does not show it, Home's phone team
+  block does.
   """
   def rows(company_id, user, opts \\ [])
 
   def rows(company_id, user, opts) when is_binary(company_id) do
     counts = for_you_counts(company_id, user)
     detail? = Keyword.get(opts, :detail, false)
+    runs = HeartbeatEngine.latest_runs_by_agent(company_id)
 
     company_id
     |> Agents.list_for_sidebar()
-    |> Enum.map(&row(&1, Map.get(counts, &1.id, 0), detail?))
+    |> Enum.map(&row(&1, Map.get(counts, &1.id, 0), runs[&1.id], detail?))
     |> Enum.sort_by(&{rank(&1), String.downcase(&1.name)})
   end
 
@@ -81,8 +87,9 @@ defmodule CymphoWeb.TeamRail do
 
   def spend(_company_id), do: nil
 
-  defp row(agent, for_you, detail?) do
-    {kind, word} = status(agent.status)
+  defp row(agent, for_you, run, detail?) do
+    running? = agent.status != :terminated and match?(%{status: "running"}, run)
+    {kind, word} = Parts.status(agent, running?)
 
     %{
       id: agent.id,
@@ -92,40 +99,22 @@ defmodule CymphoWeb.TeamRail do
       word: word,
       for_you: for_you,
       pin: kind == :stopped,
-      detail: if(detail? and kind == :working, do: working_detail(agent.id))
+      detail: if(detail? and kind == :working and running?, do: working_detail(run))
     }
   end
-
-  # Spec §1.5: one word per state, with its shape.
-  defp status(status) when status in [:running, :active], do: {:working, "Working"}
-  defp status(:error), do: {:stopped, "Stopped"}
-  defp status(:paused), do: {:stopped, "Paused"}
-  defp status(:pending_approval), do: {:waiting, "Waiting for your approval"}
-  defp status(:offline), do: {:idle, "Offline"}
-  defp status(:sleeping), do: {:idle, "Sleeping"}
-  defp status(_idle), do: {:idle, "Idle"}
 
   defp rank(%{kind: :stopped}), do: 0
   defp rank(%{for_you: n}) when n > 0, do: 1
   defp rank(_row), do: 2
 
   # What a Working agent is doing now, from its running run: "reviewing NW-9 · 28 min".
-  defp working_detail(agent_id) do
-    case HeartbeatEngine.get_active_run_for_agent(agent_id) do
-      {:ok, run} ->
-        run = Repo.preload(run, :issue)
+  defp working_detail(run) do
+    minutes = if run.started_at, do: DateTime.diff(DateTime.utc_now(), run.started_at, :minute)
 
-        minutes =
-          if run.started_at, do: DateTime.diff(DateTime.utc_now(), run.started_at, :minute)
-
-        Enum.join(
-          Enum.reject([run_subject(run.issue), minutes && "#{minutes} min"], &is_nil/1),
-          " · "
-        )
-
-      _ ->
-        nil
-    end
+    Enum.join(
+      Enum.reject([run_subject(run.issue), minutes && "#{minutes} min"], &is_nil/1),
+      " · "
+    )
   end
 
   defp run_subject(%{status: :in_review, identifier: id}) when is_binary(id),
