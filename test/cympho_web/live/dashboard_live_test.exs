@@ -1505,10 +1505,12 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
   import Cympho.GoalRunsFixtures
   import CymphoWeb.R3PageHelpers
 
+  alias Cympho.Agents
   alias Cympho.Finances.BudgetIncident
   alias Cympho.Finances.BudgetPolicy
   alias Cympho.GoalRuns
   alias Cympho.Issues
+  alias Cympho.OwnerAttention
   alias Cympho.Repo
 
   setup do
@@ -1728,6 +1730,288 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
         assert word == "Working"
         assert detail == ["on #{task.identifier}", "2 min"]
       end
+    end
+  end
+
+  describe "the Hands-off band" do
+    test "a company with no open run has no band", ctx do
+      ended_at = DateTime.utc_now() |> DateTime.truncate(:second)
+      started_at = DateTime.add(ended_at, -60, :second)
+
+      goal_run!(ctx.company, ctx.goal, %{
+        status: :ended,
+        stop_reason: :owner_stopped,
+        started_at: started_at,
+        inserted_at: started_at,
+        idle_since: started_at,
+        last_ticked_at: started_at,
+        ended_at: ended_at,
+        updated_at: ended_at
+      })
+
+      other = mission_company!()
+      goal_run!(other.company, other.goal)
+      {:ok, view, _html} = live(ctx.conn, "/")
+
+      assert Floki.find(main_doc(view), "#hands-off") == []
+    end
+
+    test "a run whose goal is another company's draws no band", ctx do
+      other = mission_company!()
+      goal_run!(ctx.company, other.goal)
+      {:ok, view, _html} = live(ctx.conn, "/")
+
+      assert Floki.find(main_doc(view), "#hands-off") == []
+    end
+
+    test "a running run: the goal, the day, seats, who works, the spend and the stop line", ctx do
+      %{company: company, goal: goal, ceo: ceo, engineer: engineer} = ctx
+
+      started_at =
+        DateTime.utc_now()
+        |> DateTime.add(-2 * 86_400, :second)
+        |> DateTime.truncate(:second)
+
+      stop_on = DateTime.add(started_at, 14 * 86_400, :second)
+
+      goal_run!(company, goal, %{
+        max_agents: 4,
+        max_runs: 400,
+        spend_limit_usd: Decimal.new("1500"),
+        started_at: started_at,
+        inserted_at: started_at,
+        stop_on: stop_on
+      })
+
+      # The owner's own hire counts even when it takes the roster above the run's cap (D68).
+      {:ok, _hire} =
+        Agents.create_agent(%{
+          company_id: company.id,
+          name: "Owner hire",
+          role: :engineer,
+          status: :idle
+        })
+
+      task = goal_task!(company, goal, %{assignee_id: engineer.id})
+      outside = goal_task!(company, goal, %{goal_id: nil})
+      spend!(task, ceo, "412.60")
+      spend!(outside, ceo, "87.40")
+      agent_run!(engineer, task, %{status: "running", completed_at: nil})
+
+      before_mount = DateTime.utc_now()
+      {:ok, view, _html} = live(ctx.conn, "/")
+      doc = main_doc(view)
+      after_render = DateTime.utc_now()
+
+      assert_r3_page(doc, page: "home", h1: "Home", kind: :root, primaries: 1)
+      assert [band] = Floki.find(doc, "section#hands-off")
+      assert text(band, "#hof-t") == "Hands-off"
+
+      assert Floki.attribute(Floki.find(band, ".card-h a.lnk"), "href") == [
+               "/goals/#{goal.id}/run?from=/"
+             ]
+
+      assert text(band, ".card-h a.lnk") == "Open the control room"
+      assert text(band, "a.hof-t") == goal.title
+      assert Floki.attribute(Floki.find(band, "a.hof-t"), "href") == ["/goals/#{goal.id}?from=/"]
+
+      # Normally Day 3 of 14; the page can be drawn on either side of UTC midnight.
+      assert [day_and_seats, "1 working"] = texts(band, ".hof-m > span")
+
+      assert Enum.any?([before_mount, after_render], fn at ->
+               day = Date.diff(DateTime.to_date(at), DateTime.to_date(started_at)) + 1
+               day_and_seats == "Day #{day} of 14 · 5 of 4 seats ·"
+             end)
+
+      assert [_] = Floki.find(band, ".hof-m > .wk svg.spin use[href='#g-work']")
+      assert text(band, ".lim .lim-line") == "$412.60 of $1,500 spent on this goal"
+      assert ["width:27.51%;" <> _] = Floki.attribute(band, ".lim .tk-fill", "style")
+
+      assert text(band, ".hof-f .lim-line") ==
+               "Stops at $1,500, after 400 runs or on #{Calendar.strftime(stop_on, "%a %-d %b")}."
+
+      assert texts(band, ".hof-acts .pl") == ["Pause run", "Stop run"]
+      assert [stop] = Floki.find(band, ".hof-acts button.pl.warn")
+
+      assert Floki.attribute(stop, "data-confirm") == [
+               "Stop this run? Work under this goal is asked to stop."
+             ]
+
+      assert Floki.find(band, ".hof-st") == []
+      assert Floki.find(band, ".strip") == []
+      assert Floki.find(band, ".pw") == []
+    end
+
+    test "spend over a tiny limit fills the Home meter", ctx do
+      goal_run!(ctx.company, ctx.goal, %{spend_limit_usd: Decimal.new("1e-309")})
+      spend!(goal_task!(ctx.company, ctx.goal), ctx.ceo, "1")
+
+      {:ok, view, _html} = live(ctx.conn, "/")
+
+      assert ["width:100%;" <> _] =
+               Floki.attribute(main_doc(view), "#hands-off .lim .tk-fill", "style")
+    end
+
+    test "working includes the CEO and excludes temporary workers and paused agents", ctx do
+      %{company: company, goal: goal, ceo: ceo, engineer: engineer} = ctx
+      started_at = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      goal_run!(company, goal, %{
+        max_agents: 8,
+        started_at: started_at,
+        stop_on: DateTime.add(started_at, 14 * 86_400, :second)
+      })
+
+      task = goal_task!(company, goal, %{assignee_id: ceo.id})
+      outside = goal_task!(company, goal, %{goal_id: nil, assignee_id: ceo.id})
+
+      variants = [
+        %{config: %{"temporary" => true}},
+        %{runtime_config: %{"temporary" => true}},
+        %{runtime_config: %{"one_time" => true}}
+      ]
+
+      temps =
+        for {flags, index} <- Enum.with_index(variants, 1) do
+          {:ok, temp} =
+            Agents.create_agent(
+              Map.merge(flags, %{
+                name: "Temp Worker #{index}",
+                role: :engineer,
+                status: :idle,
+                company_id: company.id
+              })
+            )
+
+          temp
+        end
+
+      running = %{
+        status: "running",
+        started_at: DateTime.utc_now() |> DateTime.truncate(:second),
+        completed_at: nil
+      }
+
+      {:ok, paused_eng} = Agents.pause_agent(engineer, "Paused before handoff")
+      for agent <- [paused_eng | temps], do: agent_run!(agent, task, running)
+
+      seats = GoalRuns.seats_filled(company.id)
+      assert seats == 4
+
+      mount_band = fn expected_work ->
+        before_mount = DateTime.utc_now()
+        {:ok, view, _html} = live(ctx.conn, "/")
+        doc = main_doc(view)
+        after_render = DateTime.utc_now()
+        assert [band] = Floki.find(doc, "section#hands-off")
+        assert [day_and_seats, ^expected_work] = texts(band, ".hof-m > span")
+
+        assert Enum.any?([before_mount, after_render], fn at ->
+                 day = Date.diff(DateTime.to_date(at), DateTime.to_date(started_at)) + 1
+                 day_and_seats == "Day #{day} of 14 · #{seats} of 8 seats ·"
+               end)
+
+        {view, band}
+      end
+
+      {_view, idle_band} = mount_band.("0 working")
+      assert Floki.find(idle_band, ".hof-m svg") == []
+
+      agent_run!(ceo, outside, running)
+      {view, band} = mount_band.("1 working")
+      assert [_] = Floki.find(band, ".hof-m > .wk svg.spin use[href='#g-work']")
+
+      for temp <- temps do
+        refute has_element?(view, ~s(a[href="/agents/#{temp.id}"]))
+      end
+    end
+
+    test "with Needs you empty the band takes its place beside Last 24 hours", ctx do
+      _run = goal_run!(ctx.company, ctx.goal)
+      assert length(OwnerAttention.list_items(ctx.company.id, ctx.user)) <= 1
+
+      {:ok, view, _html} = live(ctx.conn, "/")
+      doc = main_doc(view)
+
+      # These selectors prove DOM order and the adjacent Last 24 hours card,
+      # not rendered width or grid geometry.
+      assert Floki.find(doc, "section[aria-labelledby='ny-t']") == []
+
+      assert [_] =
+               Floki.find(
+                 doc,
+                 ".next + .lower > #hands-off:first-child + section[aria-labelledby='day-t']"
+               )
+
+      assert [{"section", _, _}] = Floki.find(doc, "#hands-off")
+    end
+
+    test "with Needs you present the band sits full width above it", ctx do
+      _run = goal_run!(ctx.company, ctx.goal)
+
+      for title <- ["Outside one", "Outside two"] do
+        {:ok, _} =
+          Issues.create_issue(%{title: title, company_id: ctx.company.id, status: :blocked})
+      end
+
+      {:ok, view, _html} = live(ctx.conn, "/")
+      doc = main_doc(view)
+
+      assert [_] =
+               Floki.find(
+                 doc,
+                 ".next + #hands-off + .lower > section[aria-labelledby='ny-t']:first-child" <>
+                   " + section[aria-labelledby='day-t']"
+               )
+
+      assert [{"section", _, _}] = Floki.find(doc, "#hands-off")
+      assert Floki.find(doc, ".lower section#hands-off") == []
+    end
+
+    test "the band follows its run live", ctx do
+      run = goal_run!(ctx.company, ctx.goal)
+      {:ok, view, _html} = live(ctx.conn, "/")
+      assert texts(main_doc(view), "#hands-off .hof-acts .pl") == ["Pause run", "Stop run"]
+
+      {:ok, _paused} = GoalRuns.pause(run, ctx.user)
+
+      wait_until(fn ->
+        assert texts(main_doc(view), "#hands-off .hof-acts .pl") == ["Resume run", "Stop run"]
+      end)
+    end
+
+    test "Home redraws the team on company pause and resume", ctx do
+      %{company: company, engineer: engineer} = ctx
+      word = ".team-m a[href='/agents/#{engineer.id}'] .m-word"
+      {:ok, view, _html} = live(ctx.conn, "/")
+      assert text(main_doc(view), word) == "Idle"
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      reason = "Paused from global runtime controls"
+      paused_company = %{company | status: "paused", paused_at: now, paused_reason: reason}
+
+      paused =
+        engineer
+        |> Ecto.Changeset.change(
+          status: :paused,
+          governance_status: "paused",
+          paused_at: now,
+          pause_reason: reason
+        )
+        |> Repo.update!()
+
+      Cympho.PubSubGuard.company_broadcast(
+        company.id,
+        "company",
+        {:company_paused, paused_company}
+      )
+
+      wait_until(fn -> assert text(main_doc(view), word) == "Paused" end)
+
+      resumed = %{status: :idle, governance_status: "active", paused_at: nil, pause_reason: nil}
+      Repo.update!(Ecto.Changeset.change(paused, resumed))
+      Cympho.PubSubGuard.company_broadcast(company.id, "company", {:company_resumed, company})
+      wait_until(fn -> assert text(main_doc(view), word) == "Idle" end)
     end
   end
 

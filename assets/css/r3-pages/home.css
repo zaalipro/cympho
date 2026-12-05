@@ -10,3 +10,24 @@
 .cy-r3 [data-page="home"] .lower>:only-child{grid-column:1 / -1}
 /* "N more in Inbox" under the four Needs-you rows */
 .cy-r3 [data-page="home"] .more{padding:2px 8px 4px}
+
+/* Hands-off (spec 8.5): the open run's band right after the Next step; no strip and no primary.
+   With Needs you empty it takes that slot in .lower, beside Last 24 hours; with Needs you present
+   it sits full width between the Next step and .lower (mockups/final/home.html) */
+.cy-r3 [data-page="home"] .hof-g{display:flex;flex-direction:column;gap:2px;padding:10px 12px 0}
+.cy-r3 [data-page="home"] .hof-t{font-size:15px;line-height:22px;font-weight:500;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:1px 0}
+.cy-r3 [data-page="home"] .hof-m{display:flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--ink-2)}
+.cy-r3 [data-page="home"] .hof-m .wk{display:inline-flex;align-items:center;gap:5px;color:var(--working)}
+/* the run's state (paused, waiting, company paused) and the late-checks line: a word with its shape */
+.cy-r3 [data-page="home"] .hof-st{display:flex;align-items:center;gap:6px;margin-top:4px;font-size:13px;line-height:18px;color:var(--ink-2)}
+.cy-r3 [data-page="home"] .hof-f{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:6px 4px 0;padding:12px 4px 4px 8px;border-top:1px solid var(--hair)}
+.cy-r3 [data-page="home"] .hof-acts{display:flex;align-items:center;gap:8px;flex:none}
+
+/* phone: stacked, the goal on one line, the stop line over Pause run and Stop run
+   (r3.css makes every .pl 44 px tall at this width) */
+@media (max-width:640px){
+  .cy-r3 [data-page="home"] .hof-t{padding:11px 0}
+  .cy-r3 [data-page="home"] .hof-m{white-space:nowrap}
+  .cy-r3 [data-page="home"] .hof-f{flex-direction:column;align-items:stretch;gap:8px;margin:6px 0 0;padding:10px 4px 2px}
+  .cy-r3 [data-page="home"] .hof-f .lim-line{padding:0 8px;font-size:13px;line-height:18px}
+}

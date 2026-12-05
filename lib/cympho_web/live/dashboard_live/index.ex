@@ -5,6 +5,9 @@ defmodule CymphoWeb.DashboardLive.Index do
   alias Cympho.Costs
   alias Cympho.Dashboard
   alias Cympho.Companies
+  alias Cympho.GoalRuns
+  alias Cympho.GoalRuns.GoalRun
+  alias Cympho.Goals
   alias Cympho.Issues
   alias Cympho.IssueThreadInteractions
   alias Cympho.Orchestrator.Dispatcher
@@ -56,6 +59,9 @@ defmodule CymphoWeb.DashboardLive.Index do
       # Home's team block and paused agents follow the team live; owner-attention
       # changes arrive through UserAuth's subscription.
       Agents.subscribe(socket.assigns.current_company.id)
+
+      # The Hands-off band follows its run: start, pause, resume, end.
+      GoalRuns.subscribe(socket.assigns.current_company.id)
     end
 
     socket =
@@ -93,6 +99,15 @@ defmodule CymphoWeb.DashboardLive.Index do
     do: {:noreply, schedule_home(socket)}
 
   def handle_info({event, _agent}, socket) when event in @agent_events,
+    do: {:noreply, schedule_home(socket)}
+
+  def handle_info({:goal_run_changed, _run_id}, socket),
+    do: {:noreply, schedule_home(socket)}
+
+  def handle_info({:company_paused, _company}, socket),
+    do: {:noreply, schedule_home(socket)}
+
+  def handle_info({:company_resumed, _company}, socket),
     do: {:noreply, schedule_home(socket)}
 
   def handle_info(:refresh_home, socket),
@@ -387,7 +402,8 @@ defmodule CymphoWeb.DashboardLive.Index do
           finished_count: length(finished),
           finished: finished |> Enum.take(@finished_rows) |> Enum.reverse(),
           spent_today: Costs.summary(company_id, 1).total_cost,
-          spending: TeamRail.spending(company_id)
+          spending: TeamRail.spending(company_id),
+          hands_off: hands_off(socket, company_id, team, now)
         )
 
       _ ->
@@ -404,13 +420,55 @@ defmodule CymphoWeb.DashboardLive.Index do
           finished_count: 0,
           finished: [],
           spent_today: Decimal.new(0),
-          spending: nil
+          spending: nil,
+          hands_off: nil
         )
     end
   end
 
   # "07:40 Tue": the ends of Home's 24-hour window.
   defp clock_day(at), do: Calendar.strftime(at, "%H:%M %a")
+
+  # The Hands-off band (spec 8.5): the company's open run and the numbers it
+  # draws. nil with no open run, so Home is as before. The goal is read
+  # company-scoped; a run without a goal of this company draws no band.
+  # Working counts the rows the team rail says Working (TeamRail.rows/3); a
+  # terminated row is not counted even if its retained heartbeat still says
+  # running.
+  defp hands_off(socket, company_id, team, now) do
+    with %GoalRun{} = run <- GoalRuns.active_run(company_id),
+         {:ok, goal} <- Goals.get_company_goal(company_id, run.goal_id) do
+      run = %{run | goal: goal}
+      usage = GoalRuns.usage(run)
+      {day, days} = GoalRun.days(run, now)
+
+      percent =
+        if Decimal.gte?(usage.spent, run.spend_limit_usd) do
+          Decimal.new(100)
+        else
+          usage.spent |> Decimal.div(run.spend_limit_usd) |> Decimal.mult(100)
+        end
+
+      %{
+        run: run,
+        day: day,
+        days: days,
+        seats: usage.seats,
+        working: Enum.count(team, &(&1.kind == :working)),
+        spent: usage.spent,
+        percent: percent,
+        state: hands_off_state(run, socket.assigns.company, now),
+        late: hands_off_late(run, now)
+      }
+    else
+      _ -> nil
+    end
+  end
+
+  # Task 7.8 gives the band its state lines; a running run has none.
+  defp hands_off_state(_run, _company, _now), do: nil
+
+  defp hands_off_late(_run, _now), do: nil
 
   # Owner-attention messages and team changes can come in bursts.
   defp schedule_home(%{assigns: %{home_refresh: nil}} = socket) do
@@ -853,6 +911,71 @@ defmodule CymphoWeb.DashboardLive.Index do
         </span>
       </span>
     </a>
+    """
+  end
+
+  attr :ho, :map, required: true, doc: "hands_off/4"
+  attr :controls, :boolean, default: false, doc: "the user may control runtime"
+
+  # Hands-off (spec 8.5): the open run on Home. No strip and no primary; Pause
+  # and Stop live here so a phone, whose rail is hidden, can reach them.
+  defp hands_off_band(assigns) do
+    ~H"""
+    <.band_card id="hof-t" title="Hands-off" section_id="hands-off">
+      <:header_end>
+        <.text_link navigate={"/goals/#{@ho.run.goal_id}/run?from=/"}>
+          Open the control room
+        </.text_link>
+      </:header_end>
+      <div class="hof-g">
+        <.link class="hof-t" navigate={"/goals/#{@ho.run.goal_id}?from=/"}>
+          {@ho.run.goal.title}
+        </.link>
+        <p class="hof-m mono">
+          <span>Day {@ho.day} of {@ho.days} · {@ho.seats} of {@ho.run.max_agents} seats ·</span>
+          <span :if={@ho.working > 0} class="wk">
+            <.status_glyph kind={:working} color={false} />{@ho.working} working
+          </span>
+          <span :if={@ho.working == 0}>0 working</span>
+        </p>
+        <p :if={@ho.state} class="hof-st">
+          <.status_glyph kind={elem(@ho.state, 0)} />{elem(@ho.state, 1)}
+        </p>
+        <p :if={@ho.late} class="hof-st"><.status_glyph kind={:stopped} />{@ho.late}</p>
+      </div>
+      <div class="lim">
+        <p class="lim-line">
+          <b class="mono">{money(@ho.spent)}</b>
+          of <span class="mono">{money(@ho.run.spend_limit_usd)}</span>
+          spent on this goal
+        </p>
+        <.tick_meter percent={@ho.percent} />
+      </div>
+      <div class="hof-f">
+        <p class="lim-line">
+          Stops at <span class="mono">{money(@ho.run.spend_limit_usd)}</span>,
+          after <span class="mono">{@ho.run.max_runs}</span>
+          runs or on {Calendar.strftime(@ho.run.stop_on, "%a %-d %b")}.
+        </p>
+        <div :if={@controls} class="hof-acts">
+          <.pill :if={@ho.run.status == :running} phx-click="pause_run" phx-value-id={@ho.run.id}>
+            <.r3_icon name="i-pause" />Pause run
+          </.pill>
+          <.pill :if={@ho.run.status == :paused} phx-click="resume_run" phx-value-id={@ho.run.id}>
+            Resume run
+          </.pill>
+          <button
+            type="button"
+            class="pl warn"
+            phx-click="stop_run"
+            phx-value-id={@ho.run.id}
+            data-confirm="Stop this run? Work under this goal is asked to stop."
+          >
+            <.r3_icon name="i-halt" />Stop run
+          </button>
+        </div>
+      </div>
+    </.band_card>
     """
   end
 

@@ -41,7 +41,20 @@
   <NextStep.server_off_step :if={!@next_item and !@runtime_enabled?} />
   <NextStep.all_clear :if={!@next_item and @runtime_enabled?} />
 
+  <%!-- Hands-off (spec 8.5): the open run, right after the Next step. With Needs
+       you it sits full width here; without, it takes Needs you's place in .lower. --%>
+  <.hands_off_band
+    :if={@hands_off && @needs != []}
+    ho={@hands_off}
+    controls={@runtime_controls_allowed}
+  />
+
   <div class="lower">
+    <.hands_off_band
+      :if={@hands_off && @needs == []}
+      ho={@hands_off}
+      controls={@runtime_controls_allowed}
+    />
     <.band_card :if={@needs != []} id="ny-t" title="Needs you">
       <:header_end><.text_link navigate={~p"/inbox"}>Open Inbox</.text_link></:header_end>
       <ul class="rows">
