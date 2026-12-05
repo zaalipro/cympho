@@ -169,6 +169,26 @@ defmodule Cympho.OwnerAttention do
   def counts(_company_id, _user), do: %{total: 0, by_kind: empty_kind_counts(), by_agent: %{}}
 
   @doc """
+  Number of company owner-queue items held back by the currently open hands-off
+  run (`0` when no run is open). Deduplicates before and after `run_scoped/2`
+  so multi-source issues count once and kept interactions count as zero.
+  """
+  def held_by_run_count(company_id, user) when is_binary(company_id) do
+    case GoalRuns.active_run(company_id) do
+      nil ->
+        0
+
+      run ->
+        items = non_run_source_items(company_id, user, nil)
+        before_count = items |> sort_and_deduplicate() |> length()
+        after_count = items |> run_scoped(run) |> sort_and_deduplicate() |> length()
+        max(before_count - after_count, 0)
+    end
+  end
+
+  def held_by_run_count(_company_id, _user), do: 0
+
+  @doc """
   What `user` decided in the company in the last `:days` (default 7), newest
   first: questions answered and confirmations accepted or declined
   (`IssueThreadInteraction.resolved_at`), reviews accepted or sent back
@@ -324,8 +344,13 @@ defmodule Cympho.OwnerAttention do
     # as it leaves out approvals that agent did not request.
     run_items = if is_binary(agent_id), do: [], else: goal_run_items(company_id)
 
-    run_items ++
-      human_action_items(company_id, user) ++
+    items = non_run_source_items(company_id, user, agent_id)
+
+    run_items ++ run_scoped(items, GoalRuns.active_run(company_id))
+  end
+
+  defp non_run_source_items(company_id, user, agent_id) do
+    human_action_items(company_id, user) ++
       review_items(company_id, agent_id) ++
       approval_items(company_id, agent_id) ++
       board_approval_items(company_id, agent_id) ++
@@ -724,6 +749,38 @@ defmodule Cympho.OwnerAttention do
       nil -> nil
     end
   end
+
+  # Spec 5.5: while a hands-off run is open (running or paused, and even if
+  # checks are late) its own problems are its business: a blocked goal task, a
+  # failed run, a stalled task or a waiting review on a goal task.
+  # The queue hides a paused agent for which this open run currently has a retry estimate.
+  # A paused run also holds auto-resume. When the run resumes, automatic recovery
+  # resumes; the owner filter stays active.
+  # Ask-first and Plan-first questions pass the run filter, subject to the existing
+  # rule of one row per task. On a fresh read after the run ends, this filter no
+  # longer hides unresolved items.
+  defp run_scoped(items, nil), do: items
+
+  defp run_scoped(items, run) do
+    now = DateTime.utc_now()
+    Enum.reject(items, &run_owned?(&1, run, now))
+  end
+
+  defp run_owned?(
+         %{kind: :human_action, issue: %{status: :blocked, goal_id: goal_id}},
+         %{goal_id: goal_id},
+         _now
+       ),
+       do: true
+
+  defp run_owned?(%{kind: kind, issue: %{goal_id: goal_id}}, %{goal_id: goal_id}, _now)
+       when kind in [:failed_run, :stuck_issue, :review_queue],
+       do: true
+
+  defp run_owned?(%{kind: :agent_paused, agent: agent}, run, now),
+    do: GoalRuns.next_resume_at(run, agent, now) != nil
+
+  defp run_owned?(_item, _run, _now), do: false
 
   defp attention_item(attrs) do
     Map.merge(
