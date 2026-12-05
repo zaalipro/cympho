@@ -1,9 +1,10 @@
 defmodule CymphoWeb.GoalLiveTest do
-  use CymphoWeb.LiveCase, async: true
+  use CymphoWeb.LiveCase, async: false
 
   import Ecto.Query
   import CymphoWeb.R3PageHelpers
   import Cympho.GoalRunsFixtures
+  import Mock
 
   alias Cympho.Goals
   alias Cympho.GoalRuns.GoalRun
@@ -354,6 +355,206 @@ defmodule CymphoWeb.GoalLiveTest do
 
       refute html =~ foreign_issue.title
       assert html =~ "Nothing linked yet"
+    end
+  end
+
+  describe "Goals show: hands-off" do
+    test "an active mission with no open run offers Run hands-off", %{
+      conn: conn,
+      current_company: company
+    } do
+      {:ok, goal} = Goals.create_goal(%{title: "Pill mission", company_id: company.id})
+
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+
+      run_link = ".head .chips a.pl[href='/goals/#{goal.id}/run']"
+      assert texts(main_doc(view), run_link) == ["Run hands-off"]
+
+      assert_r3_page(main_doc(view),
+        page: "goal",
+        h1: "Pill mission",
+        kind: :deep,
+        parent: "Goals",
+        primaries: 0
+      )
+
+      # Start this goal's run after the goal read, before the company read on a single patch.
+      with_mock Cympho.GoalRuns, [:passthrough],
+        latest_run: fn id ->
+          latest = :meck.passthrough([id])
+          if id == goal.id and is_nil(latest), do: goal_run!(company, goal)
+          latest
+        end do
+        doc = view |> render_patch("/goals/#{goal.id}") |> main_doc()
+        assert texts(doc, run_link) == ["Open the control room"]
+      end
+    end
+
+    @tag membership_role: "owner"
+    test "an open run offers Open the control room", %{conn: conn, current_company: company} do
+      {:ok, goal} = Goals.create_goal(%{title: "Running mission", company_id: company.id})
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      earlier = DateTime.add(now, -300, :second)
+
+      goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :owner_stopped,
+        started_at: DateTime.add(earlier, -60, :second),
+        last_ticked_at: earlier,
+        idle_since: earlier,
+        ended_at: earlier,
+        acknowledged_at: earlier
+      })
+
+      run = goal_run!(company, goal, %{started_at: now})
+      run_link = ".head .chips a.pl[href='/goals/#{goal.id}/run']"
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+      assert texts(main_doc(view), run_link) == ["Open the control room"]
+      refute has_element?(view, ".head .chips a.pl", "Run hands-off")
+
+      user = Cympho.Users.get_user!(Plug.Conn.get_session(conn, :user_id))
+      {:ok, paused} = Cympho.GoalRuns.pause(run, user)
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+      assert texts(main_doc(view), run_link) == ["Open the control room"]
+
+      # Without an open run, choosing the older, acknowledged row would offer Run hands-off.
+      {:ok, _ended} = Cympho.GoalRuns.stop(paused, user)
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+      assert texts(main_doc(view), run_link) == ["Open the control room"]
+    end
+
+    test "an ended run waiting for its report still offers Open the control room", %{
+      conn: conn,
+      current_company: company
+    } do
+      {:ok, goal} =
+        Goals.create_goal(%{title: "Ended mission", company_id: company.id, status: "completed"})
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      ended_at = DateTime.add(now, -60, :second)
+
+      goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :goal_met,
+        started_at: DateTime.add(ended_at, -60, :second),
+        last_ticked_at: ended_at,
+        idle_since: ended_at,
+        ended_at: ended_at
+      })
+
+      run_link = ".head .chips a.pl[href='/goals/#{goal.id}/run']"
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+      assert texts(main_doc(view), run_link) == ["Open the control room"]
+
+      {:ok, other} = Goals.create_goal(%{title: "Later mission", company_id: company.id})
+      goal_run!(company, other, %{started_at: now})
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+      doc = main_doc(view)
+      assert texts(doc, run_link) == ["Open the control room"]
+      assert Enum.sort(texts(doc, ".head .chips .pl")) == ["Edit", "Open the control room"]
+    end
+
+    test "after the report is acknowledged the mission offers Run hands-off again", %{
+      conn: conn,
+      current_company: company
+    } do
+      {:ok, goal} = Goals.create_goal(%{title: "Done mission", company_id: company.id})
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      _run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: DateTime.add(now, -60, :second),
+          stop_on: now,
+          idle_since: now,
+          last_ticked_at: now,
+          ended_at: now,
+          acknowledged_at: now
+        })
+
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+
+      run_link = ".head .chips a.pl[href='/goals/#{goal.id}/run']"
+      assert texts(main_doc(view), run_link) == ["Run hands-off"]
+    end
+
+    @tag membership_role: "owner"
+    test "no pill while another goal of the company has an open run", %{
+      conn: conn,
+      current_company: company
+    } do
+      {:ok, goal} = Goals.create_goal(%{title: "Waiting mission", company_id: company.id})
+      {:ok, other} = Goals.create_goal(%{title: "Busy mission", company_id: company.id})
+      run = goal_run!(company, other)
+
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+      assert texts(main_doc(view), ".head .chips .pl") == ["Edit"]
+      refute has_element?(view, "a[href='/goals/#{goal.id}/run']")
+
+      user = Cympho.Users.get_user!(Plug.Conn.get_session(conn, :user_id))
+      {:ok, _paused} = Cympho.GoalRuns.pause(run, user)
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+      assert texts(main_doc(view), ".head .chips .pl") == ["Edit"]
+      refute has_element?(view, "a[href='/goals/#{goal.id}/run']")
+    end
+
+    test "no pill on a goal that is not an active mission", %{
+      conn: conn,
+      current_company: company
+    } do
+      {:ok, mission} = Goals.create_goal(%{title: "Parent mission", company_id: company.id})
+
+      {:ok, initiative} =
+        Goals.create_goal(%{title: "Child", company_id: company.id, parent_id: mission.id})
+
+      {:ok, completed} =
+        Goals.create_goal(%{title: "Old mission", company_id: company.id, status: "completed"})
+
+      for goal <- [initiative, completed] do
+        {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+        assert texts(main_doc(view), ".head .chips .pl") == ["Edit"]
+        refute has_element?(view, "a[href='/goals/#{goal.id}/run']")
+      end
+    end
+
+    test "the Goal page keeps the Goals breadcrumb when opened from Home or Inbox", %{
+      conn: conn,
+      current_company: company
+    } do
+      {:ok, goal} = Goals.create_goal(%{title: "Return mission", company_id: company.id})
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}?from=/")
+      doc = main_doc(view)
+      assert texts(doc, ".ctx .ret[href='/']") == ["Back to Home"]
+      assert texts(doc, ".ctx .crumb .back[href='/goals']") == ["Goals"]
+
+      doc = view |> render_patch("/goals/#{goal.id}?from=/inbox") |> main_doc()
+      assert texts(doc, ".ctx .ret[href='/inbox']") == ["Back to Inbox"]
+      assert texts(doc, ".ctx .crumb .back[href='/goals']") == ["Goals"]
+    end
+
+    @tag membership_role: "owner"
+    test "another company's goal sends the owner back to Goals", %{
+      conn: conn,
+      current_company: company
+    } do
+      foreign_company = create_foreign_company()
+
+      {:ok, foreign_goal} =
+        Goals.create_goal(%{title: "Foreign mission", company_id: foreign_company.id})
+
+      assert {:error, {:live_redirect, %{to: "/goals"}}} =
+               live(conn, "/goals/#{foreign_goal.id}")
+
+      {:ok, goal} = Goals.create_goal(%{title: "Owned mission", company_id: company.id})
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+
+      assert {:error, {:live_redirect, %{to: "/goals"}}} =
+               render_patch(view, "/goals/#{foreign_goal.id}")
+    end
+
+    test "a malformed goal id sends the owner back to Goals", %{conn: conn} do
+      assert {:error, {:live_redirect, %{to: "/goals"}}} = live(conn, "/goals/not-a-goal")
     end
   end
 
