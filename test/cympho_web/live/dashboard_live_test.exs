@@ -611,6 +611,30 @@ defmodule CymphoWeb.DashboardLiveTest do
       assert Issues.get_issue!(issue.id).status == :blocked
     end
 
+    test "a question on the sign-off task comes before the sign-off", %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      {:ok, issue, ceo} =
+        create_dashboard_owner_signoff(company, "Owner answers before signing off")
+
+      {:ok, question} =
+        Cympho.IssueThreadInteractions.create_interaction(%{
+          issue_id: issue.id,
+          kind: :ask_user_questions,
+          payload: %{"questions" => [%{"question" => "Ship it this week?"}]},
+          created_by_agent_id: ceo.id
+        })
+
+      {:ok, _view, html} = live(conn, "/dashboard")
+      doc = Floki.parse_document!(html)
+
+      assert [_] = Floki.find(doc, ".next form#ns-answer[phx-submit='respond_questions']")
+      assert Floki.attribute(doc, ".next #ns-answer input[name='_id']", "value") == [question.id]
+      assert text(doc, ".next #ns-q") == "Ship it this week?"
+      assert Floki.find(doc, ".next [phx-click='accept_owner_verification']") == []
+    end
+
     test "accepts CEO owner signoff from dashboard", %{conn: conn} do
       {conn, user, company} = ConnCase.register_and_log_in_user(conn)
       conn = live_session_conn(conn, user, company)
@@ -1708,7 +1732,8 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
     test "an idle agent with a running agent run shows Working and its task", ctx do
       %{company: company, goal: goal, engineer: engineer} = ctx
       task = goal_task!(company, goal, %{assignee_id: engineer.id})
-      agent_run!(engineer, task, %{status: "running", completed_at: nil})
+      started_at = DateTime.utc_now() |> DateTime.add(-120, :second) |> DateTime.truncate(:second)
+      agent_run!(engineer, task, %{status: "running", started_at: started_at, completed_at: nil})
       later_task = goal_task!(company, goal, %{assignee_id: engineer.id})
       later_now = DateTime.utc_now() |> DateTime.truncate(:second)
 
@@ -1720,8 +1745,10 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
 
       with_mock Cympho.HeartbeatEngine, [:passthrough],
         get_active_run_for_agent: fn _agent_id -> {:error, :not_found} end do
+        before_mount = DateTime.utc_now()
         {:ok, view, _html} = live(ctx.conn, "/")
         [team] = Floki.find(main_doc(view), "section.team-m")
+        after_render = DateTime.utc_now()
 
         row =
           team
@@ -1730,7 +1757,13 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
 
         [word | detail] = String.split(text(row, ".m-word"), " · ")
         assert word == "Working"
-        assert detail == ["on #{task.identifier}", "2 min"]
+        assert ["on " <> identifier, minutes] = detail
+        assert identifier == task.identifier
+
+        assert minutes in for(
+                 min <- elapsed_minutes(started_at, before_mount, after_render),
+                 do: "#{min} min"
+               )
       end
     end
   end
@@ -1972,14 +2005,41 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
 
     test "the band follows its run live", ctx do
       run = goal_run!(ctx.company, ctx.goal)
+      held = goal_task!(ctx.company, ctx.goal, %{status: :blocked})
       {:ok, view, _html} = live(ctx.conn, "/")
       assert texts(main_doc(view), "#hands-off .hof-acts .pl") == ["Pause run", "Stop run"]
+      refute render(view) =~ "Unblock #{held.identifier}"
 
-      {:ok, _paused} = GoalRuns.pause(run, ctx.user)
+      {:ok, paused} = GoalRuns.pause(run, ctx.user)
 
       wait_until(fn ->
         assert texts(main_doc(view), "#hands-off .hof-acts .pl") == ["Resume run", "Stop run"]
       end)
+
+      # The run ends outside this page: the report leads, the task the run held
+      # back returns under Needs you, and the band goes (D96).
+      {:ok, _ended} = GoalRuns.finish(paused, :spend_limit)
+
+      wait_until(fn ->
+        doc = main_doc(view)
+
+        assert Floki.attribute(doc, ".next .ink .pw", "href") == [
+                 "/goals/#{ctx.goal.id}/run?from=/"
+               ]
+
+        assert text(doc, "section[aria-labelledby='ny-t']") =~ "Unblock #{held.identifier}"
+        assert Floki.find(doc, "#hands-off") == []
+      end)
+    end
+
+    test "a limit of one reads in the singular", ctx do
+      goal_run!(ctx.company, ctx.goal, %{max_agents: 1, max_runs: 1})
+      {:ok, view, _html} = live(ctx.conn, "/")
+      [band] = Floki.find(main_doc(view), "section#hands-off")
+
+      assert [day_and_seats, _working] = texts(band, ".hof-m > span")
+      assert String.ends_with?(day_and_seats, " of 1 seat ·")
+      assert text(band, ".hof-f .lim-line") =~ ", after 1 run or on "
     end
 
     test "Home redraws the team on company pause and resume", ctx do
@@ -2227,13 +2287,13 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
       }
 
       with_mock Cympho.RuntimeAdmission, [:passthrough], snapshot: fn -> snapshot end do
+        before_mount = DateTime.utc_now()
         {:ok, view, _html} = live(ctx.conn, "/")
         [band] = Floki.find(main_doc(view), "section#hands-off")
+        after_render = DateTime.utc_now()
 
-        assert texts(band, ".hof-st") == [
-                 "Limit checks have not run for 20 min. Nothing new starts past a limit."
-               ]
-
+        assert [late] = texts(band, ".hof-st")
+        assert late in late_lines(ticked, before_mount, after_render)
         assert [_] = Floki.find(band, ".hof-st svg.g.c-stop")
       end
     end
@@ -2256,13 +2316,14 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
 
       assert GoalRuns.checks_late?(run, now)
       {:ok, _paused_company} = Companies.pause_company(ctx.company, "Paused from the test")
+      before_mount = DateTime.utc_now()
       {:ok, view, _html} = live(ctx.conn, "/")
       [band] = Floki.find(main_doc(view), "section#hands-off")
+      after_render = DateTime.utc_now()
 
-      assert texts(band, ".hof-st") == [
-               "Paused at #{Calendar.strftime(run.paused_at, "%H:%M")}",
-               "Limit checks have not run for 20 min. Nothing new starts past a limit."
-             ]
+      assert [paused_line, late] = texts(band, ".hof-st")
+      assert paused_line == "Paused at #{Calendar.strftime(run.paused_at, "%H:%M")}"
+      assert late in late_lines(ticked, before_mount, after_render)
 
       assert texts(band, ".hof-acts .pl") == ["Resume run", "Stop run"]
       assert [_] = Floki.find(band, ".hof-acts button[phx-click='resume_run']:not([disabled])")
@@ -2284,12 +2345,14 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
         })
 
       assert GoalRuns.checks_late?(run, now)
+      before_mount = DateTime.utc_now()
       {:ok, view, _html} = live(ctx.conn, "/")
+      doc = main_doc(view)
+      after_render = DateTime.utc_now()
 
-      assert texts(main_doc(view), "#hands-off .hof-st") == [
-               "Paused at #{Calendar.strftime(run.paused_at, "%H:%M")}",
-               "Limit checks have not run for 37 min. Nothing new starts past a limit."
-             ]
+      assert [paused_line, late] = texts(doc, "#hands-off .hof-st")
+      assert paused_line == "Paused at #{Calendar.strftime(run.paused_at, "%H:%M")}"
+      assert late in late_lines(started_at, before_mount, after_render)
     end
   end
 
@@ -2422,6 +2485,16 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
   end
 
   defp squish(text), do: text |> String.split() |> Enum.join(" ")
+
+  # Home counts elapsed minutes on its own clock: every minute it could have
+  # read between the two instants around the render.
+  defp elapsed_minutes(from, before_mount, after_render),
+    do: DateTime.diff(before_mount, from, :minute)..DateTime.diff(after_render, from, :minute)
+
+  defp late_lines(from, before_mount, after_render) do
+    for min <- elapsed_minutes(from, before_mount, after_render),
+        do: "Limit checks have not run for #{min} min. Nothing new starts past a limit."
+  end
 
   defp member_conn(company, attrs \\ %{}) do
     unique = System.unique_integer([:positive])

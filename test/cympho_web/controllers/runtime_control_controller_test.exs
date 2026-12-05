@@ -316,6 +316,26 @@ defmodule CymphoWeb.RuntimeControlControllerTest do
       end
     end
 
+    test "owner stop finds a run that opens just before the company stops", %{conn: conn} do
+      {conn, _user, company} = register_and_log_in_user(conn, %{role: "owner"})
+      {:ok, goal} = Goals.create_goal(%{title: "Opened during the stop", company_id: company.id})
+
+      # D90: the run is looked up only after the company is stopped.
+      with_mock Companies, [:passthrough],
+        stop_company_runtime: fn stopping, reason ->
+          goal_run!(stopping, goal)
+          :meck.passthrough([stopping, reason])
+        end do
+        conn = post(conn, ~p"/runtime-control/stop", %{"return_to" => "/dashboard"})
+
+        assert redirected_to(conn) == "/dashboard"
+        assert Companies.get_company!(company.id).status == "paused"
+        ended = GoalRuns.latest_run(goal.id)
+        assert ended.status == :ended
+        assert ended.stop_reason == :owner_stopped
+      end
+    end
+
     test "owner pause does not itself end the open run", %{conn: conn} do
       {conn, _user, company} = register_and_log_in_user(conn, %{role: "owner"})
 

@@ -526,12 +526,13 @@ defmodule CymphoWeb.DashboardLive.Index do
   defp schedule_home(socket), do: socket
 
   # A CEO's owner sign-off is a decision on work: its task (blocked, so already
-  # one Needs-you row) is drawn as a review the owner accepts or sends back.
+  # one Needs-you row) is drawn as a review the owner accepts or sends back. A
+  # question or a paused agent on that task keeps its own row: that comes first.
   defp with_signoff(items, %{issue_id: issue_id} = decision) when is_binary(issue_id) do
     key = "issue:#{issue_id}"
 
     Enum.map(items, fn
-      %{dedup_key: ^key} = item ->
+      %{dedup_key: ^key, kind: kind} = item when kind not in [:interaction, :agent_paused] ->
         %{
           item
           | kind: :review_queue,
@@ -1003,7 +1004,12 @@ defmodule CymphoWeb.DashboardLive.Index do
           {@ho.run.goal.title}
         </.link>
         <p class="hof-m mono">
-          <span>Day {@ho.day} of {@ho.days} · {@ho.seats} of {@ho.run.max_agents} seats ·</span>
+          <span>
+            Day {@ho.day} of {@ho.days} · {@ho.seats} of {@ho.run.max_agents} {pluralize(
+              @ho.run.max_agents,
+              "seat"
+            )} ·
+          </span>
           <span :if={@ho.working > 0} class="wk">
             <.status_glyph kind={:working} color={false} />{@ho.working} working
           </span>
@@ -1026,7 +1032,7 @@ defmodule CymphoWeb.DashboardLive.Index do
         <p class="lim-line">
           Stops at <span class="mono">{money(@ho.run.spend_limit_usd)}</span>,
           after <span class="mono">{@ho.run.max_runs}</span>
-          runs or on {Calendar.strftime(@ho.run.stop_on, "%a %-d %b")}.
+          {pluralize(@ho.run.max_runs, "run")} or on {Calendar.strftime(@ho.run.stop_on, "%a %-d %b")}.
         </p>
         <div :if={@controls} class="hof-acts">
           <.pill :if={@ho.run.status == :running} phx-click="pause_run" phx-value-id={@ho.run.id}>
