@@ -157,6 +157,21 @@ defmodule CymphoWeb.TeamRailLiveTest do
     end)
   end
 
+  # The control room has its own Agents list, so the rail starts closed here (N2).
+  test "the team list starts closed on a goal's control room" do
+    js = File.read!(Path.join(File.cwd!(), "assets/js/app.js"))
+
+    line =
+      ~S"if (/^\/goals\/[^/]+\/run\/?$/.test(window.location.pathname))" <>
+        " return this.setOpen(false);"
+
+    assert js =~ line
+    {control_room, _} = :binary.match(js, line)
+    {stored, _} = :binary.match(js, "const stored = this.stored();")
+    assert control_room < stored
+    assert js =~ "if (window.location.pathname === '/agents') return this.setOpen(false)"
+  end
+
   test "the for-you chips add up to the Inbox count", %{conn: conn, company: company} do
     {:ok, _view, html} = live_isolated(conn, TeamRailLive, session: session(conn, company.id))
 
