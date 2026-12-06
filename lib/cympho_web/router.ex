@@ -135,6 +135,7 @@ defmodule CymphoWeb.Router do
       live "/goals/new", GoalLive.New
       live "/goals/:id", GoalLive.Show
       live "/goals/:id/edit", GoalLive.Edit
+      live "/goals/:id/run", GoalLive.Run
       live "/kanban", KanbanLive.Index
       live "/labels", LabelLive.Index
       live "/approvals", ApprovalLive.Index

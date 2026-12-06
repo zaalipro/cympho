@@ -346,7 +346,10 @@ defmodule Cympho.GoalRuns do
 
   def running_run(_company_id), do: nil
 
-  @doc "The goal's newest run (started_at, inserted_at, both descending), or nil."
+  @doc """
+  The goal's newest run (started_at, inserted_at, both descending), or nil.
+  `company_id:` counts only the runs recorded under that company.
+  """
   def latest_run(goal_id, opts \\ [])
 
   def latest_run(goal_id, opts) when is_binary(goal_id) do
@@ -355,11 +358,17 @@ defmodule Cympho.GoalRuns do
       order_by: [desc: r.started_at, desc: r.inserted_at],
       limit: 1
     )
+    |> in_company(Keyword.fetch(opts, :company_id))
     |> Repo.one()
     |> maybe_preload(opts)
   end
 
   def latest_run(_goal_id, _opts), do: nil
+
+  defp in_company(query, :error), do: query
+
+  defp in_company(query, {:ok, company_id}) when is_binary(company_id),
+    do: where(query, [r], r.company_id == ^company_id)
 
   @doc "Ended runs the owner has not acknowledged, newest end first, goal preloaded."
   def ended_unacknowledged(company_id) when is_binary(company_id) do
