@@ -1110,7 +1110,7 @@ defmodule CymphoWeb.GoalRunLiveTest do
       assert DateTime.to_date(run.stop_on) == Date.from_iso8601!(stop)
       assert_receive {:plan_company, ^company_id}
       assert has_element?(view, ~s([data-run-state="room"]))
-      assert text(main_doc(view), ".crumb [aria-current]") == "Control room"
+      assert has_element?(view, ~s(.head [phx-click="pause_run"]), "Pause run")
     end
 
     test "the retry message does not outlive the next Start", %{
@@ -1197,6 +1197,621 @@ defmodule CymphoWeb.GoalRunLiveTest do
     end
   end
 
+  describe "control room head" do
+    test "running: the status and day line, Pause run then Stop run last with its confirm, no primary",
+         %{conn: conn, company: company, goal: goal} do
+      started = DateTime.add(now(), -25 * 3_600, :second)
+
+      goal_run!(company, goal, %{
+        started_at: started,
+        stop_on: DateTime.add(started, 14 * 86_400, :second)
+      })
+
+      first_date = Date.utc_today()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      last_date = Date.utc_today()
+      doc = main_doc(view)
+      stamp = Calendar.strftime(started, "%a %-d %b, %H:%M")
+
+      day_lines =
+        for date <- [first_date, last_date] do
+          day = Date.diff(date, DateTime.to_date(started)) + 1
+          "Running · day #{day} of 14 · started #{stamp}"
+        end
+
+      assert_r3_page(doc,
+        page: "goal-run",
+        h1: goal.title,
+        kind: :deep,
+        parent: "Goals",
+        primaries: 0
+      )
+
+      assert text(doc, ".head .sub") in day_lines
+      assert texts(doc, ".head .chips .pl") == ["Pause run", "Stop run"]
+
+      stop = doc |> Floki.find(".head .chips .pl") |> List.last()
+      assert Floki.attribute(stop, "class") == ["pl warn"]
+
+      assert Floki.attribute(stop, "data-confirm") ==
+               ["Stop this run? Work under this goal is asked to stop."]
+    end
+
+    test "Pause run pauses the run; Resume run resumes it", %{company: company, goal: goal} do
+      goal_run!(company, goal)
+      company_id = company.id
+
+      {:ok, member} =
+        Users.create_user(%{
+          email: "board-#{System.unique_integer([:positive])}@example.com",
+          name: "Board member"
+        })
+
+      {:ok, _membership} =
+        Companies.create_membership(%{
+          user_id: member.id,
+          company_id: company_id,
+          role: "member",
+          is_board_member: true
+        })
+
+      {:ok, view, _html} = live(conn_for(member, company), page_path(goal))
+      refute has_element?(view, ".head .late")
+      view |> element(~s(button[phx-click="pause_run"])) |> render_click()
+      assert %GoalRun{status: :paused, paused_at: at} = GoalRuns.active_run(company_id)
+
+      doc = main_doc(view)
+      assert text(doc, ".head .sub") =~ "Paused · day "
+      assert has_element?(view, ~s(.head .sub .stw svg.g.c-stop use[href="#g-stop"]))
+      refute has_element?(view, ".head .sub .stw .spin")
+
+      assert_r3_page(doc,
+        page: "goal-run",
+        h1: goal.title,
+        kind: :deep,
+        parent: "Goals",
+        primaries: 0
+      )
+
+      assert texts(doc, ".head .chips .pl") == ["Resume run", "Stop run"]
+
+      assert text(doc, ".now.waiting .now-t > span") ==
+               "Paused at #{Calendar.strftime(at, "%H:%M")}"
+
+      assert text(doc, ".now.waiting .now-t small") == "The stop date does not move."
+
+      stand_in_stops!()
+      view |> element(~s(button[phx-click="resume_run"])) |> render_click()
+      assert_receive {:plan_company, ^company_id}
+      assert %GoalRun{status: :running} = GoalRuns.active_run(company_id)
+      doc = main_doc(view)
+      assert text(doc, ".head .sub .stw") == "Running"
+      assert texts(doc, ".head .chips .pl") == ["Pause run", "Stop run"]
+    end
+
+    test "a paused run with work in flight says it is finishing", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      agents: agents
+    } do
+      paused_at = DateTime.add(now(), -5 * 60, :second)
+      started = DateTime.add(paused_at, -60, :second)
+
+      goal_run!(company, goal, %{
+        status: :paused,
+        started_at: started,
+        idle_since: started,
+        last_ticked_at: started,
+        paused_at: paused_at
+      })
+
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+
+      agent_run!(engineer, goal_task!(company, goal), %{
+        status: "running",
+        started_at: started,
+        completed_at: nil
+      })
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      assert text(doc, ".now.waiting .now-t small") == "1 run is finishing."
+
+      assert text(doc, ".now.waiting .now-t > span") ==
+               "Paused at #{Calendar.strftime(paused_at, "%H:%M")}"
+
+      view |> element(~s(button[phx-click="stop_run"])) |> render_click()
+      assert %GoalRun{status: :ended, stop_reason: :owner_stopped} = GoalRuns.latest_run(goal.id)
+      assert has_element?(view, ~s([data-run-state="report"]))
+    end
+
+    test "paused finishing counts goal heartbeat rows, not agents or unrelated work", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      agents: agents
+    } do
+      goal_run!(company, goal, %{status: :paused, paused_at: now()})
+      {:ok, other} = Goals.create_goal(%{company_id: company.id, title: "Other mission"})
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      agent_run!(engineer, goal_task!(company, other), %{status: "running", completed_at: nil})
+
+      agent_run!(engineer, goal_task!(company, goal), %{
+        status: "pending",
+        started_at: nil,
+        completed_at: nil
+      })
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), ".now.waiting .now-t small") == "The stop date does not move."
+
+      for _ <- 1..2 do
+        agent_run!(engineer, goal_task!(company, goal), %{status: "running", completed_at: nil})
+      end
+
+      # A paused agent can still have several in-flight rows; every running goal row counts.
+      engineer |> Ecto.Changeset.change(status: :paused) |> Repo.update!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), ".now.waiting .now-t small") == "2 runs are finishing."
+    end
+
+    test "Stop run ends the run as stopped by the owner", %{
+      conn: conn,
+      user: owner,
+      company: company,
+      goal: goal
+    } do
+      membership = Companies.get_membership(owner.id, company.id)
+
+      {:ok, %{role: "owner", is_board_member: false}} =
+        Companies.update_membership(membership, %{is_board_member: false})
+
+      %{id: run_id} = goal_run!(company, goal)
+      {:ok, view, _html} = live(conn, page_path(goal))
+      render_patch(view, page_path(goal) <> "?start=1&from=/")
+      assert_patch(view, page_path(goal) <> "?from=%2F")
+      assert has_element?(view, ~s([data-run-state="room"]))
+
+      render_click(view, "stop_run", %{"id" => Ecto.UUID.generate()})
+      assert %GoalRun{id: ^run_id, status: :running} = GoalRuns.active_run(company.id)
+
+      view |> element(~s(button[phx-click="stop_run"])) |> render_click()
+
+      assert %GoalRun{status: :ended, stop_reason: :owner_stopped} = GoalRuns.latest_run(goal.id)
+      assert has_element?(view, ~s([data-run-state="report"]))
+      refute has_element?(view, ~s(button[phx-click="pause_run"]))
+    end
+
+    test "a member who may not control runtime gets the reason, and the run is unchanged", %{
+      user: owner,
+      company: company,
+      goal: goal
+    } do
+      run = goal_run!(company, goal)
+
+      {:ok, member} =
+        Users.create_user(%{
+          email: "member-#{System.unique_integer([:positive])}@example.com",
+          name: "Member",
+          password: "password1234"
+        })
+
+      {:ok, _membership} =
+        Companies.create_membership(%{
+          user_id: member.id,
+          company_id: company.id,
+          role: "member",
+          is_board_member: false
+        })
+
+      {:ok, view, _html} = live(conn_for(member, company), page_path(goal))
+      view |> element(~s(button[phx-click="pause_run"])) |> render_click()
+
+      doc = main_doc(view)
+
+      assert texts(doc, ~s(.head[data-run-state="room"] h1 ~ .flash-line .flash-msg.err)) ==
+               ["Only owners, admins, or board members can control runtime."]
+
+      assert length(Floki.find(doc, ".flash-msg.err")) == 1
+      assert %GoalRun{status: :running} = GoalRuns.active_run(company.id)
+
+      # A click that arrives after the room became the report says nothing.
+      {:ok, _ended} = GoalRuns.stop(run, owner)
+      {:ok, view, _html} = live(conn_for(member, company), page_path(goal))
+      render_click(view, "pause_run", %{"id" => run.id})
+      assert has_element?(view, ~s([data-run-state="report"]))
+      refute has_element?(view, ".flash-msg.err")
+    end
+
+    test "a refusal reloads the room and does not outlive a click that works", %{
+      user: owner,
+      company: company,
+      goal: goal
+    } do
+      run = goal_run!(company, goal)
+
+      {:ok, member} =
+        Users.create_user(%{
+          email: "member-#{System.unique_integer([:positive])}@example.com",
+          name: "Member",
+          password: "password1234"
+        })
+
+      {:ok, membership} =
+        Companies.create_membership(%{
+          user_id: member.id,
+          company_id: company.id,
+          role: "member",
+          is_board_member: false
+        })
+
+      {:ok, view, _html} = live(conn_for(member, company), page_path(goal))
+      # The owner pauses the run elsewhere; this page still shows Pause run.
+      {:ok, _paused} = GoalRuns.pause(run, owner)
+      view |> element(~s(button[phx-click="pause_run"])) |> render_click()
+
+      doc = main_doc(view)
+
+      assert texts(doc, ".flash-msg.err") ==
+               ["Only owners, admins, or board members can control runtime."]
+
+      assert texts(doc, ".head .chips .pl") == ["Resume run", "Stop run"]
+
+      {:ok, _board} = Companies.update_membership(membership, %{is_board_member: true})
+      stand_in_stops!()
+      view |> element(~s(button[phx-click="resume_run"])) |> render_click()
+      assert %GoalRun{status: :running} = GoalRuns.active_run(company.id)
+      refute has_element?(view, ".flash-msg.err")
+    end
+
+    test "the Now capsule counts who is working and says what the CEO does", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      ceo: ceo,
+      agents: agents
+    } do
+      planning =
+        goal_task!(company, goal, %{
+          title: "Mission Planning",
+          origin_type: "backlog_planner",
+          origin_id: company.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      goal_run!(company, goal, %{planning_issue_id: planning.id})
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      outside = goal_task!(company, goal, %{goal_id: nil, assignee_id: engineer.id})
+      agent_run!(engineer, outside, %{status: "running", completed_at: nil})
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), ".now.working .now-t > span") == "1 working"
+      refute has_element?(view, ".now.working .now-t small")
+
+      ordinary = goal_task!(company, goal, %{assignee_id: ceo.id})
+      ceo |> Ecto.Changeset.change(status: :running) |> Repo.update!()
+      turn = agent_run!(ceo, ordinary, %{status: "running", completed_at: nil})
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      assert text(doc, ".now.working .now-t > span") == "2 working"
+
+      assert text(doc, ".now.working .now-t small") ==
+               "The CEO plans again when this work is done."
+
+      t = now()
+      turn |> Ecto.Changeset.change(status: "completed", completed_at: t) |> Repo.update!()
+
+      planning_turn =
+        agent_run!(ceo, planning, %{status: "running", started_at: t, completed_at: nil})
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      assert text(doc, ".now.working .now-t > span") == "2 working"
+      assert text(doc, ".now.working .now-t small") == "The CEO is planning."
+
+      # The CEO still displays Working, but the planning heartbeat has finished.
+      planning_turn
+      |> Ecto.Changeset.change(status: "completed", completed_at: now())
+      |> Repo.update!()
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), ".now.working .now-t > span") == "2 working"
+      refute has_element?(view, ".now.working .now-t small")
+    end
+
+    test "Now uses the displayed Working state and the eligible run CEO", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      ceo: ceo,
+      cto: cto,
+      agents: agents
+    } do
+      goal_run!(company, goal)
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      engineer |> Ecto.Changeset.change(status: :paused) |> Repo.update!()
+      agent_run!(engineer, goal_task!(company, goal), %{status: "running", completed_at: nil})
+      # This CEO cannot be used by a run, even though its old heartbeat says running.
+      ceo |> Ecto.Changeset.change(governance_status: "pending_approval") |> Repo.update!()
+      agent_run!(ceo, goal_task!(company, goal), %{status: "running", completed_at: nil})
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), ".now.working .now-t > span") == "1 working"
+      refute has_element?(view, ".now.working .now-t small")
+
+      cto |> Ecto.Changeset.change(status: :running) |> Repo.update!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), ".now.working .now-t > span") == "2 working"
+      refute has_element?(view, ".now.working .now-t small")
+    end
+
+    test "a paused CEO makes no planning promise about ordinary goal work", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      ceo: ceo,
+      user: user,
+      agents: agents
+    } do
+      goal_run!(company, goal)
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      {:ok, other} = Goals.create_goal(%{company_id: company.id, title: "Other mission"})
+      task = goal_task!(company, other, %{assignee_id: engineer.id})
+      agent_run!(engineer, task, %{status: "running", completed_at: nil})
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), ".now.working .now-t > span") == "1 working"
+      refute has_element?(view, ".now.working .now-t small")
+
+      task |> Ecto.Changeset.change(goal_id: goal.id) |> Repo.update!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      assert text(main_doc(view), ".now.working .now-t small") ==
+               "The CEO plans again when this work is done."
+
+      {:ok, _paused} = Cympho.Agents.pause_agent(ceo, "Agent paused", paused_by_user_id: user.id)
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), ".now.working .now-t > span") == "1 working"
+      refute has_element?(view, ".now.working .now-t small")
+    end
+
+    test "an archived company gets no planning promise", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      agents: agents
+    } do
+      goal_run!(company, goal)
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      task = goal_task!(company, goal, %{assignee_id: engineer.id})
+      agent_run!(engineer, task, %{status: "running", completed_at: nil})
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      assert text(main_doc(view), ".now.working .now-t small") ==
+               "The CEO plans again when this work is done."
+
+      # The planner skips a company that is not active.
+      {:ok, _archived} = Companies.execute_company_update(company, %{status: "archived"})
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), ".now.working .now-t > span") == "1 working"
+      refute has_element?(view, ".now.working .now-t small")
+    end
+
+    test "waiting for the model provider names the next try", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      agents: agents
+    } do
+      t = now()
+      goal_run!(company, goal, %{started_at: DateTime.add(t, -30 * 60, :second)})
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      queued = goal_task!(company, goal, %{assignee_id: engineer.id})
+
+      reason =
+        "Provider circuit breaker paused this agent after provider rate limiting. " <>
+          "The hands-off run resumes this agent automatically; check credentials, quota or fallback " <>
+          "profiles if it keeps happening."
+
+      {:ok, paused} = Cympho.Agents.pause_agent(engineer, reason, rehome?: false)
+      assert Repo.reload!(queued).assignee_id == engineer.id
+
+      snapshot =
+        Map.merge(Cympho.RuntimeAdmission.snapshot(), %{
+          last_denial_reason: :host_memory_low,
+          last_denial_age_ms: 250
+        })
+
+      with_mock Cympho.RuntimeAdmission, [:passthrough], snapshot: fn -> snapshot end do
+        paused_at = DateTime.add(t, -5 * 60, :second)
+        paused = paused |> Ecto.Changeset.change(paused_at: paused_at) |> Repo.update!()
+        clock = paused.paused_at |> DateTime.add(15 * 60, :second) |> Calendar.strftime("%H:%M")
+        {:ok, view, _html} = live(conn, page_path(goal))
+        doc = main_doc(view)
+
+        assert_r3_page(doc,
+          page: "goal-run",
+          h1: goal.title,
+          kind: :deep,
+          parent: "Goals",
+          primaries: 0
+        )
+
+        assert text(doc, ".now.waiting .now-t > span") ==
+                 "Waiting for the model provider. Next try #{clock}."
+
+        # Nothing resumes the agents of an archived company, so no next try is promised.
+        {:ok, archived} = Companies.execute_company_update(company, %{status: "archived"})
+        {:ok, view, _html} = live(conn, page_path(goal))
+
+        assert text(main_doc(view), ".now.waiting .now-t > span") ==
+                 "New runs are waiting for memory."
+
+        {:ok, _active} = Companies.execute_company_update(archived, %{status: "active"})
+
+        paused
+        |> Ecto.Changeset.change(paused_at: DateTime.add(t, -20 * 60, :second))
+        |> Repo.update!()
+
+        {:ok, view, _html} = live(conn, page_path(goal))
+
+        assert text(main_doc(view), ".now.waiting .now-t > span") ==
+                 "New runs are waiting for memory."
+      end
+    end
+
+    test "a paused company shows in the capsule", %{conn: conn, company: company, goal: goal} do
+      goal_run!(company, goal)
+
+      {:ok, paused} =
+        Companies.execute_company_update(company, %{
+          status: "paused",
+          paused_at: now(),
+          paused_reason: "maintenance"
+        })
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+
+      assert_r3_page(doc,
+        page: "goal-run",
+        h1: goal.title,
+        kind: :deep,
+        parent: "Goals",
+        primaries: 0
+      )
+
+      assert text(doc, ".now.waiting .now-t > span") == "#{company.name} is paused."
+
+      {:ok, _archived} = Companies.execute_company_update(paused, %{status: "archived"})
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert has_element?(view, ~s([data-run-state="room"]))
+      assert text(main_doc(view), ".now.idle .now-t > span") == "Nobody is working right now."
+    end
+
+    test "late limit checks show one Stopped line in the head", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      tick = DateTime.add(now(), -20 * 60, :second)
+      started = DateTime.add(tick, -60, :second)
+
+      # No check stamp yet: the page falls back to the start time.
+      run =
+        goal_run!(company, goal, %{
+          started_at: started,
+          idle_since: started,
+          last_ticked_at: nil
+        })
+
+      before_mount = DateTime.utc_now()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      after_render = DateTime.utc_now()
+
+      assert [late] = texts(main_doc(view), ".head .late")
+      assert late in late_lines(started, before_mount, after_render)
+
+      run |> Ecto.Changeset.change(last_ticked_at: tick) |> Repo.update!()
+      before_mount = DateTime.utc_now()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      after_render = DateTime.utc_now()
+      doc = main_doc(view)
+
+      assert_r3_page(doc,
+        page: "goal-run",
+        h1: goal.title,
+        kind: :deep,
+        parent: "Goals",
+        primaries: 0
+      )
+
+      assert [late] = texts(doc, ".head .late")
+      assert late in late_lines(tick, before_mount, after_render)
+
+      assert has_element?(view, ~s(.head .late svg.g.c-stop use[href="#g-stop"]))
+    end
+
+    test "a recent memory denial shows the waiting capsule", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      goal_run!(company, goal)
+      base = Cympho.RuntimeAdmission.snapshot()
+
+      for {age, selector, expected} <- [
+            {250, ".now.waiting .now-t > span", "New runs are waiting for memory."},
+            {11 * 60 * 1000, ".now.idle .now-t > span", "Nobody is working right now."}
+          ] do
+        snapshot =
+          Map.merge(base, %{last_denial_reason: :host_memory_low, last_denial_age_ms: age})
+
+        with_mock Cympho.RuntimeAdmission, [:passthrough], snapshot: fn -> snapshot end do
+          {:ok, view, _html} = live(conn, page_path(goal))
+          doc = main_doc(view)
+
+          assert_r3_page(doc,
+            page: "goal-run",
+            h1: goal.title,
+            kind: :deep,
+            parent: "Goals",
+            primaries: 0
+          )
+
+          assert text(doc, selector) == expected
+        end
+      end
+    end
+
+    test "the CEO's latest update is quoted with its author and time", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      ceo: ceo
+    } do
+      t = DateTime.utc_now()
+      started = t |> DateTime.add(-10 * 60, :second) |> DateTime.truncate(:second)
+
+      planning =
+        goal_task!(company, goal, %{
+          title: "Mission Planning",
+          origin_type: "backlog_planner",
+          origin_id: company.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+        |> Ecto.Changeset.change(inserted_at: started)
+        |> Repo.update!()
+
+      goal_run!(company, goal, %{planning_issue_id: planning.id, started_at: started})
+      attrs = %{author_type: "agent", author_id: ceo.id, issue_id: planning.id}
+
+      [_older, comment] =
+        for {body, age} <- [
+              {"Starting the pricing page.", 8},
+              {"Pricing page is live. Next: the comparison page.", 4}
+            ] do
+          {:ok, saved} = Cympho.Comments.create_comment(Map.put(attrs, :body, body))
+
+          saved
+          |> Ecto.Changeset.change(inserted_at: DateTime.add(t, -age * 60, :second))
+          |> Repo.update!()
+        end
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+
+      assert text(doc, ".upd blockquote") == "“Pricing page is live. Next: the comparison page.”"
+
+      assert text(doc, ".upd figcaption") ==
+               "#{ceo.name}, CEO · #{Calendar.strftime(comment.inserted_at, "%H:%M")}"
+    end
+  end
+
   defp conn_for(user, company) do
     Phoenix.ConnTest.build_conn()
     |> Plug.Test.init_test_session(%{})
@@ -1207,4 +1822,12 @@ defmodule CymphoWeb.GoalRunLiveTest do
   defp page_path(goal), do: "/goals/#{goal.id}/run"
 
   defp now, do: DateTime.utc_now() |> DateTime.truncate(:second)
+
+  # The page counts whole minutes on its own clock: every minute it could have
+  # read between the two instants around the mount.
+  defp late_lines(from, before_mount, after_render) do
+    for min <-
+          DateTime.diff(before_mount, from, :minute)..DateTime.diff(after_render, from, :minute),
+        do: "Limit checks have not run for #{min} min. Nothing new starts past a limit."
+  end
 end

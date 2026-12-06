@@ -8,7 +8,7 @@
 >
   <:head>
     <.launch_head :if={@state == :launch} goal={@goal} flash={@flash} />
-    <.room_head :if={@state == :room} goal={@goal} flash={@flash} />
+    <.room_head :if={@state == :room} goal={@goal} run={@run} view={@view} flash={@flash} />
     <.report_head :if={@state == :report} goal={@goal} flash={@flash} />
   </:head>
 

@@ -16,15 +16,18 @@ defmodule CymphoWeb.GoalLive.Run do
   use CymphoWeb, :live_view
 
   import CymphoWeb.Format, only: [money: 1, window: 1]
+  import Ecto.Query, only: [from: 2]
 
-  alias Cympho.{Goals, GoalRuns}
+  alias Cympho.{Goals, GoalRuns, Repo}
   alias Cympho.Agents.Agent
   alias Cympho.GoalRuns.GoalRun
+  alias Cympho.Issues.Issue
   alias CymphoWeb.AgentLive.Parts
   alias CymphoWeb.UserAuth
 
   # Seat marks drawn at most; a bigger number is still accepted.
   @max_seat_marks 50
+  @forbidden "Only owners, admins, or board members can control runtime."
   @limit_fields [:max_agents, :spend_limit_usd, :stop_on, :max_runs]
 
   @impl true
@@ -103,6 +106,15 @@ defmodule CymphoWeb.GoalLive.Run do
 
   def handle_event("start_run", _params, socket), do: {:noreply, socket}
 
+  def handle_event("pause_run", %{"id" => id}, socket),
+    do: {:noreply, run_action(socket, id, &GoalRuns.pause/2)}
+
+  def handle_event("resume_run", %{"id" => id}, socket),
+    do: {:noreply, run_action(socket, id, &GoalRuns.resume/2)}
+
+  def handle_event("stop_run", %{"id" => id}, socket),
+    do: {:noreply, run_action(socket, id, &GoalRuns.stop/2)}
+
   ## ── State (contract C.12) ─────────────────────────────────────
 
   defp load(socket) do
@@ -175,6 +187,34 @@ defmodule CymphoWeb.GoalLive.Run do
         |> assign(state: :launch, blocker: blocker, facts: facts, prefill?: prefill != nil)
         |> assign_form(params, changeset)
     end
+  end
+
+  defp load_state(socket, :room) do
+    %{goal: goal, run: run} = socket.assigns
+    now = DateTime.utc_now()
+    company = Cympho.Companies.get_company!(goal.company_id)
+    snapshot = Cympho.RuntimeAdmission.snapshot()
+
+    rows =
+      agent_rows(
+        live_agents(goal.company_id),
+        Cympho.HeartbeatEngine.latest_runs_by_agent(goal.company_id),
+        run,
+        Cympho.Companies.active?(company),
+        now
+      )
+
+    assign(socket,
+      state: :room,
+      view: %{
+        status: run_status(run),
+        days: GoalRun.days(run, now),
+        late_min: late_minutes(run, now),
+        capsule: capsule(run, company, rows, now, GoalRuns.memory_denied?(snapshot)),
+        update: GoalRuns.latest_ceo_update(run),
+        rows: rows
+      }
+    )
   end
 
   defp load_state(socket, state), do: assign(socket, state: state)
@@ -421,11 +461,199 @@ defmodule CymphoWeb.GoalLive.Run do
     end
   end
 
+  ## ── Control room (spec 8.3) ───────────────────────────────────
+
+  # Pause, Resume and Stop act on the run the room shows; any other id is stale.
+  defp run_action(%{assigns: %{state: :room, run: %GoalRun{id: id} = run}} = socket, id, action) do
+    # An earlier refusal must not stay on a click that works.
+    socket = clear_flash(socket, :error)
+
+    case action.(run, socket.assigns.current_user) do
+      {:error, :forbidden} -> socket |> put_flash(:error, @forbidden) |> load()
+      _result -> load(socket)
+    end
+  end
+
+  defp run_action(socket, _id, _action), do: load(socket)
+
+  defp run_status(%GoalRun{status: :paused}), do: {:stopped, "Paused"}
+  defp run_status(_run), do: {:working, "Running"}
+
+  defp late_minutes(run, now) do
+    if GoalRuns.checks_late?(run, now),
+      do: div(DateTime.diff(now, run.last_ticked_at || run.started_at), 60)
+  end
+
+  # The eligible run CEO first, working agents next, then the rest in team order.
+  # Parts.status/2 combines stored state and the heartbeat fact. `active?` is the
+  # company's: nothing resumes an agent while its company is paused or archived.
+  defp agent_rows(agents, latest_runs, run, active?, now) do
+    ceo_id =
+      case GoalRuns.ceo(run.company_id) do
+        {:ok, ceo} -> ceo.id
+        {:error, :not_found} -> nil
+      end
+
+    agents
+    |> Enum.with_index()
+    |> Enum.map(fn {agent, index} ->
+      row = agent_row(agent, Map.get(latest_runs, agent.id), run, active?, now)
+      {Map.put(row, :run_ceo?, agent.id == ceo_id), index}
+    end)
+    |> Enum.sort_by(fn {row, index} -> {row_group(row), index} end)
+    |> Enum.map(&elem(&1, 0))
+  end
+
+  defp row_group(%{run_ceo?: true}), do: 0
+  defp row_group(%{working?: true}), do: 1
+  defp row_group(_row), do: 2
+
+  defp agent_row(agent, latest_run, run, active?, now) do
+    running? = match?(%{status: "running"}, latest_run)
+    status = Parts.status(agent, running?)
+    issue = latest_run && latest_run.issue
+
+    %{
+      id: agent.id,
+      agent: agent,
+      name: agent.name,
+      role: Agent.role_label(agent.role),
+      ceo?: agent.role == :ceo,
+      running?: running?,
+      working?: elem(status, 0) == :working,
+      planning?:
+        running? and not is_nil(run.planning_issue_id) and
+          latest_run.issue_id == run.planning_issue_id,
+      goal_work?:
+        running? and not is_nil(issue) and issue.company_id == run.company_id and
+          issue.goal_id == run.goal_id and issue.origin_type != "backlog_planner",
+      status: status,
+      title: if(issue, do: issue.title, else: agent.name),
+      href: issue && ~p"/issues/#{issue.id}",
+      state: row_state(agent, latest_run, issue, run, active?, now)
+    }
+  end
+
+  defp row_state(%{status: :paused} = agent, _latest_run, _issue, run, active?, now) do
+    with true <- active?,
+         :running <- run.status,
+         %DateTime{} = at <- GoalRuns.next_resume_at(run, agent, now),
+         :gt <- DateTime.compare(at, now) do
+      {:paused, clock(at)}
+    else
+      _ -> {:paused, nil}
+    end
+  end
+
+  defp row_state(_agent, nil, _issue, _run, _active?, _now), do: :nothing
+
+  defp row_state(_agent, %{status: status, started_at: nil}, issue, _run, _active?, _now)
+       when status in ["pending", "queued"],
+       do: {:queued, issue_label(issue)}
+
+  defp row_state(_agent, %{status: "running"} = latest_run, issue, _run, _active?, now),
+    do: {:on, issue_label(issue), minutes_since(latest_run.started_at, now)}
+
+  defp row_state(_agent, %{status: status} = latest_run, issue, _run, _active?, _now)
+       when status in ["completed", "succeeded"],
+       do: {:finished, issue_label(issue), clock(latest_run.completed_at)}
+
+  defp row_state(_agent, latest_run, issue, _run, _active?, _now),
+    do: {:last, issue_label(issue), clock(latest_run.completed_at || latest_run.started_at)}
+
+  defp issue_label(%{identifier: identifier}) when is_binary(identifier), do: identifier
+  defp issue_label(_issue), do: "a task"
+
+  defp minutes_since(%DateTime{} = started_at, now),
+    do: max(div(DateTime.diff(now, started_at) + 59, 60), 1)
+
+  defp minutes_since(_started_at, _now), do: 1
+
+  # Spec 8.3 Now capsule: a paused run, a paused company, who is working, or what new runs wait for.
+  defp capsule(run, company, rows, now, memory_denied?) do
+    working = Enum.count(rows, & &1.working?)
+    provider_wait = GoalRuns.provider_wait_until(run, now)
+    # Nothing resumes or plans in a company that is paused or archived.
+    active? = Cympho.Companies.active?(company)
+
+    cond do
+      run.status == :paused ->
+        %{
+          state: :waiting,
+          text: "Paused at #{clock(run.paused_at)}",
+          sub: paused_sub(finishing_runs(run))
+        }
+
+      company.status == "paused" ->
+        %{state: :waiting, text: "#{company.name} is paused.", sub: nil}
+
+      working > 0 ->
+        %{state: :working, text: "#{working} working", sub: working_sub(rows, active?)}
+
+      active? and match?(%DateTime{}, provider_wait) and
+          DateTime.compare(provider_wait, now) == :gt ->
+        %{
+          state: :waiting,
+          text: "Waiting for the model provider. Next try #{clock(provider_wait)}.",
+          sub: nil
+        }
+
+      memory_denied? ->
+        %{state: :waiting, text: "New runs are waiting for memory.", sub: nil}
+
+      true ->
+        %{state: :idle, text: "Nobody is working right now.", sub: nil}
+    end
+  end
+
+  defp finishing_runs(run) do
+    from(r in Cympho.HeartbeatEngine.Run,
+      join: i in Issue,
+      on: i.id == r.issue_id,
+      where: r.company_id == ^run.company_id and i.company_id == ^run.company_id,
+      where: i.goal_id == ^run.goal_id and r.status == "running",
+      select: count(r.id)
+    )
+    |> Repo.one()
+  end
+
+  defp paused_sub(0), do: "The stop date does not move."
+  defp paused_sub(1), do: "1 run is finishing."
+  defp paused_sub(working), do: "#{working} runs are finishing."
+
+  defp working_sub(rows, active?) do
+    ceo = Enum.find(rows, & &1.run_ceo?)
+
+    cond do
+      is_nil(ceo) ->
+        nil
+
+      ceo.working? and ceo.planning? ->
+        "The CEO is planning."
+
+      active? and ceo.agent.status != :paused and ceo.agent.governance_status != "paused" and
+          Enum.any?(rows, &(&1.working? and &1.goal_work?)) ->
+        "The CEO plans again when this work is done."
+
+      true ->
+        nil
+    end
+  end
+
+  defp tone(:working), do: "c-work"
+  defp tone(:waiting), do: "c-wait"
+  defp tone(:stopped), do: "c-stop"
+  defp tone(:done), do: "c-done"
+  defp tone(_kind), do: "c-idle"
+
   ## ── Shared helpers ────────────────────────────────────────────
 
   defp day_label(%Date{} = date), do: Calendar.strftime(date, "%a %-d %b")
   defp day_label(%DateTime{} = at), do: Calendar.strftime(at, "%a %-d %b")
   defp day_label(_value), do: ""
+
+  defp clock(%DateTime{} = at), do: Calendar.strftime(at, "%H:%M")
+  defp clock(_value), do: ""
 
   ## ── Components ────────────────────────────────────────────────
 
@@ -450,13 +678,64 @@ defmodule CymphoWeb.GoalLive.Run do
   end
 
   attr :goal, :map, required: true
+  attr :run, :map, required: true
+  attr :view, :map, required: true
   attr :flash, :map, required: true
 
+  # Spec 8.3 head: status and day line, the late line, Pause or Resume, Stop last;
+  # on the right the Now capsule and the CEO's latest word.
   defp room_head(assigns) do
     ~H"""
-    <section class="head" data-run-state="room" aria-labelledby="gr-h">
-      <h1 class="h1 big" id="gr-h">{@goal.title}</h1>
-      <.flash_line flash={@flash} />
+    <section class="head rh" data-run-state="room" aria-labelledby="gr-h">
+      <div class="rh-l">
+        <h1 class="h1 big" id="gr-h">{@goal.title}</h1>
+        <p class="sub">
+          <span class={["stw", tone(elem(@view.status, 0))]}>
+            <.status_word kind={elem(@view.status, 0)} word={elem(@view.status, 1)} />
+          </span>
+          <span aria-hidden="true"> · </span>day <span class="mono">{elem(@view.days, 0)}</span>
+          of <span class="mono">{elem(@view.days, 1)}</span>
+          <span aria-hidden="true"> · </span>started {day_label(@run.started_at)},
+          <span class="mono">{clock(@run.started_at)}</span>
+        </p>
+        <p :if={@view.late_min} class="late">
+          <.status_word
+            kind={:stopped}
+            word={"Limit checks have not run for #{@view.late_min} min. Nothing new starts past a limit."}
+          />
+        </p>
+        <div class="chips">
+          <.pill :if={@run.status == :running} phx-click="pause_run" phx-value-id={@run.id}>
+            <.r3_icon name="i-pause" />Pause run
+          </.pill>
+          <.pill :if={@run.status == :paused} phx-click="resume_run" phx-value-id={@run.id}>
+            Resume run
+          </.pill>
+          <button
+            type="button"
+            class="pl warn"
+            phx-click="stop_run"
+            phx-value-id={@run.id}
+            data-confirm="Stop this run? Work under this goal is asked to stop."
+          >
+            <.r3_icon name="i-halt" />Stop run
+          </button>
+        </div>
+        <.flash_line flash={@flash} />
+      </div>
+      <div class="rh-r">
+        <.now_capsule state={@view.capsule.state}>
+          {@view.capsule.text}
+          <:sub :if={@view.capsule.sub}>{@view.capsule.sub}</:sub>
+        </.now_capsule>
+        <figure :if={@view.update} class="upd">
+          <blockquote>“{@view.update.body}”</blockquote>
+          <figcaption>
+            {@view.update.author.name}, CEO<span aria-hidden="true"> · </span>
+            <span class="mono">{clock(@view.update.at)}</span>
+          </figcaption>
+        </figure>
+      </div>
     </section>
     """
   end
