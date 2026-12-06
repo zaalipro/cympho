@@ -3513,6 +3513,300 @@ defmodule CymphoWeb.GoalRunLiveTest do
     end
   end
 
+  describe "live updates" do
+    test "launch refresh and minute reread keep typed values and visible errors", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      {:ok, view, _html} = live(conn, page_path(goal))
+      view |> form("#goal-run-form", run: %{"max_agents" => "1"}) |> render_change()
+
+      error = "must be at least 4, the seats filled today"
+      assert text(main_doc(view), ~s([data-limit="max_agents"] .err)) == error
+      assert :sys.get_state(view.pid).socket.assigns.form.source.action == :validate
+
+      for {title, trigger} <- [{"After broadcast", :broadcast}, {"After reread", :reread}] do
+        {:ok, _renamed} = Goals.update_goal(goal, %{title: title})
+        refute text(main_doc(view), "#gr-h") == title
+
+        case trigger do
+          :broadcast ->
+            Cympho.PubSubGuard.company_broadcast(
+              company.id,
+              "company",
+              {:company_updated, company}
+            )
+
+          :reread ->
+            send(view.pid, :reread)
+        end
+
+        wait_until(fn -> assert text(main_doc(view), "#gr-h") == title end, 3_000)
+        assert text(main_doc(view), ~s([data-limit="max_agents"] .err)) == error
+        assert has_element?(view, ~s(input[name="run[max_agents]"][value="1"]))
+        assert :sys.get_state(view.pid).socket.assigns.form.source.action == :validate
+      end
+    end
+
+    test "a renamed and paused company is named on the open launch sheet", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), ".crumb [aria-current]") == "Start a run"
+
+      {:ok, _updated} =
+        Companies.execute_company_update(company, %{
+          name: "North",
+          status: "paused",
+          paused_at: now(),
+          paused_reason: "maintenance"
+        })
+
+      wait_until(
+        fn ->
+          assert texts(main_doc(view), ".ink .ink-note") == ["North is paused. Resume it first."]
+        end,
+        3_000
+      )
+    end
+
+    test "a hire made elsewhere shows on the open launch sheet", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      {:ok, view, _html} = live(conn, page_path(goal))
+      help = ~s([data-limit="max_agents"] .fld .help)
+
+      assert text(main_doc(view), help) ==
+               "The CEO does not take a seat. 4 filled today, 3 free to hire into."
+
+      {:ok, _hire} =
+        Cympho.Agents.create_agent(%{company_id: company.id, name: "New hire", role: :engineer})
+
+      wait_until(
+        fn ->
+          assert text(main_doc(view), help) ==
+                   "The CEO does not take a seat. 5 filled today, 2 free to hire into."
+        end,
+        3_000
+      )
+    end
+
+    test "a refused Start's message stays on the sheet and does not follow it into the room", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      retry = "Please try Start again in a moment."
+
+      with_mock GoalRuns, [:passthrough], start: fn _, _, _ -> {:error, :start_too_soon} end do
+        view |> form("#goal-run-form") |> render_submit()
+        assert has_element?(view, ".flash-msg.err", retry)
+      end
+
+      # A refresh that stays on the sheet keeps the message.
+      {:ok, _renamed} = Goals.update_goal(goal, %{title: "Renamed"})
+      Cympho.PubSubGuard.company_broadcast(company.id, "company", {:company_updated, company})
+      wait_until(fn -> assert text(main_doc(view), "#gr-h") == "Renamed" end, 3_000)
+      assert has_element?(view, ".flash-msg.err", retry)
+
+      # Somebody else starts the run: the room opens without the sheet's message.
+      run = goal_run!(company, goal)
+      Cympho.PubSubGuard.company_broadcast(company.id, "goal_runs", {:goal_run_changed, run.id})
+      wait_until(fn -> assert has_element?(view, ~s([data-run-state="room"])) end, 3_000)
+      refute has_element?(view, ".flash-msg.err")
+    end
+
+    test "a run change made elsewhere redraws the page within the debounce", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      user: user
+    } do
+      run = goal_run!(company, goal)
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      socket = Phoenix.Component.assign(%Phoenix.LiveView.Socket{}, :refresh, nil)
+      change = {:goal_run_changed, run.id}
+      {:noreply, first} = CymphoWeb.GoalLive.Run.handle_info(change, socket)
+      timer = first.assigns.refresh
+      assert is_reference(timer)
+
+      {:noreply, second} = CymphoWeb.GoalLive.Run.handle_info(change, first)
+      assert second.assigns.refresh == timer
+      # One second, read from the timer itself: nothing waits for it.
+      assert Process.cancel_timer(timer) in 500..1_000
+
+      {:ok, _paused} = GoalRuns.pause(run, user)
+
+      wait_until(fn -> assert has_element?(view, ~s(button[phx-click="resume_run"])) end, 3_000)
+    end
+
+    test "a run status broadcast redraws the Agents band", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      agents: agents
+    } do
+      run = goal_run!(company, goal)
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      task = goal_task!(company, goal)
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      assert text(doc, "#goal-run-agent-#{engineer.id} .lr-st") == "Idle"
+      refute text(doc, ".rh-r .now-t > span") == "1 working"
+      assert text(doc, "#goal-run-seats .card-h .meta") == "8 seats: 4 filled, 0 working"
+      assert text(doc, "#goal-run-limit-runs .lr-tr") == "0 of 400"
+
+      heartbeat =
+        agent_run!(engineer, task, %{status: "running", started_at: now(), completed_at: nil})
+
+      assert DateTime.compare(heartbeat.started_at, run.started_at) == :gt
+      CymphoWeb.Events.broadcast_run_status(heartbeat, :run_started)
+
+      wait_until(
+        fn ->
+          doc = main_doc(view)
+          assert text(doc, "#goal-run-agent-#{engineer.id} .lr-st") == "Working"
+          assert text(doc, ".rh-r .now-t > span") == "1 working"
+          assert text(doc, "#goal-run-seats .card-h .meta") == "8 seats: 4 filled, 1 working"
+          assert text(doc, "#goal-run-limit-runs .lr-tr") == "1 of 400"
+        end,
+        3_000
+      )
+    end
+
+    test "an agent update redraws the engineer's name in the mounted room", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      agents: agents
+    } do
+      goal_run!(company, goal)
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      {:ok, view, _html} = live(conn, page_path(goal))
+      name = "#goal-run-agent-#{engineer.id} .rt"
+      assert text(main_doc(view), name) == engineer.name
+
+      {:ok, _updated} = Cympho.Agents.update_agent(engineer, %{name: "Renamed engineer"})
+
+      wait_until(fn -> assert text(main_doc(view), name) == "Renamed engineer" end, 3_000)
+    end
+
+    test "a published goal-run change switches the launch sheet to the room", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      {:ok, view, _html} = live(conn, page_path(goal) <> "?start=1&from=/")
+      assert text(main_doc(view), ".crumb [aria-current]") == "Start a run"
+      run = goal_run!(company, goal)
+      change = {:goal_run_changed, run.id}
+      Cympho.PubSubGuard.company_broadcast(company.id, "goal_runs", change)
+      wait_until(fn -> assert has_element?(view, ~s([data-run-state="room"])) end, 3_000)
+
+      # The room drops ?start=1 by itself and keeps where the owner came from.
+      assert_patch(view, page_path(goal) <> "?from=%2F")
+      assert has_element?(view, ~s([data-run-state="room"]))
+      assert text(main_doc(view), ~s(.ctx a.ret[href="/"])) == "Back to Home"
+
+      {:ok, _completed} = Goals.update_goal(goal, %{status: "completed"})
+
+      run
+      |> Ecto.Changeset.change(status: :ended, stop_reason: :goal_met, ended_at: now())
+      |> Repo.update!()
+
+      Cympho.PubSubGuard.company_broadcast(company.id, "goal_runs", change)
+      wait_until(fn -> assert has_element?(view, ~s([data-run-state="report"])) end, 3_000)
+      assert text(main_doc(view), ~s(.ctx a.ret[href="/"])) == "Back to Home"
+    end
+
+    test "the minute re-read shows late limit checks with no message", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      t = now()
+      run = goal_run!(company, goal, %{started_at: DateTime.add(t, -30 * 60, :second)})
+      {:ok, view, _html} = live(conn, page_path(goal))
+      refute has_element?(view, ".head .late")
+
+      tick = DateTime.add(t, -20 * 60, :second)
+      run |> Ecto.Changeset.change(last_ticked_at: tick) |> Repo.update!()
+
+      before_reread = DateTime.utc_now()
+      send(view.pid, :reread)
+
+      # The page counts whole minutes on its own clock: any minute between the two instants.
+      wait_until(
+        fn ->
+          assert [late] = texts(main_doc(view), ".head .late")
+          assert late in late_lines(tick, before_reread, DateTime.utc_now())
+        end,
+        3_000
+      )
+    end
+
+    test "every message of the page's four topics schedules the refresh", %{company: company} do
+      socket = Phoenix.Component.assign(%Phoenix.LiveView.Socket{}, :refresh, nil)
+
+      agent_events = [
+        :agent_created,
+        :agent_updated,
+        :agent_paused,
+        :agent_resumed,
+        :agent_terminated
+      ]
+
+      company_events = [
+        :company_paused,
+        :company_resumed,
+        :company_updated,
+        :company_runtime_low_power
+      ]
+
+      # Each message as its publisher sends it: a deleted agent is only its id.
+      messages =
+        [
+          {:goal_run_changed, Ecto.UUID.generate()},
+          %Phoenix.Socket.Broadcast{event: "run_status"},
+          {:agent_deleted, Ecto.UUID.generate()},
+          {:company_runtime_stopped, company, %{}}
+        ] ++
+          Enum.map(agent_events, &{&1, %Cympho.Agents.Agent{}}) ++
+          Enum.map(company_events, &{&1, company})
+
+      for message <- messages do
+        {:noreply, scheduled} = CymphoWeb.GoalLive.Run.handle_info(message, socket)
+        timer = scheduled.assigns.refresh
+        assert is_reference(timer), "no refresh for #{inspect(message, limit: 3)}"
+        Process.cancel_timer(timer)
+      end
+
+      # Run output arrives on the runs topic too; it does not redraw the page.
+      for message <- [%Phoenix.Socket.Broadcast{event: "run_progress"}, {:something_else, 1}] do
+        {:noreply, ignored} = CymphoWeb.GoalLive.Run.handle_info(message, socket)
+        assert is_nil(ignored.assigns.refresh)
+      end
+    end
+
+    test "an unknown message is ignored", %{conn: conn, company: company, goal: goal} do
+      {:ok, view, _html} = live(conn, page_path(goal))
+      goal_run!(company, goal)
+      send(view.pid, {:something_else, 1})
+
+      assert is_nil(:sys.get_state(view.pid).socket.assigns[:refresh])
+      assert text(main_doc(view), ".crumb [aria-current]") == "Start a run"
+      assert has_element?(view, ~s(.head .chips a[href="/goals/#{goal.id}/edit"]), "Edit goal")
+    end
+  end
+
   defp conn_for(user, company) do
     Phoenix.ConnTest.build_conn()
     |> Plug.Test.init_test_session(%{})

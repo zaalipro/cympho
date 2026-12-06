@@ -32,10 +32,37 @@ defmodule CymphoWeb.GoalLive.Run do
   @list_rows 10
   # Left open (contract A.1): goal work not blocked and not closed.
   @left_open_statuses [:backlog, :todo, :in_progress, :in_review]
+  # Contract C.9: debounce broadcasts for one second; reread independently every minute.
+  @refresh_ms 1_000
+  @reread_ms 60_000
+  @agent_events [
+    :agent_created,
+    :agent_updated,
+    :agent_deleted,
+    :agent_paused,
+    :agent_resumed,
+    :agent_terminated
+  ]
+  @company_events [
+    :company_paused,
+    :company_resumed,
+    :company_updated,
+    :company_runtime_low_power
+  ]
   @limit_fields [:max_agents, :spend_limit_usd, :stop_on, :max_runs]
 
   @impl true
   def mount(%{"id" => goal_id}, _session, socket) do
+    company_id = socket.assigns.current_company.id
+
+    if connected?(socket) do
+      GoalRuns.subscribe(company_id)
+      CymphoWeb.Events.subscribe_to_runs(company_id)
+      Cympho.Agents.subscribe(company_id)
+      Phoenix.PubSub.subscribe(Cympho.PubSub, "company:#{company_id}:company")
+      Process.send_after(self(), :reread, @reread_ms)
+    end
+
     {:ok,
      assign(socket,
        goal_id: goal_id,
@@ -49,7 +76,8 @@ defmodule CymphoWeb.GoalLive.Run do
        params: nil,
        facts: nil,
        blocker: nil,
-       prefill?: false
+       prefill?: false,
+       refresh: nil
      )}
   end
 
@@ -174,6 +202,31 @@ defmodule CymphoWeb.GoalLive.Run do
   def handle_event("reopen_goal", _params, socket),
     do: {:noreply, socket |> clear_flash(:error) |> load()}
 
+  @impl true
+  def handle_info({:goal_run_changed, _run_id}, socket), do: {:noreply, schedule_refresh(socket)}
+
+  def handle_info(%Phoenix.Socket.Broadcast{event: "run_status"}, socket),
+    do: {:noreply, schedule_refresh(socket)}
+
+  def handle_info({event, _agent}, socket) when event in @agent_events,
+    do: {:noreply, schedule_refresh(socket)}
+
+  def handle_info({event, _company}, socket) when event in @company_events,
+    do: {:noreply, schedule_refresh(socket)}
+
+  def handle_info({:company_runtime_stopped, _company, _stop}, socket),
+    do: {:noreply, schedule_refresh(socket)}
+
+  def handle_info(:refresh, socket), do: {:noreply, socket |> assign(:refresh, nil) |> load()}
+
+  def handle_info(:reread, socket) do
+    Process.send_after(self(), :reread, @reread_ms)
+    {:noreply, load(socket)}
+  end
+
+  # Quiet catch-all for unrelated messages the lifecycle hooks let through.
+  def handle_info(_message, socket), do: {:noreply, socket}
+
   ## ── State (contract C.12) ─────────────────────────────────────
 
   defp load(socket) do
@@ -186,6 +239,12 @@ defmodule CymphoWeb.GoalLive.Run do
           )
 
         state = page_state(run, socket.assigns.start?)
+
+        # A refusal belongs to the state it was given in: it does not follow the page into another.
+        socket =
+          if socket.assigns.state in [nil, state],
+            do: socket,
+            else: clear_flash(socket, :error)
 
         socket = assign(socket, goal: goal, run: run, page_title: goal.title)
 
@@ -330,6 +389,11 @@ defmodule CymphoWeb.GoalLive.Run do
 
   defp crumb(:launch), do: "Start a run"
   defp crumb(_state), do: "Control room"
+
+  defp schedule_refresh(%{assigns: %{refresh: nil}} = socket),
+    do: assign(socket, :refresh, Process.send_after(self(), :refresh, @refresh_ms))
+
+  defp schedule_refresh(socket), do: socket
 
   # The page's own path; `?start=1` opens the prefilled launch sheet, `?from=` keeps "Back to …".
   defp run_path(goal, from, start?) do
