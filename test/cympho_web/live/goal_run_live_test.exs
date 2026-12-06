@@ -9,7 +9,12 @@ defmodule CymphoWeb.GoalRunLiveTest do
   import Cympho.GoalRunsFixtures
   import CymphoWeb.R3PageHelpers
 
-  alias Cympho.{Companies, Goals, Repo}
+  import Mock
+
+  alias Cympho.{Companies, Goals, GoalRuns, Repo, Users}
+  alias Cympho.GoalRuns.GoalRun
+
+  @enabled_start "#goal-run-form .ink button.pw[type=submit]:not([disabled])"
 
   setup do
     ctx = mission_company!()
@@ -177,6 +182,1018 @@ defmodule CymphoWeb.GoalRunLiveTest do
     test "opened from Home it offers Back to Home", %{conn: conn, goal: goal} do
       {:ok, view, _html} = live(conn, page_path(goal) <> "?from=/")
       assert text(main_doc(view), ~s(.ctx a.ret[href="/"])) == "Back to Home"
+    end
+  end
+
+  describe "launch sheet: ready" do
+    test "the Limits ledger with its defaults, the contract and one primary", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      {:ok, _permanent} =
+        Cympho.Agents.create_agent(%{company_id: company.id, name: "New seat", role: :engineer})
+
+      seats = GoalRuns.seats_filled(company.id)
+      assert seats == 5
+      stand_in_stops!()
+      snapshot = %{Cympho.RuntimeAdmission.snapshot() | max_total_runs: 13, max_local_runs: 3}
+      first_day = Date.utc_today()
+
+      {:ok, view, _html} =
+        with_mock Cympho.RuntimeAdmission, [:passthrough], snapshot: fn -> snapshot end do
+          live(conn, page_path(goal))
+        end
+
+      last_day = Date.utc_today()
+      doc = main_doc(view)
+
+      assert_r3_page(doc,
+        page: "goal-run",
+        h1: goal.title,
+        kind: :deep,
+        parent: "Goals",
+        primaries: 1
+      )
+
+      assert has_element?(view, ~s(form#goal-run-form[aria-label="Start a run"]))
+      assert texts(doc, ".ledger .lg-hd > span") == ["Limit", "Your number", "What it means"]
+
+      assert texts(doc, ".lgr .fld > label") ==
+               ["Most agents", "Spending limit for this goal", "Stop on", "Most runs"]
+
+      assert Enum.map(Floki.find(doc, ".ledger .lgr"), &text(&1, ".lg-u, .lg-pre")) ==
+               ["seats", "$", "", "runs"]
+
+      assert has_element?(view, ~s(input[name="run[max_agents]"][value="#{seats + 3}"]))
+      assert has_element?(view, ~s(input[name="run[max_runs]"][value="#{50 * (seats + 3)}"]))
+
+      assert text(doc, ~s([data-limit="max_agents"] .lg-srv)) ==
+               "This server runs 13 agents at once (3 on the local CLI)."
+
+      [stop] = doc |> Floki.find(~s(input[name="run[stop_on]"])) |> Floki.attribute("value")
+      stop = Date.from_iso8601!(stop)
+      default_day = Date.add(stop, -14)
+      assert default_day in Date.range(first_day, last_day)
+      help = text(doc, ~s([data-limit="stop_on"] .fld .help))
+
+      if default_day == last_day do
+        assert help == "Today plus 14 days."
+      else
+        assert Enum.any?(Date.range(default_day, last_day), fn day ->
+                 help == "Today plus #{Date.diff(stop, day)} days."
+               end)
+      end
+
+      [spend] = Floki.attribute(doc, ~s(input[name="run[spend_limit_usd]"]), "value")
+      assert Decimal.equal?(Decimal.new(spend), Decimal.new("100"))
+
+      assert text(doc, ".ink .ink-h") == "The contract"
+      assert text(doc, ".ink .kh > span") == "to start"
+      assert text(doc, ".head .sub") == goal.description
+      assert has_element?(view, @enabled_start, "Start run")
+      assert has_element?(view, ~s(.ink a.pd[href="/goals/#{goal.id}"]), "Cancel")
+      refute "Team" in texts(doc, ".frame h2, .frame h3")
+
+      assert text(doc, ~s(section[aria-labelledby="gr-lim-t"] .card-h .meta)) ==
+               "The CEO cannot change them."
+
+      one = %{snapshot | max_total_runs: 1, max_local_runs: 1}
+
+      {:ok, one_view, _html} =
+        with_mock Cympho.RuntimeAdmission, [:passthrough], snapshot: fn -> one end do
+          live(conn, page_path(goal))
+        end
+
+      assert text(main_doc(one_view), ~s([data-limit="max_agents"] .lg-srv)) ==
+               "This server runs 1 agent at once (1 on the local CLI)."
+    end
+
+    test "fractional-cent headroom is the exact default and Start accepts it", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      ceo: ceo,
+      seed_issues: [task | _]
+    } do
+      spend!(task, ceo, "12.345")
+      assert Decimal.equal?(GoalRuns.company_headroom(company.id).left, Decimal.new("87.655"))
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      assert has_element?(view, ~s(input[name="run[spend_limit_usd]"][value="87.655"]))
+
+      assert text(main_doc(view), ~s([data-limit="spend_limit_usd"] .fld .help)) ==
+               "Only work under this goal counts. #{company.name}'s own limit has " <>
+                 "$87.655 left for 30 days."
+
+      assert has_element?(view, @enabled_start, "Start run")
+      view |> form("#goal-run-form") |> render_submit()
+      assert_patch(view, page_path(goal))
+      saved = GoalRuns.active_run(company.id).spend_limit_usd
+      assert Decimal.equal?(saved, Decimal.new("87.655"))
+    end
+
+    test "Most agents: seat marks, filled first, and what each number means", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      cto: cto,
+      user: user
+    } do
+      seats = GoalRuns.seats_filled(company.id)
+
+      cto
+      |> Ecto.Changeset.change(
+        status: :paused,
+        governance_status: "paused",
+        governance_reasoning: "Agent paused",
+        paused_by_user_id: user.id,
+        paused_at: now(),
+        pause_reason: "Agent paused"
+      )
+      |> Repo.update!()
+
+      variants = [
+        %{config: %{"temporary" => true}},
+        %{runtime_config: %{"temporary" => true}},
+        %{runtime_config: %{"one_time" => true}}
+      ]
+
+      for {flags, index} <- Enum.with_index(variants, 1) do
+        {:ok, _temp} =
+          Cympho.Agents.create_agent(
+            Map.merge(flags, %{
+              name: "Temp seat #{index}",
+              role: :engineer,
+              status: :idle,
+              company_id: company.id
+            })
+          )
+      end
+
+      assert GoalRuns.seats_filled(company.id) == seats
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+
+      assert_marks = fn doc, total ->
+        list = ~s([data-limit="max_agents"] ul.seats)
+        [marks] = Floki.find(doc, list)
+        filled = Floki.find(doc, list <> " > li.seat.fill")
+        free = Floki.find(doc, list <> " > li.seat.free")
+
+        assert Floki.attribute(marks, "aria-label") ==
+                 ["#{total} seats: #{seats} filled, #{total - seats} free"]
+
+        assert Floki.find(doc, list <> " > li") == filled ++ free
+        assert length(filled) == seats
+        assert length(filled) + length(free) == min(total, 50)
+        assert Floki.attribute(free, "title") == List.duplicate("Free seat", length(free))
+        titles = Floki.attribute(filled, "title")
+        assert "#{cto.name}, CTO" in titles
+        for i <- 1..3, do: refute("Temp seat #{i}, Engineer" in titles)
+
+        assert text(doc, ~s([data-limit="max_agents"] .fld .help)) ==
+                 "The CEO does not take a seat. #{seats} filled today, " <>
+                   "#{total - seats} free to hire into."
+      end
+
+      assert_marks.(doc, seats + 3)
+      view |> form("#goal-run-form", run: %{"max_agents" => "51"}) |> render_change()
+      assert_marks.(main_doc(view), 51)
+
+      assert text(doc, ~s([data-limit="spend_limit_usd"] .fld .help)) ==
+               "Only work under this goal counts. #{company.name}'s own limit has " <>
+                 "$100 left for 30 days."
+
+      assert text(doc, ~s([data-limit="max_runs"] .fld .help)) ==
+               "One agent on one task, once. About 50 per seat."
+
+      assert text(doc, ".cf .help") ==
+               "Agents work with full access to their task folder and a shell. " <>
+                 "Cympho enforces these limits; the operating system does not."
+    end
+
+    test "the contract: five rows drawn from the numbers on the sheet", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      agents: agents
+    } do
+      # Keep one real, filled seat so a one-seat limit passes the seat-floor check.
+      for agent <- agents, agent.role not in [:ceo, :cto] do
+        agent
+        |> Ecto.Changeset.change(
+          status: :terminated,
+          governance_status: "terminated",
+          terminated_at: now()
+        )
+        |> Repo.update!()
+      end
+
+      stand_in_stops!()
+      seats = GoalRuns.seats_filled(company.id)
+      assert seats == 1
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      contract_rows = fn ->
+        doc = main_doc(view)
+        items = Floki.find(doc, ".ink .conseq li")
+        assert length(items) == 5
+        assert length(Floki.find(doc, ".ink .conseq li > svg.g")) == 5
+
+        for item <- items do
+          assert [_glyph] = Floki.find(item, "svg.g")
+          assert Floki.find(item, ".spin") == []
+        end
+
+        texts(doc, ".ink .conseq li")
+      end
+
+      rows = contract_rows.()
+
+      [stop] =
+        view
+        |> main_doc()
+        |> Floki.find(~s(input[name="run[stop_on]"]))
+        |> Floki.attribute("value")
+
+      default = Date.from_iso8601!(stop)
+      default_day = Calendar.strftime(default, "%a %-d %b")
+
+      assert Enum.at(rows, 0) ==
+               "The CEO plans the work, hires into the 3 free seats and reviews what comes back."
+
+      assert Enum.at(rows, 1) ==
+               "Agents decide, or pass it up to the CEO. " <>
+                 "Only Ask me first and Plan first tasks still come to you. " <>
+                 "Agents paused by a circuit breaker may resume across this company."
+
+      assert Enum.at(rows, 2) ==
+               "It stops at the first of: goal met, $100 spent, 200 runs, #{default_day}."
+
+      assert Enum.at(rows, 3) ==
+               "When it stops, work under this goal is asked to stop. " <>
+                 "Work under other goals is not touched."
+
+      edited = Date.add(default, 3)
+      stop_day = Calendar.strftime(edited, "%a %-d %b")
+
+      view
+      |> form("#goal-run-form",
+        run: %{
+          "max_agents" => "#{seats + 5}",
+          "spend_limit_usd" => "40",
+          "stop_on" => Date.to_iso8601(edited),
+          "max_runs" => "120"
+        }
+      )
+      |> render_change()
+
+      rows = contract_rows.()
+
+      assert Enum.at(rows, 0) ==
+               "The CEO plans the work, hires into the 5 free seats and reviews what comes back."
+
+      assert Enum.at(rows, 2) ==
+               "It stops at the first of: goal met, $40 spent, 120 runs, #{stop_day}."
+
+      view
+      |> form("#goal-run-form", run: %{"max_runs" => "1", "stop_on" => Date.to_iso8601(edited)})
+      |> render_change()
+
+      assert Enum.at(contract_rows.(), 2) ==
+               "It stops at the first of: goal met, $40 spent, 1 run, #{stop_day}."
+
+      assert Floki.attribute(Floki.find(main_doc(view), "ul.seats"), "aria-label") ==
+               ["6 seats: 1 filled, 5 free"]
+
+      view
+      |> form("#goal-run-form", run: %{"max_agents" => "1", "stop_on" => Date.to_iso8601(edited)})
+      |> render_change()
+
+      assert Floki.attribute(Floki.find(main_doc(view), "ul.seats"), "aria-label") ==
+               ["1 seat: 1 filled, 0 free"]
+    end
+
+    test "the last row names where the end message goes, or asks for a channel", %{
+      conn: conn,
+      company: company,
+      user: user,
+      goal: goal
+    } do
+      {:ok, member} =
+        Users.create_user(%{name: "Another member", email: "other-#{company.id}@example.com"})
+
+      {:ok, _membership} =
+        Companies.create_membership(%{user_id: member.id, company_id: company.id, role: "member"})
+
+      {:ok, _pref} = Users.upsert_notification_pref(member.id, "email", %{enabled: true})
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      off = "Run alerts are off for you. Turn them on in Settings."
+      assert List.last(texts(main_doc(view), ".ink .conseq li")) == off
+
+      for {channel, enabled, config, expected} <- [
+            {"email", true, %{}, "Run alerts go to #{user.email}."},
+            {"email", true, %{"events" => %{"goal_run_ended" => false}}, off},
+            {"telegram", true, %{}, off},
+            {"webhook", false, %{}, off},
+            {"webhook", true, %{}, "Run alerts are on."},
+            {"email", true, %{}, "Run alerts go to #{user.email}."}
+          ] do
+        {:ok, _pref} =
+          Users.upsert_notification_pref(user.id, channel, %{enabled: enabled, config: config})
+
+        {:ok, view, _html} = live(conn, page_path(goal))
+        assert List.last(texts(main_doc(view), ".ink .conseq li")) == expected
+      end
+    end
+
+    test "unreadable alert events count as off without replacing a blocker note", %{
+      conn: conn,
+      user: user,
+      goal: goal
+    } do
+      {:ok, _pref} =
+        Users.upsert_notification_pref(user.id, "email", %{
+          enabled: true,
+          config: %{"events" => "unreadable"}
+        })
+
+      {:ok, blocked, _html} = live(conn, page_path(goal))
+
+      assert text(main_doc(blocked), ".ink .ink-note") ==
+               "Agents are switched off on this server."
+
+      refute has_element?(blocked, ".ink .conseq")
+
+      stand_in_stops!()
+      {:ok, ready, _html} = live(conn, page_path(goal))
+      assert has_element?(ready, @enabled_start, "Start run")
+
+      assert List.last(texts(main_doc(ready), ".ink .conseq li")) ==
+               "Run alerts are off for you. Turn them on in Settings."
+    end
+
+    test "a number below the team shows its error under the field while typing", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      stand_in_stops!()
+      seats = GoalRuns.seats_filled(company.id)
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert has_element?(view, @enabled_start, "Start run")
+      view |> form("#goal-run-form", run: %{"max_agents" => "1"}) |> render_change()
+      doc = main_doc(view)
+
+      assert text(doc, ~s([data-limit="max_agents"] .err)) ==
+               "must be at least #{seats}, the seats filled today"
+
+      assert Enum.at(texts(doc, ".ink .conseq li"), 2) ==
+               "Enter valid limits to see when it stops."
+
+      assert has_element?(view, @enabled_start, "Start run")
+
+      view
+      |> form("#goal-run-form",
+        run: %{"max_agents" => "#{seats + 3}", "max_runs" => "2147483647"}
+      )
+      |> render_change()
+
+      doc = main_doc(view)
+      [stop] = Floki.attribute(doc, ~s(input[name="run[stop_on]"]), "value")
+      stop_day = stop |> Date.from_iso8601!() |> Calendar.strftime("%a %-d %b")
+
+      assert Enum.at(texts(doc, ".ink .conseq li"), 2) ==
+               "It stops at the first of: goal met, $100 spent, 2147483647 runs, #{stop_day}."
+
+      view |> form("#goal-run-form", run: %{"max_runs" => "2147483648"}) |> render_change()
+      doc = main_doc(view)
+
+      assert text(doc, ~s([data-limit="max_runs"] .err)) ==
+               "must be less than or equal to 2147483647"
+
+      refute has_element?(view, ~s([data-limit="max_agents"] .err))
+
+      assert Enum.at(texts(doc, ".ink .conseq li"), 2) ==
+               "Enter valid limits to see when it stops."
+
+      view |> form("#goal-run-form") |> render_submit()
+      assert GoalRuns.active_run(company.id) == nil
+    end
+
+    test "nonfinite spending and trailing input show an error without crashing the preview", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      for {amount, error} <- [
+            {"Infinity", "is invalid"},
+            {"-Infinity", "is invalid"},
+            {"NaN", "is invalid"},
+            {"12junk", "is invalid"},
+            {"", "can't be blank"},
+            {"150.00",
+             "is $150.00, more than the $100.00 left of the company's own limit for 30 days"}
+          ] do
+        view |> form("#goal-run-form", run: %{"spend_limit_usd" => amount}) |> render_change()
+        doc = main_doc(view)
+        assert has_element?(view, ~s(input[name="run[spend_limit_usd]"][value="#{amount}"]))
+        assert text(doc, ~s([data-limit="spend_limit_usd"] .err)) == error
+
+        assert Enum.at(texts(doc, ".ink .conseq li"), 2) ==
+                 "Enter valid limits to see when it stops."
+
+        assert has_element?(view, @enabled_start, "Start run")
+
+        view |> form("#goal-run-form") |> render_submit()
+        assert text(main_doc(view), ~s([data-limit="spend_limit_usd"] .err)) == error
+        assert GoalRuns.active_run(company.id) == nil
+        assert Process.alive?(view.pid)
+      end
+    end
+
+    test "the spend ceiling holds while typing and on direct Start without a company limit", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      field_error = ~s([data-limit="spend_limit_usd"] .err)
+      ceiling = "must be less than $1,000,000,000"
+      incomplete = "Enter valid limits to see when it stops."
+      assert has_element?(view, @enabled_start, "Start run")
+      view |> form("#goal-run-form", run: %{"spend_limit_usd" => "1e400"}) |> render_change()
+      assert has_element?(view, ~s(input[name="run[spend_limit_usd]"][value="1e400"]))
+      assert text(main_doc(view), field_error) == ceiling
+      assert Enum.at(texts(main_doc(view), ".ink .conseq li"), 2) == incomplete
+
+      [policy] = Cympho.Finances.list_budget_policies(company.id, is_active: true)
+      {:ok, _policy} = Cympho.Finances.update_budget_policy(policy, %{is_active: false})
+      assert GoalRuns.company_headroom(company.id) == nil
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      assert has_element?(view, ~s(input[name="run[spend_limit_usd]"][value=""]))
+
+      assert text(doc, ~s([data-limit="spend_limit_usd"] .fld .help)) ==
+               "Only work under this goal counts."
+
+      refute has_element?(view, "#goal-run-form .fld .err")
+      assert Enum.at(texts(doc, ".ink .conseq li"), 2) == incomplete
+
+      # No validate event first: a quick Enter must not save either amount.
+      for amount <- ["1e400", "1000000000"] do
+        assert has_element?(view, @enabled_start, "Start run")
+        view |> form("#goal-run-form", run: %{"spend_limit_usd" => amount}) |> render_submit()
+        assert has_element?(view, ~s(input[name="run[spend_limit_usd]"][value="#{amount}"]))
+        assert text(main_doc(view), field_error) == ceiling
+        assert Enum.at(texts(main_doc(view), ".ink .conseq li"), 2) == incomplete
+        assert GoalRuns.active_run(company.id) == nil
+      end
+
+      assert has_element?(view, @enabled_start, "Start run")
+
+      view
+      |> form("#goal-run-form", run: %{"spend_limit_usd" => "999999999.99"})
+      |> render_submit()
+
+      assert_patch(view, page_path(goal))
+      assert %GoalRun{status: :running, spend_limit_usd: spend} = GoalRuns.active_run(company.id)
+      assert Decimal.equal?(spend, Decimal.new("999999999.99"))
+    end
+
+    test "patching the open launch sheet keeps typed values and visible errors", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      {:ok, other} = Goals.create_goal(%{company_id: company.id, title: "Second mission"})
+      seats = GoalRuns.seats_filled(company.id)
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert has_element?(view, @enabled_start, "Start run")
+      picker = "#goal-run-form-#{goal.id}_stop_on-picker[data-picker]"
+      assert has_element?(view, picker)
+
+      view
+      |> form("#goal-run-form", run: %{"max_agents" => "1", "max_runs" => "31"})
+      |> render_change()
+
+      error = "must be at least #{seats}, the seats filled today"
+      assert text(main_doc(view), ~s([data-limit="max_agents"] .err)) == error
+
+      renamed = goal |> Ecto.Changeset.change(title: "Renamed mission") |> Repo.update!()
+      assert text(main_doc(view), ".head h1") == goal.title
+      render_patch(view, page_path(goal))
+      assert text(main_doc(view), ".head h1") == renamed.title
+      assert text(main_doc(view), ~s([data-limit="max_agents"] .err)) == error
+      assert has_element?(view, ~s(input[name="run[max_agents]"][value="1"]))
+      assert has_element?(view, ~s(input[name="run[max_runs]"][value="31"]))
+      assert has_element?(view, picker)
+
+      render_patch(view, page_path(other))
+      assert text(main_doc(view), ".head h1") == other.title
+      assert has_element?(view, ~s(input[name="run[max_agents]"][value="#{seats + 3}"]))
+      assert has_element?(view, ~s(input[name="run[max_runs]"][value="#{50 * (seats + 3)}"]))
+      assert has_element?(view, "#goal-run-form-#{other.id}_stop_on-picker[data-picker]")
+      refute has_element?(view, picker)
+      refute has_element?(view, "#goal-run-form .fld .err")
+
+      render_patch(view, "/goals/#{Ecto.UUID.generate()}/run")
+      assert_redirect(view, "/goals")
+    end
+
+    test "from an ended run the numbers are prefilled and Cancel goes back to the report", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      t = now()
+
+      run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :spend_limit,
+          started_at: DateTime.add(t, -60, :second),
+          idle_since: t,
+          last_ticked_at: t,
+          ended_at: t,
+          max_agents: 9,
+          max_runs: 300,
+          stop_on: DateTime.add(t, 3 * 86_400, :second),
+          spend_limit_usd: Decimal.new("70.123")
+        })
+
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal) <> "?start=1")
+      assert has_element?(view, @enabled_start, "Start run")
+      doc = main_doc(view)
+      stop = run.stop_on |> DateTime.to_date() |> Date.to_iso8601()
+
+      assert has_element?(view, ~s(input[name="run[max_agents]"][value="9"]))
+      assert has_element?(view, ~s(input[name="run[max_runs]"][value="300"]))
+      assert has_element?(view, ~s(input[name="run[spend_limit_usd]"][value="70.123"]))
+      assert has_element?(view, ~s(input[name="run[stop_on]"][value="#{stop}"]))
+
+      assert text(doc, ~s(section[aria-labelledby="gr-lim-t"] .card-h .meta)) ==
+               "A new run counts from zero."
+
+      assert is_nil(Repo.reload!(run).acknowledged_at)
+      view |> element(~s(.ink a.pd[href="/goals/#{goal.id}/run"]), "Cancel") |> render_click()
+      assert_patch(view, page_path(goal))
+      refute has_element?(view, "#goal-run-form")
+      assert has_element?(view, ~s([data-run-state="report"]))
+      assert is_nil(Repo.reload!(run).acknowledged_at)
+    end
+
+    test "an expired prefilled stop date stays unchanged until the owner corrects it", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      t = DateTime.add(now(), -1, :second)
+      started = DateTime.add(t, -3 * 86_400, :second)
+
+      run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: started,
+          idle_since: started,
+          last_ticked_at: t,
+          stop_on: DateTime.add(t, -86_400, :second),
+          ended_at: t,
+          spend_limit_usd: Decimal.new("50")
+        })
+
+      stand_in_stops!()
+      stop = run.stop_on |> DateTime.to_date() |> Date.to_iso8601()
+      first_day = Date.utc_today()
+      {:ok, view, _html} = live(conn, page_path(goal) <> "?start=1")
+      last_day = Date.utc_today()
+      doc = main_doc(view)
+      assert has_element?(view, "form#goal-run-form[novalidate]")
+      assert text(doc, ~s([data-limit="stop_on"] .err)) == "must be in the future"
+      assert has_element?(view, ~s(input[name="run[stop_on]"][value="#{stop}"]))
+      native = ~s(input[type="date"][data-picker-native][name="run[stop_on]"])
+      [min] = doc |> Floki.find(native) |> Floki.attribute("min")
+      assert Date.add(Date.from_iso8601!(min), -1) in Date.range(first_day, last_day)
+      [wrapper_min] = Floki.attribute(doc, ~s([data-limit="stop_on"] [data-picker]), "data-min")
+      assert Date.add(Date.from_iso8601!(wrapper_min), -1) in Date.range(first_day, last_day)
+
+      assert Enum.at(texts(doc, ".ink .conseq li"), 2) ==
+               "Enter valid limits to see when it stops."
+
+      assert has_element?(view, @enabled_start, "Start run")
+      view |> form("#goal-run-form") |> render_submit()
+      assert text(main_doc(view), ~s([data-limit="stop_on"] .err)) == "must be in the future"
+      assert GoalRuns.active_run(company.id) == nil
+      assert Repo.reload!(run).acknowledged_at == nil
+
+      future = Date.utc_today() |> Date.add(2) |> Date.to_iso8601()
+      view |> form("#goal-run-form", run: %{"stop_on" => future}) |> render_change()
+      stop_day = future |> Date.from_iso8601!() |> Calendar.strftime("%a %-d %b")
+
+      assert Enum.at(texts(main_doc(view), ".ink .conseq li"), 2) ==
+               "It stops at the first of: goal met, $50 spent, #{run.max_runs} runs, #{stop_day}."
+
+      assert has_element?(view, @enabled_start, "Start run")
+      view |> form("#goal-run-form", run: %{"stop_on" => future}) |> render_submit()
+      assert_patch(view, page_path(goal))
+      assert has_element?(view, ~s([data-run-state="room"]))
+      assert %GoalRun{acknowledged_at: %DateTime{}} = Repo.reload!(run)
+      assert %GoalRun{status: :running} = replacement = GoalRuns.active_run(company.id)
+      assert replacement.id != run.id
+      assert replacement.goal_id == goal.id
+      assert DateTime.to_date(replacement.stop_on) == Date.from_iso8601!(future)
+    end
+
+    test "a prefilled number that no longer fits shows its error on arrival", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      seats = GoalRuns.seats_filled(company.id)
+
+      goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :owner_stopped,
+        ended_at: now(),
+        max_agents: seats - 1
+      })
+
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal) <> "?start=1")
+      assert has_element?(view, ~s(input[name="run[max_agents]"][value="#{seats - 1}"]))
+
+      assert text(main_doc(view), ~s([data-limit="max_agents"] .err)) ==
+               "must be at least #{seats}, the seats filled today"
+    end
+  end
+
+  describe "launch sheet: cannot start" do
+    test "agents switched off: one note, Cancel stays, no primary", %{conn: conn, goal: goal} do
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+
+      assert_r3_page(doc,
+        page: "goal-run",
+        h1: goal.title,
+        kind: :deep,
+        parent: "Goals",
+        primaries: 0
+      )
+
+      assert texts(doc, ".ink .ink-note") == ["Agents are switched off on this server."]
+      assert texts(doc, ".ink .conseq li") == []
+      assert has_element?(view, ~s(.ink a.pd[href="/goals/#{goal.id}"]), "Cancel")
+      assert has_element?(view, ~s(input[name="run[max_agents]"]))
+    end
+
+    test "the company is paused", %{conn: conn, company: company, goal: goal} do
+      {:ok, _paused} =
+        Companies.execute_company_update(company, %{
+          status: "paused",
+          paused_at: now(),
+          paused_reason: "maintenance"
+        })
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      assert texts(main_doc(view), ".ink .ink-note") ==
+               ["#{company.name} is paused. Resume it first."]
+
+      assert has_element?(view, ~s(.ink a.pd[href="/goals/#{goal.id}"]), "Cancel")
+      refute has_element?(view, ".pw, .ink .conseq li")
+    end
+
+    test "another goal has a run open, with a link to it", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      {:ok, other} = Goals.create_goal(%{title: "Second mission", company_id: company.id})
+      goal_run!(company, other)
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      doc = main_doc(view)
+      assert texts(doc, ".ink .ink-note") == ["Another goal has a run open."]
+      assert has_element?(view, ~s(.ink a.pd[href="/goals/#{goal.id}"]), "Cancel")
+
+      assert has_element?(
+               view,
+               ~s(.ink a[href="/goals/#{other.id}/run"]),
+               "Open its control room"
+             )
+
+      refute has_element?(view, ".pw, .ink .conseq li")
+    end
+
+    test "the CEO was paused by a person, with a link to the CEO", %{
+      conn: conn,
+      user: user,
+      ceo: ceo,
+      goal: goal
+    } do
+      ceo
+      |> Ecto.Changeset.change(
+        status: :paused,
+        governance_status: "paused",
+        paused_by_user_id: user.id,
+        paused_at: now(),
+        pause_reason:
+          "Provider circuit breaker paused this agent after provider rate limiting. " <>
+            "Fix credentials, quota, or fallback profiles, then resume the agent."
+      )
+      |> Repo.update!()
+
+      stand_in_stops!()
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      doc = main_doc(view)
+      assert texts(doc, ".ink .ink-note") == ["#{ceo.name} is paused. Resume the CEO first."]
+      assert has_element?(view, ~s(.ink a.pd[href="/goals/#{goal.id}"]), "Cancel")
+      assert has_element?(view, ~s(.ink a[href="/agents/#{ceo.id}"]), "Open #{ceo.name}")
+      refute has_element?(view, ".pw, .ink .conseq li")
+    end
+
+    test "either termination field or pending approval makes the CEO unusable", %{
+      conn: conn,
+      ceo: ceo,
+      goal: goal
+    } do
+      stand_in_stops!()
+
+      for attrs <- [
+            [status: :terminated, governance_status: "active"],
+            [status: :idle, governance_status: "terminated"],
+            [status: :pending_approval, governance_status: "active"],
+            [status: :idle, governance_status: "pending_approval"]
+          ] do
+        Repo.reload!(ceo) |> Ecto.Changeset.change(attrs) |> Repo.update!()
+        {:ok, view, _html} = live(conn, page_path(goal))
+
+        doc = main_doc(view)
+
+        assert texts(doc, ".ink .ink-note") ==
+                 ["This company has no active CEO. Hire or approve one first."]
+
+        assert has_element?(view, ~s(.ink a.pd[href="/goals/#{goal.id}"]), "Cancel")
+        refute has_element?(view, ".pw, .ink .conseq li")
+      end
+    end
+
+    test "a member who may not control runtime sees why", %{company: company, goal: goal} do
+      {:ok, member} =
+        Users.create_user(%{
+          email: "member-#{System.unique_integer([:positive])}@example.com",
+          name: "Member",
+          password: "password1234"
+        })
+
+      {:ok, _membership} =
+        Companies.create_membership(%{
+          user_id: member.id,
+          company_id: company.id,
+          role: "member",
+          is_board_member: false
+        })
+
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn_for(member, company), page_path(goal))
+      doc = main_doc(view)
+
+      assert texts(doc, ".ink .ink-note") ==
+               ["Only owners, admins, or board members can control runtime."]
+
+      assert has_element?(view, ~s(.ink a.pd[href="/goals/#{goal.id}"]), "Cancel")
+      refute has_element?(view, ".pw, .ink .conseq li")
+
+      view |> form("#goal-run-form") |> render_submit()
+      assert GoalRuns.latest_run(goal.id) == nil
+
+      assert texts(main_doc(view), ".ink .ink-note") ==
+               ["Only owners, admins, or board members can control runtime."]
+    end
+  end
+
+  describe "launch sheet: Start run" do
+    test "a refused retry keeps every input and the old report unacknowledged", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      t = now()
+
+      %{id: old_id} =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :owner_stopped,
+          started_at: DateTime.add(t, -60, :second),
+          idle_since: t,
+          last_ticked_at: t,
+          ended_at: t,
+          spend_limit_usd: Decimal.new("75")
+        })
+
+      stand_in_stops!()
+
+      params = %{
+        "max_agents" => "9",
+        "max_runs" => "120",
+        "spend_limit_usd" => "42.125",
+        "stop_on" => Date.utc_today() |> Date.add(4) |> Date.to_iso8601()
+      }
+
+      {:error, collision} =
+        goal
+        |> GoalRuns.change_start(params)
+        |> Ecto.Changeset.add_error(:company_id, "has already been taken")
+        |> Ecto.Changeset.apply_action(:insert)
+
+      assert Keyword.keys(collision.errors) == [:company_id]
+      day = params["stop_on"] |> Date.from_iso8601!() |> Calendar.strftime("%a %-d %b")
+
+      for reason <- [:start_too_soon, :stale_state, collision] do
+        with_mock GoalRuns, [:passthrough], start: fn _, _, _ -> {:error, reason} end do
+          {:ok, view, _html} = live(conn, page_path(goal) <> "?start=1")
+          refute has_element?(view, ".flash-msg.err")
+          view |> form("#goal-run-form", run: params) |> render_submit()
+          doc = main_doc(view)
+
+          assert text(doc, ".head h1 ~ .flash-line .flash-msg.err") ==
+                   "Please try Start again in a moment."
+
+          assert length(Floki.find(doc, ".flash-msg.err")) == 1
+          assert has_element?(view, @enabled_start, "Start run")
+
+          for {field, value} <- Map.delete(params, "stop_on") do
+            assert has_element?(view, ~s(input[name="run[#{field}]"][value="#{value}"]))
+          end
+
+          assert Enum.at(texts(doc, ".ink .conseq li"), 2) ==
+                   "It stops at the first of: goal met, $42.13 spent, 120 runs, #{day}."
+
+          assert %GoalRun{id: ^old_id, acknowledged_at: nil} = GoalRuns.latest_run(goal.id)
+        end
+      end
+    end
+
+    test "Start on a mission completed after the sheet opened goes to its Goal page", %{
+      conn: conn,
+      goal: goal
+    } do
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert has_element?(view, @enabled_start, "Start run")
+
+      {:ok, _completed} = Goals.update_goal(goal, %{status: "completed"})
+      view |> form("#goal-run-form") |> render_submit()
+      flash = assert_redirect(view, "/goals/#{goal.id}")
+      assert flash["error"] == "Only an active mission can run hands-off."
+      assert GoalRuns.latest_run(goal.id) == nil
+    end
+
+    test "Start opens the room if another tab already started this goal", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert has_element?(view, @enabled_start, "Start run")
+
+      %{id: open_id} = goal_run!(company, goal, %{spend_limit_usd: Decimal.new("50")})
+      view |> form("#goal-run-form") |> render_submit()
+
+      assert has_element?(view, ~s([data-run-state="room"]))
+      refute has_element?(view, ".ink .ink-note", "Another goal has a run open.")
+      assert %GoalRun{id: ^open_id, status: :running} = GoalRuns.latest_run(goal.id)
+    end
+
+    test "Start run starts the run, kicks the planner and opens the control room", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      stand_in_stops!()
+      company_id = company.id
+      seats = GoalRuns.seats_filled(company.id)
+      stop = Date.utc_today() |> Date.add(10) |> Date.to_iso8601()
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      view
+      |> form("#goal-run-form",
+        run: %{
+          "max_agents" => "#{seats + 1}",
+          "spend_limit_usd" => "50",
+          "stop_on" => stop,
+          "max_runs" => "60"
+        }
+      )
+      |> render_submit()
+
+      assert_patch(view, page_path(goal))
+      run = GoalRuns.active_run(company.id)
+      assert %GoalRun{status: :running, max_agents: max_agents, max_runs: 60} = run
+      assert max_agents == seats + 1
+      assert Decimal.equal?(run.spend_limit_usd, Decimal.new("50"))
+      assert DateTime.to_date(run.stop_on) == Date.from_iso8601!(stop)
+      assert_receive {:plan_company, ^company_id}
+      assert has_element?(view, ~s([data-run-state="room"]))
+      assert text(main_doc(view), ".crumb [aria-current]") == "Control room"
+    end
+
+    test "the retry message does not outlive the next Start", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      with_mock GoalRuns, [:passthrough], start: fn _, _, _ -> {:error, :start_too_soon} end do
+        view |> form("#goal-run-form") |> render_submit()
+        assert has_element?(view, ".flash-msg.err", "Please try Start again in a moment.")
+      end
+
+      view |> form("#goal-run-form", run: %{"max_agents" => "1"}) |> render_submit()
+      assert has_element?(view, ~s([data-limit="max_agents"] .err))
+      refute has_element?(view, ".flash-msg.err")
+      assert GoalRuns.active_run(company.id) == nil
+    end
+
+    test "a number below the team shows its error and starts nothing", %{
+      conn: conn,
+      goal: goal
+    } do
+      stand_in_stops!()
+      seats = GoalRuns.seats_filled(goal.company_id)
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      view |> form("#goal-run-form", run: %{"max_agents" => "1"}) |> render_submit()
+      doc = main_doc(view)
+
+      field = ~s([data-limit="max_agents"] .err)
+      error = "must be at least #{seats}, the seats filled today"
+      assert text(doc, field) == error
+
+      assert Enum.at(texts(doc, ".ink .conseq li"), 2) ==
+               "Enter valid limits to see when it stops."
+
+      refute has_element?(view, ".flash-msg.err", "Please try Start again in a moment.")
+      assert GoalRuns.latest_run(goal.id) == nil
+      refute_received {:plan_company, _}
+
+      view |> form("#goal-run-form") |> render_change()
+      assert text(main_doc(view), field) == error
+
+      with_mock GoalRuns, [:passthrough], start: fn _, _, _ -> {:error, :agents_off} end do
+        view |> form("#goal-run-form") |> render_submit()
+      end
+
+      doc = main_doc(view)
+      assert texts(doc, ".ink .ink-note") == ["Agents are switched off on this server."]
+      assert text(doc, field) == error
+    end
+
+    test "submitting a sheet that cannot start starts nothing", %{conn: conn, goal: goal} do
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert has_element?(view, @enabled_start, "Start run")
+
+      # The stand-in's on_exit restores the original options.
+      opts = Application.fetch_env!(:cympho, :orchestrator)
+      Application.put_env(:cympho, :orchestrator, Keyword.put(opts, :enabled, false))
+      view |> form("#goal-run-form") |> render_submit()
+
+      assert texts(main_doc(view), ".ink .ink-note") ==
+               ["Agents are switched off on this server."]
+
+      refute has_element?(view, ".pw")
+      view |> form("#goal-run-form") |> render_submit()
+      assert GoalRuns.latest_run(goal.id) == nil
+    end
+
+    test "an event whose run is not a form does nothing", %{conn: conn, goal: goal} do
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      for event <- ["validate", "start_run"] do
+        render_hook(view, event, %{"run" => "bad"})
+        assert has_element?(view, @enabled_start, "Start run")
+      end
+
+      assert GoalRuns.latest_run(goal.id) == nil
     end
   end
 

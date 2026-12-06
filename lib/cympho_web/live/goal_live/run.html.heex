@@ -11,4 +11,6 @@
     <.room_head :if={@state == :room} goal={@goal} flash={@flash} />
     <.report_head :if={@state == :report} goal={@goal} flash={@flash} />
   </:head>
+
+  <.launch_sheet :if={@state == :launch} form={@form} view={@view} />
 </.page_frame>
