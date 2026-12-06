@@ -1812,6 +1812,709 @@ defmodule CymphoWeb.GoalRunLiveTest do
     end
   end
 
+  describe "control room bands" do
+    test "Working counts, row order and phone flags agree with the status word", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      ceo: ceo,
+      cto: cto,
+      agents: agents
+    } do
+      goal_run!(company, goal)
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      engineer |> Ecto.Changeset.change(status: :paused) |> Repo.update!()
+      agent_run!(engineer, goal_task!(company, goal), %{status: "running", completed_at: nil})
+      agent_run!(ceo, goal_task!(company, goal), %{status: "running", completed_at: nil})
+      idle = Enum.find(agents, &(&1.role not in [:ceo, :cto, :engineer]))
+
+      seats = GoalRuns.seats_filled(company.id)
+
+      variants = [
+        %{config: %{"temporary" => true}},
+        %{runtime_config: %{"temporary" => true}},
+        %{runtime_config: %{"one_time" => true}}
+      ]
+
+      temps =
+        for {flags, index} <- Enum.with_index(variants, 1) do
+          {:ok, temp} =
+            Cympho.Agents.create_agent(
+              Map.merge(flags, %{
+                name: "Temp Worker #{index}",
+                role: :engineer,
+                status: :idle,
+                company_id: company.id
+              })
+            )
+
+          agent_run!(temp, goal_task!(company, goal), %{status: "running", completed_at: nil})
+          temp
+        end
+
+      assert GoalRuns.seats_filled(company.id) == seats
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      assert text(doc, ".rh-r .now-t > span") == "1 working"
+      assert text(doc, "#goal-run-seats .card-h .meta") == "8 seats: 4 filled, 0 working"
+
+      cto |> Ecto.Changeset.change(status: :running) |> Repo.update!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+
+      for {agent, flag, word} <- [
+            {ceo, "true", "Working"},
+            {cto, "true", "Working"},
+            {engineer, "false", "Paused"},
+            {idle, "false", "Idle"}
+          ] do
+        assert text(doc, ~s(#goal-run-agent-#{agent.id}[data-working="#{flag}"] .lr-st)) == word
+      end
+
+      assert text(doc, "#goal-run-agent-#{engineer.id} .rm") ==
+               "#{engineer.name} · Engineer · Paused"
+
+      assert text(doc, ".rh-r .now-t > span") == "2 working"
+      assert text(doc, "#goal-run-seats .card-h .meta") == "8 seats: 4 filled, 1 working"
+      assert length(Floki.find(doc, "#goal-run-seats .seat.fill")) == seats
+      assert text(doc, "#goal-run-limit-seats .lr-tr") == "#{seats} of 8"
+
+      for temp <- temps do
+        refute has_element?(view, "#goal-run-agent-#{temp.id}")
+        refute has_element?(view, "#goal-run-seat-#{temp.id}")
+      end
+
+      assert Floki.attribute(doc, "#goal-run-ags-all summary", "aria-controls") ==
+               ["goal-run-agent-roster"]
+
+      ids = Floki.attribute(doc, "ul#goal-run-agent-roster > li", "id")
+      assert Enum.take(ids, 2) == ["goal-run-agent-#{ceo.id}", "goal-run-agent-#{cto.id}"]
+    end
+
+    test "an idle agent with a running run row shows Working and the task identifier", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      agents: agents
+    } do
+      goal_run!(company, goal)
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      task = goal_task!(company, goal, %{goal_id: nil})
+      started = DateTime.add(now(), -90, :second)
+      agent_run!(engineer, task, %{status: "running", started_at: started, completed_at: nil})
+
+      assert Repo.reload!(engineer).status == :idle
+
+      before_mount = DateTime.utc_now()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      after_render = DateTime.utc_now()
+      doc = main_doc(view)
+      row = "#goal-run-agent-#{engineer.id}"
+      assert text(doc, ~s(#{row} a.rt2[href="/issues/#{task.id}"])) == task.title
+      assert text(doc, ~s(#{row}[data-working="true"] .lr-st)) == "Working"
+      prefix = "#{engineer.name} · Engineer · on #{task.identifier} · "
+
+      # A started minute counts as a whole one: 90 seconds read "2 min".
+      [first, last] =
+        for at <- [before_mount, after_render], do: div(DateTime.diff(at, started) + 59, 60)
+
+      assert first == 2
+      assert text(doc, "#{row} .rm") in Enum.map(first..last, &"#{prefix}#{&1} min")
+      assert text(doc, "#goal-run-seat-#{engineer.id} .st-t .s") == "Working"
+    end
+
+    test "the CEO is first, working agents next", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      ceo: ceo,
+      agents: agents
+    } do
+      goal_run!(company, goal)
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      agent_run!(engineer, goal_task!(company, goal), %{status: "running", completed_at: nil})
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      ids =
+        view
+        |> main_doc()
+        |> Floki.find("ul.ags > li")
+        |> Enum.flat_map(&Floki.attribute(&1, "id"))
+
+      assert Enum.take(ids, 2) == ["goal-run-agent-#{ceo.id}", "goal-run-agent-#{engineer.id}"]
+
+      ceo |> Ecto.Changeset.change(governance_status: "pending_approval") |> Repo.update!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      [first | rest] = Floki.attribute(main_doc(view), "ul.ags > li", "id")
+      assert first == "goal-run-agent-#{engineer.id}"
+      assert "goal-run-agent-#{ceo.id}" in rest
+    end
+
+    test "an agent with no heartbeat history says No runs yet", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      cto: cto
+    } do
+      cto = cto |> Ecto.Changeset.change(name: "Morgan") |> Repo.update!()
+      goal_run!(company, goal)
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      assert text(doc, "#goal-run-agent-#{cto.id} .rt") == "Morgan"
+      assert text(doc, "#goal-run-agent-#{cto.id} .rm") == "CTO · No runs yet"
+    end
+
+    test "an unstarted turn links the queued task without a clock", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      cto: cto
+    } do
+      goal_run!(company, goal)
+      task = goal_task!(company, goal, %{assignee_id: cto.id})
+      agent_run!(cto, task, %{status: "pending", started_at: nil, completed_at: nil})
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      row = "#goal-run-agent-#{cto.id}"
+      assert text(doc, ~s(#{row} a.rt2[href="/issues/#{task.id}"])) == task.title
+      assert text(doc, "#{row} .rm") == "#{cto.name} · CTO · Queued for #{task.identifier}"
+    end
+
+    test "a breaker-paused agent says when auto-resume will try again", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      agents: agents
+    } do
+      t = now()
+      run = goal_run!(company, goal, %{started_at: DateTime.add(t, -30 * 60, :second)})
+      assert run.auto_resumes == %{}
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      queued = goal_task!(company, goal, %{assignee_id: engineer.id})
+
+      reason =
+        "No-progress circuit breaker paused this agent after 3 consecutive no-progress turns. " <>
+          "Fix its instructions, runtime profile, or model choice, then resume the agent."
+
+      {:ok, paused} = Cympho.Agents.pause_agent(engineer, reason, rehome?: false)
+      assert Repo.reload!(queued).assignee_id == engineer.id
+      meta = "#goal-run-agent-#{engineer.id} .rm"
+      plain = "Engineer · Paused"
+
+      paused =
+        paused |> Ecto.Changeset.change(paused_at: DateTime.add(t, -20 * 60)) |> Repo.update!()
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), meta) == plain
+
+      paused =
+        paused |> Ecto.Changeset.change(paused_at: DateTime.add(t, -5 * 60)) |> Repo.update!()
+
+      expected = paused.paused_at |> DateTime.add(15 * 60, :second) |> Calendar.strftime("%H:%M")
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), meta) == "#{plain} · next try #{expected}"
+
+      # Nothing resumes an agent while its company is paused, so the row promises no next try.
+      {:ok, held} =
+        Companies.execute_company_update(company, %{
+          status: "paused",
+          paused_at: now(),
+          paused_reason: "maintenance"
+        })
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), meta) == plain
+
+      {:ok, _active} = Companies.execute_company_update(held, %{status: "active"})
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), meta) == "#{plain} · next try #{expected}"
+
+      run |> Ecto.Changeset.change(status: :paused, paused_at: now()) |> Repo.update!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), meta) == plain
+    end
+
+    test "Seats: one mark per seat, filled first, then Free; the count line", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      cto: cto,
+      agents: agents
+    } do
+      run = goal_run!(company, goal)
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      product = Enum.find(agents, &(&1.role == :product_manager))
+      designer = Enum.find(agents, &(&1.role == :designer))
+      product |> Ecto.Changeset.change(status: :terminated) |> Repo.update!()
+      designer |> Ecto.Changeset.change(governance_status: "terminated") |> Repo.update!()
+      cto |> Ecto.Changeset.change(status: :pending_approval) |> Repo.update!()
+      agent_run!(engineer, goal_task!(company, goal), %{status: "running", completed_at: nil})
+
+      # A hire between the roster and usage/1 would add a seat to this later read only.
+      later_usage = %{GoalRuns.usage(run) | seats: 3}
+
+      {:ok, view, _html} =
+        with_mock GoalRuns, [:passthrough], usage: fn _run -> later_usage end do
+          live(conn, page_path(goal))
+        end
+
+      doc = main_doc(view)
+      assert text(doc, "#goal-run-seats .card-h .meta") == "8 seats: 2 filled, 1 working"
+
+      assert Floki.attribute(doc, "#goal-run-seats ul.seatrow", "aria-label") ==
+               ["8 seats: 2 filled, 1 working"]
+
+      assert text(doc, "#goal-run-limit-seats .lr-tr") == "2 of 8"
+      assert has_element?(view, ~s(#goal-run-limit-seats .tk-fill[style^="width:25%;"]))
+      [working, pending | free] = Floki.find(doc, "#goal-run-seats ul.seatrow > li")
+
+      for {mark, agent, status} <- [
+            {working, engineer, "Working"},
+            {pending, cto, "Waiting for your approval"}
+          ] do
+        assert Floki.attribute(mark, "id") == ["goal-run-seat-#{agent.id}"]
+        assert Floki.find(mark, ".seat.fill") != []
+        assert text(mark, ".st-t b") == agent.name
+        assert text(mark, ".st-t .s") == status
+      end
+
+      assert length(free) == 6
+
+      for mark <- free do
+        assert Floki.find(mark, ".seat.free") != []
+        assert text(mark, ".st-t .s") == "Free"
+      end
+    end
+
+    test "Limits: spending, time, runs and seats against their limits, then the two quiet lines",
+         %{conn: conn, company: company, goal: goal, agents: agents} do
+      run = goal_run!(company, goal, %{max_agents: 5})
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      task = goal_task!(company, goal)
+
+      heartbeat =
+        agent_run!(engineer, task, %{
+          started_at: DateTime.add(now(), -30, :second),
+          completed_at: now()
+        })
+
+      spend!(task, engineer, "12.50")
+      {:ok, other_goal} = Goals.create_goal(%{company_id: company.id, title: "Other mission"})
+      spend!(goal_task!(company, other_goal), engineer, "5")
+
+      snapshot = %{
+        Cympho.RuntimeAdmission.snapshot()
+        | total_running: 3,
+          max_total_runs: 7,
+          last_denial_reason: nil,
+          last_denial_age_ms: nil
+      }
+
+      {view, before_days, after_days} =
+        with_mock Cympho.RuntimeAdmission, [:passthrough], snapshot: fn -> snapshot end do
+          before_days = GoalRun.days(run)
+          {:ok, view, _html} = live(conn, page_path(goal))
+          {view, before_days, GoalRun.days(run)}
+        end
+
+      doc = main_doc(view)
+      heading = ~s(#goal-run-limits[aria-labelledby="gr-lims-t"] h2#gr-lims-t)
+      assert text(doc, heading) == "Limits"
+      assert texts(doc, ".cr .card-h h2") == ["Seats", "Agents", "Limits", "Work", "Details"]
+
+      assert text(doc, "#goal-run-limits .card-h .meta") ==
+               "Spending, time and runs end the run. Seats limit hiring."
+
+      assert text(doc, "#goal-run-limit-spend .lr-tr") == "$12.50 of $1,500"
+      assert text(doc, "#goal-run-limit-runs .lr-tr") == "1 of 400"
+      assert text(doc, "#goal-run-limit-seats .lr-tr") == "4 of 5"
+      assert length(Floki.find(doc, "#goal-run-limits .tk")) == 4
+      assert has_element?(view, ~s(#goal-run-limit-spend .tk-fill[style^="width:0.83%;"]))
+      assert has_element?(view, ~s(#goal-run-limit-runs .tk-fill[style^="width:0.25%;"]))
+      assert has_element?(view, ~s(#goal-run-limit-seats .tk-fill[style^="width:80%;"]))
+
+      stops = Calendar.strftime(run.stop_on, "%a %-d %b")
+      label = text(doc, "#goal-run-limit-time .lr-tr")
+      [style] = Floki.attribute(doc, "#goal-run-limit-time .tk-fill", "style")
+      [_, width] = Regex.run(~r/^width:([\d.]+)%;/, style)
+      {percent, ""} = Float.parse(width)
+
+      assert Enum.any?([before_days, after_days], fn {day, total} ->
+               label == "day #{day} of #{total} · stops #{stops}" and
+                 percent == Float.round(day * 100 / total, 2)
+             end)
+
+      row = "#goal-run-agent-#{engineer.id}"
+      at = Calendar.strftime(heartbeat.completed_at, "%H:%M")
+      assert text(doc, ~s(#{row} a.rt2[href="/issues/#{task.id}"])) == task.title
+
+      assert text(doc, "#{row} .rm") ==
+               "#{engineer.name} · Engineer · Finished #{task.identifier} at #{at}"
+
+      assert text(doc, "#goal-run-limits .lm-q") ==
+               "#{company.name}'s own limit: $17.50 of $100 in the last 30 days."
+
+      assert text(doc, "#goal-run-limits .srv") == "Server: 3 of 7 run slots in use · memory OK"
+      assert has_element?(view, ~s(#goal-run-limits .srv svg.g.c-done use[href="#g-done"]))
+    end
+
+    test "no company limit and no server counts draw neither quiet line", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      goal_run!(company, goal)
+      [policy] = Cympho.Finances.list_budget_policies(company.id, is_active: true)
+      {:ok, _policy} = Cympho.Finances.update_budget_policy(policy, %{is_active: false})
+
+      snapshot =
+        Map.merge(Cympho.RuntimeAdmission.snapshot(), %{
+          total_running: nil,
+          max_total_runs: nil,
+          last_denial_reason: nil,
+          last_denial_age_ms: nil
+        })
+
+      with_mock Cympho.RuntimeAdmission, [:passthrough], snapshot: fn -> snapshot end do
+        {:ok, view, _html} = live(conn, page_path(goal))
+        assert length(Floki.find(main_doc(view), "#goal-run-limits .tk")) == 4
+        refute has_element?(view, "#goal-run-limits .lm-q")
+        refute has_element?(view, "#goal-run-limits .srv")
+      end
+    end
+
+    test "a tiny spending limit draws a full meter and leaves Stop available", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      ceo: ceo
+    } do
+      goal_run!(company, goal, %{spend_limit_usd: Decimal.new("1E-400")})
+      spend!(goal_task!(company, goal), ceo, "0.01")
+      {:ok, view, _html} = live(conn, page_path(goal))
+      stop = ~s([data-run-state="room"] button[phx-click="stop_run"])
+      assert has_element?(view, stop, "Stop run")
+      assert has_element?(view, ~s(#goal-run-limit-spend .tk-fill[style^="width:100%;"]))
+    end
+
+    test "a share too small for a float draws an empty meter and leaves Stop available", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      ceo: ceo
+    } do
+      # 1e-306 of 999,999,999 dollars is a share of about 1e-313 percent: below the smallest
+      # normal float, where Decimal.to_float/1 raises.
+      goal_run!(company, goal, %{spend_limit_usd: Decimal.new("999999999")})
+      spend!(goal_task!(company, goal), ceo, "1e-306")
+      {:ok, view, _html} = live(conn, page_path(goal))
+      stop = ~s([data-run-state="room"] button[phx-click="stop_run"])
+      assert has_element?(view, stop, "Stop run")
+      assert has_element?(view, ~s(#goal-run-limit-spend .tk-fill[style="width:0%"]))
+    end
+
+    test "an owner hire past the seat cap keeps the full count and clamps the meter", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      goal_run!(company, goal, %{max_agents: 4})
+
+      {:ok, _hire} =
+        Cympho.Agents.create_agent(%{company_id: company.id, name: "New seat", role: :engineer})
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      assert text(doc, "#goal-run-seats .card-h .meta") == "4 seats: 5 filled, 0 working"
+      assert length(Floki.find(doc, "#goal-run-seats .seat.fill")) == 5
+      assert Floki.find(doc, "#goal-run-seats .seat.free") == []
+      assert text(doc, "#goal-run-limit-seats .lr-tr") == "5 of 4"
+      assert has_element?(view, ~s(#goal-run-limit-seats .tk-fill[style^="width:100%;"]))
+    end
+
+    test "more than 50 seats draw 50 marks and keep the full counts", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      goal_run!(company, goal, %{max_agents: 60})
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      assert length(Floki.find(doc, "#goal-run-seats .seat.fill")) == 4
+      assert length(Floki.find(doc, "#goal-run-seats .seat.free")) == 46
+      assert text(doc, "#goal-run-seats .card-h .meta") == "60 seats: 4 filled, 0 working"
+      assert text(doc, "#goal-run-limit-seats .lr-tr") == "4 of 60"
+
+      for n <- 1..47 do
+        {:ok, _hire} =
+          Cympho.Agents.create_agent(%{
+            company_id: company.id,
+            name: "Hire #{n}",
+            role: :engineer
+          })
+      end
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      assert length(Floki.find(doc, "#goal-run-seats .seat.fill")) == 50
+      assert Floki.find(doc, "#goal-run-seats .seat.free") == []
+      assert text(doc, "#goal-run-seats .card-h .meta") == "60 seats: 51 filled, 0 working"
+      assert text(doc, "#goal-run-limit-seats .lr-tr") == "51 of 60"
+    end
+
+    test "a recent memory denial shows the server waiting line", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      goal_run!(company, goal)
+
+      snapshot =
+        Map.merge(Cympho.RuntimeAdmission.snapshot(), %{
+          last_denial_reason: :host_memory_low,
+          last_denial_age_ms: 250
+        })
+
+      with_mock Cympho.RuntimeAdmission, [:passthrough], snapshot: fn -> snapshot end do
+        {:ok, view, _html} = live(conn, page_path(goal))
+
+        assert text(main_doc(view), "#goal-run-limits .srv") ==
+                 "Server: new runs are waiting for memory"
+
+        assert has_element?(view, ~s(#goal-run-limits .srv svg.g.c-wait use[href="#g-wait"]))
+      end
+    end
+
+    test "Work: the newest initiatives with blocked ones first, the counts and a link to all", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      ceo: ceo,
+      cto: cto,
+      seed_issues: seeds
+    } do
+      oldest = goal_task!(company, goal, %{status: :blocked})
+
+      blocked =
+        goal_task!(company, goal, %{
+          title: "Waiting on a vendor account",
+          status: :blocked,
+          assignee_id: cto.id
+        })
+
+      newer = for n <- 1..4, do: goal_task!(company, goal, %{title: "Newer initiative #{n}"})
+      [first, second | rest] = newer
+      second = second |> Ecto.Changeset.change(status: :blocked) |> Repo.update!()
+
+      # Sub-tasks are not initiatives, but they count: one done, one more open, one cancelled.
+      for status <- [:done, :in_progress, :cancelled] do
+        goal_task!(company, goal, %{status: status, parent_id: hd(seeds).id})
+      end
+
+      newest_first = newer ++ [blocked] ++ seeds ++ [oldest]
+      t = now()
+
+      for {issue, seconds} <- Enum.with_index(newest_first, 1) do
+        issue |> Ecto.Changeset.change(inserted_at: DateTime.add(t, -seconds)) |> Repo.update!()
+      end
+
+      planning =
+        goal_task!(company, goal, %{
+          title: "Mission Planning",
+          status: :todo,
+          assignee_id: ceo.id,
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      goal_run!(company, goal, %{planning_issue_id: planning.id})
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      rows = "#goal-run-work ul.rows"
+      expected = [second, blocked, first] ++ rest ++ seeds
+
+      assert Floki.attribute(doc, "#{rows} > li", "id") ==
+               Enum.map(expected, &"goal-run-work-#{&1.id}")
+
+      refute planning.title in texts(doc, "#{rows} .rt2")
+      row = "#goal-run-work-#{blocked.id}"
+      assert text(doc, ~s(#{row} a.rt2[href="/issues/#{blocked.id}"])) == blocked.title
+      assert text(doc, "#{row} .lr-st") == "Blocked"
+      assert text(doc, "#{row} .rm") == "#{blocked.identifier} · #{cto.name}"
+      assert text(doc, "#goal-run-work-#{first.id} .rm") == first.identifier
+      assert text(doc, "#goal-run-work .card-h .meta") == "1 done · 9 open · 3 blocked"
+      assert text(doc, ~s(#goal-run-work a[href="/goals/#{goal.id}"])) == "Open the goal"
+    end
+
+    test "Work excludes foreign-linked tasks before taking ten rows or counting", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      seed_issues: seeds
+    } do
+      t = now()
+
+      for {seed, seconds} <- Enum.with_index(seeds, 1) do
+        seed |> Ecto.Changeset.change(inserted_at: DateTime.add(t, -seconds)) |> Repo.update!()
+      end
+
+      other = mission_company!()
+
+      for n <- 1..12 do
+        goal_task!(other.company, other.goal, %{title: "Foreign work #{n}", status: :blocked})
+        |> Ecto.Changeset.change(goal_id: goal.id)
+        |> Repo.update!()
+      end
+
+      goal_run!(company, goal)
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      refute text(doc, "#goal-run-work") =~ "Foreign work"
+
+      assert Floki.attribute(doc, "#goal-run-work ul.rows > li", "id") ==
+               Enum.map(seeds, &"goal-run-work-#{&1.id}")
+
+      assert text(doc, "#goal-run-work .card-h .meta") == "0 done · 5 open · 0 blocked"
+    end
+
+    test "Work shows the shared held owner-item count separately from task counts", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      agents: agents
+    } do
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      goal_task!(company, goal, %{status: :blocked, assignee_id: engineer.id})
+      failed = goal_task!(company, goal, %{assignee_id: engineer.id})
+      at = now()
+      agent_run!(engineer, failed, %{status: "failed", completed_at: at})
+      goal_run!(company, goal)
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      assert text(doc, "#goal-run-work .card-h .meta") == "0 done · 6 open · 1 blocked"
+      assert text(doc, "#goal-run-work .gr-held") == "2 owner items handled by this run"
+
+      row = "#goal-run-agent-#{engineer.id}"
+      clock = Calendar.strftime(at, "%H:%M")
+      assert text(doc, ~s(#{row} a.rt2[href="/issues/#{failed.id}"])) == failed.title
+
+      assert text(doc, "#{row} .rm") ==
+               "#{engineer.name} · Engineer · Last run on #{failed.identifier} at #{clock}"
+    end
+
+    test "one seat, one run slot and one owner item read in the singular", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      agents: agents
+    } do
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      goal_task!(company, goal, %{status: :blocked, assignee_id: engineer.id})
+      goal_run!(company, goal, %{max_agents: 1})
+
+      snapshot = %{
+        Cympho.RuntimeAdmission.snapshot()
+        | total_running: 0,
+          max_total_runs: 1,
+          last_denial_reason: nil,
+          last_denial_age_ms: nil
+      }
+
+      with_mock Cympho.RuntimeAdmission, [:passthrough], snapshot: fn -> snapshot end do
+        {:ok, view, _html} = live(conn, page_path(goal))
+        doc = main_doc(view)
+        assert text(doc, "#goal-run-seats .card-h .meta") == "1 seat: 4 filled, 0 working"
+        assert text(doc, "#goal-run-limits .srv") == "Server: 0 of 1 run slot in use · memory OK"
+        assert text(doc, "#goal-run-work .gr-held") == "1 owner item handled by this run"
+      end
+    end
+
+    test "Details: who started it, when, when it stops, and its id", %{
+      company: company,
+      goal: goal,
+      user: starter
+    } do
+      {:ok, viewer} =
+        Users.create_user(%{name: "Room reader", email: "reader-#{company.id}@example.com"})
+
+      {:ok, _membership} =
+        Companies.create_membership(%{company_id: company.id, user_id: viewer.id, role: "member"})
+
+      run =
+        goal_run!(company, goal, %{
+          started_by_user_id: starter.id,
+          started_at: DateTime.add(now(), -26 * 3_600, :second)
+        })
+
+      {:ok, view, _html} = live(conn_for(viewer, company), page_path(goal))
+      doc = main_doc(view)
+      terms = texts(doc, "#goal-run-details dl.kv > dt")
+      values = texts(doc, "#goal-run-details dl.kv > dd")
+
+      assert Enum.zip(terms, values) == [
+               {"Started by", starter.name},
+               {"Started", Calendar.strftime(run.started_at, "%a %-d %b, %H:%M")},
+               {"Stops on", Calendar.strftime(run.stop_on, "%a %-d %b")},
+               {"Run id", run.id}
+             ]
+    end
+
+    test "no work yet says so; the starter falls back to the email, then to Not recorded", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      user: starter,
+      seed_issues: seeds
+    } do
+      for seed <- seeds, do: seed |> Ecto.Changeset.change(goal_id: nil) |> Repo.update!()
+      run = goal_run!(company, goal)
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      assert text(doc, "#goal-run-work .gl-big") == "Nothing seeded yet"
+
+      assert text(doc, "#goal-run-work .gl-sub") ==
+               "The CEO adds work under this goal as it plans."
+
+      assert Floki.find(doc, "#goal-run-work ul.rows") == []
+      assert text(doc, "#goal-run-work .card-h .meta") == "0 done · 0 open · 0 blocked"
+      assert hd(texts(doc, "#goal-run-details dl.kv > dd")) == "Not recorded"
+
+      starter |> Ecto.Changeset.change(name: "") |> Repo.update!()
+      run |> Ecto.Changeset.change(started_by_user_id: starter.id) |> Repo.update!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert hd(texts(main_doc(view), "#goal-run-details dl.kv > dd")) == starter.email
+    end
+
+    test "stage 1 draws no Cycles, no retired seat and no live turn counts", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      agents: agents
+    } do
+      goal_run!(company, goal, %{cycle_count: 1})
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      task = goal_task!(company, goal, %{assignee_id: engineer.id})
+      agent_run!(engineer, task, %{status: "running", completed_at: nil})
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      assert text(doc, ~s([data-run-state="room"] .now.working .now-t > span)) == "1 working"
+      assert text(doc, "#goal-run-work .card-h .meta") == "cycle 1 · 0 done · 6 open · 0 blocked"
+      refute "Cycles" in texts(doc, ".frame h2, .frame h3")
+      assert has_element?(view, "#goal-run-seats")
+      refute text(doc, "#goal-run-seats") =~ ~r/retired/i
+      assert has_element?(view, "#goal-run-agents .card-h")
+      refute text(doc, "#goal-run-agents .card-h") =~ ~r/\d{1,2}:\d{2}/
+      row = text(doc, "#goal-run-agent-#{engineer.id}")
+      assert row != ""
+      refute row =~ ~r/turns?\s+\d+|\d+\s+turns?/i
+      refute row =~ ~r/tool calls?/i
+    end
+  end
+
   defp conn_for(user, company) do
     Phoenix.ConnTest.build_conn()
     |> Plug.Test.init_test_session(%{})

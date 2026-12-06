@@ -13,4 +13,5 @@
   </:head>
 
   <.launch_sheet :if={@state == :launch} form={@form} view={@view} />
+  <.control_room :if={@state == :room} goal={@goal} run={@run} view={@view} />
 </.page_frame>

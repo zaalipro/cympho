@@ -23,11 +23,13 @@ defmodule CymphoWeb.GoalLive.Run do
   alias Cympho.GoalRuns.GoalRun
   alias Cympho.Issues.Issue
   alias CymphoWeb.AgentLive.Parts
+  alias CymphoWeb.IssueLive.MyIssues
   alias CymphoWeb.UserAuth
 
   # Seat marks drawn at most; a bigger number is still accepted.
   @max_seat_marks 50
   @forbidden "Only owners, admins, or board members can control runtime."
+  @list_rows 10
   @limit_fields [:max_agents, :spend_limit_usd, :stop_on, :max_runs]
 
   @impl true
@@ -194,6 +196,7 @@ defmodule CymphoWeb.GoalLive.Run do
     now = DateTime.utc_now()
     company = Cympho.Companies.get_company!(goal.company_id)
     snapshot = Cympho.RuntimeAdmission.snapshot()
+    days = GoalRun.days(run, now)
 
     rows =
       agent_rows(
@@ -204,15 +207,29 @@ defmodule CymphoWeb.GoalLive.Run do
         now
       )
 
+    seats = seat_view(rows, run)
+    usage = Map.put(GoalRuns.usage(run), :seats, seats.filled_count)
+
     assign(socket,
       state: :room,
       view: %{
         status: run_status(run),
-        days: GoalRun.days(run, now),
+        days: days,
         late_min: late_minutes(run, now),
         capsule: capsule(run, company, rows, now, GoalRuns.memory_denied?(snapshot)),
         update: GoalRuns.latest_ceo_update(run),
-        rows: rows
+        rows: rows,
+        seats: seats,
+        limits: limit_rows(run, usage, days),
+        company_line: company_line(company, GoalRuns.company_headroom(goal.company_id)),
+        server_line: server_line(snapshot),
+        initiatives:
+          goal.id
+          |> GoalRuns.recent_initiatives(@list_rows)
+          |> Enum.sort_by(&(&1.status != :blocked)),
+        work_meta: work_meta(run, GoalRuns.task_counts(goal.id)),
+        held_count:
+          Cympho.OwnerAttention.held_by_run_count(goal.company_id, socket.assigns.current_user)
       }
     )
   end
@@ -646,6 +663,111 @@ defmodule CymphoWeb.GoalLive.Run do
   defp tone(:done), do: "c-done"
   defp tone(_kind), do: "c-idle"
 
+  # Seats are every agent but the CEO (contract A.1); free seats fill up to max_agents.
+  defp seat_view(rows, run) do
+    seats = Enum.reject(rows, & &1.ceo?)
+    filled_count = length(seats)
+    filled = Enum.take(seats, @max_seat_marks)
+    free = max(min(run.max_agents - filled_count, @max_seat_marks - length(filled)), 0)
+    working = Enum.count(seats, & &1.working?)
+    cap = if run.max_agents == 1, do: "1 seat", else: "#{run.max_agents} seats"
+
+    %{
+      filled: filled,
+      filled_count: filled_count,
+      free: List.duplicate(:free, free),
+      label: "#{cap}: #{filled_count} filled, #{working} working"
+    }
+  end
+
+  defp limit_rows(run, usage, {day, total}) do
+    [
+      %{
+        key: "spend",
+        name: "Spending",
+        value: "#{money(usage.spent)} of #{money(run.spend_limit_usd)}",
+        percent: pct(usage.spent, run.spend_limit_usd)
+      },
+      %{
+        key: "time",
+        name: "Time",
+        value: "day #{day} of #{total} · stops #{day_label(run.stop_on)}",
+        percent: pct(day, total)
+      },
+      %{
+        key: "runs",
+        name: "Runs",
+        value: "#{usage.runs} of #{run.max_runs}",
+        percent: pct(usage.runs, run.max_runs)
+      },
+      %{
+        key: "seats",
+        name: "Seats",
+        value: "#{usage.seats} of #{run.max_agents}",
+        percent: pct(usage.seats, run.max_agents)
+      }
+    ]
+  end
+
+  defp pct(%Decimal{} = value, %Decimal{} = limit) do
+    cond do
+      not Decimal.gt?(limit, 0) -> 0
+      Decimal.gte?(value, limit) -> 100
+      true -> value |> Decimal.div(limit) |> Decimal.mult(100)
+    end
+  end
+
+  defp pct(value, limit) when is_integer(value) and is_integer(limit) and limit > 0,
+    do: value * 100 / limit
+
+  defp pct(_value, _limit), do: 0
+
+  defp company_line(_company, nil), do: nil
+
+  defp company_line(company, headroom) do
+    "#{company.name}'s own limit: #{money(headroom.spent)} of #{money(headroom.limit)} in the last #{window(headroom.days)}."
+  end
+
+  defp server_line(snapshot) do
+    cond do
+      GoalRuns.memory_denied?(snapshot) ->
+        {:waiting, "Server: new runs are waiting for memory"}
+
+      is_integer(snapshot.total_running) and is_integer(snapshot.max_total_runs) ->
+        slots =
+          if snapshot.max_total_runs == 1,
+            do: "1 run slot",
+            else: "#{snapshot.max_total_runs} run slots"
+
+        {:done, "Server: #{snapshot.total_running} of #{slots} in use · memory OK"}
+
+      true ->
+        nil
+    end
+  end
+
+  defp work_meta(run, counts) do
+    open = counts.backlog + counts.todo + counts.in_progress + counts.in_review
+
+    [
+      run.cycle_count > 0 && "cycle #{run.cycle_count}",
+      "#{counts.done} done",
+      "#{open} open",
+      "#{counts.blocked} blocked"
+    ]
+    |> Enum.filter(& &1)
+    |> Enum.join(" · ")
+  end
+
+  defp held_label(1), do: "1 owner item handled by this run"
+  defp held_label(count), do: "#{count} owner items handled by this run"
+
+  defp started_by(%GoalRun{started_by_user: %{name: name}}) when is_binary(name) and name != "",
+    do: name
+
+  defp started_by(%GoalRun{started_by_user: %{email: email}}) when is_binary(email), do: email
+  defp started_by(_run), do: "Not recorded"
+
   ## ── Shared helpers ────────────────────────────────────────────
 
   defp day_label(%Date{} = date), do: Calendar.strftime(date, "%a %-d %b")
@@ -879,6 +1001,177 @@ defmodule CymphoWeb.GoalLive.Run do
       <% :forbidden -> %>
         <.ink_note>Only owners, admins, or board members can control runtime.</.ink_note>
     <% end %>
+    """
+  end
+
+  attr :goal, :map, required: true
+  attr :run, :map, required: true
+  attr :view, :map, required: true
+
+  # Spec 8.3 bands, stage 1: Seats and Agents on the left; Limits, Work and Details on the right.
+  defp control_room(assigns) do
+    ~H"""
+    <div class="cr">
+      <div class="cr-c">
+        <.band_card id="gr-seats-t" title="Seats" section_id="goal-run-seats">
+          <:header_end><span class="meta">{@view.seats.label}</span></:header_end>
+          <ul class="seatrow" aria-label={@view.seats.label}>
+            <li :for={row <- @view.seats.filled} id={"goal-run-seat-#{row.id}"}>
+              <span class="seat fill" aria-hidden="true">
+                {Parts.initials(row.name)}<span class="bd"><.status_glyph kind={elem(row.status, 0)} /></span>
+              </span>
+              <span class="st-t">
+                <b>{row.name}</b><span class={["s", tone(elem(row.status, 0))]}>{elem(row.status, 1)}</span>
+              </span>
+            </li>
+            <li :for={_free <- @view.seats.free}>
+              <span class="seat free" aria-hidden="true"></span>
+              <span class="st-t"><span class="s">Free</span></span>
+            </li>
+          </ul>
+        </.band_card>
+
+        <.band_card id="gr-ags-t" title="Agents" section_id="goal-run-agents" class="ags-card">
+          <:header_end>
+            <details
+              id="goal-run-ags-all"
+              class="ags-all"
+              phx-mounted={JS.ignore_attributes("open")}
+            >
+              <summary class="lnk" aria-controls="goal-run-agent-roster">
+                All <span class="mono">{length(@view.rows)}</span>
+                <.r3_icon
+                  name="i-chev-down"
+                  class="ico s16"
+                />
+              </summary>
+            </details>
+          </:header_end>
+          <ul id="goal-run-agent-roster" class="rows ags">
+            <.list_row
+              :for={row <- @view.rows}
+              id={"goal-run-agent-#{row.id}"}
+              title={row.title}
+              navigate={row.href}
+              status={row.status}
+              data-working={to_string(row.working?)}
+            >
+              <:meta><.agent_meta row={row} /></:meta>
+            </.list_row>
+          </ul>
+        </.band_card>
+      </div>
+
+      <div class="cr-c">
+        <.band_card id="gr-lims-t" title="Limits" section_id="goal-run-limits">
+          <:header_end>
+            <span class="meta">Spending, time and runs end the run. Seats limit hiring.</span>
+          </:header_end>
+          <ul class="rows lms">
+            <.list_row
+              :for={limit <- @view.limits}
+              id={"goal-run-limit-#{limit.key}"}
+              title={limit.name}
+            >
+              <:trail>{limit.value}</:trail>
+              <:below><.tick_meter percent={limit.percent} /></:below>
+            </.list_row>
+          </ul>
+          <p :if={@view.company_line} class="lm-q">{@view.company_line}</p>
+          <p :if={@view.server_line} class="srv">
+            <.status_word kind={elem(@view.server_line, 0)} word={elem(@view.server_line, 1)} />
+          </p>
+        </.band_card>
+
+        <.band_card id="gr-work-t" title="Work" section_id="goal-run-work">
+          <:header_end><span class="meta">{@view.work_meta}</span></:header_end>
+          <p class="help gr-held">{held_label(@view.held_count)}</p>
+          <.quiet_empty :if={@view.initiatives == []} title="Nothing seeded yet">
+            The CEO adds work under this goal as it plans.
+          </.quiet_empty>
+          <ul :if={@view.initiatives != []} class="rows">
+            <.list_row
+              :for={task <- @view.initiatives}
+              id={"goal-run-work-#{task.id}"}
+              title={task.title}
+              navigate={~p"/issues/#{task.id}"}
+              status={MyIssues.status_state(task.status)}
+            >
+              <:meta><.task_meta task={task} /></:meta>
+            </.list_row>
+          </ul>
+          <div class="cf">
+            <.text_link navigate={~p"/goals/#{@goal.id}"}>Open the goal</.text_link>
+          </div>
+        </.band_card>
+
+        <.details_band run={@run} />
+      </div>
+    </div>
+    """
+  end
+
+  attr :row, :map, required: true
+
+  # A row whose title is a task names the agent first; with no task the title is the agent.
+  defp agent_meta(assigns) do
+    ~H"""
+    <span :if={@row.href}><b>{@row.name}</b><span aria-hidden="true"> · </span></span>{@row.role}<span aria-hidden="true"> · </span><.state_text state={
+      @row.state
+    } />
+    """
+  end
+
+  attr :state, :any, required: true
+
+  defp state_text(assigns) do
+    ~H"""
+    <%= case @state do %>
+      <% :nothing -> %>
+        No runs yet
+      <% {:queued, task} -> %>
+        Queued for <span class="mono">{task}</span>
+      <% {:paused, nil} -> %>
+        Paused
+      <% {:paused, next_try} -> %>
+        Paused<span aria-hidden="true"> · </span>next try <span class="mono">{next_try}</span>
+      <% {:on, task, minutes} -> %>
+        on
+        <span class="mono">{task}</span><span aria-hidden="true"> · </span><span class="mono">{minutes}</span>
+        min
+      <% {:finished, task, at} -> %>
+        Finished <span class="mono">{task}</span> at <span class="mono">{at}</span>
+      <% {:last, task, at} -> %>
+        Last run on <span class="mono">{task}</span> at <span class="mono">{at}</span>
+    <% end %>
+    """
+  end
+
+  attr :task, :map, required: true
+
+  defp task_meta(assigns) do
+    ~H"""
+    <span :if={@task.identifier} class="mono">{@task.identifier}</span><span
+      :if={@task.identifier && @task.assignee}
+      aria-hidden="true"
+    > · </span><span :if={@task.assignee}>{@task.assignee.name}</span>
+    """
+  end
+
+  attr :run, :map, required: true
+
+  defp details_band(assigns) do
+    ~H"""
+    <.band_card id="gr-det-t" title="Details" section_id="goal-run-details">
+      <.kv_list class="wide">
+        <:item term="Started by">{started_by(@run)}</:item>
+        <:item term="Started">
+          {day_label(@run.started_at)}, <span class="mono">{clock(@run.started_at)}</span>
+        </:item>
+        <:item term="Stops on">{day_label(@run.stop_on)}</:item>
+        <:item term="Run id"><span class="mono pn-wrap">{@run.id}</span></:item>
+      </.kv_list>
+    </.band_card>
     """
   end
 end
