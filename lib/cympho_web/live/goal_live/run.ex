@@ -30,6 +30,8 @@ defmodule CymphoWeb.GoalLive.Run do
   @max_seat_marks 50
   @forbidden "Only owners, admins, or board members can control runtime."
   @list_rows 10
+  # Left open (contract A.1): goal work not blocked and not closed.
+  @left_open_statuses [:backlog, :todo, :in_progress, :in_review]
   @limit_fields [:max_agents, :spend_limit_usd, :stop_on, :max_runs]
 
   @impl true
@@ -116,6 +118,61 @@ defmodule CymphoWeb.GoalLive.Run do
 
   def handle_event("stop_run", %{"id" => id}, socket),
     do: {:noreply, run_action(socket, id, &GoalRuns.stop/2)}
+
+  def handle_event(
+        event,
+        %{"id" => id},
+        %{
+          assigns: %{
+            state: :report,
+            run: %GoalRun{id: id, status: :ended, acknowledged_at: nil} = run
+          }
+        } = socket
+      )
+      when (event in ["close_report", "start_next_goal"] and run.stop_reason == :goal_met) or
+             (event == "end_hands_off" and run.stop_reason not in [nil, :goal_met]) do
+    to = if event == "start_next_goal", do: ~p"/goals/new", else: ~p"/goals/#{run.goal_id}"
+    {:noreply, acknowledge_then(socket, run, to)}
+  end
+
+  def handle_event(event, _params, socket)
+      when event in ["end_hands_off", "close_report", "start_next_goal"],
+      do: {:noreply, socket |> clear_flash(:error) |> load()}
+
+  def handle_event(
+        "reopen_goal",
+        %{"id" => id},
+        %{assigns: %{state: :report, run: %GoalRun{id: id}}} = socket
+      ) do
+    %{current_company: company, current_user: user, goal_id: goal_id} = socket.assigns
+    # An earlier refusal must not stay on a later click.
+    socket = clear_flash(socket, :error)
+
+    with {:ok, goal} <- Goals.get_company_goal(company.id, goal_id),
+         %GoalRun{id: ^id, status: :ended, acknowledged_at: nil} <-
+           GoalRuns.latest_run(goal.id, company_id: goal.company_id),
+         true <- Cympho.CompanyRBAC.manager?(user.id, company.id),
+         :mission <- goal.goal_type,
+         {:ok, goal} <- Goals.update_goal(goal, %{status: "active"}) do
+      {:noreply, push_patch(socket, to: run_path(goal, socket.assigns.from, true))}
+    else
+      false ->
+        {:noreply, put_flash(socket, :error, @forbidden)}
+
+      # Only a mission can run hands-off: the goal stays as it is.
+      type when type in [:initiative, :milestone] ->
+        {:noreply, not_active_mission(socket, socket.assigns.goal)}
+
+      {:error, %Ecto.Changeset{}} ->
+        {:noreply, put_flash(socket, :error, "The goal could not be reopened.")}
+
+      _stale ->
+        {:noreply, load(socket)}
+    end
+  end
+
+  def handle_event("reopen_goal", _params, socket),
+    do: {:noreply, socket |> clear_flash(:error) |> load()}
 
   ## ── State (contract C.12) ─────────────────────────────────────
 
@@ -234,7 +291,33 @@ defmodule CymphoWeb.GoalLive.Run do
     )
   end
 
-  defp load_state(socket, state), do: assign(socket, state: state)
+  defp load_state(socket, :report) do
+    %{goal: goal, run: run, from: from} = socket.assigns
+    counts = GoalRuns.task_counts(goal.id)
+    goal_met? = run.stop_reason == :goal_met
+
+    assign(socket,
+      state: :report,
+      view: %{
+        counts: counts,
+        done_since_start: done_since_start(run),
+        usage: GoalRuns.usage(run),
+        days: GoalRun.days(run),
+        status: if(goal_met?, do: :done, else: :stopped),
+        label: GoalRun.reason_label(run.stop_reason, counts.open),
+        quote: report_quote(run),
+        from_path: from && elem(from, 0),
+        goal_status: goal.status,
+        reopen?: goal.status != "active",
+        start_path: run_path(goal, from, true),
+        # Goal met shows only Dropped; other reasons show both bands, even when empty.
+        left_open: if(goal_met?, do: [], else: goal_work(goal, @left_open_statuses)),
+        left_open_count: counts.backlog + counts.todo + counts.in_progress + counts.in_review,
+        dropped: goal_work(goal, [:blocked]),
+        dropped_count: counts.blocked
+      }
+    )
+  end
 
   # Only the launch sheet needs an active mission; the control room and the
   # report still open for a goal completed or cancelled by hand (C.12).
@@ -768,6 +851,81 @@ defmodule CymphoWeb.GoalLive.Run do
   defp started_by(%GoalRun{started_by_user: %{email: email}}) when is_binary(email), do: email
   defp started_by(_run), do: "Not recorded"
 
+  ## ── Report (spec 8.4) ─────────────────────────────────────────
+
+  # The action gate matches the report state before this acknowledgement runs.
+  defp acknowledge_then(socket, run, to) do
+    # An earlier refusal must not stay on a click that works.
+    socket = clear_flash(socket, :error)
+
+    case GoalRuns.acknowledge(run, socket.assigns.current_user) do
+      {:ok, _run} -> push_navigate(socket, to: to)
+      {:error, :forbidden} -> put_flash(socket, :error, @forbidden)
+      {:error, _not_ended} -> load(socket)
+    end
+  end
+
+  # The object line: the CEO's evidence for goal met, else its latest update (spec 8.4).
+  defp report_quote(%GoalRun{stop_reason: :goal_met, summary: summary}), do: summary
+
+  defp report_quote(run) do
+    case GoalRuns.latest_ceo_update(run) do
+      %{body: body} -> body
+      nil -> nil
+    end
+  end
+
+  # Goal work (planning tasks left out), most recently updated first; higher id breaks ties.
+  defp goal_work(goal, statuses) do
+    from(i in Issue,
+      where: i.company_id == ^goal.company_id and i.goal_id == ^goal.id,
+      where: i.status in ^statuses,
+      where: is_nil(i.origin_type) or i.origin_type != "backlog_planner",
+      order_by: [desc: i.updated_at, desc: i.id],
+      limit: @list_rows,
+      preload: [:assignee]
+    )
+    |> Repo.all()
+  end
+
+  defp done_since_start(run) do
+    from(i in Issue,
+      where: i.company_id == ^run.company_id and i.goal_id == ^run.goal_id,
+      where: i.status == :done and i.completed_at >= ^run.started_at,
+      where: is_nil(i.origin_type) or i.origin_type != "backlog_planner",
+      select: count(i.id)
+    )
+    |> Repo.one()
+  end
+
+  defp goal_met_rows(view) do
+    goal_row =
+      case view.goal_status do
+        "completed" -> {:done, "The goal is marked completed."}
+        "cancelled" -> {:idle, "The goal is marked cancelled."}
+        _active -> {:done, "The goal is active again."}
+      end
+
+    case view.counts.blocked do
+      0 -> [goal_row]
+      1 -> [goal_row, {:stopped, "1 task was left blocked. It stays as it is."}]
+      n -> [goal_row, {:stopped, "#{n} tasks were left blocked. They stay as they are."}]
+    end
+  end
+
+  defp stopped_rows(open) do
+    [{:done, "A new run starts from these numbers and counts from zero."}] ++
+      open_row(open) ++
+      [
+        {:idle,
+         "End hands-off: ordinary task dispatch resumes without this run's limits, and questions come to you. Seeding needs a new run."}
+      ]
+  end
+
+  defp open_row(0), do: []
+  defp open_row(1), do: [{:waiting, "1 task under this goal is still open."}]
+  defp open_row(open), do: [{:waiting, "#{open} tasks under this goal are still open."}]
+
   ## ── Shared helpers ────────────────────────────────────────────
 
   defp day_label(%Date{} = date), do: Calendar.strftime(date, "%a %-d %b")
@@ -863,12 +1021,32 @@ defmodule CymphoWeb.GoalLive.Run do
   end
 
   attr :goal, :map, required: true
+  attr :run, :map, required: true
+  attr :view, :map, required: true
   attr :flash, :map, required: true
 
   defp report_head(assigns) do
     ~H"""
     <section class="head" data-run-state="report" aria-labelledby="gr-h">
       <h1 class="h1 big" id="gr-h">{@goal.title}</h1>
+      <p class="sub">
+        <span class={["stw", tone(@view.status)]}>
+          <.status_word kind={@view.status} word={@view.label} />
+        </span>
+        <%= if @run.stop_reason == :goal_met do %>
+          on day
+        <% else %>
+          <span aria-hidden="true"> · </span>day
+        <% end %>
+        <span class="mono">{elem(@view.days, 0)}</span>
+        of <span class="mono">{elem(@view.days, 1)}</span><span aria-hidden="true"> · </span>
+        <%= if @run.stop_reason == :goal_met do %>
+          {day_label(@run.started_at)}, <span class="mono">{clock(@run.started_at)}</span> to
+        <% else %>
+          ended
+        <% end %>
+        {day_label(@run.ended_at)}, <span class="mono">{clock(@run.ended_at)}</span>
+      </p>
       <.flash_line flash={@flash} />
     </section>
     """
@@ -1171,6 +1349,173 @@ defmodule CymphoWeb.GoalLive.Run do
         <:item term="Stops on">{day_label(@run.stop_on)}</:item>
         <:item term="Run id"><span class="mono pn-wrap">{@run.id}</span></:item>
       </.kv_list>
+    </.band_card>
+    """
+  end
+
+  attr :goal, :map, required: true
+  attr :run, :map, required: true
+  attr :view, :map, required: true
+
+  # Spec 8.4: the Next step pair (part 7's problem card, this page's ink card),
+  # then Result on the left; Left open, Dropped and Details are on the right (N4).
+  defp run_report(assigns) do
+    ~H"""
+    <.next_step>
+      <:problem>
+        <CymphoWeb.NextStep.run_problem_card
+          run={@run}
+          spent={@view.usage.spent}
+          quote={@view.quote}
+          open_count={@view.counts.open}
+          from={@view.from_path}
+        >
+          <:foot_extra :if={@run.stop_reason == :goal_met}>
+            <.link class="ul" phx-click="close_report" phx-value-id={@run.id}>Close report</.link>
+          </:foot_extra>
+        </CymphoWeb.NextStep.run_problem_card>
+      </:problem>
+      <:resolution>
+        <.report_resolution run={@run} view={@view} />
+      </:resolution>
+    </.next_step>
+
+    <div class="cr">
+      <div class="cr-c">
+        <.band_card id="gr-res-t" title="Result" section_id="goal-run-result">
+          <:header_end>
+            <span class="meta">
+              {day_label(@run.started_at)}, <span class="mono">{clock(@run.started_at)}</span>
+              <span aria-hidden="true"> → </span>
+              {day_label(@run.ended_at)}, <span class="mono">{clock(@run.ended_at)}</span>
+            </span>
+          </:header_end>
+          <div class="strip s4">
+            <div class="cell">
+              <span class="v mono">{money(@view.usage.spent)}</span><span class="l">Spent of <span class="mono">{money(@run.spend_limit_usd)}</span></span>
+            </div>
+            <div class="cell">
+              <span class="v mono">{elem(@view.days, 0)}</span><span class="l">Days of <span class="mono">{elem(@view.days, 1)}</span></span>
+            </div>
+            <div class="cell">
+              <span class="v mono">{@view.usage.runs}</span><span class="l">Runs of <span class="mono">{@run.max_runs}</span></span>
+            </div>
+            <div class="cell">
+              <span class="v mono">{@view.done_since_start}</span><span class="l">Tasks done</span>
+            </div>
+          </div>
+        </.band_card>
+      </div>
+
+      <div class="cr-c">
+        <.task_band
+          :if={@run.stop_reason != :goal_met}
+          id="goal-run-left-open"
+          title={"Left open · #{@view.left_open_count}"}
+          tasks={@view.left_open}
+          goal={@goal}
+        />
+        <.task_band
+          id="goal-run-dropped"
+          title={"Dropped · #{@view.dropped_count}"}
+          tasks={@view.dropped}
+          goal={@goal}
+          dropped
+        />
+        <.details_band run={@run} />
+      </div>
+    </div>
+    """
+  end
+
+  attr :run, :map, required: true
+  attr :view, :map, required: true
+
+  # Spec 8.4 ink card, stage 1: goal met, or stopped (no "Raise limit and continue").
+  defp report_resolution(%{run: %{stop_reason: :goal_met}} = assigns) do
+    ~H"""
+    <.ink_card heading="After this run" heading_id="ns-i">
+      <.consequences rows={goal_met_rows(@view)} />
+      <.report_note />
+      <.ink_foot verb="start">
+        <:secondary>
+          <.ghost_pill :if={@view.reopen?} phx-click="reopen_goal" phx-value-id={@run.id}>
+            Reopen goal
+          </.ghost_pill>
+          <.ghost_pill :if={!@view.reopen?} patch={@view.start_path}>Start a new run</.ghost_pill>
+        </:secondary>
+        <:primary>
+          <.primary_pill phx-click="start_next_goal" phx-value-id={@run.id}>
+            Start next goal
+          </.primary_pill>
+        </:primary>
+      </.ink_foot>
+    </.ink_card>
+    """
+  end
+
+  defp report_resolution(assigns) do
+    ~H"""
+    <.ink_card heading="What happens next" heading_id="ns-i">
+      <.consequences rows={stopped_rows(@view.counts.open)} />
+      <.report_note />
+      <.ink_foot verb="start">
+        <:secondary>
+          <.ghost_pill phx-click="end_hands_off" phx-value-id={@run.id}>End hands-off</.ghost_pill>
+        </:secondary>
+        <:primary>
+          <.primary_pill :if={!@view.reopen?} patch={@view.start_path}>Start a new run</.primary_pill>
+          <.primary_pill :if={@view.reopen?} phx-click="reopen_goal" phx-value-id={@run.id}>
+            Reopen goal and start a new run
+          </.primary_pill>
+        </:primary>
+      </.ink_foot>
+    </.ink_card>
+    """
+  end
+
+  # D135: for 15 minutes after an unacknowledged end, clean-up can still stop work under the goal.
+  defp report_note(assigns) do
+    ~H"""
+    <.ink_note>
+      Finish with this report before you start work by hand under this goal. Until you do,
+      clean-up can take that work back for up to 15 minutes after the run ended.
+    </.ink_note>
+    """
+  end
+
+  attr :id, :string, required: true
+  attr :title, :string, required: true
+  attr :tasks, :list, required: true
+  attr :goal, :map, required: true
+  attr :dropped, :boolean, default: false
+
+  # Left open and Dropped (contract A.1, H.20): at most ten rows each.
+  defp task_band(assigns) do
+    ~H"""
+    <.band_card
+      id={@id <> "-t"}
+      title={@title}
+      section_id={@id}
+      class={if @dropped, do: "drp", else: "opn"}
+    >
+      <:header_end>
+        <span :if={@dropped} class="meta">Left blocked, not cancelled</span>
+        <.text_link :if={!@dropped} navigate={~p"/goals/#{@goal.id}"}>Open the goal</.text_link>
+      </:header_end>
+      <ul :if={@tasks != []} class="rows">
+        <.list_row
+          :for={task <- @tasks}
+          id={"#{@id}-#{task.id}"}
+          title={task.title}
+          navigate={~p"/issues/#{task.id}"}
+          icon={if @dropped, do: "i-stop"}
+          kind={if @dropped, do: :problem, else: :neutral}
+          status={if @dropped, do: nil, else: MyIssues.status_state(task.status)}
+        >
+          <:meta><.task_meta task={task} /></:meta>
+        </.list_row>
+      </ul>
     </.band_card>
     """
   end

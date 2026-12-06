@@ -16,6 +16,11 @@ defmodule CymphoWeb.GoalRunLiveTest do
 
   @enabled_start "#goal-run-form .ink button.pw[type=submit]:not([disabled])"
 
+  # The report's note on both ink cards (D135; the owner's sentence, 2026-12-06).
+  @report_note "Finish with this report before you start work by hand under this goal. " <>
+                 "Until you do, clean-up can take that work back for up to 15 minutes after " <>
+                 "the run ended."
+
   setup do
     ctx = mission_company!()
     Map.put(ctx, :conn, conn_for(ctx.user, ctx.company))
@@ -2512,6 +2517,999 @@ defmodule CymphoWeb.GoalRunLiveTest do
       assert row != ""
       refute row =~ ~r/turns?\s+\d+|\d+\s+turns?/i
       refute row =~ ~r/tool calls?/i
+    end
+  end
+
+  describe "report" do
+    test "every stop reason: its label in the head, its Next step title, one primary", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      seed_issues: seeds
+    } do
+      t = now()
+
+      for seed <- seeds do
+        seed |> Ecto.Changeset.change(status: :done, completed_at: t) |> Repo.update!()
+      end
+
+      cases = [
+        {:goal_met, "Goal met", "Review the finished goal"},
+        {:spend_limit, "Stopped at the spending limit", "Raise this goal's spending limit"},
+        {:run_limit, "Stopped at the run limit", "Raise the run limit"},
+        {:deadline, "Stopped on the stop date", "Set a new stop date"},
+        {:stalled, "Stopped: no progress", "See why work stalled"},
+        {:no_capacity, "Stopped: the server ran out of memory", "Free memory on the server"},
+        {:ceo_unrecoverable, "Stopped: the CEO could not recover", "Fix the CEO"},
+        {:provider_limit, "Stopped: the model provider refused work for 24 hours",
+         "Check the model provider"},
+        {:company_spend_limit, "Stopped at the company's spending limit",
+         "Raise the company's spending limit"},
+        {:owner_stopped, "Stopped by you", "Choose what happens next"}
+      ]
+
+      assert MapSet.new(cases, &elem(&1, 0)) == MapSet.new(GoalRun.stop_reasons())
+
+      for {reason, label, title} <- cases do
+        status = if reason == :goal_met, do: "completed", else: "active"
+        {:ok, goal} = Goals.update_goal(Repo.reload!(goal), %{status: status})
+
+        times =
+          if reason == :owner_stopped do
+            %{
+              started_at: ~U[2026-11-12 23:59:30Z],
+              idle_since: ~U[2026-11-12 23:59:30Z],
+              last_ticked_at: ~U[2026-11-12 23:59:30Z],
+              stop_on: ~U[2026-11-26 23:59:30Z],
+              ended_at: ~U[2026-11-13 00:00:30Z]
+            }
+          else
+            %{started_at: DateTime.add(t, -60), last_ticked_at: t, idle_since: t, ended_at: t}
+          end
+
+        run = goal_run!(company, goal, Map.merge(times, %{status: :ended, stop_reason: reason}))
+        {:ok, view, _html} = live(conn, page_path(goal))
+        doc = main_doc(view)
+
+        assert_r3_page(doc,
+          page: "goal-run",
+          h1: goal.title,
+          kind: :deep,
+          parent: "Goals",
+          primaries: 1
+        )
+
+        assert text(doc, ".head .sub .stw") == label
+        assert text(doc, ".next .nt") == title
+        assert text(doc, ".next .ink .ink-note") == @report_note
+        refute "Raise limit and continue" in texts(doc, ".frame a, .frame button")
+        # Nothing is open or blocked here: each band draws its heading and no list.
+        assert Floki.find(doc, ".cr ul.rows") == []
+
+        if reason == :goal_met do
+          assert Floki.attribute(doc, ".next .ink .pd", "phx-click") == ["reopen_goal"]
+          assert Floki.attribute(doc, ".next .ink .pw", "phx-click") == ["start_next_goal"]
+          assert Floki.attribute(doc, ".next .pf [phx-click]", "phx-click") == ["close_report"]
+
+          assert texts(doc, ".next .ink-f a, .next .ink-f button") ==
+                   ["Reopen goal", "Start next goal"]
+
+          assert texts(doc, ".next .pf a, .next .pf button") == ["Open the goal", "Close report"]
+          assert texts(doc, ".cr .card-h h2") == ["Result", "Dropped · 0", "Details"]
+        else
+          assert Floki.attribute(doc, ".next .ink .pd", "phx-click") == ["end_hands_off"]
+          assert Floki.attribute(doc, ".next .ink .pw", "href") == [page_path(goal) <> "?start=1"]
+
+          assert texts(doc, ".next .ink-f a, .next .ink-f button") ==
+                   ["End hands-off", "Start a new run"]
+
+          assert texts(doc, ".next .pf a, .next .pf button") == ["Open the goal"]
+          refute has_element?(view, ~s([phx-click="close_report"]))
+          refute "Close report" in texts(doc, ".frame a, .frame button")
+
+          assert texts(doc, ".cr .card-h h2") ==
+                   ["Result", "Left open · 0", "Dropped · 0", "Details"]
+
+          # No count row at zero.
+          assert texts(doc, ".next .ink .conseq li") == [
+                   "A new run starts from these numbers and counts from zero.",
+                   "End hands-off: ordinary task dispatch resumes without this run's limits, " <>
+                     "and questions come to you. Seeding needs a new run."
+                 ]
+        end
+
+        if reason == :owner_stopped do
+          assert text(doc, ".head .sub") ==
+                   "Stopped by you · day 2 of 14 · ended Fri 13 Nov, 00:00"
+        end
+
+        Repo.delete!(run)
+      end
+    end
+
+    test "a stopped run: What happens next, End hands-off, and Start a new run as the primary", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      seed_issues: seeds
+    } do
+      first = goal_task!(company, goal)
+      goal_task!(company, goal)
+      goal_run!(company, goal, %{status: :ended, stop_reason: :spend_limit, ended_at: now()})
+      open = length(seeds) + 2
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+
+      assert text(doc, ".next .ink .ink-h") == "What happens next"
+
+      assert texts(doc, ".next .ink .conseq li") == [
+               "A new run starts from these numbers and counts from zero.",
+               "#{open} tasks under this goal are still open.",
+               "End hands-off: ordinary task dispatch resumes without this run's limits, " <>
+                 "and questions come to you. Seeding needs a new run."
+             ]
+
+      assert has_element?(
+               view,
+               ~s(.next .ink a.pw[href="/goals/#{goal.id}/run?start=1"]),
+               "Start a new run"
+             )
+
+      assert has_element?(
+               view,
+               ~s(.next .ink button.pd[phx-click="end_hands_off"]),
+               "End hands-off"
+             )
+
+      refute has_element?(view, ~s([phx-click="close_report"]))
+
+      for task <- [first | seeds] do
+        task |> Ecto.Changeset.change(status: :done, completed_at: now()) |> Repo.update!()
+      end
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      assert Enum.at(texts(main_doc(view), ".next .ink .conseq li"), 1) ==
+               "1 task under this goal is still open."
+    end
+
+    test "a stopped report quotes the latest CEO update", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      ceo: ceo
+    } do
+      planning =
+        goal_task!(company, goal, %{
+          title: "Mission Planning",
+          origin_type: "backlog_planner",
+          origin_id: company.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      attrs = %{author_type: "agent", author_id: ceo.id, issue_id: planning.id}
+
+      {:ok, older} =
+        Cympho.Comments.create_comment(Map.put(attrs, :body, "The vendor is reviewing access."))
+
+      {:ok, newer} =
+        attrs
+        |> Map.put(:body, "The vendor account is still blocked.")
+        |> Cympho.Comments.create_comment()
+
+      older_at = DateTime.add(newer.inserted_at, -10, :second)
+      older |> Ecto.Changeset.change(inserted_at: older_at) |> Repo.update!()
+      t = DateTime.truncate(newer.inserted_at, :second)
+      started = DateTime.add(t, -3 * 3_600, :second)
+
+      goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :stalled,
+        started_at: started,
+        idle_since: started,
+        last_ticked_at: t,
+        ended_at: t,
+        planning_issue_id: planning.id
+      })
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert texts(main_doc(view), ".next .obj") == ["The vendor account is still blocked."]
+    end
+
+    test "goal met: After this run, Reopen goal, Start next goal and Close report", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      seed_issues: [witness | _] = seeds
+    } do
+      t = now()
+      started = DateTime.add(t, -2 * 86_400, :second)
+
+      for seed <- seeds do
+        seed |> Ecto.Changeset.change(status: :done, completed_at: t) |> Repo.update!()
+      end
+
+      goal_task!(company, goal, %{status: :blocked})
+      {:ok, goal} = Goals.update_goal(goal, %{status: "completed"})
+      summary = "#{witness.identifier}: Win rate is up to 36 percent."
+
+      goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :goal_met,
+        started_at: started,
+        idle_since: t,
+        last_ticked_at: t,
+        ended_at: t,
+        stop_on: DateTime.add(started, 14 * 86_400, :second),
+        summary: summary
+      })
+
+      assert GoalRuns.task_counts(goal.id).blocked == 1
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      first = Calendar.strftime(started, "%a %-d %b, %H:%M")
+      last = Calendar.strftime(t, "%a %-d %b, %H:%M")
+
+      assert text(doc, ".head .sub") ==
+               "Goal met, 1 task left open on day 3 of 14 · #{first} to #{last}"
+
+      assert text(doc, ".next .ink .ink-h") == "After this run"
+
+      assert texts(doc, ".next .ink .conseq li") == [
+               "The goal is marked completed.",
+               "1 task was left blocked. It stays as it is."
+             ]
+
+      assert has_element?(
+               view,
+               ~s(.next .ink button.pw[phx-click="start_next_goal"]),
+               "Start next goal"
+             )
+
+      assert has_element?(view, ~s(.next .ink button.pd[phx-click="reopen_goal"]), "Reopen goal")
+      assert has_element?(view, ~s(.next .pf a[phx-click="close_report"]), "Close report")
+      assert texts(doc, ".next .obj") == [summary]
+
+      goal_task!(company, goal, %{status: :blocked})
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      assert List.last(texts(main_doc(view), ".next .ink .conseq li")) ==
+               "2 tasks were left blocked. They stay as they are."
+    end
+
+    test "goal met on a cancelled goal says cancelled and still offers Reopen goal", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      {:ok, goal} = Goals.update_goal(goal, %{status: "cancelled"})
+      goal_run!(company, goal, %{status: :ended, stop_reason: :goal_met, ended_at: now()})
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      assert texts(main_doc(view), ".next .ink .conseq li") == ["The goal is marked cancelled."]
+      assert has_element?(view, ~s(.next .ink .conseq li svg.g use[href="#g-idle"]))
+      assert has_element?(view, ~s(.next .ink button.pd[phx-click="reopen_goal"]), "Reopen goal")
+      assert has_element?(view, ~s(.next .ink button.pw[phx-click="start_next_goal"]))
+    end
+
+    test "Result: one strip of spent, days, runs and tasks done, each against its limit", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      agents: agents,
+      ceo: ceo
+    } do
+      engineer = Enum.find(agents, &(&1.role == :engineer))
+      task = goal_task!(company, goal)
+      t = spend!(task, engineer, "12.50").inserted_at
+      started = DateTime.add(t, -2 * 86_400, :second)
+
+      agent_run!(engineer, task, %{started_at: DateTime.add(t, -30, :second), completed_at: t})
+      goal_task!(company, goal, %{status: :done, completed_at: t})
+      # Finished in the run's first second: it counts.
+      goal_task!(company, goal, %{status: :done, completed_at: started})
+      # Reopened work keeps its old completion time, and is not done.
+      goal_task!(company, goal, %{status: :todo, completed_at: t})
+
+      goal_task!(company, goal, %{
+        status: :done,
+        completed_at: DateTime.add(started, -1, :second)
+      })
+
+      goal_task!(company, goal, %{goal_id: nil, status: :done, completed_at: t})
+
+      planning =
+        goal_task!(company, goal, %{
+          title: "Mission Planning",
+          status: :done,
+          completed_at: t,
+          assignee_id: ceo.id,
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      other = mission_company!()
+
+      goal_task!(other.company, other.goal, %{status: :done, completed_at: t})
+
+      goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :owner_stopped,
+        started_at: started,
+        idle_since: started,
+        last_ticked_at: t,
+        stop_on: DateTime.add(started, 14 * 86_400, :second),
+        ended_at: t,
+        planning_issue_id: planning.id
+      })
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+
+      assert length(Floki.find(doc, ".strip")) == 1
+      assert texts(doc, "#goal-run-result .cell .v") == ["$12.50", "3", "1", "2"]
+
+      assert texts(doc, "#goal-run-result .cell .l") ==
+               ["Spent of $1,500", "Days of 14", "Runs of 400", "Tasks done"]
+
+      first = Calendar.strftime(started, "%a %-d %b, %H:%M")
+      last = Calendar.strftime(t, "%a %-d %b, %H:%M")
+      assert text(doc, "#goal-run-result .card-h .meta") == "#{first} → #{last}"
+      assert texts(doc, ~s(#goal-run-result .card-h .meta [aria-hidden="true"])) == ["→"]
+
+      # The CEO wrote nothing: the problem card names the reason, and the goal's spend.
+      assert texts(doc, ".next .obj") == ["Stopped by you."]
+      assert text(doc, ".next .paper > .meta") == "$12.50 of $1,500 spent on this goal"
+    end
+
+    test "report lists and totals exclude foreign-linked work", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      ceo: ceo,
+      seed_issues: seeds
+    } do
+      local =
+        goal_task!(company, goal, %{
+          status: :blocked,
+          title: "Local blocked work",
+          assignee_id: ceo.id
+        })
+
+      unlinked = goal_task!(company, goal, %{goal_id: nil, status: :blocked})
+      other = mission_company!()
+
+      for status <- [:todo, :blocked] do
+        goal_task!(other.company, other.goal, %{status: status, title: "Foreign report work"})
+      end
+
+      planning =
+        goal_task!(company, goal, %{
+          title: "Mission Planning",
+          status: :blocked,
+          assignee_id: ceo.id,
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      added = for n <- 1..7, do: goal_task!(company, goal, %{title: "Later task #{n}"})
+      [newest | tied] = Enum.sort_by(seeds ++ added, & &1.id)
+      t = now()
+
+      # Make the lowest id newest; the other eleven have exactly the same update second.
+      for issue <- [newest | tied] do
+        at = DateTime.add(t, if(issue.id == newest.id, do: -1, else: -2), :second)
+
+        issue
+        |> Ecto.Changeset.change(status: :backlog, inserted_at: DateTime.add(t, -60, :second))
+        |> Ecto.Changeset.force_change(:updated_at, at)
+        |> Repo.update!()
+      end
+
+      done = goal_task!(company, goal, %{status: :done, completed_at: t})
+      started = DateTime.add(t, -60, :second)
+
+      run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          started_at: started,
+          idle_since: started,
+          last_ticked_at: t,
+          ended_at: t,
+          planning_issue_id: planning.id
+        })
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+      refute text(doc, ".cr") =~ "Foreign report work"
+      assert text(doc, "#goal-run-left-open h2") == "Left open · 12"
+      expected = Enum.take([newest | Enum.reverse(tied)], 10)
+
+      assert Floki.attribute(doc, "#goal-run-left-open ul.rows > li", "id") ==
+               Enum.map(expected, &"goal-run-left-open-#{&1.id}")
+
+      row = "#goal-run-left-open-#{newest.id}"
+      assert text(doc, "#{row} .lr-st") == "Later"
+      assert text(doc, ~s(#{row} a.rt2[href="/issues/#{newest.id}"])) == newest.title
+      assert text(doc, ~s(#goal-run-left-open a[href="/goals/#{goal.id}"])) == "Open the goal"
+      assert text(doc, "#goal-run-dropped h2") == "Dropped · 1"
+
+      assert Floki.attribute(doc, "#goal-run-dropped ul.rows > li", "id") ==
+               ["goal-run-dropped-#{local.id}"]
+
+      dropped = "#goal-run-dropped-#{local.id}"
+      assert has_element?(view, ~s(#{dropped} .kt use[href="#i-stop"]))
+      assert text(doc, ~s(#{dropped} a.rt2[href="/issues/#{local.id}"])) == local.title
+      assert Floki.find(doc, "#{dropped} .lr-st") == []
+      assert text(doc, "#{dropped} .rm") == "#{local.identifier} · #{ceo.name}"
+
+      refute has_element?(view, "#goal-run-dropped-#{unlinked.id}")
+      refute planning.title in texts(doc, "#goal-run-dropped .rt2")
+
+      Repo.delete!(run)
+      {:ok, goal} = Goals.update_goal(goal, %{status: "completed"})
+
+      goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :goal_met,
+        started_at: started,
+        idle_since: started,
+        last_ticked_at: t,
+        ended_at: t,
+        summary: done.identifier
+      })
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert text(main_doc(view), ".head .sub .stw") == "Goal met, 13 tasks left open"
+    end
+
+    test "N4: goal met shows only Dropped; a stopped run shows Left open, then Dropped", %{
+      conn: conn,
+      company: company,
+      goal: goal,
+      ceo: ceo,
+      seed_issues: [done | _] = seeds
+    } do
+      t = now()
+
+      for seed <- seeds do
+        seed |> Ecto.Changeset.change(status: :done, completed_at: t) |> Repo.update!()
+      end
+
+      backlog = goal_task!(company, goal, %{status: :backlog})
+
+      blocked =
+        goal_task!(company, goal, %{status: :blocked, title: "Join the partner programme"})
+
+      {:ok, goal} = Goals.update_goal(goal, %{status: "completed"})
+
+      run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :goal_met,
+          started_at: DateTime.add(t, -60, :second),
+          idle_since: t,
+          last_ticked_at: t,
+          ended_at: t,
+          summary: done.identifier
+        })
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      refute has_element?(view, "#goal-run-left-open")
+      assert has_element?(view, "#goal-run-dropped-#{blocked.id}", "Join the partner programme")
+
+      assert text(main_doc(view), "#goal-run-dropped .card-h .meta") ==
+               "Left blocked, not cancelled"
+
+      Repo.delete!(run)
+      {:ok, goal} = Goals.update_goal(goal, %{status: "active"})
+
+      moving =
+        for status <- [:todo, :in_progress, :in_review] do
+          goal_task!(company, goal, %{status: status})
+        end
+
+      planning =
+        goal_task!(company, goal, %{
+          title: "Mission Planning",
+          status: :todo,
+          assignee_id: ceo.id,
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :deadline,
+        ended_at: now(),
+        planning_issue_id: planning.id
+      })
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      doc = main_doc(view)
+
+      assert Floki.attribute(doc, ".cr > .cr-c:first-child > section", "id") ==
+               ["goal-run-result"]
+
+      assert Floki.attribute(doc, ".cr > .cr-c:last-child > section", "id") ==
+               ["goal-run-left-open", "goal-run-dropped", "goal-run-details"]
+
+      # One in Later and one each To do, Working and In review; the planning task is not counted.
+      assert text(doc, "#goal-run-left-open h2") == "Left open · 4"
+      ids = Floki.attribute(doc, "#goal-run-left-open ul.rows > li", "id")
+      expected = Enum.map([backlog | moving], &"goal-run-left-open-#{&1.id}")
+      assert Enum.sort(ids) == Enum.sort(expected)
+
+      assert Floki.attribute(doc, "#goal-run-dropped ul.rows > li", "id") ==
+               ["goal-run-dropped-#{blocked.id}"]
+
+      refute planning.title in texts(doc, "#goal-run-left-open .rt2, #goal-run-dropped .rt2")
+    end
+
+    test "End hands-off acknowledges the run and opens the Goal page", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      run = goal_run!(company, goal, %{status: :ended, stop_reason: :deadline, ended_at: now()})
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      result = view |> element(~s(button[phx-click="end_hands_off"])) |> render_click()
+
+      assert {:error, {:live_redirect, %{to: to}}} = result
+      assert to == "/goals/#{goal.id}"
+      assert %GoalRun{acknowledged_at: %DateTime{}} = Repo.reload!(run)
+    end
+
+    test "Start a new run opens the prefilled sheet; its Cancel comes back to the report", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      run =
+        goal_run!(company, goal, %{status: :ended, stop_reason: :spend_limit, ended_at: now()})
+
+      for {query, origin} <- [{"?from=/inbox", %{"from" => "/inbox"}}, {"", %{}}] do
+        {:ok, view, _html} = live(conn, page_path(goal) <> query)
+        goal_link = "/goals/#{goal.id}" <> query
+        assert Floki.attribute(main_doc(view), ".next .pf a", "href") == [goal_link]
+        view |> element(".next .ink a.pw", "Start a new run") |> render_click()
+        launch = URI.parse(assert_patch(view))
+        assert launch.path == page_path(goal)
+        assert URI.decode_query(launch.query || "") == Map.put(origin, "start", "1")
+        assert is_nil(Repo.reload!(run).acknowledged_at)
+
+        assert text(main_doc(view), ~s(section[aria-labelledby="gr-lim-t"] .card-h .meta)) ==
+                 "A new run counts from zero."
+
+        view |> element(".ink a.pd", "Cancel") |> render_click()
+        report = URI.parse(assert_patch(view))
+        assert report.path == page_path(goal)
+        assert URI.decode_query(report.query || "") == origin
+        assert is_nil(Repo.reload!(run).acknowledged_at)
+        assert has_element?(view, ~s([data-run-state="report"]))
+        doc = main_doc(view)
+        assert text(doc, ".next .nt") == "Raise this goal's spending limit"
+
+        if origin != %{} do
+          assert text(doc, ~s(.ctx a.ret[href="/inbox"])) == "Back to Inbox"
+        end
+      end
+    end
+
+    test "Start next goal acknowledges the run and opens New goal", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      {:ok, goal} = Goals.update_goal(goal, %{status: "completed"})
+      run = goal_run!(company, goal, %{status: :ended, stop_reason: :goal_met, ended_at: now()})
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      result = view |> element(~s(button[phx-click="start_next_goal"])) |> render_click()
+
+      assert {:error, {:live_redirect, %{to: "/goals/new"}}} = result
+      assert %GoalRun{acknowledged_at: %DateTime{}} = Repo.reload!(run)
+      assert Repo.reload!(goal).status == "completed"
+    end
+
+    test "Reopen goal makes the goal active again and opens the prefilled sheet", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      stand_in_stops!()
+      {:ok, goal} = Goals.update_goal(goal, %{status: "completed"})
+
+      run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :goal_met,
+          ended_at: now(),
+          max_agents: 9,
+          max_runs: 123,
+          spend_limit_usd: Decimal.new("40.125"),
+          stop_on: DateTime.add(now(), 4 * 86_400, :second)
+        })
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      reopen = ~s(.next .ink button.pd[phx-click="reopen_goal"])
+      restart = ~s(.next .ink a.pd[href="/goals/#{goal.id}/run?start=1"])
+      stop = run.stop_on |> DateTime.to_date() |> Date.to_iso8601()
+
+      for {control, label} <- [{reopen, "Reopen goal"}, {restart, "Start a new run"}] do
+        view |> element(control, label) |> render_click()
+        assert_patch(view, page_path(goal) <> "?start=1")
+        assert {:ok, %{status: "active"}} = Goals.get_goal(goal.id)
+        assert is_nil(Repo.reload!(run).acknowledged_at)
+        assert has_element?(view, @enabled_start, "Start run")
+
+        for {field, value} <- [
+              {"max_agents", "9"},
+              {"max_runs", "123"},
+              {"spend_limit_usd", "40.125"},
+              {"stop_on", stop}
+            ] do
+          assert has_element?(view, ~s(input[name="run[#{field}]"][value="#{value}"]))
+        end
+
+        assert text(main_doc(view), ~s(section[aria-labelledby="gr-lim-t"] .card-h .meta)) ==
+                 "A new run counts from zero."
+
+        view |> element(".ink a.pd", "Cancel") |> render_click()
+        assert_patch(view, page_path(goal))
+        assert is_nil(Repo.reload!(run).acknowledged_at)
+        assert has_element?(view, ~s([data-run-state="report"]))
+        assert texts(main_doc(view), ".next .ink .conseq li") == ["The goal is active again."]
+        assert text(main_doc(view), ".next .ink .ink-note") == @report_note
+        refute has_element?(view, ~s([phx-click="reopen_goal"]))
+        assert has_element?(view, restart, "Start a new run")
+      end
+    end
+
+    test "Reopen is not blocked by a newer run recorded under another company", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      {:ok, goal} = Goals.update_goal(goal, %{status: "completed"})
+      older = DateTime.add(now(), -300, :second)
+
+      run =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :goal_met,
+          started_at: older,
+          ended_at: DateTime.add(older, 60, :second)
+        })
+
+      unique = System.unique_integer([:positive])
+
+      {:ok, foreign_company} =
+        Companies.create_company(%{name: "Foreign #{unique}", slug: "foreign-reopen-#{unique}"})
+
+      foreign = goal_run!(foreign_company, goal)
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      view |> element(~s(button[phx-click="reopen_goal"]), "Reopen goal") |> render_click()
+
+      assert_patch(view, page_path(goal) <> "?start=1")
+      assert Repo.reload!(goal).status == "active"
+      assert is_nil(Repo.reload!(run).acknowledged_at)
+      assert Repo.reload!(foreign).status == :running
+    end
+
+    test "Reopen leaves a goal that is no longer a mission as it is", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      {:ok, parent} = Goals.create_goal(%{company_id: company.id, title: "Parent mission"})
+      run = goal_run!(company, goal, %{status: :ended, stop_reason: :goal_met, ended_at: now()})
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      # Another tab moves the goal under a parent and completes it.
+      {:ok, moved} =
+        Goals.update_goal(goal, %{
+          parent_id: parent.id,
+          goal_type: :initiative,
+          status: "completed"
+        })
+
+      assert moved.goal_type == :initiative
+
+      assert {:error, {:live_redirect, %{to: to}}} =
+               render_click(view, "reopen_goal", %{"id" => run.id})
+
+      assert to == "/goals/#{goal.id}"
+      assert Repo.reload!(goal).status == "completed"
+      assert is_nil(Repo.reload!(run).acknowledged_at)
+    end
+
+    test "Reopen reloads without changing a goal whose report was closed in another tab", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      {:ok, goal} = Goals.update_goal(goal, %{status: "completed"})
+      run = goal_run!(company, goal, %{status: :ended, stop_reason: :goal_met, ended_at: now()})
+      {:ok, view, _html} = live(conn, page_path(goal))
+      button = element(view, ~s(button[phx-click="reopen_goal"]), "Reopen goal")
+
+      # No broadcast: the mounted report still offers its original action.
+      closed_at = now()
+      run |> Ecto.Changeset.change(acknowledged_at: closed_at) |> Repo.update!()
+      assert {:error, {:live_redirect, %{to: to}}} = render_click(button)
+      assert to == "/goals/#{goal.id}"
+      assert Repo.reload!(goal).status == "completed"
+      assert Repo.reload!(run).acknowledged_at == closed_at
+    end
+
+    test "Reopen uses the current goal when another tab has completed it again", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      run = goal_run!(company, goal, %{status: :ended, stop_reason: :goal_met, ended_at: now()})
+      {:ok, view, _html} = live(conn, page_path(goal) <> "?from=/inbox")
+      assert has_element?(view, ~s([data-run-state="report"]))
+      assert has_element?(view, ".next .ink a.pd", "Start a new run")
+
+      {:ok, closed} = Goals.update_goal(goal, %{status: "completed"})
+      assert closed.status == "completed"
+      render_click(view, "reopen_goal", %{"id" => run.id})
+      # The sheet keeps where the owner came from.
+      assert_patch(view, page_path(goal) <> "?start=1&from=%2Finbox")
+      assert Repo.reload!(goal).status == "active"
+      assert is_nil(Repo.reload!(run).acknowledged_at)
+
+      assert text(main_doc(view), ~s(section[aria-labelledby="gr-lim-t"] .card-h .meta)) ==
+               "A new run counts from zero."
+    end
+
+    test "completed and cancelled stopped goals reopen before the unchanged launch sheet", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      stand_in_stops!()
+
+      for status <- ["completed", "cancelled"] do
+        {:ok, closed} = Goals.update_goal(Repo.reload!(goal), %{status: status})
+
+        run =
+          goal_run!(company, closed, %{
+            status: :ended,
+            stop_reason: :owner_stopped,
+            ended_at: now(),
+            max_agents: 9,
+            max_runs: 123,
+            spend_limit_usd: Decimal.new("40.125"),
+            stop_on: DateTime.add(now(), 4 * 86_400, :second)
+          })
+
+        {:ok, view, _html} = live(conn, page_path(goal))
+
+        assert_r3_page(main_doc(view),
+          page: "goal-run",
+          h1: goal.title,
+          kind: :deep,
+          parent: "Goals",
+          primaries: 1
+        )
+
+        assert has_element?(
+                 view,
+                 ~s(.next .ink button.pw[phx-click="reopen_goal"]),
+                 "Reopen goal and start a new run"
+               )
+
+        refute has_element?(view, ".next .ink a.pw")
+        view |> element(~s(button[phx-click="reopen_goal"])) |> render_click()
+
+        assert_patch(view, page_path(goal) <> "?start=1")
+        assert Repo.reload!(goal).status == "active"
+        assert is_nil(Repo.reload!(run).acknowledged_at)
+        assert has_element?(view, @enabled_start, "Start run")
+        stop = run.stop_on |> DateTime.to_date() |> Date.to_iso8601()
+
+        for {field, value} <- [
+              {"max_agents", "9"},
+              {"max_runs", "123"},
+              {"spend_limit_usd", "40.125"},
+              {"stop_on", stop}
+            ] do
+          assert has_element?(view, ~s(input[name="run[#{field}]"][value="#{value}"]))
+        end
+
+        view |> element(".ink a.pd", "Cancel") |> render_click()
+        assert_patch(view, page_path(goal))
+        assert is_nil(Repo.reload!(run).acknowledged_at)
+        assert has_element?(view, ~s([data-run-state="report"]))
+        assert text(main_doc(view), ".next .nt") == "Choose what happens next"
+        Repo.delete!(run)
+      end
+    end
+
+    test "a member's direct reopen event cannot change the goal or acknowledge the run", %{
+      company: company,
+      goal: goal
+    } do
+      {:ok, member} =
+        Users.create_user(%{
+          email: "reopen-member-#{System.unique_integer([:positive])}@example.com",
+          name: "Member",
+          password: "password1234"
+        })
+
+      {:ok, _} =
+        Companies.create_membership(%{
+          user_id: member.id,
+          company_id: company.id,
+          role: "member",
+          is_board_member: false
+        })
+
+      conn = conn_for(member, company)
+      denied = "Only owners, admins, or board members can control runtime."
+
+      for {status, reason, events} <- [
+            {"completed", :goal_met, ["reopen_goal", "close_report", "start_next_goal"]},
+            {"active", :owner_stopped, ["end_hands_off"]}
+          ] do
+        {:ok, goal} = Goals.update_goal(Repo.reload!(goal), %{status: status})
+        run = goal_run!(company, goal, %{status: :ended, stop_reason: reason, ended_at: now()})
+
+        for event <- events do
+          {:ok, view, _html} = live(conn, page_path(goal))
+          refute has_element?(view, ".flash-msg.err")
+          render_click(view, event, %{"id" => run.id})
+          doc = main_doc(view)
+          assert texts(doc, ".flash-msg.err") == [denied]
+          assert text(doc, ~s([data-run-state="report"] .flash-msg.err)) == denied
+          assert Repo.reload!(goal).status == status
+          assert is_nil(Repo.reload!(run).acknowledged_at)
+        end
+
+        Repo.delete!(run)
+      end
+    end
+
+    test "a refusal on the report does not stay on a later click", %{
+      company: company,
+      goal: goal
+    } do
+      {:ok, member} =
+        Users.create_user(%{
+          email: "report-member-#{System.unique_integer([:positive])}@example.com",
+          name: "Member",
+          password: "password1234"
+        })
+
+      {:ok, membership} =
+        Companies.create_membership(%{
+          user_id: member.id,
+          company_id: company.id,
+          role: "member",
+          is_board_member: false
+        })
+
+      conn = conn_for(member, company)
+      denied = "Only owners, admins, or board members can control runtime."
+      {:ok, goal} = Goals.update_goal(goal, %{status: "completed"})
+      run = goal_run!(company, goal, %{status: :ended, stop_reason: :goal_met, ended_at: now()})
+
+      [reopening, stale, closing] =
+        for event <- ["reopen_goal", "reopen_goal", "close_report"] do
+          {:ok, view, _html} = live(conn, page_path(goal))
+          render_click(view, event, %{"id" => run.id})
+          assert texts(main_doc(view), ".flash-msg.err") == [denied]
+
+          # A click for another run only reloads, and the refusal goes.
+          render_click(view, event, %{"id" => Ecto.UUID.generate()})
+          refute has_element?(view, ".flash-msg.err")
+          assert has_element?(view, ~s([data-run-state="report"]))
+
+          render_click(view, event, %{"id" => run.id})
+          assert texts(main_doc(view), ".flash-msg.err") == [denied]
+          view
+        end
+
+      {:ok, _board} = Companies.update_membership(membership, %{is_board_member: true})
+
+      # Reopen works now: the sheet opens without the old refusal.
+      render_click(reopening, "reopen_goal", %{"id" => run.id})
+      assert_patch(reopening, page_path(goal) <> "?start=1")
+      refute has_element?(reopening, ".flash-msg.err")
+      assert Repo.reload!(goal).status == "active"
+
+      # The report was closed elsewhere: both clicks only reload, without the old refusal.
+      run |> Ecto.Changeset.change(acknowledged_at: now()) |> Repo.update!()
+
+      for {view, event} <- [{stale, "reopen_goal"}, {closing, "close_report"}] do
+        render_click(view, event, %{"id" => run.id})
+        refute has_element?(view, ~s([data-run-state="report"]))
+        refute has_element?(view, ".flash-msg.err")
+      end
+    end
+
+    test "an acknowledgement for the wrong page, reason or run only reloads", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      for {reason, offered, not_offered} <- [
+            {:goal_met, ["close_report", "start_next_goal"], ["end_hands_off"]},
+            {:owner_stopped, ["end_hands_off"], ["close_report", "start_next_goal"]}
+          ] do
+        run = goal_run!(company, goal, %{status: :ended, stop_reason: reason, ended_at: now()})
+        wrong_id = Ecto.UUID.generate()
+        wrong_reason = Enum.map(not_offered, &{&1, run.id})
+        # Reopen for another run, or from the launch sheet, only reloads too.
+        wrong_run = Enum.map(["reopen_goal" | offered], &{&1, wrong_id})
+        launch = ~s(.head .chips a[href="/goals/#{goal.id}/edit"])
+
+        for {query, marker, events} <- [
+              {"?start=1", launch, Enum.map(["reopen_goal" | offered], &{&1, run.id})},
+              {"", ~s([data-run-state="report"]), wrong_reason ++ wrong_run}
+            ] do
+          {:ok, view, _html} = live(conn, page_path(goal) <> query)
+
+          for {event, id} <- events do
+            # A plain no-op would leave the previous title on this page.
+            title = text(main_doc(view), ".head h1") <> "!"
+            {:ok, _} = Goals.update_goal(Repo.reload!(goal), %{title: title})
+            render_click(view, event, %{"id" => id})
+            assert has_element?(view, marker)
+            assert text(main_doc(view), ".head h1") == title
+            assert is_nil(Repo.reload!(run).acknowledged_at)
+          end
+        end
+
+        stale =
+          for event <- offered do
+            {:ok, view, _html} = live(conn, page_path(goal))
+            assert has_element?(view, ~s([data-run-state="report"]))
+            {view, event}
+          end
+
+        closed_at = now()
+        run |> Ecto.Changeset.change(acknowledged_at: closed_at) |> Repo.update!()
+
+        for {view, event} <- stale do
+          render_click(view, event, %{"id" => run.id})
+          assert has_element?(view, launch, "Edit goal")
+          refute has_element?(view, ~s([data-run-state="report"]))
+          assert Repo.reload!(run).acknowledged_at == closed_at
+        end
+
+        Repo.delete!(run)
+      end
+    end
+
+    test "Close report acknowledges a goal-met run and opens the Goal page", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      {:ok, goal} = Goals.update_goal(goal, %{status: "completed"})
+      run = goal_run!(company, goal, %{status: :ended, stop_reason: :goal_met, ended_at: now()})
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      result = view |> element(~s(a[phx-click="close_report"])) |> render_click()
+
+      assert {:error, {:live_redirect, %{to: to}}} = result
+      assert to == "/goals/#{goal.id}"
+      assert %GoalRun{acknowledged_at: %DateTime{}} = Repo.reload!(run)
+      assert Repo.reload!(goal).status == "completed"
     end
   end
 

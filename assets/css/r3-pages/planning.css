@@ -100,3 +100,119 @@
 @media (prefers-reduced-motion:reduce){
   .cy-r3 :is([data-page="project-form"],[data-page="project"]) .swp-b{transition:none}
 }
+
+/* ================================================================
+   Hands-off run (/goals/:id/run): the launch sheet, the control room and the report
+   ================================================================ */
+/* the deep head: the goal's success criteria keep their line breaks; a status word in the sub line */
+.cy-r3 [data-page="goal-run"] :is(.head,.next .obj){overflow-wrap:anywhere}
+.cy-r3 [data-page="goal-run"] .gr-desc{max-width:72ch;white-space:pre-wrap}
+.cy-r3 [data-page="goal-run"] .stw{display:inline-flex;align-items:center;gap:6px;font-weight:500;vertical-align:top}
+/* checks late: one Stopped line in the head */
+.cy-r3 [data-page="goal-run"] .late{display:flex;align-items:center;gap:6px;font-size:13px;line-height:18px;font-weight:500;color:var(--stopped)}
+
+/* launch sheet: the Limits ledger, one row per limit (the limit, your number, what it means).
+   input/1's .fld is display:contents, so its label, control, help and error sit on the row's grid */
+.cy-r3 [data-page="goal-run"] .ledger{display:flex;flex-direction:column;padding-top:4px}
+.cy-r3 [data-page="goal-run"] :is(.lg-hd,.lgr){display:grid;grid-template-columns:204px 176px minmax(0,1fr);column-gap:16px}
+.cy-r3 [data-page="goal-run"] .lg-hd{padding:8px 12px 2px;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-2)}
+.cy-r3 [data-page="goal-run"] .lgr{position:relative;align-items:center;row-gap:8px;min-height:64px;padding:12px}
+.cy-r3 [data-page="goal-run"] .lgr+.lgr::before{content:"";position:absolute;left:12px;right:12px;top:0;height:1px;background:var(--hair)}
+.cy-r3 [data-page="goal-run"] .lgr>.fld{display:contents}
+.cy-r3 [data-page="goal-run"] .lgr>.fld>label{grid-column:1;grid-row:1;font-size:14px;line-height:20px;font-weight:500;color:var(--ink)}
+.cy-r3 [data-page="goal-run"] .lgr>.fld>:is(input,[data-picker]){grid-column:2;grid-row:1}
+.cy-r3 [data-page="goal-run"] .lgr>.fld>.help{grid-column:3;grid-row:1;font-size:13px;line-height:18px}
+.cy-r3 [data-page="goal-run"] .lgr>.fld>.err{grid-column:2 / 4;grid-row:2}
+.cy-r3 [data-page="goal-run"] .lgr input:not(.sr-only){font:500 15px/1 var(--mono)}
+/* the unit and the $ sit inside the number's pill */
+.cy-r3 [data-page="goal-run"] .lgr>:is(.lg-u,.lg-pre){grid-column:2;grid-row:1;z-index:1;pointer-events:none;color:var(--ink-2)}
+.cy-r3 [data-page="goal-run"] .lgr>.lg-u{justify-self:end;margin-right:16px;font-size:13px}
+.cy-r3 [data-page="goal-run"] .lgr>.lg-pre{justify-self:start;margin-left:16px;font:500 15px/1 var(--mono)}
+.cy-r3 [data-page="goal-run"] .lgr.u input:not(.sr-only){padding-right:64px}
+.cy-r3 [data-page="goal-run"] .lgr.pre input:not(.sr-only){padding-left:30px}
+/* Most agents: the seat marks and the server's line under the number */
+.cy-r3 [data-page="goal-run"] .lgr>.seats{grid-column:2 / 4;grid-row:3;display:flex;flex-wrap:wrap;gap:6px}
+.cy-r3 [data-page="goal-run"] .lgr>.lg-srv{grid-column:2 / 4;grid-row:4}
+.cy-r3 [data-page="goal-run"] .cf .help{flex:1;min-width:0}
+
+/* seat marks, on the sheet and in the room. Page-only .fill: r3.css already owns .on */
+.cy-r3 [data-page="goal-run"] .seat{position:relative;width:40px;height:40px;flex:none;display:grid;place-items:center;border-radius:12px;font-size:12px;font-weight:600;letter-spacing:.02em}
+.cy-r3 [data-page="goal-run"] .seat.fill{background:var(--lift);border:1px solid var(--tile-line);box-shadow:var(--sh-tile);color:var(--ink)}
+.cy-r3 [data-page="goal-run"] .seat.free{border:1px dashed var(--dots-line);color:var(--ink-2)}
+.cy-r3 [data-page="goal-run"] .seat.free::after{content:"";width:6px;height:6px;border-radius:50%;background:var(--tick)}
+
+/* control room head: the goal on the left; the Now capsule and the CEO's latest word on the right */
+.cy-r3 [data-page="goal-run"] .rh{display:grid;grid-template-columns:minmax(0,1fr) 360px;column-gap:24px;align-items:start}
+.cy-r3 [data-page="goal-run"] .rh-l{display:flex;flex-direction:column;gap:14px;min-width:0}
+.cy-r3 [data-page="goal-run"] .rh-r{display:flex;flex-direction:column;gap:10px;min-width:0}
+.cy-r3 [data-page="goal-run"] .upd{padding-left:12px;border-left:2px solid var(--tick)}
+.cy-r3 [data-page="goal-run"] .upd blockquote{font-size:13px;line-height:18px;color:var(--ink)}
+.cy-r3 [data-page="goal-run"] .upd figcaption{margin-top:2px;font-size:12px;line-height:16px;color:var(--ink-2)}
+/* two columns under the head, and under the report's Next step */
+.cy-r3 [data-page="goal-run"] .cr{display:grid;grid-template-columns:minmax(0,1fr) 400px;gap:16px;align-items:start}
+.cy-r3 [data-page="goal-run"] .cr-c{display:flex;flex-direction:column;gap:16px;min-width:0}
+
+/* Seats band: one mark per seat with its status glyph, the name and one word */
+.cy-r3 [data-page="goal-run"] .seatrow{display:grid;grid-template-columns:repeat(auto-fill,minmax(64px,1fr));gap:12px 8px;padding:12px 8px 6px}
+.cy-r3 [data-page="goal-run"] .seatrow>li{display:flex;flex-direction:column;align-items:center;gap:8px;min-width:0}
+.cy-r3 [data-page="goal-run"] .seat .bd{position:absolute;right:-5px;bottom:-5px;width:18px;height:18px;border-radius:50%;background:var(--card);box-shadow:0 0 0 1px var(--tile-line);display:grid;place-items:center}
+.cy-r3 [data-page="goal-run"] .st-t{display:flex;flex-direction:column;align-items:center;max-width:100%;font-size:12px;line-height:16px;white-space:nowrap}
+.cy-r3 [data-page="goal-run"] .st-t b{max-width:100%;overflow:hidden;text-overflow:ellipsis;font-weight:500;color:var(--ink)}
+.cy-r3 [data-page="goal-run"] .st-t .s{max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:center;color:var(--ink-2)}
+.cy-r3 [data-page="goal-run"] .st-t .s.c-work{color:var(--working)}
+.cy-r3 [data-page="goal-run"] .st-t .s.c-stop{color:var(--stopped)}
+.cy-r3 [data-page="goal-run"] .st-t .s.c-wait{color:var(--waiting)}
+
+/* Agents band: the All N disclosure is for phones only */
+.cy-r3 [data-page="goal-run"] .ags-all{display:none}
+
+/* Limits band: a small meter per limit with no 80% mark; then the two quiet lines */
+.cy-r3 [data-page="goal-run"] .lms .tk{height:12px;margin:2px 0;background:linear-gradient(90deg,var(--tick) 0 1.5px,transparent 1.5px) 0 0/calc(100% / 60) 100% repeat-x}
+.cy-r3 [data-page="goal-run"] .lms .tk-fill{background-image:linear-gradient(90deg,var(--ink) 0 1.5px,transparent 1.5px)}
+.cy-r3 [data-page="goal-run"] .lms :is(.tk-warn,.tk-legend){display:none}
+.cy-r3 [data-page="goal-run"] .lms .tk::after{content:"";position:absolute;right:0;top:-3px;bottom:-3px;width:2px;border-radius:1px;background:var(--ink-2)}
+.cy-r3 [data-page="goal-run"] :is(.lm-q,.srv){margin:2px 4px 0;padding:10px 8px;border-top:1px solid var(--hair);font-size:13px;line-height:20px;color:var(--ink-2)}
+.cy-r3 [data-page="goal-run"] .srv{display:flex;align-items:center;gap:8px}
+
+/* Work band: the held-items line sits on the rows' inset */
+.cy-r3 [data-page="goal-run"] .gr-held{padding:4px 12px 10px}
+
+/* Left open and Dropped: dense rows */
+.cy-r3 [data-page="goal-run"] :is(.opn,.drp) .row{min-height:48px;padding:6px 12px}
+/* The inactive-goal primary is longer than the shared single-line pill. */
+.cy-r3 [data-page="goal-run"] .ink-f:has(.pw[phx-click="reopen_goal"]){flex-wrap:wrap}
+.cy-r3 [data-page="goal-run"] .pw[phx-click="reopen_goal"]{flex:1 1 100%;min-width:0;height:auto;min-height:44px;white-space:normal;line-height:20px;padding-top:10px;padding-bottom:10px}
+
+/* ---------- 1024 ---------- */
+@media (max-width:1180px){
+  .cy-r3 [data-page="goal-run"] :is(.lg-hd,.lgr){grid-template-columns:168px 160px minmax(0,1fr)}
+  .cy-r3 [data-page="goal-run"] :is(.rh,.cr){grid-template-columns:minmax(0,1fr)}
+  .cy-r3 [data-page="goal-run"] .rh{row-gap:14px}
+}
+
+/* ---------- phone ---------- */
+@media (max-width:640px){
+  /* the ledger stacks: the limit, the number, what it means */
+  .cy-r3 [data-page="goal-run"] .lg-hd{display:none}
+  .cy-r3 [data-page="goal-run"] .lgr{grid-template-columns:minmax(0,1fr);padding:12px 4px}
+  .cy-r3 [data-page="goal-run"] .lgr>.fld>:is(input,[data-picker]),.cy-r3 [data-page="goal-run"] .lgr>:is(.lg-u,.lg-pre){grid-column:1;grid-row:2}
+  .cy-r3 [data-page="goal-run"] .lgr>.fld>.help{grid-column:1;grid-row:3}
+  .cy-r3 [data-page="goal-run"] .lgr>.fld>.err{grid-column:1;grid-row:4}
+  .cy-r3 [data-page="goal-run"] .lgr>.seats{grid-column:1;grid-row:5}
+  .cy-r3 [data-page="goal-run"] .lgr>.lg-srv{grid-column:1;grid-row:6}
+  /* iOS zooms into a field under 16 px (r3.css B13) */
+  .cy-r3 [data-page="goal-run"] .lgr input:not(.sr-only){font-size:16px}
+  /* the head's two pills are 44 px targets */
+  .cy-r3 [data-page="goal-run"] .head .chips .pl{height:44px;padding:0 16px}
+  /* N3: fixed-size marks on one scrollable row; names and statuses remain accessible */
+  .cy-r3 [data-page="goal-run"] .seatrow{display:flex;gap:8px;padding:12px 8px 8px;overflow-x:auto}
+  .cy-r3 [data-page="goal-run"] .seatrow>li{position:relative;flex:none}
+  .cy-r3 [data-page="goal-run"] .seatrow .st-t{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+  /* a row's status stays at its end and its title wraps, as on the other planning pages */
+  .cy-r3 [data-page="goal-run"] .lrow>.row-main{flex-basis:0}
+  /* Agents: the working rows; the rest open under All N */
+  .cy-r3 [data-page="goal-run"] .ags-all{display:block}
+  .cy-r3 [data-page="goal-run"] .ags-all>summary{display:inline-flex;align-items:center;min-height:44px}
+  .cy-r3 [data-page="goal-run"] .ags-all[open] .ico{transform:rotate(180deg)}
+  .cy-r3 [data-page="goal-run"] .ags-card:not(:has(.ags-all[open])) .ags>[data-working="false"]{display:none}
+}
