@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 INSTALLER="$ROOT/install.sh"
-TMP_DIR=$(mktemp -d)
+TMP_DIR=$(mktemp -d "${HOME:?}/.cympho-install-safety.XXXXXX")
 TMP_DIR=$(cd "$TMP_DIR" && pwd -P)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -1054,7 +1054,7 @@ printf 'disabled\n' > "$CADDY_ENABLE_STATE_FILE"
 printf 'inactive\n' > "$CADDY_ACTIVE_STATE_FILE"
 
 file_mode() {
-    stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1"
+    stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
 }
 
 cat > "$CADDYFILE" <<'EOF_CADDY'
