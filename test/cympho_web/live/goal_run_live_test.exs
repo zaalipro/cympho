@@ -355,6 +355,10 @@ defmodule CymphoWeb.GoalRunLiveTest do
         assert length(filled) == seats
         assert length(filled) + length(free) == min(total, 50)
         assert Floki.attribute(free, "title") == List.duplicate("Free seat", length(free))
+        # A screen reader hears who sits in each seat; the initials are decoration.
+        assert texts(doc, list <> " > li.seat > .sr") == Floki.attribute(filled ++ free, "title")
+        assert length(Floki.find(doc, list <> " > li.seat.fill > [aria-hidden=true]")) == seats
+        assert Floki.find(doc, list <> " > li.seat.free > [aria-hidden]") == []
         titles = Floki.attribute(filled, "title")
         assert "#{cto.name}, CTO" in titles
         for i <- 1..3, do: refute("Temp seat #{i}, Engineer" in titles)
@@ -1068,6 +1072,17 @@ defmodule CymphoWeb.GoalRunLiveTest do
       assert GoalRuns.latest_run(goal.id) == nil
     end
 
+    test "Start on a goal deleted after the sheet opened goes to Goals", %{conn: conn, goal: goal} do
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert has_element?(view, @enabled_start, "Start run")
+
+      Repo.delete!(goal)
+      view |> form("#goal-run-form") |> render_submit()
+      flash = assert_redirect(view, "/goals")
+      assert flash["error"] == "Goal not found"
+    end
+
     test "Start opens the room if another tab already started this goal", %{
       conn: conn,
       company: company,
@@ -1430,7 +1445,6 @@ defmodule CymphoWeb.GoalRunLiveTest do
     end
 
     test "a refusal reloads the room and does not outlive a click that works", %{
-      user: owner,
       company: company,
       goal: goal
     } do
@@ -1452,8 +1466,9 @@ defmodule CymphoWeb.GoalRunLiveTest do
         })
 
       {:ok, view, _html} = live(conn_for(member, company), page_path(goal))
-      # The owner pauses the run elsewhere; this page still shows Pause run.
-      {:ok, _paused} = GoalRuns.pause(run, owner)
+      # The run is paused elsewhere; this page still shows Pause run. Written to the row with
+      # no broadcast: a published Pause would also redraw this page a second later.
+      run |> Ecto.Changeset.change(status: :paused, paused_at: now()) |> Repo.update!()
       view |> element(~s(button[phx-click="pause_run"])) |> render_click()
 
       doc = main_doc(view)
@@ -3493,6 +3508,40 @@ defmodule CymphoWeb.GoalRunLiveTest do
 
         Repo.delete!(run)
       end
+    end
+
+    test "a Start that arrives while the report is showing starts nothing", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      # Ended in an earlier second: the domain's same-second refusal must not be what stops it.
+      ended = DateTime.add(now(), -30, :second)
+
+      %{id: run_id} =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :owner_stopped,
+          started_at: DateTime.add(ended, -60, :second),
+          ended_at: ended
+        })
+
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal))
+      assert has_element?(view, ~s([data-run-state="report"]))
+
+      render_hook(view, "start_run", %{
+        "run" => %{
+          "max_agents" => "#{GoalRuns.seats_filled(company.id) + 1}",
+          "spend_limit_usd" => "50",
+          "stop_on" => Date.utc_today() |> Date.add(10) |> Date.to_iso8601(),
+          "max_runs" => "60"
+        }
+      })
+
+      assert has_element?(view, ~s([data-run-state="report"]))
+      assert %GoalRun{id: ^run_id, acknowledged_at: nil} = GoalRuns.latest_run(goal.id)
+      assert GoalRuns.active_run(company.id) == nil
     end
 
     test "Close report acknowledges a goal-met run and opens the Goal page", %{

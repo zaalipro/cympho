@@ -108,7 +108,7 @@
    Hands-off run (/goals/:id/run): the launch sheet, the control room and the report
    ================================================================ */
 /* the deep head: the goal's success criteria keep their line breaks; a status word in the sub line */
-.cy-r3 [data-page="goal-run"] :is(.head,.next .obj){overflow-wrap:anywhere}
+.cy-r3 [data-page="goal-run"] :is(.head,.next .obj,.lrow .row-main){overflow-wrap:anywhere}
 .cy-r3 [data-page="goal-run"] .gr-desc{max-width:72ch;white-space:pre-wrap}
 .cy-r3 [data-page="goal-run"] .stw{display:inline-flex;align-items:center;gap:6px;font-weight:500;vertical-align:top}
 /* checks late: one Stopped line in the head */
@@ -193,8 +193,8 @@
   .cy-r3 [data-page="goal-run"] .rh{row-gap:14px}
 }
 
-/* ---------- phone ---------- */
-@media (max-width:640px){
+/* ---------- under 900: beside the rail the ledger's third column has no room left ---------- */
+@media (max-width:900px){
   /* the ledger stacks: the limit, the number, what it means */
   .cy-r3 [data-page="goal-run"] .lg-hd{display:none}
   .cy-r3 [data-page="goal-run"] .lgr{grid-template-columns:minmax(0,1fr);padding:12px 4px}
@@ -203,6 +203,10 @@
   .cy-r3 [data-page="goal-run"] .lgr>.fld>.err{grid-column:1;grid-row:4}
   .cy-r3 [data-page="goal-run"] .lgr>.seats{grid-column:1;grid-row:5}
   .cy-r3 [data-page="goal-run"] .lgr>.lg-srv{grid-column:1;grid-row:6}
+}
+
+/* ---------- phone ---------- */
+@media (max-width:640px){
   /* iOS zooms into a field under 16 px (r3.css B13) */
   .cy-r3 [data-page="goal-run"] .lgr input:not(.sr-only){font-size:16px}
   /* the head's two pills are 44 px targets */

@@ -114,8 +114,9 @@ defmodule CymphoWeb.GoalLive.Run do
       {:ok, _run} ->
         {:noreply, push_patch(socket, to: run_path(goal, from, false))}
 
+      # The goal may be gone by now: the reload tells a deleted goal from an inactive mission.
       {:error, :not_active_mission} ->
-        {:noreply, not_active_mission(socket, goal)}
+        {:noreply, load(socket)}
 
       {:error, {:run_open, open}} when open.goal_id == goal.id ->
         {:noreply, load(socket)}
@@ -1156,7 +1157,8 @@ defmodule CymphoWeb.GoalLive.Run do
             <span class="lg-u" aria-hidden="true">seats</span>
             <ul class="seats" aria-label={@view.seats_label}>
               <li :for={mark <- @view.seat_marks} class={["seat", mark.kind]} title={mark.title}>
-                {mark.initials}
+                <span :if={mark.initials} aria-hidden="true">{mark.initials}</span>
+                <span class="sr">{mark.title}</span>
               </li>
             </ul>
             <p :if={@view.server_help} class="help lg-srv">{@view.server_help}</p>
