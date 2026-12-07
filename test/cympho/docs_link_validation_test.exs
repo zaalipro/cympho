@@ -104,6 +104,8 @@ defmodule Cympho.DocsLinkValidationTest do
 
     test "all referenced repository file paths in docs exist on disk" do
       code_path_regex = ~r/`((?:lib|test|config|priv|scripts)\/[a-zA-Z0-9_\/.-]+)`/
+      # Local attachment storage creates this at runtime; a fresh checkout lacks it.
+      runtime_paths = ["priv/static/uploads"]
 
       missing_paths =
         Enum.flat_map(@target_docs, fn file ->
@@ -119,7 +121,7 @@ defmodule Cympho.DocsLinkValidationTest do
 
             resolved = Path.expand(clean_path, @repo_root)
 
-            if File.exists?(resolved) do
+            if clean_path in runtime_paths or File.exists?(resolved) do
               []
             else
               [{Path.relative_to(file, @repo_root), clean_path}]

@@ -3513,6 +3513,7 @@ defmodule CymphoWeb.AgentLiveTest do
     end
 
     test "the Advanced links back to this agent keep the origin too", %{conn: conn, nw: nw} do
+      stub_codex_on_path!()
       mira = nw.agents["Mira"]
       base = "/agents/#{mira.id}"
       {:ok, _revision} = Agents.create_config_revision(mira, %{source: "prompt_tuning"})
@@ -3724,6 +3725,7 @@ defmodule CymphoWeb.AgentLiveTest do
       conn: conn,
       nw: nw
     } do
+      stub_codex_on_path!()
       mira = nw.agents["Mira"]
       {:ok, view, html} = live(conn, "/agents/#{mira.id}")
       doc = r3_doc(view)
@@ -3971,5 +3973,23 @@ defmodule CymphoWeb.AgentLiveTest do
       cost: r3_text(card, ".ac-c"),
       for_you: r3_text(card, ".fy")
     }
+  end
+
+  # Mira runs on Codex and the page asks the host for a `codex` binary (Show's
+  # command_available?/2): without one she reads Command not found. A stub on
+  # PATH keeps these tests off the host's installed CLIs.
+  defp stub_codex_on_path! do
+    dir = Path.join(System.tmp_dir!(), "agent-live-codex-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+    codex = Path.join(dir, "codex")
+    File.write!(codex, "#!/bin/sh\nexit 0\n")
+    File.chmod!(codex, 0o755)
+    original_path = System.get_env("PATH")
+    System.put_env("PATH", "#{dir}:#{original_path}")
+
+    on_exit(fn ->
+      System.put_env("PATH", original_path)
+      File.rm_rf!(dir)
+    end)
   end
 end
