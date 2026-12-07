@@ -54,6 +54,9 @@
    ================================================================ */
 .cy-r3 [data-page="goals"] .gl-link{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;padding:6px 0 4px}
 .cy-r3 [data-page="goals"] .gl-link .fld{flex:1 1 240px}
+/* a long unbroken title or description wraps instead of widening the page */
+.cy-r3 :is([data-page="goal"],[data-page="goal-form"]) .head{overflow-wrap:anywhere}
+.cy-r3 [data-page="goals"] .lrow .rt2{overflow-wrap:anywhere}
 .cy-r3 [data-page="goal"] .gl-desc{max-width:72ch;white-space:pre-wrap}
 .cy-r3 [data-page="goal"] .gl-gh{padding:6px 10px 0}
 
