@@ -249,15 +249,18 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
     Application.put_env(:cympho, :orchestrator, Keyword.put(original, :enabled, true))
     on_exit(fn -> Application.put_env(:cympho, :orchestrator, original) end)
 
-    # An agent hired before the built-in profile carried pricing, with a
-    # command that exists so the refusal is the only blocker.
-    agent =
-      codex_agent(
-        "process-codex"
-        |> RuntimeProfiles.config()
-        |> Map.delete("pricing")
-        |> Map.put("command", fake_cli!("codex"))
-      )
+    # A named profile saves the bare command, so both renders must find our fake codex.
+    bin_dir = Path.dirname(fake_cli!("codex"))
+    original_path = System.get_env("PATH")
+
+    on_exit(fn ->
+      if original_path, do: System.put_env("PATH", original_path), else: System.delete_env("PATH")
+    end)
+
+    System.put_env("PATH", Enum.join([bin_dir | List.wrap(original_path)], ":"))
+
+    # An agent hired before the built-in profile carried pricing.
+    agent = codex_agent(Map.delete(RuntimeProfiles.config("process-codex"), "pricing"))
 
     ready = "is set up and ready to run."
     refused = "A spending limit stops"
