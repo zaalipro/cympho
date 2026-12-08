@@ -3,7 +3,7 @@
 # Runs on every push to main and on every pull request. The main job caches
 # dependencies, checks formatting, compiles with warnings-as-errors, and runs
 # the full suite; a separate Docker job verifies the shipped image topology and
-# readiness contract.
+# readiness contract. A sandbox probe checks the packaged Linux isolation setup.
 #
 # Tool versions are pinned to match .tool-versions:
 #   elixir 1.19.5-otp-28
@@ -40,6 +40,51 @@ jobs:
 
       - name: Build image and verify orphan reaping
         run: scripts/docker-build-test.sh
+
+  isolation-probe:
+    name: Sandbox mechanism probe
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install packaged bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+
+      - name: Check kernel and packaged AppArmor policy
+        id: sandbox-policy
+        run: |
+          /usr/bin/bwrap --version
+          uname -r
+          for key in kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone; do
+            if [ -e "/proc/sys/${key//.//}" ]; then
+              sudo sysctl "$key"
+            fi
+          done
+          if [ ! -f /etc/apparmor.d/bwrap-userns-restrict ]; then
+            printf 'FAIL: packaged bubblewrap AppArmor policy is missing\n' >&2
+            exit 1
+          fi
+          if ! profiles=$(sudo aa-status); then
+            printf 'FAIL: could not read loaded AppArmor profiles\n' >&2
+            exit 1
+          fi
+          if ! grep -Eq '^[[:blank:]]+(/usr/bin/bwrap|bwrap(-userns-restrict)?)[[:blank:]]*$' <<< "$profiles"; then
+            printf 'FAIL: bubblewrap AppArmor profile is not listed as loaded\n' >&2
+            exit 1
+          fi
+
+      - name: Run sandbox mechanism probe
+        run: bash scripts/isolation_probe.sh
+
+      # Runs even when the plain run failed, so one CI run reports both modes.
+      - name: Run sandbox mechanism probe with no new privileges
+        if: ${{ !cancelled() && steps.sandbox-policy.outcome == 'success' }}
+        run: setpriv --no-new-privs bash scripts/isolation_probe.sh
 
   test:
     name: Format, compile & test
