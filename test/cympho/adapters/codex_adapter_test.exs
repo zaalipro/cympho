@@ -778,6 +778,229 @@ defmodule Cympho.Adapters.CodexAdapterTest do
     )
   end
 
+  for {mode, git_transport?} <- [
+        {:standard, false},
+        {:standard, true},
+        {:planning, false},
+        {:ask, true}
+      ] do
+    test "preserves complete bubblewrap argv in #{mode} mode with Git transport #{git_transport?}" do
+      mode = unquote(mode)
+      git_transport? = unquote(git_transport?)
+
+      with_fake_codex(~S(printf '%s\n' '{"result":"ARGV_CAPTURED"}'), true, fn dir ->
+        workspace = Path.join(dir, "work space")
+        File.mkdir!(workspace)
+        assert {real_workspace, 0} = System.cmd("/bin/sh", ["-c", "pwd -P"], cd: workspace)
+        real_workspace = String.trim_trailing(real_workspace, "\n")
+
+        with_git_transport(dir, git_transport?, fn ->
+          session_id =
+            CodexAdapter.run(Map.put(@issue, :work_mode, mode), "agent-1", self(),
+              config: %{
+                "base_url" => "https://127.0.0.1:1/v1",
+                "api_key" => "test-only-provider-key",
+                "model" => "test-model",
+                "timeout" => 5_000
+              },
+              budgeted_prompt: "Capture argv.",
+              env: %{"CYMPHO_RUN_ID" => "run with spaces"},
+              cwd: workspace
+            )
+
+          assert_receive {:session_started, ^session_id}, 3_000
+          assert_receive {:turn_completed, ^session_id, %{"result" => "ARGV_CAPTURED"}}, 6_000
+
+          {"", argv} =
+            dir
+            |> Path.join("bwrap.argv")
+            |> File.read!()
+            |> :binary.split(<<0>>, [:global])
+            |> List.pop_at(-1)
+
+          assert normalize_bwrap_argv(argv) ==
+                   expected_bwrap_argv(dir, real_workspace, mode, git_transport?)
+        end)
+      end)
+    end
+  end
+
+  defp with_git_transport(dir, enabled?, fun) do
+    socket_path = Path.join(dir, "ssh.sock")
+    known_hosts = Path.join(dir, "known_hosts")
+    ssh_var = "CYMPHO_CODEX_SSH_AUTH_SOCK"
+    hosts_var = "CYMPHO_CODEX_KNOWN_HOSTS"
+    original = [{ssh_var, System.get_env(ssh_var)}, {hosts_var, System.get_env(hosts_var)}]
+
+    socket =
+      if enabled? do
+        assert {:ok, socket} = :socket.open(:local, :stream)
+        assert :ok = :socket.bind(socket, %{family: :local, path: socket_path})
+        File.write!(known_hosts, "# Test known hosts\n")
+        socket
+      end
+
+    try do
+      if enabled? do
+        System.put_env([{ssh_var, socket_path}, {hosts_var, known_hosts}])
+      else
+        System.delete_env(ssh_var)
+        System.delete_env(hosts_var)
+      end
+
+      fun.()
+    after
+      if socket, do: :socket.close(socket)
+
+      Enum.each(original, fn
+        {key, nil} -> System.delete_env(key)
+        {key, value} -> System.put_env(key, value)
+      end)
+    end
+  end
+
+  defp normalize_bwrap_argv(argv) do
+    {before, ["CYMPHO_PROVIDER_CAPABILITY", capability | after_capability]} =
+      Enum.split_while(argv, &(&1 != "CYMPHO_PROVIDER_CAPABILITY"))
+
+    assert List.last(before) == "--setenv"
+    assert capability != ""
+
+    {before_provider, [provider | after_provider]} =
+      Enum.split_while(
+        after_capability,
+        &(not String.starts_with?(&1, "model_providers.cympho_runtime="))
+      )
+
+    port_pattern = ~r|(?<=base_url="http://127\.0\.0\.1:)[0-9]+(?=/v1")|
+    assert [port] = Regex.run(port_pattern, provider)
+    assert port != ""
+    provider = Regex.replace(port_pattern, provider, "<port>", global: false)
+
+    before ++
+      ["CYMPHO_PROVIDER_CAPABILITY", "<capability>"] ++
+      before_provider ++ [provider | after_provider]
+  end
+
+  defp expected_bwrap_argv(dir, workspace, mode, git_transport?) do
+    {ssh_command, ssh_env, git_mounts} =
+      if git_transport? do
+        {
+          [
+            {"GIT_SSH_COMMAND",
+             "/usr/bin/ssh -F /dev/null -o IdentityAgent=/run/cympho/ssh-agent.sock -o UserKnownHostsFile=/run/cympho/known_hosts -o StrictHostKeyChecking=yes"}
+          ],
+          [{"SSH_AUTH_SOCK", "/run/cympho/ssh-agent.sock"}],
+          [
+            "--bind",
+            Path.join(Path.dirname(workspace), "ssh.sock"),
+            "/run/cympho/ssh-agent.sock",
+            "--ro-bind",
+            Path.join(Path.dirname(workspace), "known_hosts"),
+            "/run/cympho/known_hosts"
+          ]
+        }
+      else
+        {[], [], []}
+      end
+
+    env =
+      [
+        {"AGENT_HOME", "/workspace"},
+        {"CODEX_HOME", "/home/codex/.codex"},
+        {"CYMPHO_PROVIDER_CAPABILITY", "<capability>"},
+        {"CYMPHO_RUN_ID", "run with spaces"},
+        {"CYMPHO_WORKSPACE", "/workspace"},
+        {"GIT_ALLOW_PROTOCOL", "https:ssh"},
+        {"GIT_AUTHOR_EMAIL", "cympho@llmotions.com"},
+        {"GIT_AUTHOR_NAME", "Cympho Agent"},
+        {"GIT_COMMITTER_EMAIL", "cympho@llmotions.com"},
+        {"GIT_COMMITTER_NAME", "Cympho Agent"},
+        {"GIT_CONFIG_COUNT", "2"},
+        {"GIT_CONFIG_GLOBAL", "/dev/null"},
+        {"GIT_CONFIG_KEY_0", "credential.helper"},
+        {"GIT_CONFIG_KEY_1", "protocol.ext.allow"},
+        {"GIT_CONFIG_NOSYSTEM", "1"},
+        {"GIT_CONFIG_VALUE_0", ""},
+        {"GIT_CONFIG_VALUE_1", "never"},
+        {"GIT_PROTOCOL_FROM_USER", "0"}
+      ] ++
+        ssh_command ++
+        [
+          {"GIT_TERMINAL_PROMPT", "0"},
+          {"HOME", "/home/codex"},
+          {"LANG", "C.UTF-8"},
+          {"LC_ALL", "C.UTF-8"},
+          {"LOGNAME", "cympho"},
+          {"PATH", "/usr/local/bin:/usr/bin:/bin"},
+          {"SHELL", "/bin/sh"}
+        ] ++ ssh_env ++ [{"TERM", "dumb"}, {"TMPDIR", "/tmp"}, {"USER", "cympho"}]
+
+    shell_set =
+      for {key, value} <- env, key != "CYMPHO_PROVIDER_CAPABILITY" do
+        ~s("#{key}"="#{value}")
+      end
+      |> Enum.join(",")
+
+    usr_links =
+      for name <- ["bin", "sbin", "lib", "lib64"], File.dir?("/usr/#{name}") do
+        ["--symlink", "usr/#{name}", "/#{name}"]
+      end
+
+    etc_paths = ~w(/etc/resolv.conf /etc/hosts /etc/nsswitch.conf /etc/passwd /etc/group
+                   /etc/ssl/certs /etc/ssl/openssl.cnf /etc/ld.so.cache /etc/localtime)
+    etc_binds = for path <- etc_paths, File.exists?(path), do: ["--ro-bind", path, path]
+
+    {bind, default_permissions, profile} =
+      if mode == :standard do
+        {"--bind", ~s(default_permissions="cympho_restricted_workspace"),
+         ~s(permissions.cympho_restricted_workspace={extends=":workspace",filesystem={":workspace_roots"={".git"="deny"},"/proc"="deny"},network={enabled=false}})}
+      else
+        {"--ro-bind", ~s(default_permissions="cympho_read_only_workspace"),
+         ~s(permissions.cympho_read_only_workspace={extends=":read-only",filesystem={":workspace_roots"={".git"="deny"},"/proc"="deny"},network={enabled=false}})}
+      end
+
+    ~w(--die-with-parent --new-session --unshare-user --unshare-ipc --unshare-pid --unshare-uts
+       --unshare-cgroup-try --share-net --cap-drop ALL --clearenv) ++
+      Enum.flat_map(env, fn {key, value} -> ["--setenv", key, value] end) ++
+      ~w(--ro-bind /usr /usr) ++
+      List.flatten(usr_links) ++
+      ~w(--dev /dev --tmpfs /tmp --tmpfs /home --dir /home/codex --dir /home/codex/.codex
+         --tmpfs /run --dir /run/cympho --proc /proc --dir /etc --dir /etc/ssl) ++
+      List.flatten(etc_binds) ++
+      ["--dir", "/workspace", bind, workspace, "/workspace"] ++
+      git_mounts ++
+      [
+        "--chdir",
+        "/workspace",
+        "--",
+        Path.join(dir, "codex"),
+        "exec",
+        "--ignore-user-config",
+        "-c",
+        ~s(model_provider="cympho_runtime"),
+        "-c",
+        ~s(model_providers.cympho_runtime={name="Cympho runtime",base_url="http://127.0.0.1:<port>/v1",wire_api="responses",auth={command="/usr/bin/printenv",args=["CYMPHO_PROVIDER_CAPABILITY"],timeout_ms=5000,refresh_interval_ms=0,cwd="/workspace"}}),
+        "-c",
+        ~s(shell_environment_policy={inherit="none",ignore_default_excludes=false,experimental_use_profile=false,set={#{shell_set}}}),
+        "-c",
+        ~s(approval_policy="never"),
+        "-c",
+        default_permissions,
+        "-c",
+        profile,
+        "-c",
+        ~s(projects={"/workspace"={trust_level="untrusted"}}),
+        "--model",
+        "test-model",
+        "--skip-git-repo-check",
+        "--color",
+        "never",
+        "--json",
+        "-"
+      ]
+  end
+
   defp trusted_runtime_context(issue, workspace, configured_repo_url) do
     {:ok, fingerprint} = Workspace.repository_fingerprint(configured_repo_url)
 
@@ -801,7 +1024,9 @@ defmodule Cympho.Adapters.CodexAdapterTest do
     assert {_output, 0} = System.cmd("git", ["remote", "add", "origin", origin], cd: workspace)
   end
 
-  defp with_fake_codex(script, fun) do
+  defp with_fake_codex(script, fun), do: with_fake_codex(script, false, fn _dir -> fun.() end)
+
+  defp with_fake_codex(script, capture_argv?, fun) do
     dir = Path.join(System.tmp_dir!(), "cympho-codex-test-#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
     File.ln_s!(System.find_executable("python3"), Path.join(dir, "python3"))
@@ -810,10 +1035,13 @@ defmodule Cympho.Adapters.CodexAdapterTest do
     File.write!(codex_path, "#!/bin/sh\n#{script}\n")
     File.chmod!(codex_path, 0o755)
 
+    capture = if capture_argv?, do: ~S(printf '%s\0' "$@" > "${0%/*}/bwrap.argv"), else: ""
+
     File.write!(
       bwrap_path,
       """
       #!/bin/sh
+      #{capture}
       case " $* " in *" --clearenv "*) ;; *) echo "missing clean bwrap environment"; exit 97 ;; esac
       case " $* " in *" --unshare-pid "*) ;; *) echo "missing private pid namespace"; exit 97 ;; esac
       case " $* " in *" --proc /proc "*) ;; *) echo "missing procfs in private pid namespace"; exit 97 ;; esac
@@ -848,7 +1076,7 @@ defmodule Cympho.Adapters.CodexAdapterTest do
     Application.put_env(:cympho, :openai_api_key, "test-only-provider-key")
 
     try do
-      with_path(dir, fun)
+      with_path(dir, fn -> fun.(dir) end)
     after
       if original_bwrap do
         Application.put_env(:cympho, :codex_bwrap_path, original_bwrap)

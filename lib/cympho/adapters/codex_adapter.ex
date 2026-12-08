@@ -11,7 +11,14 @@ defmodule Cympho.Adapters.CodexAdapter do
   @impl true
   def execution_class, do: :local_process
 
-  alias Cympho.Adapters.{OutputLimit, ProviderFailure, ProviderProxy, RunDeadline, RuntimeTimeout}
+  alias Cympho.Adapters.{
+    Bubblewrap,
+    OutputLimit,
+    ProviderFailure,
+    ProviderProxy,
+    RunDeadline,
+    RuntimeTimeout
+  }
 
   @default_model "o4-mini"
   @model_options [
@@ -25,9 +32,7 @@ defmodule Cympho.Adapters.CodexAdapter do
   ]
   @default_timeout 300_000
   @max_timeout 3_600_000
-  @realpath_executables ["/usr/bin/realpath", "/bin/realpath"]
   @git_executables ["/usr/bin/git", "/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"]
-  @bwrap_executables ["/usr/bin/bwrap", "/bin/bwrap"]
   @sandbox_workspace "/workspace"
   @sandbox_home "/home/codex"
   @provider_capability_env "CYMPHO_PROVIDER_CAPABILITY"
@@ -619,47 +624,26 @@ defmodule Cympho.Adapters.CodexAdapter do
   end
 
   defp find_bwrap_binary do
-    case bwrap_binary() do
+    case Bubblewrap.binary() do
       nil -> raise "bubblewrap binary not found; Codex runs require OS-level containment"
       path -> path
     end
   end
 
-  defp bwrap_binary do
-    configured = Application.get_env(:cympho, :codex_bwrap_path)
-
-    ([configured] ++ @bwrap_executables ++ [System.find_executable("bwrap")])
-    |> Enum.find(fn
-      path when is_binary(path) and path != "" -> File.regular?(path)
-      _path -> false
-    end)
-  end
-
   defp bwrap_args(codex_bin, codex_args, cwd, capability, read_only_work_mode?, opts) do
-    workspace = direct_real_directory!(cwd, "Codex workspace")
+    workspace = Bubblewrap.direct_real_directory!(cwd, "Codex workspace")
     {git_mounts, sandbox_env} = git_transport(opts, workspace)
     sandbox_env = Map.put(sandbox_env, @provider_capability_env, capability)
 
-    [
-      "--die-with-parent",
-      "--new-session",
-      "--unshare-user",
-      "--unshare-ipc",
-      "--unshare-pid",
-      "--unshare-uts",
-      "--unshare-cgroup-try",
-      "--share-net",
-      "--cap-drop",
-      "ALL",
-      "--clearenv"
-    ] ++
+    Bubblewrap.namespace_args() ++
+      ["--clearenv"] ++
       sandbox_setenv_args(sandbox_env) ++
       [
         "--ro-bind",
         "/usr",
         "/usr"
       ] ++
-      usr_merged_symlink_args() ++
+      Bubblewrap.usr_merged_symlink_args() ++
       [
         "--dev",
         "/dev",
@@ -682,7 +666,7 @@ defmodule Cympho.Adapters.CodexAdapter do
         "--dir",
         "/etc/ssl"
       ] ++
-      system_ro_bind_args() ++
+      Bubblewrap.system_ro_bind_args() ++
       [
         "--dir",
         @sandbox_workspace
@@ -767,8 +751,8 @@ defmodule Cympho.Adapters.CodexAdapter do
     socket = System.get_env("CYMPHO_CODEX_SSH_AUTH_SOCK")
     known_hosts = System.get_env("CYMPHO_CODEX_KNOWN_HOSTS")
 
-    with {:ok, real_socket} <- direct_real_socket(socket),
-         {:ok, real_known_hosts} <- direct_real_file(known_hosts) do
+    with {:ok, real_socket} <- Bubblewrap.direct_real_socket(socket),
+         {:ok, real_known_hosts} <- Bubblewrap.direct_real_file(known_hosts) do
       ssh_command =
         "/usr/bin/ssh -F /dev/null -o IdentityAgent=#{@sandbox_ssh_socket} " <>
           "-o UserKnownHostsFile=#{@sandbox_known_hosts} -o StrictHostKeyChecking=yes"
@@ -793,73 +777,6 @@ defmodule Cympho.Adapters.CodexAdapter do
       _reason -> {[], env}
     end
   end
-
-  defp usr_merged_symlink_args do
-    [
-      {"usr/bin", "/bin"},
-      {"usr/sbin", "/sbin"},
-      {"usr/lib", "/lib"},
-      {"usr/lib64", "/lib64"}
-    ]
-    |> Enum.flat_map(fn {source, destination} ->
-      if File.dir?(Path.join("/", source)) do
-        ["--symlink", source, destination]
-      else
-        []
-      end
-    end)
-  end
-
-  defp system_ro_bind_args do
-    [
-      "/etc/resolv.conf",
-      "/etc/hosts",
-      "/etc/nsswitch.conf",
-      "/etc/passwd",
-      "/etc/group",
-      "/etc/ssl/certs",
-      "/etc/ssl/openssl.cnf",
-      "/etc/ld.so.cache",
-      "/etc/localtime"
-    ]
-    |> Enum.flat_map(fn path ->
-      if File.exists?(path), do: ["--ro-bind", path, path], else: []
-    end)
-  end
-
-  defp direct_real_directory!(path, label) when is_binary(path) do
-    with {:ok, %File.Stat{type: :directory}} <- File.lstat(path),
-         {:ok, real_path} <- realpath(path) do
-      real_path
-    else
-      _reason -> raise "#{label} must be a direct, existing directory"
-    end
-  end
-
-  defp direct_real_directory!(_path, label),
-    do: raise("#{label} must be a direct, existing directory")
-
-  defp direct_real_file(path) when is_binary(path) do
-    with {:ok, %File.Stat{type: :regular}} <- File.lstat(path),
-         {:ok, real_path} <- realpath(path) do
-      {:ok, real_path}
-    else
-      _reason -> :error
-    end
-  end
-
-  defp direct_real_file(_path), do: :error
-
-  defp direct_real_socket(path) when is_binary(path) do
-    with {:ok, %File.Stat{type: :other}} <- File.lstat(path),
-         {:ok, real_path} <- realpath(path) do
-      {:ok, real_path}
-    else
-      _reason -> :error
-    end
-  end
-
-  defp direct_real_socket(_path), do: :error
 
   defp git_config_env(workspace) do
     entries =
@@ -933,9 +850,9 @@ defmodule Cympho.Adapters.CodexAdapter do
              {:ok, %File.Stat{type: :directory}} <- File.lstat(root),
              {:ok, %File.Stat{type: :directory}} <- File.lstat(workspace),
              {:ok, %File.Stat{type: :directory}} <- File.lstat(git_dir),
-             {:ok, real_root} <- realpath(root),
-             {:ok, real_workspace} <- realpath(workspace),
-             {:ok, real_git_dir} <- realpath(git_dir),
+             {:ok, real_root} <- Bubblewrap.realpath(root),
+             {:ok, real_workspace} <- Bubblewrap.realpath(workspace),
+             {:ok, real_git_dir} <- Bubblewrap.realpath(git_dir),
              true <- real_workspace == Path.join(real_root, Path.basename(workspace)),
              true <- real_git_dir == Path.join(real_workspace, ".git"),
              true <- workspace_origin_matches?(real_workspace, repository_fingerprint) do
@@ -998,22 +915,6 @@ defmodule Cympho.Adapters.CodexAdapter do
 
   defp git_executable do
     Enum.find(@git_executables, &File.regular?/1)
-  end
-
-  defp realpath(path) do
-    case Enum.find(@realpath_executables, &File.regular?/1) do
-      nil ->
-        {:error, :realpath_unavailable}
-
-      executable ->
-        case System.cmd(executable, [path], stderr_to_stdout: true) do
-          {resolved, 0} ->
-            {:ok, resolved |> String.trim_trailing("\n") |> String.trim_trailing("\r")}
-
-          {_output, _status} ->
-            {:error, :realpath_failed}
-        end
-    end
   end
 
   defp issue_id(%{id: issue_id}) when not is_nil(issue_id), do: to_string(issue_id)
@@ -1097,7 +998,7 @@ defmodule Cympho.Adapters.CodexAdapter do
           checked_at: DateTime.utc_now()
         }
 
-      is_nil(bwrap_binary()) ->
+      is_nil(Bubblewrap.binary()) ->
         %{
           status: :degraded,
           message: "bubblewrap not found; secure Codex containment is unavailable",
@@ -1186,7 +1087,7 @@ defmodule Cympho.Adapters.CodexAdapter do
     [
       {is_nil(api_key) or api_key == "", "api_key is required"},
       {is_nil(System.find_executable("codex")), "codex binary not found in PATH"},
-      {is_nil(bwrap_binary()),
+      {is_nil(Bubblewrap.binary()),
        "bubblewrap binary not found; Codex runs require OS-level containment"}
     ]
     |> Enum.filter(fn {missing?, _message} -> missing? end)
