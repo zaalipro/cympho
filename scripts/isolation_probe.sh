@@ -11,18 +11,6 @@ if [[ $(uname -s) != Linux ]]; then
   exit 2
 fi
 
-# Start from standard input, output and error only. A caller can leave
-# other descriptors open, and bubblewrap passes whatever it inherits on to
-# the program it starts; the descriptor check below needs a known start.
-inherited_fds=
-for entry in /proc/$$/fd/*; do
-  fd=${entry##*/}
-  # Skip entries that are already gone and the one Bash reads this script from.
-  if [[ $fd =~ ^[0-9]+$ ]] && (( fd > 2 )) && [[ -e $entry && ! $entry -ef ${BASH_SOURCE[0]} ]]; then
-    if { exec {fd}<&-; } 2>/dev/null; then inherited_fds+="$fd "; fi
-  fi
-done
-
 # Read field 22 after the command name, which can itself contain spaces and ')'.
 proc_start() {
   local stat
@@ -84,6 +72,7 @@ env_is_fixed() {
 
 scratch= launcher_pid= launcher_start= label=unavailable
 failed=0
+finished=0
 setup_error=
 launcher_env_visible=unknown
 host_env_state=unobserved
@@ -114,8 +103,25 @@ cleanup() {
     fi
   done
   if [[ -n $scratch ]]; then rm -rf -- "$scratch"; fi
+  # Any exit before the last line of this script is a failure.
+  if [[ $finished != 1 ]]; then
+    printf 'FAIL probe: stopped before every check had run\n'
+    exit 1
+  fi
 }
 trap cleanup EXIT
+
+# Start from standard input, output and error only. A caller can leave
+# other descriptors open, and bubblewrap passes whatever it inherits on to
+# the program it starts; the descriptor check below needs a known start.
+# Regular files are left alone: Bash reads this script through one.
+inherited_fds=
+for entry in /proc/$$/fd/*; do
+  fd=${entry##*/}
+  if [[ $fd =~ ^[0-9]+$ ]] && (( fd > 2 )) && [[ -e $entry && ! -f $entry ]]; then
+    if { exec {fd}<&-; } 2>/dev/null; then inherited_fds+="$fd "; fi
+  fi
+done
 
 mode=plain
 nnp=
@@ -670,4 +676,5 @@ printf '  descriptors of the program started through the launcher: %s\n' "$comma
 printf '  descriptors of a program started by bubblewrap directly: %s\n' "$direct_fds"
 printf '  descriptors of the held launcher: %s\n' "$launcher_fds"
 printf '  descriptors of the held bubblewrap: %s\n' "$bwrap_fds"
+finished=1
 exit "$failed"
