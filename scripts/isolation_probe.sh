@@ -26,6 +26,16 @@ same_process() {
   start=$(proc_start "$1" 2>/dev/null) && [[ $start == "$2" ]]
 }
 
+# One line of "descriptor=target" pairs for a host process, for the report.
+fd_summary() {
+  local entry target line=
+  for entry in "/proc/$1/fd/"*; do
+    target=$(readlink "$entry" 2>/dev/null) || continue
+    line+="${entry##*/}=${target/#$scratch/<scratch>} "
+  done
+  printf '%s' "${line:-unreadable}"
+}
+
 # Children of every thread of a process, as the application reads them.
 proc_children() {
   local task children
@@ -65,6 +75,7 @@ failed=0
 setup_error=
 launcher_env_visible=unknown
 host_env_state=unobserved
+command_fds=unobserved direct_fds=unobserved launcher_fds=unobserved bwrap_fds=unobserved
 declare -A tree_starts=()
 
 cleanup() {
@@ -402,6 +413,9 @@ check_args_fd() {
     done < "/proc/$$/environ"
     (( count >= 6 )) || exit 22
     /usr/bin/ls -1 "/proc/$$/fd" > "$2" || exit 23
+    while IFS= read -r fd; do
+      printf "%s=%s " "$fd" "$(readlink "/proc/$$/fd/$fd")"
+    done < "$2" > "$2.detail"
     [[ $(<"$2") == $'\''0\n1\n2'\'' ]] || exit 23
   '
   # Control: one extra entry in the run options must be noticed.
@@ -415,6 +429,21 @@ check_args_fd() {
   [[ $status == 22 ]] || return 1
   status=0
   handoff /usr/bin/bash -c "$program" probe "$startup" "$workspace/command-fds" > "$output" || status=$?
+  # For the report: the descriptors the program held, and the same listing
+  # for a program that bubblewrap starts without the launcher.
+  if [[ -s $workspace/command-fds.detail ]]; then
+    command_fds=$(<"$workspace/command-fds.detail")
+    command_fds=${command_fds//$scratch/<scratch>}
+  fi
+  if sandbox /usr/bin/bash -c '
+    /usr/bin/ls -1 "/proc/$$/fd" > "$1" || exit 1
+    while IFS= read -r fd; do
+      printf "%s=%s " "$fd" "$(readlink "/proc/$$/fd/$fd")"
+    done < "$1" > "$1.detail"
+  ' probe "$workspace/direct-fds" < /dev/null > /dev/null 2>&1 && [[ -s $workspace/direct-fds.detail ]]; then
+    direct_fds=$(<"$workspace/direct-fds.detail")
+    direct_fds=${direct_fds//$scratch/<scratch>}
+  fi
   case $status in
     21) reason='run or provider variables were missing or had the wrong precedence' ;;
     22) reason='the command received an unexpected environment variable' ;;
@@ -485,6 +514,8 @@ observe_host_env() {
   local root=$1 pid name relay_pid= children
   local -a child_pids
   host_env_state=unreadable
+  launcher_fds=$(fd_summary "$launcher_pid")
+  bwrap_fds=$(fd_summary "$root")
   children=$(proc_children "$launcher_pid") || return
   read -r -a child_pids <<< "$children"
   for pid in "${child_pids[@]}"; do
@@ -622,4 +653,8 @@ printf 'Observations:\n'
 printf '  bubblewrap: %s\n  bash: %s\n  kernel: %s\n' "$version" "$BASH_VERSION" "$(uname -r)"
 printf '  AppArmor label in the sandbox: %s\n' "$label"
 printf '  bubblewrap start environment readable from the sandbox: %s\n' "$launcher_env_visible"
+printf '  descriptors of the program started through the launcher: %s\n' "$command_fds"
+printf '  descriptors of a program started by bubblewrap directly: %s\n' "$direct_fds"
+printf '  descriptors of the held launcher: %s\n' "$launcher_fds"
+printf '  descriptors of the held bubblewrap: %s\n' "$bwrap_fds"
 exit "$failed"
