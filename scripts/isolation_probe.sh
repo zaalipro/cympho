@@ -11,6 +11,18 @@ if [[ $(uname -s) != Linux ]]; then
   exit 2
 fi
 
+# Start from standard input, output and error only. A caller can leave
+# other descriptors open, and bubblewrap passes whatever it inherits on to
+# the program it starts; the descriptor check below needs a known start.
+inherited_fds=
+for entry in /proc/$$/fd/*; do
+  fd=${entry##*/}
+  # Skip entries that are already gone and the one Bash reads this script from.
+  if [[ $fd =~ ^[0-9]+$ ]] && (( fd > 2 )) && [[ -e $entry && ! $entry -ef ${BASH_SOURCE[0]} ]]; then
+    if { exec {fd}<&-; } 2>/dev/null; then inherited_fds+="$fd "; fi
+  fi
+done
+
 # Read field 22 after the command name, which can itself contain spaces and ')'.
 proc_start() {
   local stat
@@ -653,6 +665,7 @@ printf 'Observations:\n'
 printf '  bubblewrap: %s\n  bash: %s\n  kernel: %s\n' "$version" "$BASH_VERSION" "$(uname -r)"
 printf '  AppArmor label in the sandbox: %s\n' "$label"
 printf '  bubblewrap start environment readable from the sandbox: %s\n' "$launcher_env_visible"
+printf '  descriptors the probe inherited and closed at start: %s\n' "${inherited_fds:-none}"
 printf '  descriptors of the program started through the launcher: %s\n' "$command_fds"
 printf '  descriptors of a program started by bubblewrap directly: %s\n' "$direct_fds"
 printf '  descriptors of the held launcher: %s\n' "$launcher_fds"
