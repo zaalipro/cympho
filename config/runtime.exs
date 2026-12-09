@@ -285,6 +285,16 @@ if uploads_dir = System.get_env("CYMPHO_UPLOADS_DIR") do
   config :cympho, uploads_dir: uploads_dir
 end
 
+if tool_roots = System.get_env("CYMPHO_LOCAL_SANDBOX_TOOL_ROOTS") do
+  roots = String.split(tool_roots, ":", trim: true)
+
+  if Enum.any?(roots, &(Path.type(&1) != :absolute)) do
+    raise "CYMPHO_LOCAL_SANDBOX_TOOL_ROOTS must contain only absolute paths"
+  end
+
+  config :cympho, local_sandbox_tool_roots: roots
+end
+
 import_spool_dir = System.get_env("CYMPHO_IMPORT_SPOOL_DIR")
 
 if config_env() == :prod and import_spool_dir in [nil, ""] do

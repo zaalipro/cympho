@@ -13,6 +13,7 @@ defmodule Cympho.Adapters.HealthChecker do
   use GenServer
   require Logger
 
+  alias Cympho.Adapters.{ClaudeCodeAdapter, CursorAdapter, LocalSandbox, ProcessAdapter}
   alias Cympho.Agents
   alias Cympho.Agents.Agent
   alias Cympho.Repo
@@ -198,9 +199,10 @@ defmodule Cympho.Adapters.HealthChecker do
     end
   end
 
-  # Bound each adapter's health_check call so a hung adapter (e.g. one whose
-  # network call doesn't return) cannot stall the loop and starve other agents.
+  # Bound the adapter check and any local isolation check together so a hung
+  # check cannot stall the loop and starve other agents.
   @health_check_timeout_ms 5_000
+  @local_isolation_timeout_ms 2_000
 
   defp check_adapter_health(%Agent{} = agent) do
     case Runtime.resolve_adapter_config(agent, validate_config?: false) do
@@ -226,10 +228,26 @@ defmodule Cympho.Adapters.HealthChecker do
     end
   end
 
+  defp check_local_isolation(adapter_module, result)
+       when adapter_module in [ClaudeCodeAdapter, CursorAdapter, ProcessAdapter] do
+    if LocalSandbox.required?() and LocalSandbox.self_test(@local_isolation_timeout_ms) != :ok do
+      %{
+        status: :unavailable,
+        message: LocalSandbox.refusal_message(:local_isolation_unavailable),
+        checked_at: DateTime.utc_now()
+      }
+    else
+      result
+    end
+  end
+
+  defp check_local_isolation(_adapter_module, result), do: result
+
   defp run_with_timeout(adapter_module, %Agent{} = agent, config) do
     task =
       Task.Supervisor.async_nolink(Cympho.TaskSupervisor, fn ->
-        adapter_module.health_check(config)
+        result = adapter_module.health_check(config)
+        check_local_isolation(adapter_module, result)
       end)
 
     case Task.yield(task, @health_check_timeout_ms) || Task.shutdown(task, :brutal_kill) do

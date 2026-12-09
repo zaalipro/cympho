@@ -43,7 +43,7 @@ jobs:
 
   test:
     name: Format, compile & test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
 
     env:
       MIX_ENV: test
@@ -97,6 +97,11 @@ jobs:
 
       - name: Compile (warnings as errors)
         run: mix compile --warnings-as-errors
+
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
 
       - name: Run tests
         run: mix test

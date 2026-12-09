@@ -90,6 +90,13 @@ defmodule Cympho.Adapters.OutputLimit do
   defp positive(_), do: nil
 
   defp limiter(limit) do
+    case relay_argv(limit) do
+      :unavailable -> :unavailable
+      argv -> Enum.map_join(argv, " ", &quote_arg/1)
+    end
+  end
+
+  def relay_argv(limit) do
     case System.find_executable("perl") do
       perl when is_binary(perl) ->
         program =
@@ -98,7 +105,7 @@ defmodule Cympho.Adapters.OutputLimit do
             "while($o<$n){$x=syswrite(STDOUT,$b,$n-$o,$o); exit 1 unless $x; $o+=$x;}" <>
             "$r-=$n;}"
 
-        Enum.map_join([perl, "-e", program, Integer.to_string(limit)], " ", &quote_arg/1)
+        [perl, "-e", program, Integer.to_string(limit)]
 
       _ ->
         case System.find_executable("python3") do
@@ -114,11 +121,7 @@ defmodule Cympho.Adapters.OutputLimit do
                 "  written=os.write(1,data)\n" <>
                 "  data=data[written:]\n"
 
-            Enum.map_join(
-              [python, "-u", "-c", program, Integer.to_string(limit)],
-              " ",
-              &quote_arg/1
-            )
+            [python, "-I", "-u", "-c", program, Integer.to_string(limit)]
 
           _ ->
             :unavailable

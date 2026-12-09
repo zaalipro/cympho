@@ -105,6 +105,7 @@ Never commit real credentials to repository configuration or environment files. 
 | `POOL_SIZE` | Optional positive-integer override. Defaults by profile: `5`, `10`, or `25`, respectively, when configuring `DATABASE_URL`. |
 | `CYMPHO_IMPORT_SPOOL_DIR` | Required absolute persistent directory. Production rejects temporary paths and release payload paths. Use the workflow's durable `data/import-transfers` directory. |
 | `CYMPHO_UPLOADS_DIR` | Set a durable directory when using local attachment storage. Not mandatory at boot: the fallback is `priv/static/uploads`, which is unsuitable for immutable releases. Both supplied workflows set a durable path. |
+| `CYMPHO_LOCAL_SANDBOX_TOOL_ROOTS` | Optional colon-separated absolute directories for the Linux local CLI sandbox. Mounted read-only; use only trusted tool trees, never writable directories or workspace parents. Defaults to none. |
 | `S3_BUCKET` | Optional alternative attachment backend. When set, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are fetched as required environment variables. The import spool is still required. |
 | `CYMPHO_DASHBOARD_USER` / `CYMPHO_DASHBOARD_PASSWORD` | Optional separate instance-operator credentials for `/beam`. The route returns 404 unless both are nonblank. |
 | `SENTRY_DSN` | Optional Sentry exception reporting endpoint. |
