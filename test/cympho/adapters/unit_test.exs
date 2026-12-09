@@ -487,6 +487,38 @@ defmodule Cympho.Adapters.UnitTest do
       assert {:error, _} = CursorAdapter.validate_config(%{workspace_path: "/nonexistent/dir"})
     end
 
+    test "reports a missing local sandbox prerequisite" do
+      message = "bubblewrap is required"
+      config = %{command: "/bin/sh"}
+
+      with_mock LocalSandbox, [:passthrough], missing_prerequisite: fn -> message end do
+        assert %{status: :degraded, message: ^message, checked_at: %DateTime{}} =
+                 CursorAdapter.health_check(config)
+
+        refute CursorAdapter.available?(config)
+        assert CursorAdapter.unavailable_reason(config) == message
+      end
+    end
+
+    test "uses command health and availability when the sandbox prerequisite is present" do
+      with_mock LocalSandbox, [:passthrough], missing_prerequisite: fn -> nil end do
+        config = %{command: "/bin/sh"}
+
+        assert %{status: :healthy, message: "Cursor adapter ready", checked_at: %DateTime{}} =
+                 CursorAdapter.health_check(config)
+
+        assert CursorAdapter.available?(config)
+
+        path = "/nonexistent/path/to/cursor"
+        missing = %{command: path}
+        assert %{status: :unhealthy} = CursorAdapter.health_check(missing)
+        refute CursorAdapter.available?(missing)
+
+        assert CursorAdapter.unavailable_reason(missing) ==
+                 "Cursor executable #{inspect(path)} does not exist"
+      end
+    end
+
     test "health_check/1 returns well-formed result" do
       with_isolated_cursor_fixture(:none, fn _ ->
         result = CursorAdapter.health_check(%{})
@@ -1246,7 +1278,10 @@ defmodule Cympho.Adapters.UnitTest do
     end
 
     try do
-      fun.(%{root: root, agent_path: agent_path, pid_file: pid_file})
+      # These fixtures cover direct launch; cursor_adapter_test.exs covers sandboxed launch.
+      with_mock LocalSandbox, [:passthrough], required?: fn -> false end do
+        fun.(%{root: root, agent_path: agent_path, pid_file: pid_file})
+      end
     after
       # Failure-safe exact-owned teardown:
       # Step 1: Monitor and reap fixture workers

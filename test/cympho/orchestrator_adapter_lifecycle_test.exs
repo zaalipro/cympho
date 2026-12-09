@@ -590,6 +590,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
     test "a Cursor failure logs and stores no JSON-escaped secret",
          %{company: company, agent: agent, issue: issue} do
       tmp_dir = managed_tmp_dir("cursor-escaped")
+      allow_in_local_sandbox(tmp_dir)
       agent_path = Path.join(tmp_dir, "agent")
       error_path = Path.join(tmp_dir, "error.json")
       secret = ~s(pa"ss\\word-sentinel-0123)
