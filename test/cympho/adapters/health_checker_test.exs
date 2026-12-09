@@ -10,6 +10,7 @@ defmodule Cympho.Adapters.HealthCheckerTest do
     CursorAdapter,
     HealthChecker,
     HttpAdapter,
+    LocalSandbox,
     ProcessAdapter
   }
 
@@ -107,6 +108,34 @@ defmodule Cympho.Adapters.HealthCheckerTest do
       :sys.get_state(pid)
 
       assert Process.alive?(pid)
+    end
+  end
+
+  test "a workspace-relative Process command stays healthy across three checks" do
+    {:ok, company} =
+      Companies.create_company(%{
+        name: "Workspace Health Corp",
+        slug: "workspace-health-#{System.unique_integer([:positive])}"
+      })
+
+    {:ok, agent} =
+      Agents.create_agent(%{
+        name: "Workspace Health Agent",
+        role: :engineer,
+        adapter: :process,
+        status: :idle,
+        company_id: company.id,
+        config: %{"command" => "./workspace-health-tool"}
+      })
+
+    with_mock LocalSandbox, [:passthrough],
+      required?: fn -> true end,
+      missing_prerequisite: fn -> nil end,
+      self_test: fn _timeout -> :ok end do
+      for _ <- 1..3, do: assert(:ok = HealthChecker.check_agent_now(agent.id))
+
+      assert {:ok, :healthy} = HealthChecker.get_health_status(agent.id)
+      assert {:ok, %{status: :idle}} = Agents.get_agent(agent.id)
     end
   end
 

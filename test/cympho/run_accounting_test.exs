@@ -18,13 +18,14 @@ defmodule Cympho.RunAccountingTest do
     WorkProducts
   }
 
-  alias Cympho.Adapters.MockAdapter
+  alias Cympho.Adapters.{Bubblewrap, MockAdapter}
   alias Cympho.Finances.{BudgetIncident, FinanceEvent, Pricing, TokenUsage}
   alias Cympho.HeartbeatEngine.Run
 
   import Ecto.Query
 
   @moduletag :capture_log
+  @linux? :os.type() == {:unix, :linux}
 
   @mini_rates %{
     "input_usd_per_mtok" => "0.25",
@@ -592,7 +593,8 @@ defmodule Cympho.RunAccountingTest do
       %{company: company, ceo: ceo, issue: issue, codex: codex} =
         process_codex_ceo_fixture(:gated)
 
-      {:ok, pid} = Orchestrator.start_and_run(issue, ceo.id)
+      cwd = if @linux?, do: Path.dirname(codex)
+      {:ok, pid} = Orchestrator.start_and_run(issue, ceo.id, cwd: cwd)
       run = wait_for_running_run(issue.id)
       wait_until(fn -> assert File.exists?(codex <> ".started") end, 10_000)
 
@@ -1073,6 +1075,7 @@ defmodule Cympho.RunAccountingTest do
 
   defp process_codex_ceo_fixture(mode) do
     codex = fake_codex!(mode)
+    if @linux? and mode != :gated, do: allow_in_local_sandbox(Path.dirname(codex))
 
     {:ok, %{company: company, agents: [ceo | _], seed_issues: [issue | _]}} =
       Companies.create_autonomous_company(%{
@@ -1347,6 +1350,7 @@ defmodule Cympho.RunAccountingTest do
     dir = Path.join(System.tmp_dir!(), "cympho-fake-codex-#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
     on_exit(fn -> File.rm_rf(dir) end)
+    dir = if @linux?, do: Bubblewrap.direct_real_directory!(dir, "Test fixture"), else: dir
     path = Path.join(dir, "codex")
 
     actions =

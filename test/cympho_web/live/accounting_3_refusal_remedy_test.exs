@@ -8,7 +8,7 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
 
   alias Cympho.{Agents, Comments, Companies, Finances, Issues, Orchestrator, Runtime}
   alias Cympho.RuntimeProfiles
-  alias Cympho.Adapters.{CodexAdapter, ProcessAdapter}
+  alias Cympho.Adapters.{Bubblewrap, CodexAdapter, ProcessAdapter}
 
   @moduletag :capture_log
   @moduletag membership_role: "admin"
@@ -251,6 +251,7 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
 
     # A named profile saves the bare command, so both renders must find our fake codex.
     bin_dir = Path.dirname(fake_cli!("codex"))
+    allow_in_local_sandbox(bin_dir)
     original_path = System.get_env("PATH")
 
     on_exit(fn ->
@@ -399,6 +400,23 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
       Agents.update_agent(agent, %{config: Map.put(agent.config, "command", fake_cli!("codex"))})
 
     agent
+  end
+
+  defp allow_in_local_sandbox(dir) do
+    dir =
+      if :os.type() == {:unix, :linux},
+        do: Bubblewrap.direct_real_directory!(dir, "Test tool directory"),
+        else: dir
+
+    previous = Application.fetch_env(:cympho, :local_sandbox_tool_roots)
+    Application.put_env(:cympho, :local_sandbox_tool_roots, [dir])
+
+    on_exit(fn ->
+      case previous do
+        {:ok, roots} -> Application.put_env(:cympho, :local_sandbox_tool_roots, roots)
+        :error -> Application.delete_env(:cympho, :local_sandbox_tool_roots)
+      end
+    end)
   end
 
   defp fake_cli!(name) do

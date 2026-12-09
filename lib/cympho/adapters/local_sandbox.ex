@@ -55,6 +55,26 @@ defmodule Cympho.Adapters.LocalSandbox do
 
   def missing_prerequisite(_required?, _bwrap), do: nil
 
+  def find_executable(name) when is_binary(name) and name != "" do
+    unless String.contains?(name, ["/", <<0>>]) do
+      # Health checks only inspect files; launch validates and resolves the mounts.
+      tool_path =
+        for root <- Application.get_env(:cympho, :local_sandbox_tool_roots, []),
+            Path.type(root) == :absolute,
+            match?({:ok, %File.Stat{type: :directory}}, File.lstat(root)),
+            do: tool_bin(root)
+
+      path = Enum.join(tool_path ++ @sandbox_path, ":")
+
+      case :os.find_executable(String.to_charlist(name), String.to_charlist(path)) do
+        false -> nil
+        executable -> List.to_string(executable)
+      end
+    end
+  end
+
+  def find_executable(_name), do: nil
+
   def prepare(request), do: prepare(request, Bubblewrap.binary())
 
   def prepare(request, bwrap) do

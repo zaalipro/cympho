@@ -61,6 +61,44 @@ defmodule Cympho.Adapters.LocalSandboxTest do
     assert LocalSandbox.missing_prerequisite(false, nil) == nil
   end
 
+  test "find_executable searches configured bin and flat roots before the system path", ctx do
+    tree = Path.join(ctx.dir, "tools")
+    bin = Path.join(tree, "bin")
+    flat = Path.join(ctx.dir, "flat")
+    File.mkdir_p!(bin)
+    File.mkdir!(flat)
+    set_config(:local_sandbox_tool_roots, [tree, flat])
+    set_env("PATH", ctx.dir)
+
+    first = executable!(bin, "local-probe", "exit 0")
+    executable!(flat, "local-probe", "exit 0")
+    second = executable!(flat, "flat-probe", "exit 0")
+    executable!(tree, "not-in-bin", "exit 0")
+    executable!(ctx.dir, "host-only-probe", "exit 0")
+
+    previous = LocalSandbox.remembered_root()
+    :persistent_term.erase(@root_key)
+
+    try do
+      assert LocalSandbox.find_executable("local-probe") == first
+      assert LocalSandbox.find_executable("flat-probe") == second
+
+      assert LocalSandbox.find_executable("true") in [
+               "/usr/local/bin/true",
+               "/usr/bin/true",
+               "/bin/true"
+             ]
+
+      for invalid <- ["", "./local-probe", first, "local\0probe", "not-in-bin", "host-only-probe"] do
+        assert LocalSandbox.find_executable(invalid) == nil
+      end
+
+      assert LocalSandbox.remembered_root() == nil
+    after
+      if previous, do: :persistent_term.put(@root_key, previous)
+    end
+  end
+
   test "complete launch arguments for provider, private prompt and port stdin forms", ctx do
     root = Path.join(ctx.dir, "tool 'tree")
     File.mkdir!(root)

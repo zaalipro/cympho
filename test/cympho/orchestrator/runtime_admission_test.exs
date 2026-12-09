@@ -4,6 +4,7 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
   import Mock
 
   alias Cympho.Adapters
+  alias Cympho.Adapters.Bubblewrap
   alias Cympho.Agents
   alias Cympho.Comments
   alias Cympho.Companies
@@ -14,6 +15,8 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
   alias Cympho.Repo
   alias Cympho.RuntimeAdmission
   alias Cympho.Wakes.AgentWake
+
+  @linux? :os.type() == {:unix, :linux}
 
   defmodule LocalAdapter do
     def execution_class, do: :local_process
@@ -322,11 +325,13 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
         "cympho-admission-exit-order-#{System.unique_integer([:positive])}"
       )
 
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+    root = if @linux?, do: Bubblewrap.direct_real_directory!(root, "Test workspace"), else: root
+
     gate = Path.join(root, "exit-gate")
     pid_path = Path.join(root, "child.pid")
     command = Path.join(root, "local-agent")
-    File.mkdir_p!(root)
-    on_exit(fn -> File.rm_rf!(root) end)
     {"", 0} = System.cmd("mkfifo", [gate], stderr_to_stdout: true)
 
     File.write!(command, """
@@ -350,12 +355,13 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
       end do
       assert {:ok, pid} =
                Orchestrator.start_and_run(checked_out, agent.id,
-                 runtime_admission_server: admission
+                 runtime_admission_server: admission,
+                 cwd: if(@linux?, do: root)
                )
 
       assert eventually(fn -> File.exists?(pid_path) end)
       os_pid = pid_path |> File.read!() |> String.trim()
-      assert os_process_alive?(os_pid)
+      assert test_cli_alive?(root, os_pid)
       assert RuntimeAdmission.snapshot(admission).local_running == 1
 
       assert {:error, :local_slots_exhausted} =
@@ -363,7 +369,7 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
 
       File.write!(gate, "exit\n")
       assert_stopped(pid)
-      refute os_process_alive?(os_pid)
+      refute test_cli_alive?(root, os_pid)
 
       assert {:ok, next_token} = RuntimeAdmission.checkout(LocalAdapter, admission)
       assert :ok = RuntimeAdmission.release(next_token, admission)
@@ -709,6 +715,17 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
     else
       Process.sleep(5)
       eventually(fun, attempts - 1)
+    end
+  end
+
+  defp test_cli_alive?(cwd, os_pid) do
+    if @linux? do
+      # Match the host cwd, not the PID written inside the sandbox.
+      Enum.any?(Path.wildcard("/proc/[0-9]*/cwd", match_dot: false), fn path ->
+        File.read_link(path) == {:ok, cwd}
+      end)
+    else
+      os_process_alive?(os_pid)
     end
   end
 
