@@ -1,6 +1,7 @@
 defmodule Cympho.RuntimePreflightTest do
   use Cympho.DataCase, async: false
 
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.Agents
   alias Cympho.Companies
   alias Cympho.Issues
@@ -71,7 +72,7 @@ defmodule Cympho.RuntimePreflightTest do
   test "the shell probe for an off-PATH command is cached and bounded" do
     # for_agent/for_issue is mapped over every card the kanban board and issues
     # index render. When the configured command is not on the BEAM's PATH —
-    # which is the documented ~/.cld wrapper setup — this falls back to a
+    # which is the documented ~/.cld wrapper setup — off Linux this falls back to a
     # `bash -lc` login shell. Uncached, that forked one login shell per card,
     # serially, inside the LiveView process.
     # Unique per run, so no prior entry exists whether or not the table does.
@@ -83,18 +84,43 @@ defmodule Cympho.RuntimePreflightTest do
       runtime_config: %{"env" => %{"ANTHROPIC_API_KEY" => "test-key"}}
     }
 
-    assert %{} = RuntimePreflight.for_agent(agent, autonomy_enabled?: false)
+    if LocalSandbox.required?() do
+      table = :cympho_shell_command_probe
 
-    assert [{^command, available?, expires_at}] =
-             :ets.lookup(:cympho_shell_command_probe, command)
+      for _ <- 1..2 do
+        preflight = RuntimePreflight.for_agent(agent, autonomy_enabled?: false)
+        item = Enum.find(preflight.items, &(&1.label == "Runtime command"))
+        assert item.status == :blocked
+        assert item.detail == "#{command} was not found in /usr or a listed tool directory."
+        assert :ets.whereis(table) == :undefined or :ets.lookup(table, command) == []
+      end
+    else
+      home = Path.join(System.tmp_dir!(), command)
+      File.mkdir!(home)
+      original_home = System.get_env("HOME")
+      System.put_env("HOME", home)
 
-    refute available?
+      on_exit(fn ->
+        if original_home,
+          do: System.put_env("HOME", original_home),
+          else: System.delete_env("HOME")
 
-    # A second render inside the TTL must reuse the answer rather than fork again.
-    assert %{} = RuntimePreflight.for_agent(agent, autonomy_enabled?: false)
+        File.rm_rf!(home)
+      end)
 
-    assert [{^command, ^available?, ^expires_at}] =
-             :ets.lookup(:cympho_shell_command_probe, command)
+      assert %{} = RuntimePreflight.for_agent(agent, autonomy_enabled?: false)
+
+      assert [{^command, available?, expires_at}] =
+               :ets.lookup(:cympho_shell_command_probe, command)
+
+      refute available?
+
+      # A second render inside the TTL must reuse the answer rather than fork again.
+      assert %{} = RuntimePreflight.for_agent(agent, autonomy_enabled?: false)
+
+      assert [{^command, ^available?, ^expires_at}] =
+               :ets.lookup(:cympho_shell_command_probe, command)
+    end
   end
 
   test "treats a found Claude wrapper command as review-mode ready without exposing secrets" do

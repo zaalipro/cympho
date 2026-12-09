@@ -3,7 +3,8 @@ defmodule Cympho.Adapters.CodexAdapterTest do
 
   import Mock
 
-  alias Cympho.Adapters.CodexAdapter
+  alias Cympho.AdapterSessions
+  alias Cympho.Adapters.{CodexAdapter, ProviderProxy}
   alias Cympho.RuntimeContext
   alias Cympho.RuntimeAdmission
   alias Cympho.Workspace
@@ -822,6 +823,260 @@ defmodule Cympho.Adapters.CodexAdapterTest do
                    expected_bwrap_argv(dir, real_workspace, mode, git_transport?)
         end)
       end)
+    end
+  end
+
+  describe "probe/3" do
+    test "the probe worker is not linked to the caller" do
+      deadline = System.monotonic_time(:millisecond) + 5_000
+
+      assert {pid, {:links, links}} =
+               CodexAdapter.with_probe_worker(deadline, fn _workspace, _deadline, _owner ->
+                 {self(), Process.info(self(), :links)}
+               end)
+
+      refute pid == self()
+      refute self() in links
+    end
+
+    test "runs an isolated read-only check without a session or admission claim" do
+      with_probe_codex(probe_answer(), fn dir ->
+        with_git_transport(dir, true, fn ->
+          Application.delete_env(:cympho, :openai_api_key)
+
+          with_mocks [
+            {AdapterSessions, [:passthrough], []},
+            {RuntimeAdmission, [:passthrough], []},
+            {ProviderProxy, [:passthrough], []}
+          ] do
+            assert :ok = CodexAdapter.probe("Probe prompt", "probe-model", [])
+            assert_probe_reaped(dir)
+
+            refute :meck.called(AdapterSessions, :spawn_registered, :_)
+            refute :meck.called(AdapterSessions, :local_process_started, :_)
+            refute :meck.called(RuntimeAdmission, :checkout, :_)
+            refute :meck.called(RuntimeAdmission, :local_process_started, :_)
+
+            start_opts =
+              for {_, {ProviderProxy, :start, [opts]}, _} <- :meck.history(ProviderProxy),
+                  do: opts
+
+            assert [opts] = start_opts
+            assert opts[:upstream_base_url] == "https://api.openai.com/v1"
+            assert opts[:api_key] == "synthetic-openai-os-key"
+          end
+
+          argv = probe_argv(dir)
+
+          assert [
+                   "--model",
+                   "probe-model",
+                   "--skip-git-repo-check",
+                   "--color",
+                   "never",
+                   "--json",
+                   "-"
+                 ] ==
+                   Enum.take(argv, -7)
+
+          assert "--ignore-user-config" in argv
+          assert ~s(default_permissions="cympho_read_only_workspace") in argv
+          refute "--sandbox" in argv
+          refute "Probe prompt" in argv
+          assert "CYMPHO_PROVIDER_CAPABILITY" in argv
+
+          for value <- [
+                "test-only-provider-key",
+                "synthetic-openai-os-key",
+                "SSH_AUTH_SOCK",
+                "GIT_SSH_COMMAND",
+                "GIT_CONFIG_COUNT",
+                Path.join(dir, "ssh.sock"),
+                Path.join(dir, "known_hosts")
+              ] do
+            refute Enum.any?(argv, &String.contains?(&1, value))
+          end
+
+          assert File.read!(Path.join(dir, "probe.env-presence")) == ""
+          assert File.read!(Path.join(dir, "probe.stdin")) == "Probe prompt\n"
+          assert File.read!(Path.join(dir, "probe.workspace-mode")) =~ ~r/^drwx------/
+          assert File.read!(Path.join(dir, "probe.workspace")) == ""
+          refute_received {:session_started, _}
+          refute_received {:turn_progress, _, _}
+        end)
+      end)
+    end
+
+    test "the application key stays in the proxy" do
+      with_probe_codex(probe_answer(), fn dir ->
+        with_mock ProviderProxy, [:passthrough], [] do
+          assert :ok = CodexAdapter.probe("Probe prompt", nil, [])
+
+          assert [opts] =
+                   for(
+                     {_, {ProviderProxy, :start, [opts]}, _} <- :meck.history(ProviderProxy),
+                     do: opts
+                   )
+
+          assert opts[:api_key] == "test-only-provider-key"
+        end
+
+        for value <- ["test-only-provider-key", "synthetic-openai-os-key"] do
+          refute Enum.any?(probe_argv(dir), &String.contains?(&1, value))
+        end
+
+        assert File.read!(Path.join(dir, "probe.env-presence")) == ""
+      end)
+    end
+
+    test "checks for a server key before starting bubblewrap" do
+      with_probe_codex(probe_answer(), fn dir ->
+        original = System.get_env("OPENAI_API_KEY")
+        System.delete_env("OPENAI_API_KEY")
+        Application.delete_env(:cympho, :openai_api_key)
+
+        try do
+          assert {:error, :missing_prerequisites} = CodexAdapter.probe("Probe prompt", nil, [])
+          refute File.exists?(Path.join(dir, "bwrap.argv"))
+        after
+          if original, do: System.put_env("OPENAI_API_KEY", original)
+        end
+      end)
+    end
+
+    test "requires a final agent message and returns only safe tags for failures" do
+      for {body, reason} <- [
+            {probe_answer(""), :no_answer},
+            {~S(printf '%s\n' '{"result":"not an agent message"}'), :no_answer},
+            {"printf 'synthetic private output'; exit 1", :exited_nonzero},
+            {"printf 'quota exceeded\\n'; " <> probe_answer(), :answer_failed}
+          ] do
+        with_probe_codex(body, fn dir ->
+          assert {:error, ^reason} = CodexAdapter.probe("Probe prompt", nil, [])
+          assert_probe_reaped(dir)
+        end)
+      end
+    end
+
+    test "the deadline reaps the CLI and stops the proxy" do
+      with_probe_codex("exec /bin/sleep 30", fn dir ->
+        assert {:error, :timeout} = CodexAdapter.probe("Probe prompt", nil, timeout_ms: 3_000)
+        assert_probe_reaped(dir)
+      end)
+    end
+
+    test "owner death reaps the CLI and stops the proxy" do
+      with_probe_codex("exec /bin/sleep 30", fn dir ->
+        caller = spawn(fn -> CodexAdapter.probe("Probe prompt", nil, timeout_ms: 20_000) end)
+
+        try do
+          assert eventually(fn ->
+                   match?({:ok, <<_, _::binary>>}, File.read(Path.join(dir, "probe.pid")))
+                 end)
+
+          Process.exit(caller, :kill)
+          assert_probe_reaped(dir, &eventually/1)
+        after
+          Process.exit(caller, :kill)
+        end
+      end)
+    end
+  end
+
+  defp with_probe_codex(body, fun) do
+    with_fake_codex(
+      ~S"""
+      dir=${0%/*}
+      /bin/cat > "$dir/probe.stdin"
+      printf '%s\n' "$$" > "$dir/probe.pid"
+      """ <> body,
+      true,
+      fn dir ->
+        bwrap = Path.join(dir, "bwrap")
+
+        capture = ~S"""
+        dir=${0%/*}
+        {
+          if /usr/bin/env | /usr/bin/grep -Fq -e test-only-provider-key -e synthetic-openai-os-key -e SSH_AUTH_SOCK -e GIT_SSH_COMMAND -e GIT_CONFIG_COUNT -e "$dir/ssh.sock" -e "$dir/known_hosts"; then
+            printf 'present\n'
+          fi
+        } > "$dir/probe.env-presence"
+        printf '%s' "$CYMPHO_PROMPT_FILE" > "$dir/probe.prompt-path"
+        for arg; do
+          if [ "$arg" = /workspace ] && [ "$flag" = --ro-bind ]; then
+            /bin/ls -ld "$before" > "$dir/probe.workspace-mode"
+            /bin/ls -A "$before" > "$dir/probe.workspace"
+            break
+          fi
+          flag=$before
+          before=$arg
+        done
+        """
+
+        [shebang, script] = String.split(File.read!(bwrap), "\n", parts: 2)
+        File.write!(bwrap, shebang <> "\n" <> capture <> script)
+
+        env = %{
+          "OPENAI_BASE_URL" => "https://127.0.0.1:1/v1",
+          "OPENAI_API_KEY" => "synthetic-openai-os-key"
+        }
+
+        original = Map.new(env, fn {key, _value} -> {key, System.get_env(key)} end)
+        System.put_env(env)
+
+        try do
+          fun.(dir)
+        after
+          Enum.each(original, fn
+            {key, nil} -> System.delete_env(key)
+            {key, value} -> System.put_env(key, value)
+          end)
+        end
+      end
+    )
+  end
+
+  defp probe_argv(dir) do
+    dir
+    |> Path.join("bwrap.argv")
+    |> File.read!()
+    |> :binary.split(<<0>>, [:global])
+    |> Enum.drop(-1)
+  end
+
+  defp probe_answer(text \\ "ready") do
+    "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"#{text}\"}}'"
+  end
+
+  defp assert_probe_reaped(dir, poller \\ fn check -> check.() end) do
+    argv = probe_argv(dir)
+
+    assert ["--ro-bind", workspace, "/workspace"] =
+             Enum.find(
+               Enum.chunk_every(argv, 3, 1, :discard),
+               &match?(["--ro-bind", _, "/workspace"], &1)
+             )
+
+    assert [_, port] =
+             Regex.run(~r|base_url="http://127\.0\.0\.1:(\d+)/v1"|, Enum.join(argv, " "))
+
+    pid = dir |> Path.join("probe.pid") |> File.read!() |> String.trim() |> String.to_integer()
+    prompt_dir = dir |> Path.join("probe.prompt-path") |> File.read!() |> Path.dirname()
+
+    assert poller.(fn ->
+             not File.exists?(workspace) and not File.exists?(prompt_dir) and
+               not probe_process_alive?(pid)
+           end)
+
+    assert {:error, :econnrefused} =
+             :gen_tcp.connect({127, 0, 0, 1}, String.to_integer(port), [], 200)
+  end
+
+  defp probe_process_alive?(pid) do
+    # An exited child may still have a PID while its new parent reaps it.
+    case System.cmd("/bin/ps", ["-o", "state=", "-p", Integer.to_string(pid)]) do
+      {state, 0} -> not String.starts_with?(String.trim(state), ["Z", "X", "x"])
+      {"", 1} -> false
     end
   end
 

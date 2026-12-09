@@ -13,6 +13,7 @@ defmodule Cympho.Adapters.CodexAdapter do
 
   alias Cympho.Adapters.{
     Bubblewrap,
+    LocalSandbox,
     OutputLimit,
     ProviderFailure,
     ProviderProxy,
@@ -32,6 +33,9 @@ defmodule Cympho.Adapters.CodexAdapter do
   ]
   @default_timeout 300_000
   @max_timeout 3_600_000
+  @probe_timeout_ms 90_000
+  @probe_cleanup_grace_ms 8_000
+  @probe_output_limit 65_536
   @git_executables ["/usr/bin/git", "/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"]
   @sandbox_workspace "/workspace"
   @sandbox_home "/home/codex"
@@ -252,6 +256,205 @@ defmodule Cympho.Adapters.CodexAdapter do
     end
   end
 
+  @doc "Checks whether the server's Codex runtime answers a prompt in containment."
+  @spec probe(String.t(), String.t() | nil, keyword()) :: :ok | {:error, atom()}
+  def probe(prompt, model, opts) do
+    deadline =
+      System.monotonic_time(:millisecond) + Keyword.get(opts, :timeout_ms, @probe_timeout_ms)
+
+    case missing_prerequisites(%{}) do
+      [] ->
+        with_probe_worker(deadline, fn cwd, deadline, owner ->
+          run_probe(prompt, model || @default_model, cwd, deadline, owner)
+        end)
+
+      _missing ->
+        {:error, :missing_prerequisites}
+    end
+  end
+
+  defp run_probe(prompt, model, cwd, deadline, owner) do
+    upstream = provider_base_url(%{}, [])
+
+    with_private_file("prompt", prompt <> "\n", fn prompt_path ->
+      with {:ok, remaining} <- probe_remaining(deadline, owner) do
+        with_provider_proxy(upstream, get_api_key(%{}), remaining, fn proxy ->
+          args =
+            ["exec", "--ignore-user-config"] ++
+              provider_args(ProviderProxy.base_url(proxy)) ++
+              shell_environment_args([], cwd, &no_git_transport/2) ++
+              permission_args(false, true) ++
+              ["--model", model, "--skip-git-repo-check", "--color", "never", "--json", "-"]
+
+          argv =
+            bwrap_args(
+              find_codex_binary(),
+              args,
+              cwd,
+              ProviderProxy.capability(proxy),
+              true,
+              [],
+              &no_git_transport/2
+            )
+
+          {shell, shell_args} =
+            OutputLimit.wrapped_command(find_bwrap_binary(), argv, @probe_output_limit, true)
+
+          launch = %{
+            executable: shell,
+            args: shell_args,
+            env: clean_port_env([{"CYMPHO_PROMPT_FILE", prompt_path}]),
+            cd: cwd
+          }
+
+          with {:ok, output, status} <- probe_port(launch, deadline, owner, @probe_output_limit) do
+            probe_answer(output, status)
+          end
+        end)
+        |> case do
+          {:error, {:provider_proxy_unavailable, _reason}} ->
+            {:error, :provider_proxy_unavailable}
+
+          result ->
+            result
+        end
+      end
+    end)
+  end
+
+  defp probe_answer(output, status) do
+    cond do
+      LocalSandbox.setup_failure?(output, status) ->
+        {:error, :sandbox_setup_failed}
+
+      status != 0 ->
+        {:error, :exited_nonzero}
+
+      ProviderFailure.detect(output, []) != :ok ->
+        {:error, :answer_failed}
+
+      match?({:ok, _}, output |> String.split("\n") |> decode_events() |> final_agent_message()) ->
+        :ok
+
+      true ->
+        {:error, :no_answer}
+    end
+  end
+
+  @doc false
+  # Shared with the Claude readiness probe. The worker owns the port and files,
+  # and must stay alive until it finishes reaping even if its caller goes away.
+  def with_probe_worker(deadline, fun) do
+    caller = self()
+
+    task =
+      Task.Supervisor.async_nolink(Cympho.TaskSupervisor, fn ->
+        Process.flag(:trap_exit, true)
+        owner = Process.monitor(caller)
+
+        try do
+          with {:ok, _remaining} <- probe_remaining(deadline, owner) do
+            with_probe_workspace(&fun.(&1, deadline, owner))
+          end
+        rescue
+          _exception -> {:error, :probe_failed}
+        catch
+          :exit, _reason -> {:error, :probe_failed}
+        end
+      end)
+
+    case Task.yield(
+           task,
+           max(deadline - System.monotonic_time(:millisecond), 0) + @probe_cleanup_grace_ms
+         ) do
+      {:ok, result} ->
+        result
+
+      {:exit, _reason} ->
+        {:error, :probe_failed}
+
+      nil ->
+        Task.ignore(task)
+        {:error, :timeout}
+    end
+  end
+
+  defp with_probe_workspace(fun) do
+    with {:ok, tmp} <- Bubblewrap.realpath(System.tmp_dir!()),
+         cwd =
+           Path.join(
+             tmp,
+             "cympho-probe-workspace-" <>
+               Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+           ),
+         {_, 0} <- System.cmd("/bin/mkdir", ["-m", "700", "--", cwd], stderr_to_stdout: true) do
+      try do
+        fun.(cwd)
+      after
+        File.rm_rf(cwd)
+      end
+    else
+      _error -> {:error, :workspace_unavailable}
+    end
+  end
+
+  defp probe_remaining(deadline, owner) do
+    receive do
+      {:DOWN, ^owner, :process, _caller, _reason} -> {:error, :owner_down}
+    after
+      0 ->
+        case deadline - System.monotonic_time(:millisecond) do
+          remaining when remaining > 0 -> {:ok, remaining}
+          _expired -> {:error, :timeout}
+        end
+    end
+  end
+
+  @doc false
+  # Shared with the Claude readiness probe.
+  def probe_port(launch, deadline, owner, output_limit) do
+    with {:ok, _remaining} <- probe_remaining(deadline, owner) do
+      with_open_port(
+        {:spawn_executable, launch.executable},
+        [
+          :binary,
+          :exit_status,
+          :use_stdio,
+          :stderr_to_stdout,
+          args: launch.args,
+          env: launch.env,
+          cd: launch.cd
+        ],
+        &collect_probe_output(&1, deadline, owner, output_limit, "")
+      )
+    end
+  rescue
+    _exception -> {:error, :port_failed}
+  end
+
+  defp collect_probe_output(port, deadline, owner, output_limit, output) do
+    with {:ok, remaining} <- probe_remaining(deadline, owner) do
+      receive do
+        {^port, {:data, data}} when byte_size(output) + byte_size(data) > output_limit ->
+          {:error, :output_limit_exceeded}
+
+        {^port, {:data, data}} ->
+          collect_probe_output(port, deadline, owner, output_limit, output <> data)
+
+        {^port, {:exit_status, status}} ->
+          {:ok, output, status}
+
+        {:DOWN, ^owner, :process, _caller, _reason} ->
+          {:error, :owner_down}
+
+        {:EXIT, ^port, reason} when reason != :normal ->
+          {:error, :port_failed}
+      after
+        remaining -> {:error, :timeout}
+      end
+    end
+  end
+
   defp with_provider_proxy(upstream_base_url, api_key, timeout, fun) do
     proxy_timeout = min(timeout, 600_000)
 
@@ -274,13 +477,19 @@ defmodule Cympho.Adapters.CodexAdapter do
   end
 
   defp with_port(open_spec, port_opts, session_id, runtime_opts, fun) do
-    port = Port.open(open_spec, port_opts)
-
-    try do
+    with_open_port(open_spec, port_opts, fn port ->
       case mark_local_process_started(session_id, runtime_opts) do
         :ok -> fun.(port)
         {:error, :runtime_admission_start_failed} = error -> error
       end
+    end)
+  end
+
+  defp with_open_port(open_spec, port_opts, fun) do
+    port = Port.open(open_spec, port_opts)
+
+    try do
+      fun.(port)
     after
       close_port(port)
     end
@@ -388,11 +597,12 @@ defmodule Cympho.Adapters.CodexAdapter do
       )
 
     :ok = File.mkdir(private_dir)
-    :ok = File.chmod(private_dir, 0o700)
-    path = Path.join(private_dir, "value")
-    {:ok, io} = File.open(path, [:write, :binary, :exclusive])
 
     try do
+      :ok = File.chmod(private_dir, 0o700)
+      path = Path.join(private_dir, "value")
+      {:ok, io} = File.open(path, [:write, :binary, :exclusive])
+
       try do
         :ok = File.chmod(path, 0o600)
         :ok = IO.binwrite(io, content)
@@ -535,8 +745,8 @@ defmodule Cympho.Adapters.CodexAdapter do
     ["-c", ~s(model_provider="cympho_runtime"), "-c", provider]
   end
 
-  defp shell_environment_args(opts, cwd) do
-    {_mounts, env} = git_transport(opts, cwd)
+  defp shell_environment_args(opts, cwd, transport \\ &git_transport/2) do
+    {_mounts, env} = transport.(opts, cwd)
 
     set =
       env
@@ -630,9 +840,17 @@ defmodule Cympho.Adapters.CodexAdapter do
     end
   end
 
-  defp bwrap_args(codex_bin, codex_args, cwd, capability, read_only_work_mode?, opts) do
+  defp bwrap_args(
+         codex_bin,
+         codex_args,
+         cwd,
+         capability,
+         read_only_work_mode?,
+         opts,
+         transport \\ &git_transport/2
+       ) do
     workspace = Bubblewrap.direct_real_directory!(cwd, "Codex workspace")
-    {git_mounts, sandbox_env} = git_transport(opts, workspace)
+    {git_mounts, sandbox_env} = transport.(opts, workspace)
     sandbox_env = Map.put(sandbox_env, @provider_capability_env, capability)
 
     Bubblewrap.namespace_args() ++
@@ -745,6 +963,8 @@ defmodule Cympho.Adapters.CodexAdapter do
       runtime_identity
     )
   end
+
+  defp no_git_transport(opts, _workspace), do: {[], sandbox_env(opts)}
 
   defp git_transport(opts, workspace) do
     env = opts |> sandbox_env() |> Map.merge(git_config_env(workspace))

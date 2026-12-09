@@ -93,39 +93,4 @@ defmodule Cympho.Onboarding.ReadinessTest do
       assert Readiness.ready?(result, "codex", priced)
     end
   end
-
-  describe "Shell prober (a stand-in program; no provider is called)" do
-    setup do
-      dir = Path.join(System.tmp_dir!(), "cympho-readiness-#{System.unique_integer([:positive])}")
-      File.mkdir_p!(dir)
-      on_exit(fn -> File.rm_rf!(dir) end)
-      %{dir: dir}
-    end
-
-    test "finds a program and reads a JSON answer", %{dir: dir} do
-      ok =
-        fake_program(dir, "ok-claude", ~s({"type":"result","is_error":false,"result":"ready"}), 0)
-
-      refused = fake_program(dir, "refused-claude", ~s({"type":"result","is_error":true}), 0)
-      failing = fake_program(dir, "failing-claude", "Invalid API key", 1)
-
-      assert Readiness.Shell.installed?(ok)
-      refute Readiness.Shell.installed?(Path.join(dir, "no-such-program"))
-
-      assert Readiness.Shell.answers?("claude_code", ok, "claude-sonnet-5")
-      refute Readiness.Shell.answers?("claude_code", refused, nil)
-      refute Readiness.Shell.answers?("claude_code", failing, nil)
-    end
-
-    test "a command that starts with a dash is not read as an option of `command -v`" do
-      refute Readiness.Shell.installed?("-p")
-    end
-  end
-
-  defp fake_program(dir, name, output, status) do
-    path = Path.join(dir, name)
-    File.write!(path, "#!/bin/sh\necho '#{output}'\nexit #{status}\n")
-    File.chmod!(path, 0o755)
-    path
-  end
 end

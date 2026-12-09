@@ -21,11 +21,16 @@ defmodule Cympho.Onboarding.Readiness do
   alias Cympho.Finances.Pricing
 
   @doc "True when `program` is found on this server."
-  @callback installed?(program :: String.t()) :: boolean()
+  @callback installed?(adapter :: String.t(), program :: String.t(), source :: :agent | :server) ::
+              boolean()
 
   @doc "True when `program` answers a one-line test prompt."
-  @callback answers?(adapter :: String.t(), program :: String.t(), model :: String.t() | nil) ::
-              boolean()
+  @callback answers?(
+              adapter :: String.t(),
+              program :: String.t(),
+              model :: String.t() | nil,
+              source :: :agent | :server
+            ) :: boolean()
 
   @probed ~w(claude_code codex)
 
@@ -38,8 +43,9 @@ defmodule Cympho.Onboarding.Readiness do
   def check(adapter, config) when adapter in @probed do
     prober = prober()
     program = program(adapter, config)
-    installed = prober.installed?(program)
-    signed_in = installed and prober.answers?(adapter, program, present(config["model"]))
+    source = if adapter == "claude_code" and present(config["command"]), do: :agent, else: :server
+    installed = prober.installed?(adapter, program, source)
+    signed_in = installed and prober.answers?(adapter, program, present(config["model"]), source)
 
     Logger.info("onboarding readiness checked",
       component: "onboarding",
@@ -117,19 +123,33 @@ defmodule Cympho.Onboarding.Readiness do
 
   defmodule Shell do
     @moduledoc """
-    Runs the probes on this server the way agent runs start a CLI: `bash -lc`,
-    `$HOME/.cld` sourced first, a scrubbed environment, then the program. The
-    signed-in probe sends one short prompt (a few tokens) and gives up after
-    90 seconds.
+    Looks up commands without a shell on Linux and runs sign-in probes inside
+    the runtime's sandbox. Other systems keep the original login shell probes.
+    The signed-in probe sends one short prompt and gives up after 90 seconds.
     """
     @behaviour Cympho.Onboarding.Readiness
+
+    alias Cympho.Adapters.{CodexAdapter, LocalSandbox}
+    alias Cympho.RuntimePreflight
 
     @prompt "Reply with the single word: ready"
     @find_timeout_ms 5_000
     @answer_timeout_ms 90_000
+    @output_limit 65_536
 
     @impl true
-    def installed?(program) do
+    def installed?(adapter, program, source) do
+      if LocalSandbox.required?() do
+        case adapter do
+          "claude_code" -> RuntimePreflight.sandbox_command_found?(adapter, program, source)
+          "codex" -> System.find_executable("codex") != nil
+        end
+      else
+        shell_installed?(program)
+      end
+    end
+
+    defp shell_installed?(program) do
       match?(
         {_output, 0},
         run("command -v -- #{shell_quote(program)} >/dev/null 2>&1", [], @find_timeout_ms)
@@ -137,7 +157,100 @@ defmodule Cympho.Onboarding.Readiness do
     end
 
     @impl true
-    def answers?("claude_code", program, model) do
+    def answers?("claude_code" = adapter, program, model, source) do
+      if LocalSandbox.required?(),
+        do: claude_probe(program, model, source, @answer_timeout_ms),
+        else: shell_answers?(adapter, program, model)
+    end
+
+    def answers?("codex" = adapter, program, model, _source) do
+      if LocalSandbox.required?() do
+        probe_result(CodexAdapter.probe(@prompt, model, timeout_ms: @answer_timeout_ms), adapter)
+      else
+        shell_answers?(adapter, program, model)
+      end
+    end
+
+    def answers?(_adapter, _program, _model, _source), do: false
+
+    @doc false
+    def claude_probe(program, model, source, timeout) do
+      deadline = System.monotonic_time(:millisecond) + timeout
+
+      CodexAdapter.with_probe_worker(deadline, fn workspace, deadline, owner ->
+        env =
+          %{
+            "ANTHROPIC_MODEL" => present(model),
+            "ANTHROPIC_API_KEY" => present(Application.get_env(:cympho, :anthropic_api_key))
+          }
+          |> Map.reject(fn {_key, value} -> is_nil(value) end)
+
+        request = %{
+          command: sandbox_command(program, source),
+          operator_command?: source == :server,
+          args: ["-p", "--bare", "--output-format", "json"],
+          workspace: workspace,
+          read_only?: true,
+          env: env,
+          stdin: {:prompt, @prompt <> "\n"},
+          provider_file?: true,
+          home: :disposable,
+          output_limit: @output_limit
+        }
+
+        with {:ok, launch} <- LocalSandbox.prepare(request) do
+          try do
+            with {:ok, output, status} <-
+                   CodexAdapter.probe_port(launch, deadline, owner, @output_limit) do
+              claude_answer(output, status)
+            end
+          after
+            LocalSandbox.cleanup(launch)
+          end
+        end
+      end)
+      |> probe_result("claude_code")
+    end
+
+    defp sandbox_command(program, :server) when is_binary(program) do
+      if program != "" and not String.contains?(program, ["/", <<0>>]) do
+        case System.find_executable(program) do
+          nil -> program
+          path -> Path.absname(path)
+        end
+      else
+        program
+      end
+    end
+
+    defp sandbox_command(program, _source), do: program
+
+    defp claude_answer(output, status) do
+      cond do
+        LocalSandbox.setup_failure?(output, status) -> {:error, :sandbox_setup_failed}
+        status != 0 -> {:error, :exited_nonzero}
+        match?({:ok, %{"is_error" => true}}, last_json(output)) -> {:error, :answer_failed}
+        true -> :ok
+      end
+    end
+
+    defp probe_result(:ok, _adapter), do: true
+
+    defp probe_result({:error, reason}, _adapter)
+         when reason in [:answer_failed, :no_answer, :exited_nonzero],
+         do: false
+
+    defp probe_result({:error, reason}, adapter) when is_atom(reason) do
+      Logger.warning("onboarding sign-in probe failed",
+        component: "onboarding",
+        adapter: adapter,
+        reason: reason
+      )
+
+      false
+    end
+
+    defp shell_answers?("claude_code", program, model) do
       env = [
         {"ANTHROPIC_MODEL", model},
         {"ANTHROPIC_API_KEY", Application.get_env(:cympho, :anthropic_api_key)}
@@ -152,7 +265,7 @@ defmodule Cympho.Onboarding.Readiness do
       end
     end
 
-    def answers?("codex", program, model) do
+    defp shell_answers?("codex", program, model) do
       env = [
         {"OPENAI_API_KEY",
          Application.get_env(:cympho, :openai_api_key) || System.get_env("OPENAI_API_KEY")}
@@ -166,8 +279,6 @@ defmodule Cympho.Onboarding.Readiness do
 
       match?({_output, 0}, run(script, env, @answer_timeout_ms))
     end
-
-    def answers?(_adapter, _program, _model), do: false
 
     defp run(script, env, timeout) do
       env =
@@ -211,13 +322,13 @@ defmodule Cympho.Onboarding.Readiness do
     @behaviour Cympho.Onboarding.Readiness
 
     @impl true
-    def installed?(program) do
+    def installed?(_adapter, program, _source) do
       notify({:readiness_prober, :installed?, program})
       not String.contains?(program, "missing")
     end
 
     @impl true
-    def answers?(adapter, program, _model) do
+    def answers?(adapter, program, _model, _source) do
       notify({:readiness_prober, :answers?, adapter})
       not String.contains?(program, "refused")
     end

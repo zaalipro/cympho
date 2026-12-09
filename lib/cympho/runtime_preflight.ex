@@ -10,7 +10,9 @@ defmodule Cympho.RuntimePreflight do
   alias Cympho.Agents
   alias Cympho.Agents.Agent
   alias Cympho.Agents.RuntimeEnv
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.Adapters.ModelCompatibility
+  alias Cympho.Adapters.ProcessAdapter
   alias Cympho.Adapters.RuntimeOptions
   alias Cympho.Companies
   alias Cympho.Companies.Company
@@ -401,6 +403,7 @@ defmodule Cympho.RuntimePreflight do
     [
       command_item("Runtime command", command,
         shell?: true,
+        sandbox: {"claude_code", command_source(runtime.agent)},
         target_path: agent_config_path(runtime, "agent-runtime-profile"),
         target_label: "Change profile"
       ),
@@ -442,6 +445,7 @@ defmodule Cympho.RuntimePreflight do
   defp readiness_items("process", runtime) do
     [
       command_item("Command", runtime.command,
+        sandbox: {"process", :agent},
         target_path: agent_config_path(runtime, "agent-process-command"),
         target_label: "Edit command"
       ),
@@ -611,10 +615,28 @@ defmodule Cympho.RuntimePreflight do
   end
 
   defp command_item(label, command, opts) do
-    if command_available?(command, opts) do
-      item(:ok, label, "#{command} was found on this machine.")
+    sandbox = if opts[:sandbox] && LocalSandbox.required?(), do: opts[:sandbox]
+    process? = match?({"process", _}, sandbox)
+
+    if command_available?(command, sandbox || opts) do
+      detail =
+        if process? and not String.starts_with?(command, "/") and String.contains?(command, "/") do
+          "#{command} is looked up in the checkout when a run starts."
+        else
+          "#{command} was found on this machine."
+        end
+
+      item(:ok, label, detail)
     else
-      item(:blocked, label, "#{command} was not found in PATH or configured shell env.", opts)
+      detail =
+        if sandbox do
+          (process? && LocalSandbox.missing_prerequisite()) ||
+            "#{command} was not found in /usr or a listed tool directory."
+        else
+          "#{command} was not found in PATH or configured shell env."
+        end
+
+      item(:blocked, label, detail, opts)
     end
   end
 
@@ -809,10 +831,48 @@ defmodule Cympho.RuntimePreflight do
     end
   end
 
+  defp command_available?(command, {adapter, source}),
+    do: sandbox_command_found?(adapter, command, source)
+
   defp command_available?(command, opts) do
     executable_available?(command) or
       (Keyword.get(opts, :shell?, false) and shell_command_available?(command))
   end
+
+  @doc false
+  def sandbox_command_found?(adapter, command, source)
+      when is_binary(command) and command != "" do
+    String.valid?(command) and not String.contains?(command, <<0>>) and
+      sandbox_executable?(adapter, command, source)
+  end
+
+  def sandbox_command_found?(_adapter, _command, _source), do: false
+
+  defp sandbox_executable?("process", command, _source),
+    do: LocalSandbox.required?() and ProcessAdapter.available?(%{"command" => command})
+
+  defp sandbox_executable?("claude_code", "/" <> _ = command, :server),
+    do: File.regular?(command)
+
+  defp sandbox_executable?("claude_code", "/" <> _ = command, :agent) do
+    # Compare path text here; the launcher validates the resolved file. A path
+    # with "." or ".." components or a trailing slash is not found.
+    roots = Application.get_env(:cympho, :local_sandbox_tool_roots, [])
+
+    Path.expand(command) == command and
+      Enum.any?(["/usr" | roots], fn root ->
+        Path.type(root) == :absolute and
+          String.starts_with?(command, String.trim_trailing(Path.expand(root), "/") <> "/")
+      end) and File.regular?(command)
+  end
+
+  defp sandbox_executable?("claude_code", command, source) when source in [:agent, :server] do
+    not String.contains?(command, "/") and
+      ((source == :server and System.find_executable(command) != nil) or
+         LocalSandbox.find_executable(command) != nil)
+  end
+
+  defp sandbox_executable?(_adapter, _command, _source), do: false
 
   defp executable_available?(command) do
     cond do
@@ -904,6 +964,13 @@ defmodule Cympho.RuntimePreflight do
   rescue
     # Race: another process created the table between whereis and new.
     ArgumentError -> :ok
+  end
+
+  defp command_source(agent) do
+    if present?(config_value(agent, "command")) or
+         present?(runtime_config_value(agent, "command")),
+       do: :agent,
+       else: :server
   end
 
   defp command_for_agent(agent, "claude_code") do
