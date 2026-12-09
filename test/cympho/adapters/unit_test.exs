@@ -1,12 +1,15 @@
 defmodule Cympho.Adapters.UnitTest do
   use ExUnit.Case, async: false
 
+  import Mock
+
   # Unit tests that don't require database connection
 
   alias Cympho.Adapters.ClaudeCodeAdapter
   alias Cympho.Adapters.CodexAdapter
   alias Cympho.Adapters.CursorAdapter
   alias Cympho.Adapters.HttpAdapter
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.Adapters.ProcessAdapter
 
   describe "ClaudeCodeAdapter" do
@@ -60,6 +63,17 @@ defmodule Cympho.Adapters.UnitTest do
     test "validate_config/1 with invalid cwd" do
       assert {:error, _} = ClaudeCodeAdapter.validate_config(%{cwd: 123})
       assert {:error, _} = ClaudeCodeAdapter.validate_config(%{cwd: "/nonexistent/dir"})
+    end
+
+    test "reports a missing local sandbox prerequisite" do
+      with_mock LocalSandbox,
+        missing_prerequisite: fn -> "bubblewrap is required" end do
+        assert %{status: :degraded, message: "bubblewrap is required", checked_at: %DateTime{}} =
+                 ClaudeCodeAdapter.health_check(%{})
+
+        refute ClaudeCodeAdapter.available?(%{api_key: "sk-test-key"})
+        assert ClaudeCodeAdapter.unavailable_reason(%{}) == "bubblewrap is required"
+      end
     end
 
     test "health_check/1 returns well-formed result" do

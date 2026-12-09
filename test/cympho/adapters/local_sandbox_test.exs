@@ -53,6 +53,14 @@ defmodule Cympho.Adapters.LocalSandboxTest do
     %{dir: dir, workspace: workspace, fake: fake, request: request}
   end
 
+  test "reports the missing bubblewrap prerequisite only when required" do
+    assert LocalSandbox.missing_prerequisite(true, nil) ==
+             "bubblewrap binary not found; local agent runs require OS-level containment"
+
+    assert LocalSandbox.missing_prerequisite(true, "/usr/bin/bwrap") == nil
+    assert LocalSandbox.missing_prerequisite(false, nil) == nil
+  end
+
   test "complete launch arguments for provider, private prompt and port stdin forms", ctx do
     root = Path.join(ctx.dir, "tool 'tree")
     File.mkdir!(root)

@@ -46,6 +46,15 @@ defmodule Cympho.Adapters.LocalSandbox do
 
   def required?, do: :os.type() == {:unix, :linux}
 
+  def missing_prerequisite do
+    if required?(), do: missing_prerequisite(true, Bubblewrap.binary())
+  end
+
+  def missing_prerequisite(true, nil),
+    do: "bubblewrap binary not found; local agent runs require OS-level containment"
+
+  def missing_prerequisite(_required?, _bwrap), do: nil
+
   def prepare(request), do: prepare(request, Bubblewrap.binary())
 
   def prepare(request, bwrap) do

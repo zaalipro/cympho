@@ -1,11 +1,22 @@
 defmodule Cympho.AgentRunnerTest do
   use ExUnit.Case, async: false
 
+  import Mock
+
+  alias Cympho.Adapters.{Bubblewrap, LocalSandbox}
   alias Cympho.AgentRunner
   alias Cympho.AgentRunner.Mock
   alias Cympho.Secrets.Redaction
 
   @receive_timeout 5_000
+  @linux? :os.type() == {:unix, :linux}
+  @probe_shell if(@linux?, do: "/usr/bin/sh", else: "/bin/sh")
+
+  setup do
+    home = new_test_dir!("home")
+    set_test_env("HOME", home)
+    %{home: home}
+  end
 
   describe "Mock.run/4" do
     test "sends session_started and turn_completed messages" do
@@ -91,7 +102,7 @@ defmodule Cympho.AgentRunnerTest do
 
       File.write!(
         command,
-        "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = \"--no-input\" ] && exit 9; done\nprintf '%s\\n' '{\"type\":\"result\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}'\n"
+        "#!#{@probe_shell}\nfor arg in \"$@\"; do [ \"$arg\" = \"--no-input\" ] && exit 9; done\nprintf '%s\\n' '{\"type\":\"result\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}'\n"
       )
 
       File.chmod!(command, 0o755)
@@ -125,7 +136,7 @@ defmodule Cympho.AgentRunnerTest do
       {"", 0} = System.cmd("mkfifo", [gate], stderr_to_stdout: true)
 
       File.write!(command, """
-      #!/bin/sh
+      #!#{@probe_shell}
       echo $$ > '#{pid_file}'
       printf '%s\n' '{"type":"result","content":[{"type":"text","text":"held until exit"}]}'
       IFS= read -r _ < '#{gate}'
@@ -149,8 +160,8 @@ defmodule Cympho.AgentRunnerTest do
 
       assert_receive {:session_started, ^session_id}, @receive_timeout
       assert_receive {:turn_progress, ^session_id, _progress}, @receive_timeout
-      os_pid = pid_file |> File.read!() |> String.trim()
-      assert os_process_alive?(os_pid)
+      os_pid = if @linux?, do: nil, else: pid_file |> File.read!() |> String.trim()
+      assert test_cli_alive?(tmp_dir, os_pid)
       refute_received {:turn_completed, ^session_id, _result}
       refute_received {:turn_ended_with_error, ^session_id, _reason}
 
@@ -158,7 +169,7 @@ defmodule Cympho.AgentRunnerTest do
 
       assert_receive {:turn_completed, ^session_id, result}, @receive_timeout
       assert resume_probe_text(result) == "held until exit"
-      refute os_process_alive?(os_pid)
+      refute test_cli_alive?(tmp_dir, os_pid)
     end
 
     test "uses Claude plan permissions without the bypass in Plan and Ask modes" do
@@ -316,7 +327,7 @@ defmodule Cympho.AgentRunnerTest do
 
       File.write!(
         command,
-        "#!/bin/sh\nprintf '%s\\n' 'Error: insufficient_quota: You exceeded your current quota'\n"
+        "#!#{@probe_shell}\nprintf '%s\\n' 'Error: insufficient_quota: You exceeded your current quota'\n"
       )
 
       File.chmod!(command, 0o755)
@@ -354,7 +365,7 @@ defmodule Cympho.AgentRunnerTest do
       File.write!(
         command,
         """
-        #!/bin/sh
+        #!#{@probe_shell}
         printf '%s\\n' '{"type":"result","content":[{"type":"text","text":"I am unable to proceed because bash commands require user approval."}]}'
         """
       )
@@ -395,7 +406,7 @@ defmodule Cympho.AgentRunnerTest do
       on_exit(fn -> File.rm_rf!(tmp_dir) end)
 
       command = Path.join(tmp_dir, "fake-claude")
-      File.write!(command, "#!/bin/sh\nsleep 60\n")
+      File.write!(command, "#!#{@probe_shell}\nsleep 60\n")
       File.chmod!(command, 0o755)
 
       recipient = self()
@@ -415,6 +426,27 @@ defmodule Cympho.AgentRunnerTest do
       assert eventually(fn -> not Cympho.AdapterSessions.registered?(session_id) end)
     end
 
+    test "an unsandboxed CLI's setup-looking output is a parse error" do
+      cwd = new_test_dir!("unsandboxed")
+
+      # The CLI stays alive after the line, so the error must arrive mid-run:
+      # a line held back for the exit status would end in a stall instead.
+      executable!(cwd, "fake-claude", ~S"""
+      printf 'bwrap: synthetic failure\n'
+      sleep 30
+      """)
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> false end do
+        session = sandbox_run(cwd, stall_timeout: 20_000)
+
+        assert_receive {:turn_ended_with_error, ^session,
+                        {:parse_error, "bwrap: synthetic failure\n"}},
+                       @receive_timeout
+
+        assert_sandbox_stopped(session)
+      end
+    end
+
     test "a mid-run parse error kills the CLI instead of abandoning it" do
       tmp_dir =
         Path.join(System.tmp_dir!(), "cympho-agent-runner-parse-#{System.unique_integer()}")
@@ -423,6 +455,7 @@ defmodule Cympho.AgentRunnerTest do
       on_exit(fn -> File.rm_rf!(tmp_dir) end)
 
       pid_file = Path.join(tmp_dir, "child.pid")
+      gate = Path.join(tmp_dir, "emit-error")
 
       # A login shell's profile scripts (or ~/.cld, which CLAUDE.md tells
       # developers to use) print to stdout before the CLI does. That preamble
@@ -431,14 +464,19 @@ defmodule Cympho.AgentRunnerTest do
       # child is still working. If that branch returns without closing the
       # port, the CLI keeps running in the issue workspace, still billing, with
       # nothing left tracking it.
+      # On Linux the gate lets the test confirm the CLI is alive before the preamble.
       command = Path.join(tmp_dir, "fake-claude")
+      preamble = "printf 'shell preamble from profile\\n'"
+      write_pid = "echo $$ > '#{pid_file}'"
 
-      File.write!(command, """
-      #!/bin/sh
-      printf 'shell preamble from profile\\n'
-      echo $$ > '#{pid_file}'
-      sleep 10
-      """)
+      lines =
+        if @linux? do
+          [write_pid, "while [ ! -e '#{gate}' ]; do sleep 0.01; done", preamble]
+        else
+          [preamble, write_pid]
+        end
+
+      File.write!(command, Enum.join(["#!#{@probe_shell}" | lines] ++ ["sleep 10\n"], "\n"))
 
       File.chmod!(command, 0o755)
 
@@ -461,6 +499,11 @@ defmodule Cympho.AgentRunnerTest do
 
       assert_receive {:session_started, ^session_id}, @receive_timeout
 
+      if @linux? do
+        assert eventually(fn -> File.exists?(pid_file) and test_cli_alive?(tmp_dir, nil) end, 120)
+        File.touch!(gate)
+      end
+
       assert_receive {:turn_ended_with_error, ^session_id, {:parse_error, _output}},
                      @receive_timeout
 
@@ -468,8 +511,8 @@ defmodule Cympho.AgentRunnerTest do
       os_pid = pid_file |> File.read!() |> String.trim()
       assert os_pid != ""
 
-      refute os_process_alive?(os_pid),
-             "the CLI subprocess (#{os_pid}) was still alive when the terminal error arrived"
+      refute test_cli_alive?(tmp_dir, os_pid),
+             "the CLI subprocess was still alive when the terminal error arrived"
 
       assert eventually(fn -> not Cympho.AdapterSessions.registered?(session_id) end)
     end
@@ -482,7 +525,7 @@ defmodule Cympho.AgentRunnerTest do
       on_exit(fn -> File.rm_rf!(tmp_dir) end)
 
       command = Path.join(tmp_dir, "fake-claude")
-      File.write!(command, "#!/bin/sh\nprintf 'never runs'\n")
+      File.write!(command, "#!#{@probe_shell}\nprintf 'never runs'\n")
       File.chmod!(command, 0o755)
 
       recipient = self()
@@ -523,7 +566,7 @@ defmodule Cympho.AgentRunnerTest do
       File.write!(
         command,
         """
-        #!/bin/sh
+        #!#{@probe_shell}
         while true; do
           printf 'Thinking...\\n'
           sleep 0.05
@@ -561,10 +604,13 @@ defmodule Cympho.AgentRunnerTest do
 
       pid_file = Path.join(tmp_dir, "child.pid")
       command = Path.join(tmp_dir, "fake-claude")
+      gate = Path.join(tmp_dir, "emit-output")
+      wait = if @linux?, do: "while [ ! -e '#{gate}' ]; do sleep 0.01; done", else: ""
 
       File.write!(command, """
-      #!/bin/sh
+      #!#{@probe_shell}
       echo $$ > '#{pid_file}'
+      #{wait}
       printf '{\"result\":\"'
       while true; do
         printf 'tail-marker-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n'
@@ -591,6 +637,11 @@ defmodule Cympho.AgentRunnerTest do
 
       assert_receive {:session_started, ^session_id}, @receive_timeout
 
+      if @linux? do
+        assert eventually(fn -> File.exists?(pid_file) and test_cli_alive?(tmp_dir, nil) end, 120)
+        File.touch!(gate)
+      end
+
       assert_receive {:turn_ended_with_error, ^session_id,
                       {:output_limit_exceeded, 16_384, tail}},
                      @receive_timeout
@@ -601,7 +652,13 @@ defmodule Cympho.AgentRunnerTest do
       assert eventually(fn -> File.exists?(pid_file) end)
 
       os_pid = pid_file |> File.read!() |> String.trim()
-      assert eventually(fn -> not os_process_alive?(os_pid) end, 60)
+
+      if @linux? do
+        refute test_cli_alive?(tmp_dir, nil)
+      else
+        assert eventually(fn -> not os_process_alive?(os_pid) end, 60)
+      end
+
       assert eventually(fn -> not Cympho.AdapterSessions.registered?(session_id) end)
     end
 
@@ -617,7 +674,7 @@ defmodule Cympho.AgentRunnerTest do
       line = ~s({"result":") <> String.duplicate("x", 689) <> secret
 
       File.write!(command, """
-      #!/bin/sh
+      #!#{@probe_shell}
       printf '%s\\n' '#{line}'
       while true; do
         printf 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\n'
@@ -654,7 +711,7 @@ defmodule Cympho.AgentRunnerTest do
       command = Path.join(tmp_dir, "fake-claude")
       secret = "plain-deploy-sentinel-" <> String.duplicate("Q", 20)
       output = "rate limit exceeded " <> String.duplicate("x", 470) <> " " <> secret <> " done"
-      File.write!(command, "#!/bin/sh\nprintf '%s' '#{output}'\nexit 0\n")
+      File.write!(command, "#!#{@probe_shell}\nprintf '%s' '#{output}'\nexit 0\n")
       File.chmod!(command, 0o755)
       issue = %{id: "snippet-boundary", title: "Snippet boundary", description: "Rate limited"}
 
@@ -699,7 +756,11 @@ defmodule Cympho.AgentRunnerTest do
       # relay's limit + 1 cut at byte 1_001.
       line = String.duplicate("y", 470) <> secret
 
-      File.write!(command, "#!/bin/sh\nprintf '%s\\n%s\\n' '#{head}' '#{line}'\nsleep 5\n")
+      File.write!(
+        command,
+        "#!#{@probe_shell}\nprintf '%s\\n%s\\n' '#{head}' '#{line}'\nsleep 5\n"
+      )
+
       File.chmod!(command, 0o755)
       issue = %{id: "tail-end", title: "Tail end", description: "Floods output"}
 
@@ -783,7 +844,7 @@ defmodule Cympho.AgentRunnerTest do
       gate = Path.join(tmp_dir, "go")
 
       File.write!(command, """
-      #!/bin/sh
+      #!#{@probe_shell}
       printf '%s' 'Thinking about plain-chunk-'
       while [ ! -e '#{gate}' ]; do sleep 0.01; done
       printf '%s\\n%s\\n' 'sentinel-value-0123 done' '{"type":"result","result":"Done."}'
@@ -815,7 +876,7 @@ defmodule Cympho.AgentRunnerTest do
       on_exit(fn -> File.rm_rf!(tmp_dir) end)
 
       command = Path.join(tmp_dir, "fake-claude")
-      File.write!(command, "#!/bin/sh\nexit 0\n")
+      File.write!(command, "#!#{@probe_shell}\nexit 0\n")
       File.chmod!(command, 0o755)
 
       recipient = self()
@@ -848,7 +909,7 @@ defmodule Cympho.AgentRunnerTest do
       File.write!(
         command,
         """
-        #!/bin/sh
+        #!#{@probe_shell}
         printf '%s' '{"type":"result","content":[{"type":"text","te'
         sleep 1
         printf '%s\\n' 'xt":"chunked"}]}'
@@ -917,7 +978,7 @@ defmodule Cympho.AgentRunnerTest do
       command = Path.join(tmp_dir, "fake-claude")
 
       File.write!(command, """
-      #!/bin/sh
+      #!#{@probe_shell}
       : > '#{started}'
       while [ ! -e '#{gate}' ]; do sleep 0.01; done
       printf '%s\\n' '#{billed}'
@@ -983,6 +1044,363 @@ defmodule Cympho.AgentRunnerTest do
     end
   end
 
+  describe "sandboxed run/4" do
+    setup %{home: home} do
+      dir = new_test_dir!("sandbox")
+      cwd = Path.join(dir, "checkout")
+      File.mkdir!(cwd)
+      set_test_config(:local_sandbox_tool_roots, [])
+
+      fake =
+        executable!(
+          dir,
+          "fake-bwrap",
+          ~S"""
+          directory=${0%/*}
+          printf '%s\0' "$@" > "$directory/argv"
+          cat <&3 > "$directory/fd3"
+          cat <&4 > "$directory/fd4"
+          for options in "$directory/fd3" "$directory/fd4"; do
+            while IFS= read -r -d '' flag && IFS= read -r -d '' name && IFS= read -r -d '' value; do
+              [ "$flag" = --setenv ] || exit 97
+              export "$name=$value"
+            done < "$options"
+          done
+          while [ "$#" -gt 0 ]; do
+            case "$1" in
+              --chdir) cd "$2" || exit 98; shift ;;
+              --) shift; exec "$@" ;;
+            esac
+            shift
+          done
+          exit 99
+          """,
+          "/bin/bash"
+        )
+
+      set_test_config(:codex_bwrap_path, fake)
+      %{dir: dir, cwd: cwd, home: home, fake_bwrap: fake}
+    end
+
+    test "passes prompt, run and provider variables, mounts and Claude flags", ctx do
+      command =
+        executable!(ctx.cwd, "fake-claude", ~S"""
+        cat > captured-prompt
+        printf '{"result":"%s"}\n' "$ANTHROPIC_API_KEY"
+        """)
+
+      File.write!(Path.join(ctx.home, ".cld"), ~S"""
+      printf 'synthetic provider stdout\n'
+      printf 'synthetic provider stderr\n' >&2
+      ANTHROPIC_API_KEY='synthetic-provider-value'
+      """)
+
+      prompt = "line one\nline two"
+      run_api_key = "synthetic-run-key"
+      run_value = "synthetic run value 'with spaces'"
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        for {mode, mount, permissions} <- [
+              {:standard, "--bind", ["--dangerously-skip-permissions"]},
+              {:planning, "--ro-bind", ["--permission-mode", "plan"]},
+              {:ask, "--ro-bind", ["--permission-mode", "plan"]}
+            ] do
+          session =
+            sandbox_run(ctx.cwd,
+              issue: %{id: "sandbox-modes", work_mode: mode},
+              budgeted_prompt: prompt,
+              env: %{"ANTHROPIC_API_KEY" => run_api_key, :RUN_TEST => run_value}
+            )
+
+          assert_receive {:session_started, ^session}, @receive_timeout
+
+          assert_receive {:turn_completed, ^session, %{"result" => "synthetic-provider-value"}},
+                         @receive_timeout
+
+          assert_sandbox_stopped(session)
+          assert File.read!(Path.join(ctx.cwd, "captured-prompt")) == prompt <> "\n"
+          args = recorded_args(ctx)
+          assert [mount, ctx.cwd, ctx.cwd] in triples(args)
+
+          assert Enum.drop_while(args, &(&1 != "--")) ==
+                   ["--", command, "-p", "--bare"] ++ permissions ++ ["--output-format", "json"]
+
+          run = recorded_tokens(ctx, "fd3")
+          assert ["--setenv", "RUN_TEST", run_value] in triples(run)
+          assert ["--setenv", "ANTHROPIC_API_KEY", run_api_key] in triples(run)
+
+          assert recorded_tokens(ctx, "fd4") ==
+                   ["--setenv", "ANTHROPIC_API_KEY", "synthetic-provider-value"]
+
+          refute Enum.any?(args, &String.contains?(&1, [run_value, run_api_key, prompt]))
+          refute File.exists?(sandbox_run_dir(ctx))
+        end
+      end
+    end
+
+    test "omits empty run variables and an unconfigured API key from the sandbox options", ctx do
+      executable!(ctx.cwd, "fake-claude", ~S(printf '%s\n' '{"result":"ok"}'))
+      set_test_config(:anthropic_api_key, nil)
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        session = sandbox_run(ctx.cwd, env: %{"RUN_EMPTY" => ""})
+        assert_receive {:turn_completed, ^session, %{"result" => "ok"}}, @receive_timeout
+        assert_sandbox_stopped(session)
+
+        run = recorded_tokens(ctx, "fd3")
+        refute "ANTHROPIC_API_KEY" in run
+        refute "RUN_EMPTY" in run
+      end
+    end
+
+    test "binds a bare command found on the operator PATH but does not do so for adapter config",
+         ctx do
+      name = "cympho-synthetic-claude"
+      command = executable!(ctx.dir, name, ~S(printf '%s\n' '{"result":"operator"}'))
+      set_test_config(:claude_code_command, name)
+      set_test_env("PATH", ctx.dir <> ":" <> System.get_env("PATH", "/usr/bin:/bin"))
+      test_pid = self()
+
+      with_mock LocalSandbox, [:passthrough],
+        required?: fn -> true end,
+        prepare: fn request ->
+          send(test_pid, {:sandbox_request, request})
+          :meck.passthrough([request])
+        end do
+        session = sandbox_run(ctx.cwd, config: %{})
+
+        assert_receive {:sandbox_request, %{command: ^command, operator_command?: true}},
+                       @receive_timeout
+
+        assert_receive {:turn_completed, ^session, %{"result" => "operator"}}, @receive_timeout
+        assert_sandbox_stopped(session)
+        assert ["--ro-bind", command, command] in triples(recorded_args(ctx))
+
+        File.rm!(Path.join(ctx.dir, "argv"))
+        session = sandbox_run(ctx.cwd, config: %{"command" => name})
+
+        assert_receive {:sandbox_request, %{command: ^name, operator_command?: false}},
+                       @receive_timeout
+
+        assert_sandbox_refusal(session, :local_command_unavailable)
+        refute File.exists?(Path.join(ctx.dir, "argv"))
+      end
+    end
+
+    test "only a matching UUID runtime context uses a persistent, issue-specific home", ctx do
+      executable!(ctx.cwd, "fake-claude", ~S(printf '%s\n' '{"result":"ok"}'))
+      company_id = Ecto.UUID.generate()
+      agent_id = Ecto.UUID.generate()
+      issue_id = Ecto.UUID.generate()
+      other_issue = Ecto.UUID.generate()
+
+      context = %Cympho.RuntimeContext{
+        company_id: company_id,
+        issue_id: issue_id,
+        agent_id: agent_id,
+        adapter: :claude_code,
+        adapter_config: %{},
+        cwd: ctx.cwd
+      }
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        paths =
+          for {id, run_context} <- [
+                {issue_id, context},
+                {issue_id, context},
+                {other_issue, %{context | issue_id: other_issue}},
+                {issue_id, nil},
+                {other_issue, context},
+                {issue_id, %{context | agent_id: Ecto.UUID.generate()}},
+                {issue_id, %{context | company_id: String.duplicate("x", 16)}}
+              ] do
+            session =
+              sandbox_run(ctx.cwd,
+                issue: %{id: id},
+                agent_id: agent_id,
+                runtime_context: run_context
+              )
+
+            assert_receive {:turn_completed, ^session, %{"result" => "ok"}}, @receive_timeout
+            assert_sandbox_stopped(session)
+            path = sandbox_home(ctx)
+            {path, File.dir?(path)}
+          end
+
+        assert [{first, true}, {second, true}, {other, true} | disposable] = paths
+        assert first == second
+        assert Path.basename(first) == issue_id
+        assert Path.basename(other) == other_issue
+        assert first != other
+        on_exit(fn -> File.rm_rf!(Path.dirname(Path.dirname(first))) end)
+
+        assert Enum.all?(disposable, fn {path, present?} ->
+                 not present? and String.starts_with?(Path.basename(Path.dirname(path)), "run-")
+               end)
+      end
+    end
+
+    test "refuses missing bubblewrap without starting or leaving a run directory", ctx do
+      executable!(ctx.cwd, "fake-claude", "touch ran")
+      set_test_config(:codex_bwrap_path, Path.join(ctx.dir, "missing-bwrap"))
+      before = sandbox_run_dirs()
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        with_mock Bubblewrap, [:passthrough], binary: fn -> nil end do
+          session = sandbox_run(ctx.cwd)
+          assert_sandbox_refusal(session, :local_isolation_unavailable)
+        end
+      end
+
+      assert sandbox_run_dirs() == before
+      refute File.exists?(Path.join(ctx.cwd, "ran"))
+    end
+
+    test "refuses a linked checkout before starting", ctx do
+      link = Path.join(ctx.dir, "linked-checkout")
+      File.ln_s!(ctx.cwd, link)
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        assert_sandbox_refusal(sandbox_run(link), :local_workspace_unavailable)
+      end
+
+      refute File.exists?(Path.join(ctx.dir, "argv"))
+    end
+
+    test "classifies setup errors only at nonzero exit, even when prefix or exit is delayed",
+         ctx do
+      executable!(ctx.cwd, "fake-claude", "exit 97")
+      gate = Path.join(ctx.dir, "exit-gate")
+      wait = "while [ ! -e '#{gate}' ]; do sleep 0.01; done\n"
+      line = "printf 'bwrap: synthetic failure\\n'\n"
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        for {body, gated?} <- [
+              {line, false},
+              {"printf bwra\n" <> wait <> "printf 'p: synthetic failure\\n'\n", true},
+              {line <> wait, true}
+            ] do
+          File.rm(gate)
+          File.write!(ctx.fake_bwrap, "#!/bin/sh\n" <> body <> "exit 1\n")
+          before = sandbox_run_dirs()
+          session = sandbox_run(ctx.cwd)
+          assert_receive {:session_started, ^session}, @receive_timeout
+
+          if gated? do
+            assert_receive {:turn_progress, ^session, _}, @receive_timeout
+            refute_receive {:turn_ended_with_error, ^session, _}, 100
+            File.touch!(gate)
+          end
+
+          assert_receive {:turn_ended_with_error, ^session, :local_isolation_unavailable},
+                         @receive_timeout
+
+          assert_sandbox_stopped(session)
+          assert sandbox_run_dirs() == before
+        end
+      end
+    end
+
+    test "keeps ordinary parse and provider errors, including a setup-looking line on exit zero",
+         ctx do
+      executable!(ctx.cwd, "fake-claude", "exit 97")
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        for {line, exit_code, expected} <- [
+              {"bwrap: synthetic failure", 0, {:parse_error, "bwrap: synthetic failure\n"}},
+              {"ordinary banner", 1, {:parse_error, "ordinary banner\n"}},
+              {"Error: insufficient_quota", 0, :quota_exceeded}
+            ] do
+          File.write!(ctx.fake_bwrap, "#!/bin/sh\nprintf '%s\\n' '#{line}'\nexit #{exit_code}\n")
+          session = sandbox_run(ctx.cwd)
+          assert_receive {:turn_ended_with_error, ^session, reason}, @receive_timeout
+
+          if expected == :quota_exceeded do
+            assert {:provider_failure, :quota_exceeded, snippet} = reason
+            assert snippet =~ "insufficient_quota"
+          else
+            assert reason == expected
+          end
+
+          assert_sandbox_stopped(session)
+        end
+      end
+    end
+
+    test "cleans up and reports one error when opening the sandbox port fails", ctx do
+      executable!(ctx.cwd, "fake-claude", "exit 97")
+      before = sandbox_run_dirs()
+
+      with_mock LocalSandbox, [:passthrough],
+        required?: fn -> true end,
+        prepare: fn request ->
+          {:ok, launch} = :meck.passthrough([request])
+          {:ok, %{launch | executable: Path.join(ctx.dir, "missing-launcher")}}
+        end do
+        session = sandbox_run(ctx.cwd)
+        assert_receive {:turn_ended_with_error, ^session, {:spawn_failed, _}}, @receive_timeout
+        assert_sandbox_stopped(session)
+        refute_received {:turn_ended_with_error, ^session, _}
+        refute_received {:session_started, ^session}
+      end
+
+      assert sandbox_run_dirs() == before
+    end
+
+    test "cancels and cleans up while a setup line is held", ctx do
+      executable!(ctx.cwd, "fake-claude", "exit 97")
+      File.write!(ctx.fake_bwrap, "#!/bin/sh\nprintf 'bwrap: pending\\n'\nexec sleep 30\n")
+      before = sandbox_run_dirs()
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        session = sandbox_run(ctx.cwd)
+        assert_receive {:turn_progress, ^session, _}, @receive_timeout
+        assert :ok = Cympho.AdapterSessions.cancel_and_wait(session, :operator_stop, 10_000)
+
+        assert_receive {:turn_ended_with_error, ^session, {:cancelled, :operator_stop}},
+                       @receive_timeout
+      end
+
+      assert sandbox_run_dirs() == before
+    end
+
+    test "stall and wall-clock timeouts still apply while a setup line is held", ctx do
+      executable!(ctx.cwd, "fake-claude", "exit 97")
+      File.write!(ctx.fake_bwrap, "#!/bin/sh\nprintf 'bwrap: pending\\n'\nexec sleep 30\n")
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        for {opts, reason} <- [
+              {[stall_timeout: 1_500], :stall_timeout},
+              {[max_run_ms: 1_500], :max_run_timeout}
+            ] do
+          session = sandbox_run(ctx.cwd, opts)
+          assert_receive {:turn_progress, ^session, _}, @receive_timeout
+          assert_receive {:turn_ended_with_error, ^session, ^reason}, @receive_timeout
+          assert_sandbox_stopped(session)
+        end
+      end
+    end
+
+    test "caps pending setup output without reporting its raw text", ctx do
+      executable!(ctx.cwd, "fake-claude", "exit 97")
+
+      File.write!(ctx.fake_bwrap, ~S"""
+      #!/bin/sh
+      printf 'bwrap: synthetic setup text\n'
+      while true; do printf 'more synthetic setup text\n'; done
+      """)
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        session = sandbox_run(ctx.cwd, max_output_bytes: 256)
+
+        assert_receive {:turn_ended_with_error, ^session, {:output_limit_exceeded, 256, ""}},
+                       @receive_timeout
+
+        assert_sandbox_stopped(session)
+      end
+    end
+  end
+
   # A stand-in Claude CLI that prints `result` with billed usage and cost, then
   # exits when `exit: true`, else keeps running.
   defp run_billed_claude!(result, opts \\ []) do
@@ -1003,7 +1421,7 @@ defmodule Cympho.AgentRunnerTest do
 
     command = Path.join(tmp_dir, "fake-claude")
     tail = if opts[:exit], do: "exit 0", else: "exec sleep 30"
-    File.write!(command, "#!/bin/sh\nprintf '%s\\n' '#{billed}'\n#{tail}\n")
+    File.write!(command, "#!#{@probe_shell}\nprintf '%s\\n' '#{billed}'\n#{tail}\n")
     File.chmod!(command, 0o755)
 
     session_id =
@@ -1045,7 +1463,7 @@ defmodule Cympho.AgentRunnerTest do
     gate = Path.join(tmp_dir, "go")
 
     File.write!(command, """
-    #!/bin/sh
+    #!#{@probe_shell}
     printf '%s' '#{prefix} #{first}'
     while [ ! -e '#{gate}' ]; do sleep 0.01; done
     printf '%s\\n' '#{rest} done'
@@ -1073,7 +1491,7 @@ defmodule Cympho.AgentRunnerTest do
     File.write!(
       command,
       """
-      #!/bin/sh
+      #!#{@probe_shell}
       case " $* " in
         *" --resume "*) text="resume" ;;
         *) text="fresh" ;;
@@ -1092,7 +1510,7 @@ defmodule Cympho.AgentRunnerTest do
     File.write!(
       command,
       """
-      #!/bin/sh
+      #!#{@probe_shell}
       case " $* " in
         *" --permission-mode plan "*" --dangerously-skip-permissions "*|*" --dangerously-skip-permissions "*" --permission-mode plan "*)
           exit 9
@@ -1118,8 +1536,112 @@ defmodule Cympho.AgentRunnerTest do
   defp resume_probe_text(%{"content" => [%{"text" => text} | _]}), do: text
   defp resume_probe_text(_result), do: nil
 
+  defp test_cli_alive?(cwd, os_pid) do
+    if @linux? do
+      # Inspect host cwd links; the PID written inside the sandbox is not a host PID.
+      Enum.any?(Path.wildcard("/proc/[0-9]*/cwd", match_dot: false), fn path ->
+        File.read_link(path) == {:ok, cwd}
+      end)
+    else
+      os_process_alive?(os_pid)
+    end
+  end
+
   defp os_process_alive?(os_pid) do
     match?({_output, 0}, System.cmd("kill", ["-0", os_pid], stderr_to_stdout: true))
+  end
+
+  defp new_test_dir!(name) do
+    path = Path.join(System.tmp_dir!(), "cympho-agent-runner-#{name}-#{System.unique_integer()}")
+    File.mkdir!(path)
+    on_exit(fn -> File.rm_rf!(path) end)
+    assert {:ok, real_path} = Bubblewrap.realpath(path)
+    real_path
+  end
+
+  defp executable!(dir, name, body, shell \\ @probe_shell) do
+    path = Path.join(dir, name)
+    File.write!(path, "#!#{shell}\n" <> body <> "\n")
+    File.chmod!(path, 0o700)
+    path
+  end
+
+  defp set_test_env(key, value) do
+    previous = System.get_env(key)
+    System.put_env(key, value)
+
+    on_exit(fn ->
+      if previous, do: System.put_env(key, previous), else: System.delete_env(key)
+    end)
+  end
+
+  defp set_test_config(key, value) do
+    previous = Application.fetch_env(:cympho, key)
+    Application.put_env(:cympho, key, value)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:cympho, key, value)
+        :error -> Application.delete_env(:cympho, key)
+      end
+    end)
+  end
+
+  defp sandbox_run(cwd, opts \\ []) do
+    {issue, opts} = Keyword.pop(opts, :issue, %{id: "sandbox-probe"})
+    {agent_id, opts} = Keyword.pop(opts, :agent_id, "agent-1")
+
+    AgentRunner.run(
+      issue,
+      agent_id,
+      self(),
+      Keyword.merge(
+        [
+          cwd: cwd,
+          config: %{"command" => Path.join(cwd, "fake-claude")},
+          budgeted_prompt: "test prompt",
+          env: %{ANTHROPIC_API_KEY: "test-key"},
+          stall_timeout: 5_000
+        ],
+        opts
+      )
+    )
+  end
+
+  defp assert_sandbox_refusal(session, reason) do
+    assert_receive {:turn_ended_with_error, ^session, ^reason}, @receive_timeout
+    assert_sandbox_stopped(session)
+    refute_received {:session_started, ^session}
+  end
+
+  defp assert_sandbox_stopped(session) do
+    assert :ok = Cympho.AdapterSessions.wait_for_exit(session)
+    refute Cympho.AdapterSessions.registered?(session)
+  end
+
+  defp recorded_args(ctx), do: recorded_tokens(ctx, "argv")
+
+  defp recorded_tokens(ctx, file) do
+    data = File.read!(Path.join(ctx.dir, file))
+    Enum.drop(:binary.split(data, <<0>>, [:global]), -1)
+  end
+
+  defp triples(tokens), do: Enum.chunk_every(tokens, 3, 1, :discard)
+
+  defp sandbox_home(ctx) do
+    ["--bind", path, "/home/cympho"] =
+      ctx |> recorded_args() |> triples() |> Enum.find(&match?(["--bind", _, "/home/cympho"], &1))
+
+    path
+  end
+
+  defp sandbox_run_dir(ctx), do: ctx |> sandbox_home() |> Path.dirname()
+
+  defp sandbox_run_dirs do
+    case LocalSandbox.remembered_root() do
+      nil -> []
+      root -> Path.wildcard(Path.join(root, "runs/run-*"))
+    end
   end
 
   defp eventually(fun, attempts \\ 20) do
