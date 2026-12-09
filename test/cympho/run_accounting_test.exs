@@ -1100,6 +1100,7 @@ defmodule Cympho.RunAccountingTest do
     dir = Path.join(System.tmp_dir!(), "cympho-fake-claude-#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
     on_exit(fn -> File.rm_rf(dir) end)
+    allow_in_local_sandbox(dir)
     path = Path.join(dir, "claude")
 
     text =
@@ -1137,6 +1138,21 @@ defmodule Cympho.RunAccountingTest do
     {:ok, issue} = Issues.checkout_issue(issue, ceo, :ceo)
     on_exit(fn -> File.rm_rf(Cympho.Workspace.workspace_path(issue.id)) end)
     %{company: company, ceo: ceo, issue: issue}
+  end
+
+  # On Linux a local CLI runs in a sandbox that mounts only /usr, the listed
+  # tool directories and the issue's checkout, so the stand-in's directory is
+  # listed as a tool directory.
+  defp allow_in_local_sandbox(dir) do
+    previous = Application.fetch_env(:cympho, :local_sandbox_tool_roots)
+    Application.put_env(:cympho, :local_sandbox_tool_roots, [dir])
+
+    on_exit(fn ->
+      case previous do
+        {:ok, roots} -> Application.put_env(:cympho, :local_sandbox_tool_roots, roots)
+        :error -> Application.delete_env(:cympho, :local_sandbox_tool_roots)
+      end
+    end)
   end
 
   defp closing_issue_fixture do

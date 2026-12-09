@@ -550,6 +550,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
     test "a Claude secret split after an unfinished Thinking line is never logged or stored",
          %{company: company, agent: agent, issue: issue} do
       tmp_dir = managed_tmp_dir("thinking")
+      allow_in_local_sandbox(tmp_dir)
       script_path = Path.join(tmp_dir, "claude")
       put_company_secret(company, "DEPLOY_VALUE", "plain-chunk-sentinel-value-0123")
 
@@ -654,6 +655,21 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
     File.mkdir_p!(tmp_dir)
     on_exit(fn -> File.rm_rf(tmp_dir) end)
     tmp_dir
+  end
+
+  # On Linux a local CLI runs in a sandbox that mounts only /usr, the listed
+  # tool directories and the issue's checkout, so the stand-in's directory is
+  # listed as a tool directory.
+  defp allow_in_local_sandbox(dir) do
+    previous = Application.fetch_env(:cympho, :local_sandbox_tool_roots)
+    Application.put_env(:cympho, :local_sandbox_tool_roots, [dir])
+
+    on_exit(fn ->
+      case previous do
+        {:ok, roots} -> Application.put_env(:cympho, :local_sandbox_tool_roots, roots)
+        :error -> Application.delete_env(:cympho, :local_sandbox_tool_roots)
+      end
+    end)
   end
 
   defp put_company_secret(company, key, value) do
