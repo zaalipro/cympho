@@ -5,6 +5,7 @@ defmodule Cympho.T1Review.Compatibility3RefusalReadinessTest do
 
   alias Cympho.{Agents, Comments, Companies, Finances, Goals, HeartbeatEngine, Issues}
   alias Cympho.{Projects, Runtime, RuntimePreflight, RuntimeProfiles}
+  alias Cympho.Adapters.Bubblewrap
   alias Cympho.Orchestrator.Dispatcher
   alias Cympho.Orchestrator.Dispatcher.State
 
@@ -27,6 +28,9 @@ defmodule Cympho.T1Review.Compatibility3RefusalReadinessTest do
     assert preflight.status == :blocked,
            "readiness is #{inspect(preflight.status)}: " <>
              inspect(Enum.map(preflight.items, &{&1.label, &1.status}))
+
+    # Blocked by the spending limit, not by some other readiness item.
+    assert spending_limit?(preflight)
   end
 
   test "a pricing refusal keeps the issue queued without checkout, run or comment" do
@@ -81,7 +85,8 @@ defmodule Cympho.T1Review.Compatibility3RefusalReadinessTest do
         slug: "t1-review-scoped-#{unique}"
       })
 
-    agent = codex_agent(company, "T1 Review Scoped Codex #{unique}")
+    command = fake_codex!()
+    agent = codex_agent(company, "T1 Review Scoped Codex #{unique}", command)
 
     {:ok, project} =
       Projects.create_project(%{
@@ -101,7 +106,7 @@ defmodule Cympho.T1Review.Compatibility3RefusalReadinessTest do
 
     {other_issue, other_agent} =
       if scope == "agent" do
-        other_agent = codex_agent(company, "T1 Review Other Codex #{unique}")
+        other_agent = codex_agent(company, "T1 Review Other Codex #{unique}", command)
         {todo_issue(other_agent), other_agent}
       else
         {todo_issue(agent), agent}
@@ -129,12 +134,12 @@ defmodule Cympho.T1Review.Compatibility3RefusalReadinessTest do
   end
 
   # An agent hired before the built-in profile carried pricing.
-  defp codex_agent(company, name) do
+  defp codex_agent(company, name, command) do
     config =
       "process-codex"
       |> RuntimeProfiles.config()
       |> Map.delete("pricing")
-      |> Map.put("command", fake_codex!())
+      |> Map.put("command", command)
 
     {:ok, agent} =
       Agents.create_agent(%{
@@ -181,7 +186,7 @@ defmodule Cympho.T1Review.Compatibility3RefusalReadinessTest do
         slug: "t1-review-ready-#{unique}"
       })
 
-    agent = codex_agent(company, "T1 Review Codex #{unique}")
+    agent = codex_agent(company, "T1 Review Codex #{unique}", fake_codex!())
 
     {:ok, _policy} =
       Finances.create_budget_policy(%{
@@ -196,12 +201,32 @@ defmodule Cympho.T1Review.Compatibility3RefusalReadinessTest do
   end
 
   defp fake_codex! do
-    dir = Path.join(System.tmp_dir!(), "t1-review-codex-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(dir)
+    dir = Path.join(System.tmp_dir!(), "t1-review-codex-#{Ecto.UUID.generate()}")
+    File.mkdir!(dir)
     on_exit(fn -> File.rm_rf(dir) end)
+    allow_in_local_sandbox(dir)
     path = Path.join(dir, "codex")
     File.write!(path, "#!/bin/sh\ncat > /dev/null\necho done\n")
     File.chmod!(path, 0o755)
     path
+  end
+
+  # On Linux a local CLI may run only from /usr, its checkout or a listed tool
+  # directory, so the fake codex's directory is the only listed tool directory.
+  defp allow_in_local_sandbox(dir) do
+    dir =
+      if :os.type() == {:unix, :linux},
+        do: Bubblewrap.direct_real_directory!(dir, "Test tool directory"),
+        else: dir
+
+    previous = Application.fetch_env(:cympho, :local_sandbox_tool_roots)
+    Application.put_env(:cympho, :local_sandbox_tool_roots, [dir])
+
+    on_exit(fn ->
+      case previous do
+        {:ok, roots} -> Application.put_env(:cympho, :local_sandbox_tool_roots, roots)
+        :error -> Application.delete_env(:cympho, :local_sandbox_tool_roots)
+      end
+    end)
   end
 end

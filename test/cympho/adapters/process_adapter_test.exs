@@ -1037,7 +1037,7 @@ defmodule Cympho.Adapters.ProcessAdapterTest do
 
     test "refuses missing prerequisites, missing or linked workspaces, and unmounted commands",
          ctx do
-      marker = Path.join(ctx.dir, "ran")
+      marker = Path.join(ctx.cwd, "ran")
       inside = executable!(ctx.cwd, "agent", "touch '#{marker}'")
       outside = executable!(ctx.dir, "process-host-only-probe", "touch '#{marker}'")
       link = Path.join(ctx.dir, "linked-workspace")

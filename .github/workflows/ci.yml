@@ -103,8 +103,47 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap
 
+      # Test-only Codex dispatcher for the contained native Codex tests. It lives
+      # under the read-only /usr bind and off the default PATH; only those tests
+      # put /usr/local/libexec/cympho-test on PATH.
+      - name: Install the native Codex test stand-in
+        run: sudo install -D -m 0755 test/support/fixtures/native_codex_stand_in /usr/local/libexec/cympho-test/codex
+
       - name: Run tests
-        run: mix test
+        run: mix test --exclude real_isolation
+
+      - name: Require real Linux isolation proof
+        shell: bash
+        run: |
+          MIN_ISOLATION_TESTS=88
+          set -eo pipefail
+          if ! [[ $MIN_ISOLATION_TESTS =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::MIN_ISOLATION_TESTS must be a positive whole number, got: $MIN_ISOLATION_TESTS"
+            exit 1
+          fi
+          /usr/bin/bwrap --version
+          # Mix silently ignores a named path that matches nothing when another
+          # named path does match, so require both files to exist first. The
+          # count checked below catches a net loss of tests; it cannot by
+          # itself prove that one test was not swapped for another inside a
+          # file.
+          for test_file in test/cympho/local_cli_isolation_test.exs test/cympho/security_1_proc_environ_test.exs; do
+            if [[ ! -f $test_file ]]; then
+              echo "::error::Required isolation test file is missing: $test_file"
+              exit 1
+            fi
+          done
+          log=$(mktemp)
+          trap 'rm -f -- "$log"' EXIT
+          status=0
+          mix test --no-color test/cympho/local_cli_isolation_test.exs test/cympho/security_1_proc_environ_test.exs 2>&1 | tee "$log" || status=$?
+          summary=$(grep -E '^[0-9]+ [a-z]+, ' "$log" | tail -n 1 || true)
+          echo "Isolation proof summary: ${summary:-(none)}"
+          pass='^([1-9][0-9]*) tests?, 0 failures$'
+          if [[ $status -ne 0 || ! $summary =~ $pass ]] || (( BASH_REMATCH[1] < MIN_ISOLATION_TESTS )); then
+            echo "::error::The real Linux isolation proof did not pass: mix exited $status; need \"N tests, 0 failures\" with N >= $MIN_ISOLATION_TESTS and nothing skipped, excluded or invalid"
+            exit 1
+          fi
 
       # Credo is informational per CLAUDE.md — surface issues without failing CI.
       - name: Credo (non-blocking)

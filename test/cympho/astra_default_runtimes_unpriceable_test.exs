@@ -5,6 +5,7 @@ defmodule Cympho.T1Review.AstraDefaultRuntimesUnpriceableTest do
   use Cympho.DataCase, async: false
 
   alias Cympho.{AgentActions, Agents, Companies, Issues, Runtime}
+  alias Cympho.Adapters.Bubblewrap
   alias Cympho.Smoke.LLMotions
 
   @moduletag :capture_log
@@ -110,12 +111,33 @@ defmodule Cympho.T1Review.AstraDefaultRuntimesUnpriceableTest do
   end
 
   defp fake_codex! do
-    dir = Path.join(System.tmp_dir!(), "t1-review-codex-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(dir)
+    dir = Path.join(System.tmp_dir!(), "t1-review-codex-#{Ecto.UUID.generate()}")
+    File.mkdir!(dir)
     on_exit(fn -> File.rm_rf(dir) end)
+    allow_in_local_sandbox(dir)
     path = Path.join(dir, "codex")
     File.write!(path, "#!/bin/sh\ncat > /dev/null\necho done\n")
     File.chmod!(path, 0o755)
     path
+  end
+
+  # On Linux a local CLI may run only from /usr, its checkout or a listed tool
+  # directory, so the fake codex's directory is the one listed tool directory
+  # for this test.
+  defp allow_in_local_sandbox(dir) do
+    dir =
+      if :os.type() == {:unix, :linux},
+        do: Bubblewrap.direct_real_directory!(dir, "Test tool directory"),
+        else: dir
+
+    previous = Application.fetch_env(:cympho, :local_sandbox_tool_roots)
+    Application.put_env(:cympho, :local_sandbox_tool_roots, [dir])
+
+    on_exit(fn ->
+      case previous do
+        {:ok, roots} -> Application.put_env(:cympho, :local_sandbox_tool_roots, roots)
+        :error -> Application.delete_env(:cympho, :local_sandbox_tool_roots)
+      end
+    end)
   end
 end

@@ -4,7 +4,7 @@ defmodule Cympho.Adapters.CodexAdapterTest do
   import Mock
 
   alias Cympho.AdapterSessions
-  alias Cympho.Adapters.{Bubblewrap, CodexAdapter, LocalSandbox, ProviderProxy}
+  alias Cympho.Adapters.{Bubblewrap, CodexAdapter, Error, LocalSandbox, ProviderProxy}
   alias Cympho.RuntimeContext
   alias Cympho.RuntimeAdmission
   alias Cympho.Workspace
@@ -93,6 +93,109 @@ defmodule Cympho.Adapters.CodexAdapterTest do
         assert_receive {:turn_ended_with_error, ^session_id, reason}, 6_000
         assert reason =~ "Codex exited with status 7"
         assert reason =~ "provider failed"
+      end
+    )
+  end
+
+  test "a refused or missing bubblewrap ends the turn with the fixed refusal and no output" do
+    with_fake_codex(
+      """
+      printf ran > ./ran
+      printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"ran"}}'
+      """,
+      false,
+      fn dir ->
+        File.write!(
+          Path.join(dir, "bwrap"),
+          """
+          #!/bin/sh
+          printf 'bwrap: synthetic refusal\\n' >&2
+          printf '%s\\n' '{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":7}}' >&2
+          exit 1
+          """
+        )
+
+        denied_session_id =
+          CodexAdapter.run(@issue, "agent-1", self(),
+            config: %{"timeout" => 5_000},
+            cwd: dir
+          )
+
+        assert_session_transcript(
+          denied_session_id,
+          true,
+          {:turn_ended_with_error, denied_session_id, :local_isolation_unavailable}
+        )
+
+        attrs =
+          Error.run_attrs(:local_isolation_unavailable, %{},
+            adapter: "codex",
+            detail: "synthetic setup detail"
+          )
+
+        assert attrs.log_excerpt == nil
+        assert attrs.run_metadata["adapter_error"]["category"] == "runtime_blocked"
+
+        assert attrs.run_metadata["adapter_error"]["message"] ==
+                 "Local agent isolation is unavailable."
+
+        refute Map.has_key?(attrs.run_metadata["adapter_error"], "detail")
+        refute Map.has_key?(attrs.run_metadata["adapter_error"], "raw")
+
+        with_mock Bubblewrap, [:passthrough], binary: fn -> nil end do
+          missing_session_id =
+            CodexAdapter.run(@issue, "agent-1", self(),
+              config: %{"timeout" => 5_000},
+              cwd: dir
+            )
+
+          assert_session_transcript(
+            missing_session_id,
+            false,
+            {:turn_ended_with_error, missing_session_id, :local_isolation_unavailable}
+          )
+        end
+
+        refute File.exists?(Path.join(dir, "ran"))
+      end
+    )
+  end
+
+  test "an output limit crossed during a bubblewrap setup failure reports an empty tail" do
+    with_fake_codex(
+      """
+      printf ran > ./ran
+      """,
+      false,
+      fn dir ->
+        File.write!(
+          Path.join(dir, "bwrap"),
+          """
+          #!/bin/sh
+          printf 'bwrap: synthetic refusal\\n' >&2
+          printf '%s\\n' '{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":7}}' >&2
+          printf 'synthetic setup sentinel\\n' >&2
+          i=0
+          while [ "$i" -lt 20 ]; do printf 'synthetic setup padding line xxxxxxxxxx\\n' >&2; i=$((i + 1)); done
+          exit 1
+          """
+        )
+
+        session_id =
+          CodexAdapter.run(@issue, "agent-1", self(),
+            config: %{"timeout" => 5_000, "max_output_bytes" => 128},
+            cwd: dir
+          )
+
+        # The usage line above is setup output, not Codex output, so the
+        # terminal is the three-element form with no usage field.
+        assert_session_transcript(
+          session_id,
+          true,
+          {:turn_ended_with_error, session_id, {:output_limit_exceeded, 128, ""}}
+        )
+
+        refute File.exists?(Path.join(dir, "ran"))
       end
     )
   end
@@ -961,6 +1064,85 @@ defmodule Cympho.Adapters.CodexAdapterTest do
                )
       end
     end)
+  end
+
+  # Collects every message for one session in arrival order until its terminal
+  # message, waits for the worker to exit, and requires no further message for
+  # the session. Progress reports may carry only the byte and chunk counters.
+  defp assert_session_transcript(session_id, started?, terminal) do
+    try do
+      messages =
+        collect_session_messages(
+          session_id,
+          System.monotonic_time(:millisecond) + 6_000,
+          []
+        )
+
+      normalized =
+        Enum.map(messages, fn
+          {:turn_progress, ^session_id, progress} ->
+            assert progress |> Map.keys() |> Enum.sort() == [:bytes, :chunks]
+            assert is_integer(progress.bytes) and progress.bytes >= 0
+            assert is_integer(progress.chunks) and progress.chunks >= 1
+            {:turn_progress, session_id, :counters}
+
+          message ->
+            message
+        end)
+
+      assert :ok = AdapterSessions.wait_for_exit(session_id)
+
+      receive do
+        message
+        when is_tuple(message) and tuple_size(message) >= 2 and
+               elem(message, 1) == session_id ->
+          flunk("unexpected message after the session exited: #{inspect(message)}")
+      after
+        0 -> :ok
+      end
+
+      if started? do
+        assert [{:session_started, ^session_id} | rest] = normalized
+        assert List.last(rest) == terminal
+
+        assert Enum.all?(
+                 Enum.drop(rest, -1),
+                 &match?({:turn_progress, ^session_id, :counters}, &1)
+               )
+      else
+        assert normalized == [terminal]
+      end
+    after
+      assert AdapterSessions.cancel_and_wait(session_id, :test_cleanup, 5_000) == :ok,
+             "session #{inspect(session_id)} did not exit during cleanup"
+    end
+  end
+
+  defp collect_session_messages(session_id, deadline_ms, acc) do
+    remaining = deadline_ms - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      flunk("timed out waiting for session to end; received #{inspect(Enum.reverse(acc))}")
+    end
+
+    receive do
+      {:turn_ended_with_error, ^session_id, _reason} = message ->
+        Enum.reverse([message | acc])
+
+      {:turn_ended_with_error, ^session_id, _reason, _usage} = message ->
+        Enum.reverse([message | acc])
+
+      {:turn_completed, ^session_id, _output} = message ->
+        Enum.reverse([message | acc])
+
+      message
+      when is_tuple(message) and tuple_size(message) >= 2 and
+             elem(message, 1) == session_id ->
+        collect_session_messages(session_id, deadline_ms, [message | acc])
+    after
+      remaining ->
+        flunk("timed out waiting for session to end; received #{inspect(Enum.reverse(acc))}")
+    end
   end
 
   defp assert_workspace_refusal(session) do

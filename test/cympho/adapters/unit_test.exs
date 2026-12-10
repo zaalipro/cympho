@@ -361,7 +361,13 @@ defmodule Cympho.Adapters.UnitTest do
 
         assert_receive {:turn_ended_with_error, ^ref, reason}, 2_000
         assert is_reference(ref)
-        assert is_binary(reason)
+
+        if System.find_executable("codex") do
+          assert reason == :local_isolation_unavailable
+        else
+          assert is_binary(reason)
+        end
+
         refute_receive {:session_started, ^ref}, 0
       end
     end

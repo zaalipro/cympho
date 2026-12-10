@@ -161,7 +161,8 @@ defmodule Cympho.Adapters.CodexAdapter do
   defp run_codex(session_id, issue, prompt, config, opts, recipient_pid) do
     try do
       codex_bin = find_codex_binary()
-      bwrap_bin = find_bwrap_binary()
+      # The other local adapters refuse a missing bubblewrap with this fixed reason too.
+      bwrap_bin = Bubblewrap.binary() || throw(:local_isolation_unavailable)
       model = config[:model] || config["model"] || @default_model
       timeout = RuntimeTimeout.resolve(config, default_ms: @default_timeout)
       api_key = resolve_api_key(config, opts) || raise "OpenAI API key not configured"
@@ -231,8 +232,9 @@ defmodule Cympho.Adapters.CodexAdapter do
             fn port ->
               send(recipient_pid, {:session_started, session_id})
 
-              # Error outcomes keep the buffered output: it may hold the
-              # usage Codex reported before the turn failed.
+              # Ordinary error outcomes keep the buffered output: it may hold
+              # the usage Codex reported before the turn failed. A refused
+              # sandbox setup keeps none.
               case collect_output(port, "", timeout, session_id, recipient_pid, limit) do
                 {:ok, raw} ->
                   secrets = Cympho.Secrets.Redaction.runtime_secrets(opts[:runtime_context])
@@ -254,6 +256,8 @@ defmodule Cympho.Adapters.CodexAdapter do
     rescue
       e ->
         {:error, "Codex process failed: #{inspect(e)}"}
+    catch
+      :local_isolation_unavailable -> {:error, :local_isolation_unavailable}
     end
   end
 
@@ -549,7 +553,17 @@ defmodule Cympho.Adapters.CodexAdapter do
         close_port(port)
         # The relay stops at limit + 1 bytes, so acc <> data stays bounded; this
         # chunk may complete the usage event.
-        {:error, {:output_limit_exceeded, limit, OutputLimit.tail(acc, data)}, acc <> data}
+        output = acc <> data
+
+        # Native Codex always runs through bubblewrap, so a crossing while a
+        # setup diagnostic may still be pending reports no tail and no buffered
+        # output at all; the diagnostic text must not be treated as Codex
+        # output, so no usage is read from it.
+        if LocalSandbox.setup_prefix_pending?(output) do
+          {:error, {:output_limit_exceeded, limit, ""}}
+        else
+          {:error, {:output_limit_exceeded, limit, OutputLimit.tail(acc, data)}, output}
+        end
 
       {^port, {:data, data}} ->
         collect_output(
@@ -568,7 +582,11 @@ defmodule Cympho.Adapters.CodexAdapter do
         {:ok, acc}
 
       {^port, {:exit_status, code}} ->
-        {:error, "Codex exited with status #{code}: #{acc}", acc}
+        # Codex always starts through bubblewrap: a refused setup gets the fixed reason
+        # the other local adapters return, without bubblewrap's own output.
+        if LocalSandbox.setup_failure?(acc, code),
+          do: {:error, :local_isolation_unavailable},
+          else: {:error, "Codex exited with status #{code}: #{acc}", acc}
 
       {:cancel_session, ^session_id, reason} ->
         close_port(port)

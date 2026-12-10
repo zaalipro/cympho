@@ -506,8 +506,12 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
       put_company_secret(company, "DEPLOY_VALUE", "plain-chunk-sentinel-value-0123")
 
       # The gate holds the rest back until the Thinking line's first write has
-      # been reported as its own chunk, ending partway through the secret.
-      gate = Path.join(tmp_dir, "go")
+      # been reported as its own chunk, ending partway through the secret. It
+      # sits in the issue's checkout, the directory the run is bound to, not in
+      # the read-only tool directory.
+      workspace = process_workspace!(issue)
+      gate = Path.join(workspace, "go")
+      completed = Path.join(workspace, "finished")
       :ok = Orchestrator.subscribe(issue.id)
 
       File.write!(script_path, """
@@ -516,25 +520,38 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
       printf '%s' 'Thinking about plain-chunk-'
       while [ ! -e '#{gate}' ]; do sleep 0.01; done
       printf '%s\\n' 'sentinel-value-0123 done'
+      echo done > '#{completed}'
       exit 0
       """)
 
       File.chmod!(script_path, 0o755)
 
       {log, stored, comments} =
-        run_managed_failure(
-          agent,
-          issue,
-          :claude_code,
-          %{"command" => script_path},
-          fn ->
-            assert_receive {:run_progress, _progress}, 5_000
-            File.touch!(gate)
-          end
-        )
+        try do
+          run_managed_failure(
+            agent,
+            issue,
+            :claude_code,
+            %{"command" => script_path},
+            fn ->
+              assert_receive {:run_progress, _progress}, 5_000
+              File.touch!(gate)
+            end
+          )
+        after
+          Orchestrator.stop(issue.id, :shutdown)
+
+          wait_until(
+            fn -> assert {:ok, []} = AdapterSessions.owners_for_issue(issue.id) end,
+            2_000
+          )
+        end
+
+      assert File.exists?(completed)
 
       for text <- [stored, log | comments] do
         refute text =~ "sentinel-value"
+        refute text =~ "plain-chunk-"
       end
     end
 
