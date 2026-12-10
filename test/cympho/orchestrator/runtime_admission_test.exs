@@ -355,6 +355,80 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
     assert [%{body: ^body}] = Comments.list_comments(issue.id)
   end
 
+  @tag :tmp_dir
+  test "a project repository naming a local folder is refused at preflight with an owner comment",
+       %{admission: admission, agent: agent, issue: issue, tmp_dir: tmp_dir} do
+    repo_dir = Path.join(tmp_dir, "local-repo-source")
+
+    {:ok, project} =
+      Cympho.Projects.create_project(%{
+        company_id: issue.company_id,
+        name: "Local Repo Source Project",
+        prefix: "LRP",
+        settings: %{"repo_url" => repo_dir}
+      })
+
+    {:ok, issue} = Issues.update_issue(issue, %{project_id: project.id})
+    {:ok, checked_out} = Issues.checkout_issue(issue, agent)
+    agent_id = agent.id
+    parent = self()
+    leaf = Workspace.workspace_path(issue.id)
+
+    with_mocks [
+      {LocalSandbox, [:passthrough], required?: fn -> true end},
+      {Adapters, [:passthrough],
+       resolve: fn _ -> {:ok, LocalAdapter, %{test_pid: parent, mode: :silent}} end}
+    ] do
+      assert {:ok, pid} =
+               Orchestrator.start_and_run(checked_out, agent_id,
+                 runtime_admission_server: admission
+               )
+
+      on_exit(fn ->
+        try do
+          if Process.alive?(pid) do
+            try do
+              Orchestrator.stop(issue.id, :operator_stop)
+            rescue
+              _ -> :ok
+            catch
+              :exit, _ -> :ok
+            end
+
+            monitor = Process.monitor(pid)
+
+            receive do
+              {:DOWN, ^monitor, :process, ^pid, _reason} -> :ok
+            after
+              1_000 ->
+                if Process.alive?(pid), do: Process.exit(pid, :kill)
+            end
+          end
+        after
+          File.rm_rf!(leaf)
+
+          leaf
+          |> Path.dirname()
+          |> Path.join(".staging-#{Path.basename(leaf)}-*")
+          |> Path.wildcard(match_dot: true)
+          |> Enum.each(&File.rm_rf!/1)
+        end
+      end)
+
+      monitor = Process.monitor(pid)
+      assert_receive {:DOWN, ^monitor, :process, ^pid, reason}, 2_000
+      assert reason in [:normal, :noproc]
+      refute_received {:adapter_called, :local, _session_id}
+    end
+
+    body =
+      "Runtime preflight failed: workspace setup failed: " <>
+        Workspace.local_repo_source_not_allowed_message()
+
+    assert {:ok, %{status: :blocked}} = Issues.get_issue(issue.id)
+    assert [%{body: ^body}] = Comments.list_comments(issue.id)
+  end
+
   test "a second local claim waits until the prior adapter child has exited", %{
     admission: admission,
     agent: agent,

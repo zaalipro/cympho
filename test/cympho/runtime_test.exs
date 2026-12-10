@@ -48,7 +48,7 @@ defmodule Cympho.RuntimeTest do
       })
 
     on_exit(fn ->
-      File.rm_rf(Workspace.workspace_path(issue.id))
+      remove_workspace_fixture(Workspace.workspace_path(issue.id))
 
       if original_key do
         Application.put_env(:cympho, :encryption_key, original_key)
@@ -89,38 +89,93 @@ defmodule Cympho.RuntimeTest do
     assert context.adapter_config["env"]["CYMPHO_WORKSPACE"] == context.cwd
   end
 
-  test "preflight provisions a configured repo over an empty CLI scaffold", %{
+  test "preflight provisions a configured local repo over a scaffold when containment is not required",
+       %{
+         company: company,
+         agent: agent,
+         issue: issue
+       } do
+    repo_dir = local_git_repo!(scratch_dir!())
+    issue = put_repo_project!(company, issue, %{settings: %{"repo_url" => repo_dir}})
+    path = workspace_scaffold!(issue)
+
+    with_mock LocalSandbox, [:passthrough], required?: fn -> false end do
+      assert {:ok, context} = Runtime.preflight(issue, agent)
+      assert context.cwd == path
+      assert File.read!(Path.join(path, "README.md")) == "# Runtime repo\n"
+      assert {:ok, expected_fingerprint} = Workspace.repository_fingerprint(repo_dir)
+      assert context.metadata["project_repository_fingerprint"] == expected_fingerprint
+
+      assert {"true\n", 0} =
+               System.cmd("git", ["-C", path, "rev-parse", "--is-inside-work-tree"])
+    end
+  end
+
+  test "preflight recovers an empty CLI scaffold from the operator default", %{
     company: company,
     agent: agent,
     issue: issue
   } do
-    repo_dir = local_git_repo!()
-
-    {:ok, project} =
-      Projects.create_project(%{
-        company_id: company.id,
-        name: "Runtime Repo Project",
-        prefix: "RRP",
-        settings: %{"repo_url" => repo_dir}
-      })
-
-    {:ok, issue} = Issues.update_issue(issue, %{project_id: project.id})
-    path = Workspace.workspace_path(issue)
-
-    for dirname <- [".git", ".agents", ".codex"] do
-      File.mkdir_p!(Path.join(path, dirname))
-    end
-
-    on_exit(fn -> File.rm_rf!(repo_dir) end)
+    use_operator_repo(local_git_repo!(scratch_dir!()))
+    issue = put_repo_project!(company, issue, %{})
+    path = workspace_scaffold!(issue)
 
     assert {:ok, context} = Runtime.preflight(issue, agent)
     assert context.cwd == path
     assert File.read!(Path.join(path, "README.md")) == "# Runtime repo\n"
-    assert {:ok, expected_fingerprint} = Workspace.repository_fingerprint(repo_dir)
-    assert context.metadata["project_repository_fingerprint"] == expected_fingerprint
+    refute Map.has_key?(context.metadata, "project_repository_fingerprint")
 
     assert {"true\n", 0} =
              System.cmd("git", ["-C", path, "rev-parse", "--is-inside-work-tree"])
+  end
+
+  test "preflight keeps an existing checkout for the canonical project repository", %{
+    company: company,
+    agent: agent,
+    issue: issue
+  } do
+    url = "https://git.example.test/acme/runtime.git"
+    issue = put_repo_project!(company, issue, %{repo_url: url})
+    path = Workspace.workspace_path(issue)
+    File.mkdir_p!(path)
+    assert {_, 0} = System.cmd("git", ["init", "--quiet"], cd: path)
+    assert {_, 0} = System.cmd("git", ["remote", "add", "origin", url], cd: path)
+    marker = Path.join(path, "local-work.txt")
+    File.write!(marker, "keep this work")
+
+    # Keep the test offline even if preflight attempts to clone instead of reusing the checkout.
+    old_protocols = System.get_env("GIT_ALLOW_PROTOCOL")
+
+    on_exit(fn ->
+      if old_protocols,
+        do: System.put_env("GIT_ALLOW_PROTOCOL", old_protocols),
+        else: System.delete_env("GIT_ALLOW_PROTOCOL")
+    end)
+
+    System.put_env("GIT_ALLOW_PROTOCOL", "file")
+
+    assert {:ok, context} = Runtime.preflight(issue, agent)
+    assert context.cwd == path
+    assert {:ok, fingerprint} = Workspace.repository_fingerprint(url)
+    assert context.metadata["project_repository_fingerprint"] == fingerprint
+    assert File.read!(marker) == "keep this work"
+  end
+
+  test "preflight refuses a project-local source when containment is required", %{
+    company: company,
+    agent: agent,
+    issue: issue
+  } do
+    source = local_git_repo!(scratch_dir!())
+    issue = put_repo_project!(company, issue, %{settings: %{"repo_url" => source}})
+    path = workspace_scaffold!(issue)
+
+    with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+      assert {:error, {:workspace_error, :local_repo_source_not_allowed}} =
+               Runtime.preflight(issue, agent)
+
+      assert File.lstat(path) == {:error, :enoent}
+    end
   end
 
   test "preflight does not trust an app-wide fallback as a project repository", %{
@@ -403,15 +458,13 @@ defmodule Cympho.RuntimeTest do
     codex_path: codex_path,
     cli_invocation_marker: marker
   } do
-    repo_dir = local_git_repo!()
-    on_exit(fn -> File.rm_rf!(repo_dir) end)
+    use_operator_repo(local_git_repo!(scratch_dir!()))
 
     {:ok, project} =
       Projects.create_project(%{
         company_id: company.id,
         name: "LLMotions Codex Project",
-        prefix: "LCP",
-        settings: %{"repo_url" => repo_dir}
+        prefix: "LCP"
       })
 
     {:ok, engineer} =
@@ -447,7 +500,7 @@ defmodule Cympho.RuntimeTest do
         assignee_id: engineer.id
       })
 
-    on_exit(fn -> File.rm_rf!(Workspace.workspace_path(issue.id)) end)
+    on_exit(fn -> remove_workspace_fixture(Workspace.workspace_path(issue.id)) end)
 
     assert System.find_executable("codex") == codex_path
     result = Runtime.preflight(issue, engineer)
@@ -1353,9 +1406,52 @@ defmodule Cympho.RuntimeTest do
   defp put_directory_config(agent, field, key, value),
     do: {Map.update!(agent, field, &Map.put(&1 || %{}, key, value)), []}
 
-  defp local_git_repo! do
+  defp put_repo_project!(company, issue, attrs) do
+    {:ok, project} =
+      Projects.create_project(
+        Map.merge(%{company_id: company.id, name: "Runtime Repo Project", prefix: "RRP"}, attrs)
+      )
+
+    {:ok, issue} = Issues.update_issue(issue, %{project_id: project.id})
+    issue
+  end
+
+  defp workspace_scaffold!(issue) do
+    path = Workspace.workspace_path(issue)
+
+    for dirname <- [".git", ".agents", ".codex"] do
+      File.mkdir_p!(Path.join(path, dirname))
+    end
+
+    path
+  end
+
+  defp use_operator_repo(url) do
+    original = Application.fetch_env(:cympho, :workspace_default_repo)
+
+    on_exit(fn ->
+      case original do
+        {:ok, old_url} -> Application.put_env(:cympho, :workspace_default_repo, old_url)
+        :error -> Application.delete_env(:cympho, :workspace_default_repo)
+      end
+    end)
+
+    Application.put_env(:cympho, :workspace_default_repo, url)
+  end
+
+  defp remove_workspace_fixture(path) do
+    stages =
+      Path.wildcard(Path.join(Path.dirname(path), ".staging-#{Path.basename(path)}-*"),
+        match_dot: true
+      )
+
+    for entry <- [path | stages], do: File.rm_rf!(entry)
+  end
+
+  defp local_git_repo!(repo_dir \\ nil) do
     repo_dir =
-      Path.join(System.tmp_dir!(), "cympho_runtime_repo_#{System.unique_integer([:positive])}")
+      repo_dir ||
+        Path.join(System.tmp_dir!(), "cympho_runtime_repo_#{System.unique_integer([:positive])}")
 
     File.mkdir_p!(repo_dir)
     assert {_output, 0} = System.cmd("git", ["init", "--quiet"], cd: repo_dir)

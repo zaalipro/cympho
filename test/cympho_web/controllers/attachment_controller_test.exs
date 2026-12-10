@@ -1,9 +1,24 @@
 defmodule CymphoWeb.AttachmentControllerTest do
-  use CymphoWeb.ConnCase, async: true
+  use CymphoWeb.ConnCase, async: false
 
   alias Cympho.{Agents, Attachments, Authentication, Companies, Issues, PrincipalPermissions}
 
-  setup %{conn: conn} do
+  @moduletag :tmp_dir
+
+  setup %{conn: conn, tmp_dir: tmp} do
+    previous_upload_dir = Application.fetch_env(:cympho, :uploads_dir)
+    uploads = Path.join(tmp, "uploads")
+    Application.put_env(:cympho, :uploads_dir, uploads)
+
+    on_exit(fn ->
+      case previous_upload_dir do
+        {:ok, value} -> Application.put_env(:cympho, :uploads_dir, value)
+        :error -> Application.delete_env(:cympho, :uploads_dir)
+      end
+
+      File.rm_rf!(tmp)
+    end)
+
     {:ok, company} =
       Companies.create_company(%{
         name: "Att Co #{System.unique_integer([:positive])}",
@@ -33,7 +48,7 @@ defmodule CymphoWeb.AttachmentControllerTest do
         company_id: company.id
       })
 
-    %{conn: conn, issue: issue, company: company, agent: agent}
+    %{conn: conn, issue: issue, company: company, agent: agent, uploads: uploads}
   end
 
   describe "index/2" do
@@ -44,8 +59,8 @@ defmodule CymphoWeb.AttachmentControllerTest do
   end
 
   describe "create/2" do
-    test "uploads a file and creates attachment", %{conn: conn, issue: issue} do
-      tmp_path = System.tmp_dir!() |> Path.join("upload_test.txt")
+    test "uploads a file and creates attachment", %{conn: conn, issue: issue, tmp_dir: tmp} do
+      tmp_path = Path.join(tmp, "upload_test.txt")
       File.write!(tmp_path, "test content")
 
       upload = %Plug.Upload{
@@ -75,8 +90,8 @@ defmodule CymphoWeb.AttachmentControllerTest do
       assert json_response(conn, 400)
     end
 
-    test "returns 413 for oversized file", %{conn: conn, issue: issue} do
-      tmp_path = System.tmp_dir!() |> Path.join("oversized_test.txt")
+    test "returns 413 for oversized file", %{conn: conn, issue: issue, tmp_dir: tmp} do
+      tmp_path = Path.join(tmp, "oversized_test.txt")
       File.write!(tmp_path, String.duplicate("x", 10 * 1024 * 1024 + 1))
 
       upload = %Plug.Upload{
@@ -117,8 +132,49 @@ defmodule CymphoWeb.AttachmentControllerTest do
   end
 
   describe "download/2" do
-    test "downloads file content", %{conn: conn, issue: issue} do
-      tmp_path = System.tmp_dir!() |> Path.join("download_test.txt")
+    test "returns 404 for a linked entry and Delete leaves the entry intact", %{
+      conn: conn,
+      issue: issue,
+      uploads: uploads,
+      tmp_dir: tmp
+    } do
+      content = "outside test text"
+      regular_content = "regular stored text"
+      sentinel = Path.join(tmp, "sentinel.txt")
+      key = Path.join(issue.id, "linked.txt")
+      path = Path.join(uploads, key)
+      File.write!(sentinel, content)
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, regular_content)
+
+      {:ok, attachment} =
+        Attachments.create_attachment(%{
+          filename: "linked.txt",
+          content_type: "text/plain",
+          file_size: byte_size(regular_content),
+          path: key,
+          issue_id: issue.id
+        })
+
+      regular_download = get(conn, ~p"/api/attachments/#{attachment.id}/download")
+      assert regular_download.status == 200
+      assert regular_download.resp_body == regular_content
+
+      File.rm!(path)
+      File.ln_s!(sentinel, path)
+
+      download = get(conn, ~p"/api/attachments/#{attachment.id}/download")
+      assert json_response(download, 404)["errors"]["detail"] == "Not Found"
+      refute download.resp_body =~ content
+
+      assert delete(conn, ~p"/api/attachments/#{attachment.id}").status == 204
+      assert {:error, :not_found} = Attachments.get_attachment(attachment.id)
+      assert File.read_link!(path) == sentinel
+      assert File.read!(sentinel) == content
+    end
+
+    test "downloads file content", %{conn: conn, issue: issue, tmp_dir: tmp} do
+      tmp_path = Path.join(tmp, "download_test.txt")
       File.write!(tmp_path, "download me")
 
       upload = %Plug.Upload{filename: "download.txt", path: tmp_path, content_type: "text/plain"}

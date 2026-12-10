@@ -657,6 +657,62 @@ defmodule Cympho.Adapters.CodexAdapterTest do
     )
   end
 
+  for {name, oversized?} <- [{"a GitHub HTTPS origin", false}, {"an oversized origin", true}] do
+    test "sets Git transport and permissions for #{name}" do
+      oversized? = unquote(oversized?)
+
+      issue = %{
+        id: Ecto.UUID.generate(),
+        project_id: Ecto.UUID.generate(),
+        title: "Test issue",
+        description: "Exercise Git transport."
+      }
+
+      workspace = managed_checkout!(issue.id)
+      repo = if oversized?, do: String.duplicate("a", 17 * 1024), else: "sample.git"
+      origin = "https://github.com/example/#{repo}"
+      init_git_repo!(workspace, origin)
+      context = trusted_runtime_context(issue, workspace, origin)
+
+      with_fake_codex(~S(printf '%s\n' '{"result":"ok"}'), true, fn dir ->
+        session =
+          CodexAdapter.run(issue, "agent-1", self(),
+            config: %{"timeout" => 5_000},
+            cwd: workspace,
+            runtime_context: context
+          )
+
+        try do
+          assert_receive {:turn_completed, ^session, %{"result" => "ok"}}, 6_000
+          argv = probe_argv(dir)
+
+          env =
+            for ["--setenv", key, value] <- Enum.chunk_every(argv, 3, 1, :discard),
+                into: %{},
+                do: {key, value}
+
+          git = Map.take(env, ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_2", "GIT_CONFIG_VALUE_2"])
+          permissions = Enum.find(argv, &String.starts_with?(&1, "default_permissions="))
+
+          if oversized? do
+            assert {git, permissions} ==
+                     {%{"GIT_CONFIG_COUNT" => "2"},
+                      ~s(default_permissions="cympho_restricted_workspace")}
+          else
+            assert {git, permissions} ==
+                     {%{
+                        "GIT_CONFIG_COUNT" => "3",
+                        "GIT_CONFIG_KEY_2" => "url.git@github.com:example/sample.git.insteadOf",
+                        "GIT_CONFIG_VALUE_2" => origin
+                      }, ~s(default_permissions="cympho_issue_workspace")}
+          end
+        after
+          AdapterSessions.wait_for_exit(session)
+        end
+      end)
+    end
+  end
+
   test "keeps workspace-write sandbox when git metadata is a symlink" do
     issue = %{
       id: "codex-git-symlink-#{System.unique_integer([:positive])}",

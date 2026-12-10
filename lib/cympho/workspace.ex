@@ -6,10 +6,16 @@ defmodule Cympho.Workspace do
   allowing isolated agent work without conflicts.
   """
 
+  require Logger
+
   @workspace_root Application.compile_env(:cympho, :workspace_root, "/tmp/cympho/workspaces")
   @recoverable_scaffold_dirs [".agents", ".codex", ".git"]
+  @git_executables ["/usr/bin/git", "/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"]
+  @git_overrides ~w(-c core.hooksPath=/dev/null -c core.fsmonitor=false)
+  @git_inspection_timeout_ms 2_000
+  @git_inspection_output_limit 16 * 1024
 
-  alias Cympho.Adapters.LocalSandbox
+  alias Cympho.Adapters.{CodexAdapter, LocalSandbox}
   alias Cympho.{PullRequestContract, RuntimeContext}
 
   @doc """
@@ -123,10 +129,48 @@ defmodule Cympho.Workspace do
 
     with :ok <- ensure_root_exists(),
          :ok <- validate_path_is_safe(path),
-         {:ok, _} <- clone_repo(project_id, path),
-         {:ok, _branch} <- checkout_issue_branch(path, issue) do
-      {:ok, path}
+         staging = Path.join(@workspace_root, ".staging-issue-#{issue_id}-#{private_suffix()}"),
+         :ok <- File.mkdir(staging) do
+      result =
+        try do
+          stage_and_publish(staging, path, project_id, issue)
+        after
+          _ = File.rm_rf(staging)
+        end
+
+      case result do
+        :ok -> {:ok, path}
+        failure -> create_failure(failure, path)
+      end
     end
+  end
+
+  defp stage_and_publish(staging, path, project_id, issue) do
+    with {:ok, _} <- clone_repo(project_id, staging),
+         {:ok, _branch} <- checkout_issue_branch(staging, issue) do
+      case File.rename(staging, path) do
+        :ok -> :ok
+        {:error, reason} -> {:rename_failed, reason}
+      end
+    end
+  end
+
+  defp create_failure({:rename_failed, reason}, path) when reason in [:eexist, :enotempty] do
+    case git_workspace?(path) do
+      true -> {:ok, path}
+      false -> {:error, {:workspace_not_git_repo, path}}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp create_failure({:rename_failed, _reason}, path),
+    do: {:error, {:workspace_not_git_repo, path}}
+
+  defp create_failure({:error, _reason} = error, _path), do: error
+
+  @doc false
+  def local_repo_source_not_allowed_message do
+    "this project's repository setting names a folder on this server; set the project's repository URL to an http(s) address, or clear the project's repository settings to use the server's default repository"
   end
 
   @doc """
@@ -157,26 +201,70 @@ defmodule Cympho.Workspace do
 
   Returns `:ok` or `{:error, reason}`.
   """
-  def write_prompt_file(workspace_path, prompt) when is_binary(workspace_path) do
-    with :ok <- validate_path_is_safe(workspace_path) do
-      prompt_path = Path.join(workspace_path, "PROMPT.md")
+  def write_prompt_file(%{id: issue_id}, prompt) do
+    with {:ok, leaf} <- prompt_checkout(issue_id) do
+      temp = Path.join(leaf, ".PROMPT.md.#{private_suffix()}.tmp")
+      final = Path.join(leaf, "PROMPT.md")
 
-      case File.write(prompt_path, prompt) do
-        :ok -> :ok
-        {:error, reason} -> {:error, reason}
+      case File.write(temp, prompt, [:exclusive]) do
+        {:error, :eexist} = error ->
+          error
+
+        written ->
+          result = with :ok <- written, do: File.rename(temp, final)
+          if result != :ok, do: File.rm(temp)
+          result
       end
     end
   end
 
+  defp prompt_checkout(issue_id) do
+    if LocalSandbox.required?() do
+      check_managed_checkout(issue_id)
+    else
+      path = workspace_path(issue_id)
+      with :ok <- validate_path_is_safe(path), do: {:ok, path}
+    end
+  end
+
   @doc """
-  Removes the workspace directory for a given issue.
+  Removes the workspace directory for a given issue only if no run may own it.
+
+  This ownership check is exact on Linux, where a managed checkout belongs to
+  one issue. Where runs can share a recorded directory, it reduces the risk
+  but cannot guarantee that no other issue is using it. A tree left under a
+  private name stays until the server's temporary directory is emptied.
 
   Returns `:ok` or `{:error, reason}`.
   """
   def remove_issue_workspaces(%{id: issue_id}) do
     path = workspace_path(issue_id)
-    remove_workspace(path)
+
+    with :ok <- validate_path_is_safe(path),
+         false <- workspace_in_use?(issue_id),
+         removing = Path.join(@workspace_root, ".removing-issue-#{issue_id}-#{private_suffix()}"),
+         :ok <- File.rename(path, removing),
+         false <- workspace_in_use?(issue_id) do
+      remove_workspace(removing)
+    else
+      true -> {:error, :workspace_in_use}
+      {:error, :enoent} -> :ok
+      {:error, _reason} = error -> error
+    end
   end
+
+  defp workspace_in_use?(issue_id) do
+    pid = Cympho.Orchestrator.whereis(issue_id)
+
+    (is_pid(pid) and Process.alive?(pid)) or
+      Cympho.AdapterSessions.owners_for_issue(issue_id) != {:ok, []}
+  rescue
+    _ -> true
+  catch
+    :exit, _ -> true
+  end
+
+  defp private_suffix, do: Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
 
   @doc """
   Removes a workspace directory.
@@ -210,17 +298,80 @@ defmodule Cympho.Workspace do
     end
   end
 
-  defp clone_repo(project_id, path) do
-    case get_repo_url(project_id) do
-      {:ok, repo_url} ->
-        System.cmd("git", ["clone", "--quiet", "--", repo_url, path])
-        |> case do
-          {_output, 0} -> {:ok, path}
-          {error, exit_code} -> {:error, {:git_clone_failed, exit_code, error}}
-        end
+  defp git_executable do
+    Enum.find(@git_executables, &File.regular?/1)
+  end
 
-      {:error, reason} ->
-        {:error, reason}
+  @doc false
+  def git_inspect(dir, args, opts \\ []) do
+    deadline =
+      System.monotonic_time(:millisecond) +
+        Keyword.get(opts, :timeout_ms, @git_inspection_timeout_ms)
+
+    with executable when is_binary(executable) <- git_executable(),
+         {:ok, _output, _status} = result <- run_git_inspection(executable, dir, args, deadline) do
+      result
+    else
+      _incomplete ->
+        Logger.warning("host Git inspection did not finish", component: "workspace")
+        {:error, :git_inspection_incomplete}
+    end
+  end
+
+  defp run_git_inspection(executable, dir, args, deadline) do
+    CodexAdapter.with_port_worker(deadline, fn deadline, owner ->
+      env =
+        Enum.map(git_env(), fn {key, value} ->
+          {String.to_charlist(key), String.to_charlist(value)}
+        end)
+
+      launch = %{
+        executable: executable,
+        args: @git_overrides ++ ["-C", Path.absname(dir) | args],
+        env: env,
+        cd: "/"
+      }
+
+      CodexAdapter.probe_port(launch, deadline, owner, @git_inspection_output_limit)
+    end)
+  catch
+    :exit, _reason -> :error
+  end
+
+  defp git_env do
+    if LocalSandbox.required?() do
+      [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+    else
+      []
+    end
+  end
+
+  defp git_cmd(args, opts \\ []) do
+    case git_executable() do
+      nil -> {:error, :git_unavailable}
+      executable -> System.cmd(executable, @git_overrides ++ args, [env: git_env()] ++ opts)
+    end
+  end
+
+  defp clone_repo(project_id, path) do
+    with {:ok, repo_url, source} <- repo_source(project_id),
+         {:ok, config} <- clone_config(repo_url, source) do
+      case git_cmd(config ++ ["clone", "--quiet", "--no-local", "--", repo_url, path]) do
+        {:error, _reason} = error -> error
+        {_output, 0} -> {:ok, path}
+        {output, exit_code} -> {:error, {:git_clone_failed, exit_code, output}}
+      end
+    end
+  end
+
+  defp clone_config(repo_url, source) do
+    if source == :project and LocalSandbox.required?() do
+      case normalize_repository_identity(repo_url) do
+        {:ok, "local://" <> _} -> {:error, :local_repo_source_not_allowed}
+        _ -> {:ok, ["-c", "protocol.file.allow=never"]}
+      end
+    else
+      {:ok, []}
     end
   end
 
@@ -230,20 +381,22 @@ defmodule Cympho.Workspace do
   defp repo_url_for_issue(_issue), do: {:error, :no_repo_configured}
 
   defp ensure_repo_workspace(issue, path) do
-    cond do
-      git_workspace?(path) ->
-        {:ok, path}
-
-      not File.exists?(path) ->
-        create_for_issue(issue)
-
-      recoverable_scaffold?(path) ->
-        with :ok <- remove_empty_scaffold(path) do
+    with false <- git_workspace?(path) do
+      cond do
+        not File.exists?(path) ->
           create_for_issue(issue)
-        end
 
-      true ->
-        {:error, {:workspace_not_git_repo, path}}
+        recoverable_scaffold?(path) ->
+          with :ok <- remove_empty_scaffold(path) do
+            create_for_issue(issue)
+          end
+
+        true ->
+          {:error, {:workspace_not_git_repo, path}}
+      end
+    else
+      true -> {:ok, path}
+      {:error, _reason} = error -> error
     end
   end
 
@@ -256,9 +409,10 @@ defmodule Cympho.Workspace do
 
   defp git_workspace?(path) do
     if direct_directory?(path) do
-      case System.cmd("git", ["-C", path, "rev-parse", "--show-prefix"], stderr_to_stdout: true) do
-        {prefix, 0} -> String.trim(prefix) == ""
-        {_output, _exit_code} -> false
+      case git_inspect(path, ["rev-parse", "--show-prefix"]) do
+        {:ok, prefix, 0} -> String.trim(prefix) == ""
+        {:ok, _output, _exit_code} -> false
+        {:error, _reason} = error -> error
       end
     else
       false
@@ -309,9 +463,10 @@ defmodule Cympho.Workspace do
   defp checkout_issue_branch(path, issue) do
     branch_name = PullRequestContract.branch_name(issue)
 
-    case System.cmd("git", ["checkout", "-B", branch_name], cd: path) do
+    case git_cmd(["checkout", "-B", branch_name], cd: path) do
+      {:error, _reason} = error -> error
       {_output, 0} -> {:ok, branch_name}
-      {error, exit_code} -> {:error, {:git_checkout_failed, exit_code, error}}
+      {output, exit_code} -> {:error, {:git_checkout_failed, exit_code, output}}
     end
   end
 
@@ -346,9 +501,13 @@ defmodule Cympho.Workspace do
   `{:ok, url}` or `{:error, :no_repo_configured}`.
   """
   def get_repo_url(project_id) when is_binary(project_id) do
+    with {:ok, url, _source} <- repo_source(project_id), do: {:ok, url}
+  end
+
+  defp repo_source(project_id) when is_binary(project_id) do
     case Cympho.Projects.get_project(project_id) do
       {:ok, %{repo_url: url}} when is_binary(url) and url != "" ->
-        {:ok, url}
+        {:ok, url, :project}
 
       {:ok, project} ->
         legacy_or_fallback_repo_url(project.settings)
@@ -364,7 +523,7 @@ defmodule Cympho.Workspace do
     # which the scp-style matcher below would otherwise accept.
     with false <- String.match?(url, ~r/\A\s*[A-Za-z][A-Za-z0-9+.-]*::/),
          {:ok, _identity} <- normalize_repository_identity(url) do
-      {:ok, url}
+      {:ok, url, :project}
     else
       _invalid -> fallback_repo_url()
     end
@@ -376,7 +535,7 @@ defmodule Cympho.Workspace do
     case Application.get_env(:cympho, :workspace_default_repo) do
       nil -> {:error, :no_repo_configured}
       "" -> {:error, :no_repo_configured}
-      url -> {:ok, url}
+      url -> {:ok, url, :operator}
     end
   end
 

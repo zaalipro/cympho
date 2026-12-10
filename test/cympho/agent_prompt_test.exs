@@ -76,6 +76,50 @@ defmodule Cympho.AgentPromptTest do
       end)
     end
 
+    @tag :tmp_dir
+    test "lists an unavailable linked text attachment without inlining it", %{
+      issue: issue,
+      engineer: engineer,
+      tmp_dir: tmp
+    } do
+      previous_upload_dir = Application.get_env(:cympho, :uploads_dir)
+      upload_dir = Path.join(tmp, "uploads")
+      File.mkdir_p!(upload_dir)
+      Application.put_env(:cympho, :uploads_dir, upload_dir)
+
+      on_exit(fn ->
+        if previous_upload_dir do
+          Application.put_env(:cympho, :uploads_dir, previous_upload_dir)
+        else
+          Application.delete_env(:cympho, :uploads_dir)
+        end
+
+        File.rm_rf!(tmp)
+      end)
+
+      content = "outside test text"
+      sentinel = Path.join(tmp, "sentinel.txt")
+      key = Path.join(issue.id, "linked-brief.md")
+      path = Path.join(upload_dir, key)
+      File.write!(sentinel, content)
+      File.mkdir_p!(Path.dirname(path))
+      File.ln_s!(sentinel, path)
+
+      {:ok, _attachment} =
+        Attachments.create_attachment(%{
+          filename: "linked-brief.md",
+          content_type: "text/markdown",
+          file_size: byte_size(content),
+          path: key,
+          issue_id: issue.id
+        })
+
+      prompt = AgentPrompt.build(issue, engineer.id)
+      assert prompt =~ "linked-brief.md"
+      assert prompt =~ "Inline content: unavailable from storage: :enoent"
+      refute prompt =~ content
+    end
+
     test "inlines small image attachments as data URIs for authenticated runtimes", %{
       issue: issue,
       engineer: engineer

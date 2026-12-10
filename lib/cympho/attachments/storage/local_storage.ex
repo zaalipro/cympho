@@ -3,9 +3,12 @@ defmodule Cympho.Attachments.Storage.LocalStorage do
   Local filesystem storage backend for attachments.
 
   Stores files in `priv/static/uploads` organized by issue_id.
+  Reads and deletes reject unsafe entries already on disk but do not guard against concurrent writers.
   """
 
   @behaviour Cympho.Attachments.Storage
+
+  require Logger
 
   @default_upload_dir "priv/static/uploads"
 
@@ -28,18 +31,41 @@ defmodule Cympho.Attachments.Storage.LocalStorage do
 
   @impl true
   def read_file(relative_path) do
-    full_path = Path.join(upload_dir(), relative_path)
-    File.read(full_path)
+    with {:ok, path} <- checked_path(relative_path) do
+      File.read(path)
+    else
+      {:error, :unsafe_attachment} -> {:error, :enoent}
+      error -> error
+    end
   end
 
   @impl true
   def delete_file(relative_path) do
-    full_path = Path.join(upload_dir(), relative_path)
+    result = with {:ok, path} <- checked_path(relative_path), do: File.rm(path)
 
-    case File.rm(full_path) do
-      :ok -> :ok
+    case result do
       {:error, :enoent} -> :ok
-      error -> error
+      other -> other
+    end
+  end
+
+  defp checked_path(key) do
+    with true <- is_binary(key),
+         [dir, name] when dir not in ["", ".", ".."] and name not in ["", ".", ".."] <-
+           :binary.split(key, "/", [:global]),
+         :nomatch <- :binary.match(key, <<0>>),
+         directory = Path.join(upload_dir(), dir),
+         {:ok, %File.Stat{type: :directory}} <- File.lstat(directory),
+         path = Path.join(directory, name),
+         {:ok, %File.Stat{type: :regular, links: 1}} <- File.lstat(path) do
+      {:ok, path}
+    else
+      {:error, _reason} = error ->
+        error
+
+      _unsafe ->
+        Logger.warning("refused unsafe local attachment entry", component: "attachments")
+        {:error, :unsafe_attachment}
     end
   end
 

@@ -1813,6 +1813,9 @@ defmodule Cympho.Orchestrator do
   defp format_preflight_error({:workspace_unavailable, cwd}),
     do: "workspace cwd is unavailable: #{cwd}"
 
+  defp format_preflight_error({:workspace_error, :local_repo_source_not_allowed}),
+    do: "workspace setup failed: " <> Cympho.Workspace.local_repo_source_not_allowed_message()
+
   defp format_preflight_error({:workspace_error, reason}),
     do: "workspace setup failed: #{inspect(reason)}"
 

@@ -36,7 +36,6 @@ defmodule Cympho.Adapters.CodexAdapter do
   @probe_timeout_ms 90_000
   @probe_cleanup_grace_ms 8_000
   @probe_output_limit 65_536
-  @git_executables ["/usr/bin/git", "/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"]
   @sandbox_workspace "/workspace"
   @sandbox_home "/home/codex"
   @provider_capability_env "CYMPHO_PROVIDER_CAPABILITY"
@@ -344,9 +343,17 @@ defmodule Cympho.Adapters.CodexAdapter do
   end
 
   @doc false
-  # Shared with the Claude readiness probe. The worker owns the port and files,
-  # and must stay alive until it finishes reaping even if its caller goes away.
+  # Shared with the Claude readiness probe.
   def with_probe_worker(deadline, fun) do
+    with_port_worker(deadline, fn deadline, owner ->
+      with_probe_workspace(&fun.(&1, deadline, owner))
+    end)
+  end
+
+  @doc false
+  # The worker owns the port and must stay alive until it finishes reaping,
+  # even if its caller goes away.
+  def with_port_worker(deadline, fun) do
     caller = self()
 
     task =
@@ -356,7 +363,7 @@ defmodule Cympho.Adapters.CodexAdapter do
 
         try do
           with {:ok, _remaining} <- probe_remaining(deadline, owner) do
-            with_probe_workspace(&fun.(&1, deadline, owner))
+            fun.(deadline, owner)
           end
         rescue
           _exception -> {:error, :probe_failed}
@@ -1018,11 +1025,8 @@ defmodule Cympho.Adapters.CodexAdapter do
   end
 
   defp github_https_rewrite(workspace) do
-    with executable when is_binary(executable) <- git_executable(),
-         {origin, 0} <-
-           System.cmd(executable, ["-C", workspace, "remote", "get-url", "origin"],
-             stderr_to_stdout: true
-           ),
+    with {:ok, origin, 0} <-
+           Cympho.Workspace.git_inspect(workspace, ["remote", "get-url", "origin"]),
          origin <- String.trim(origin),
          %URI{
            scheme: "https",
@@ -1123,20 +1127,13 @@ defmodule Cympho.Adapters.CodexAdapter do
   defp valid_repository_fingerprint?(_fingerprint), do: false
 
   defp workspace_origin_matches?(workspace, expected_fingerprint) do
-    with executable when is_binary(executable) <- git_executable(),
-         {origin, 0} <-
-           System.cmd(executable, ["-C", workspace, "remote", "get-url", "origin"],
-             stderr_to_stdout: true
-           ),
+    with {:ok, origin, 0} <-
+           Cympho.Workspace.git_inspect(workspace, ["remote", "get-url", "origin"]),
          {:ok, actual_fingerprint} <- Cympho.Workspace.repository_fingerprint(origin) do
       Plug.Crypto.secure_compare(actual_fingerprint, expected_fingerprint)
     else
       _reason -> false
     end
-  end
-
-  defp git_executable do
-    Enum.find(@git_executables, &File.regular?/1)
   end
 
   defp issue_id(%{id: issue_id}) when not is_nil(issue_id), do: to_string(issue_id)
