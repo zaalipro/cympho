@@ -4,7 +4,6 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
   import Cympho.WaitHelpers
 
   alias Cympho.{
-    Adapters.Bubblewrap,
     Adapters.ClaudeCodeAdapter,
     Adapters.CodexAdapter,
     Adapters.CursorAdapter,
@@ -19,7 +18,8 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
     HeartbeatEngine,
     Issues,
     Orchestrator,
-    RuntimeAdmission
+    RuntimeAdmission,
+    Workspace
   }
 
   @moduletag :capture_log
@@ -58,7 +58,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
   describe "VAL-EXEC-008: Existing managed runtime lifecycle remains usable" do
     test "a real Cympho-managed synthetic local process completes with expected action result and no residual sessions or admission claims",
          %{agent: agent, issue: issue} do
-      tmp_dir = process_workspace!("complete")
+      tmp_dir = process_workspace!(issue)
       script_path = Path.join(tmp_dir, "complete_agent.sh")
       pid_file = Path.join(tmp_dir, "child.pid")
 
@@ -97,8 +97,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
           adapter: :process,
           adapter_config: %{
             "command" => script_path,
-            "prompt_stdin" => false,
-            "cwd" => tmp_dir
+            "prompt_stdin" => false
           }
         )
 
@@ -138,7 +137,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
 
     test "bounded cancellation terminates owned OS processes and releases issue/session/admission resources",
          %{agent: agent, issue: issue} do
-      tmp_dir = process_workspace!("cancel")
+      tmp_dir = process_workspace!(issue)
       script_path = Path.join(tmp_dir, "cancel_agent.sh")
       pid_file = Path.join(tmp_dir, "child.pid")
 
@@ -171,7 +170,6 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
           adapter_config: %{
             "command" => script_path,
             "prompt_stdin" => false,
-            "cwd" => tmp_dir,
             "timeout" => 30_000
           }
         )
@@ -235,7 +233,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
 
     test "bounded timeout terminates owned OS processes and releases issue/session/admission resources",
          %{agent: agent, issue: issue} do
-      tmp_dir = process_workspace!("timeout")
+      tmp_dir = process_workspace!(issue)
       script_path = Path.join(tmp_dir, "timeout_agent.sh")
       pid_file = Path.join(tmp_dir, "child.pid")
 
@@ -268,7 +266,6 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
           adapter_config: %{
             "command" => script_path,
             "prompt_stdin" => false,
-            "cwd" => tmp_dir,
             "timeout" => 1_500
           }
         )
@@ -304,7 +301,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
 
     test "bounded error path (non-zero exit status) terminates owned OS processes and releases resources",
          %{agent: agent, issue: issue} do
-      tmp_dir = process_workspace!("error")
+      tmp_dir = process_workspace!(issue)
       script_path = Path.join(tmp_dir, "error_agent.sh")
       pid_file = Path.join(tmp_dir, "child.pid")
 
@@ -332,8 +329,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
           adapter: :process,
           adapter_config: %{
             "command" => script_path,
-            "prompt_stdin" => false,
-            "cwd" => tmp_dir
+            "prompt_stdin" => false
           }
         )
 
@@ -357,7 +353,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
 
     test "output cap exceeded terminates owned OS processes, unregisters session, and releases admission",
          %{agent: agent, issue: issue} do
-      tmp_dir = process_workspace!("output-cap")
+      tmp_dir = process_workspace!(issue)
       script_path = Path.join(tmp_dir, "flood_agent.sh")
       pid_file = Path.join(tmp_dir, "child.pid")
 
@@ -387,7 +383,6 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
           adapter_config: %{
             "command" => script_path,
             "prompt_stdin" => false,
-            "cwd" => tmp_dir,
             "max_output_bytes" => 16_384
           }
         )
@@ -412,12 +407,8 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
 
     test "a capped run logs and stores no fragment of a secret the output relay cut",
          %{company: company, agent: agent, issue: issue} do
-      tmp_dir =
-        Path.join(System.tmp_dir!(), "cympho-managed-cut-#{System.unique_integer([:positive])}")
-
-      File.mkdir_p!(tmp_dir)
+      tmp_dir = process_workspace!(issue)
       script_path = Path.join(tmp_dir, "cut_agent.sh")
-      on_exit(fn -> File.rm_rf(tmp_dir) end)
       secret = "plain-deploy-sentinel-" <> String.duplicate("Q", 60)
 
       {:ok, _secret} =
@@ -455,7 +446,6 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
               adapter_config: %{
                 "command" => script_path,
                 "prompt_stdin" => false,
-                "cwd" => tmp_dir,
                 "max_output_bytes" => 1_000
               }
             )
@@ -477,7 +467,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
 
     test "a capped run logs and stores no short line of a multi-line secret",
          %{company: company, agent: agent, issue: issue} do
-      tmp_dir = managed_tmp_dir("short-line")
+      tmp_dir = process_workspace!(issue)
       script_path = Path.join(tmp_dir, "cut_agent.sh")
       secret = "QzX7\nlong-sentinel-value-" <> String.duplicate("Q", 2_000)
       put_company_secret(company, "DEPLOY_VALUE", secret)
@@ -496,7 +486,6 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
         run_managed_failure(agent, issue, :process, %{
           "command" => script_path,
           "prompt_stdin" => false,
-          "cwd" => tmp_dir,
           "max_output_bytes" => 1_000
         })
 
@@ -677,9 +666,11 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
     {log, stored, Enum.map(Comments.list_comments(issue.id), & &1.body)}
   end
 
-  defp process_workspace!(label) do
-    dir = managed_tmp_dir(label)
-    if @linux?, do: Bubblewrap.direct_real_directory!(dir, "Test workspace"), else: dir
+  defp process_workspace!(issue) do
+    dir = Workspace.workspace_path(issue.id)
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf(dir) end)
+    dir
   end
 
   defp test_cli_alive?(cwd, os_pid) do

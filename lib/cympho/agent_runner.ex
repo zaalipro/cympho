@@ -15,6 +15,7 @@ defmodule Cympho.AgentRunner do
   """
 
   alias Cympho.Adapters.LocalSandbox
+  alias Cympho.Workspace
 
   @stall_timeout Application.compile_env(:cympho, :agent_runner_stall_timeout, 300_000)
   # Absolute wall-clock cap independent of output drip. Stall timeout alone
@@ -40,7 +41,12 @@ defmodule Cympho.AgentRunner do
   def run(issue, agent_id, recipient_pid, opts \\ []) when is_pid(recipient_pid) do
     session_id = make_ref()
     config = option_value(opts, :config) || %{}
-    cwd = option_value(opts, :cwd) || option_value(config, :cwd) || issue_workspace_path(issue)
+
+    cwd =
+      option_value(opts, :cwd) ||
+        unless(LocalSandbox.required?(), do: option_value(config, :cwd)) ||
+        issue_workspace_path(issue)
+
     resume_decision = resume_decision(issue, cwd, resume_requested?(opts, config), opts)
     stall_timeout = resolve_positive_integer(opts, config, :stall_timeout, @stall_timeout)
     max_run_ms = resolve_positive_integer(opts, config, :max_run_ms, @max_run_ms)
@@ -49,7 +55,10 @@ defmodule Cympho.AgentRunner do
 
     env = opts[:env] || runtime_context_env(opts[:runtime_context])
 
-    cmd = build_claude_command(issue, agent_id, resume_decision, opts)
+    launch_command =
+      with :ok <- Workspace.verify_launch_checkout(issue, opts[:runtime_context], cwd) do
+        {:ok, build_claude_command(issue, agent_id, resume_decision, opts)}
+      end
 
     _worker =
       Cympho.AdapterSessions.spawn_registered(session_id, opts, fn ->
@@ -63,19 +72,23 @@ defmodule Cympho.AgentRunner do
         Process.monitor(recipient_pid)
 
         try do
-          do_run(
-            session_id,
-            cmd,
-            cwd,
-            recipient_pid,
-            stall_timeout,
-            max_run_ms,
-            max_output_bytes,
-            env,
-            issue,
-            agent_id,
-            opts
-          )
+          with {:ok, cmd} <- launch_command do
+            do_run(
+              session_id,
+              cmd,
+              cwd,
+              recipient_pid,
+              stall_timeout,
+              max_run_ms,
+              max_output_bytes,
+              env,
+              issue,
+              agent_id,
+              opts
+            )
+          else
+            {:error, reason} -> send(recipient_pid, {:turn_ended_with_error, session_id, reason})
+          end
         rescue
           exception ->
             # Every other adapter reports a crashing worker; this one did not.

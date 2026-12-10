@@ -7,6 +7,7 @@ defmodule Cympho.AgentRunnerTest do
   alias Cympho.AgentRunner
   alias Cympho.AgentRunner.Mock
   alias Cympho.Secrets.Redaction
+  alias Cympho.Workspace
 
   @receive_timeout 5_000
   @linux? :os.type() == {:unix, :linux}
@@ -702,18 +703,14 @@ defmodule Cympho.AgentRunnerTest do
     end
 
     test "redacts a run secret that spans the provider failure snippet cut" do
-      tmp_dir =
-        Path.join(System.tmp_dir!(), "cympho-agent-runner-snippet-#{System.unique_integer()}")
-
-      File.mkdir_p!(tmp_dir)
-      on_exit(fn -> File.rm_rf!(tmp_dir) end)
+      issue = %{id: Ecto.UUID.generate(), title: "Snippet boundary", description: "Rate limited"}
+      tmp_dir = managed_checkout!(issue.id)
 
       command = Path.join(tmp_dir, "fake-claude")
       secret = "plain-deploy-sentinel-" <> String.duplicate("Q", 20)
       output = "rate limit exceeded " <> String.duplicate("x", 470) <> " " <> secret <> " done"
       File.write!(command, "#!#{@probe_shell}\nprintf '%s' '#{output}'\nexit 0\n")
       File.chmod!(command, 0o755)
-      issue = %{id: "snippet-boundary", title: "Snippet boundary", description: "Rate limited"}
 
       context = %Cympho.RuntimeContext{
         issue_id: issue.id,
@@ -781,8 +778,8 @@ defmodule Cympho.AgentRunnerTest do
     end
 
     test "provider failure text waits for a secret split across output chunks" do
-      {command, context, secret, gate} = split_secret_command("rate limit exceeded")
-      issue = %{id: "split-provider", title: "Split provider", description: "Rate limited"}
+      issue = %{id: Ecto.UUID.generate(), title: "Split provider", description: "Rate limited"}
+      {command, context, secret, gate} = split_secret_command(issue, "rate limit exceeded")
 
       session_id =
         AgentRunner.run(issue, "agent-1", self(),
@@ -804,8 +801,8 @@ defmodule Cympho.AgentRunnerTest do
     end
 
     test "parse errors wait for a secret split across output chunks" do
-      {command, context, secret, gate} = split_secret_command("shell preamble")
-      issue = %{id: "split-parse", title: "Split parse", description: "Preamble"}
+      issue = %{id: Ecto.UUID.generate(), title: "Split parse", description: "Preamble"}
+      {command, context, secret, gate} = split_secret_command(issue, "shell preamble")
 
       session_id =
         AgentRunner.run(issue, "agent-1", self(),
@@ -1044,6 +1041,88 @@ defmodule Cympho.AgentRunnerTest do
     end
   end
 
+  test "only prepares the managed checkout for a sandboxed run with a runtime context" do
+    issue = %{id: Ecto.UUID.generate()}
+    cwd = managed_checkout!(issue.id)
+    other_id = Ecto.UUID.generate()
+    other_cwd = managed_checkout!(other_id)
+    child = Path.join(cwd, "child")
+    File.mkdir!(child)
+
+    context = %Cympho.RuntimeContext{
+      issue_id: issue.id,
+      agent_id: "agent-1",
+      adapter: :claude_code,
+      adapter_config: %{},
+      cwd: cwd
+    }
+
+    owner = self()
+
+    with_mock LocalSandbox, [:passthrough],
+      required?: fn -> true end,
+      prepare: fn request ->
+        send(owner, {:sandbox_request, request.workspace})
+        {:error, :local_isolation_unavailable}
+      end do
+      session = sandbox_run(cwd, issue: issue, runtime_context: context)
+      assert_receive {:sandbox_request, ^cwd}, @receive_timeout
+      assert_sandbox_refusal(session, :local_isolation_unavailable)
+
+      for {selected, supplied} <- [
+            {other_cwd, %{context | issue_id: other_id, cwd: other_cwd}},
+            {child, context},
+            {child, %{context | cwd: child}},
+            {Workspace.workspace_root(), %{context | cwd: Workspace.workspace_root()}},
+            {other_cwd, %{context | cwd: other_cwd}},
+            {cwd, %{context | cwd: child}},
+            {cwd, %{cwd: cwd}},
+            {cwd, Map.from_struct(context)},
+            {cwd, Map.delete(context, :cwd)}
+          ] do
+        session = sandbox_run(selected, issue: issue, runtime_context: supplied)
+        assert_sandbox_refusal(session, :local_workspace_unavailable)
+        refute_received {:sandbox_request, _}
+      end
+
+      File.rmdir!(child)
+      File.rmdir!(cwd)
+      session = sandbox_run(cwd, issue: issue, runtime_context: context)
+      assert_sandbox_refusal(session, :local_workspace_unavailable)
+      refute_received {:sandbox_request, _}
+    end
+  end
+
+  test "ignores config cwd only for sandboxed launches" do
+    issue = %{id: Ecto.UUID.generate()}
+    cwd = managed_checkout!(issue.id)
+    configured = new_test_dir!("configured-cwd")
+
+    command =
+      executable!(configured, "fake-claude", ~S(printf '%s\n' '{"result":"ok"}'; touch ran))
+
+    opts = [budgeted_prompt: "probe", config: %{"command" => command, "cwd" => configured}]
+    owner = self()
+
+    with_mock LocalSandbox, [:passthrough],
+      required?: fn -> true end,
+      prepare: fn request ->
+        send(owner, {:sandbox_request, request.workspace})
+        {:error, :local_isolation_unavailable}
+      end do
+      session = AgentRunner.run(issue, "agent-1", self(), opts)
+      assert_receive {:sandbox_request, ^cwd}, @receive_timeout
+      assert_sandbox_refusal(session, :local_isolation_unavailable)
+    end
+
+    with_mock LocalSandbox, [:passthrough], required?: fn -> false end do
+      session = AgentRunner.run(issue, "agent-1", self(), opts)
+      assert_receive {:turn_completed, ^session, %{"result" => "ok"}}, @receive_timeout
+      assert File.exists?(Path.join(configured, "ran"))
+      refute File.exists?(Path.join(cwd, "ran"))
+    end
+  end
+
   describe "sandboxed run/4" do
     setup %{home: home} do
       dir = new_test_dir!("sandbox")
@@ -1188,11 +1267,16 @@ defmodule Cympho.AgentRunnerTest do
     end
 
     test "only a matching UUID runtime context uses a persistent, issue-specific home", ctx do
-      executable!(ctx.cwd, "fake-claude", ~S(printf '%s\n' '{"result":"ok"}'))
       company_id = Ecto.UUID.generate()
       agent_id = Ecto.UUID.generate()
       issue_id = Ecto.UUID.generate()
       other_issue = Ecto.UUID.generate()
+      cwd = managed_checkout!(issue_id)
+      other_cwd = managed_checkout!(other_issue)
+
+      for dir <- [cwd, other_cwd] do
+        executable!(dir, "fake-claude", ~S(printf '%s\n' '{"result":"ok"}'))
+      end
 
       context = %Cympho.RuntimeContext{
         company_id: company_id,
@@ -1200,7 +1284,7 @@ defmodule Cympho.AgentRunnerTest do
         agent_id: agent_id,
         adapter: :claude_code,
         adapter_config: %{},
-        cwd: ctx.cwd
+        cwd: cwd
       }
 
       with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
@@ -1208,14 +1292,13 @@ defmodule Cympho.AgentRunnerTest do
           for {id, run_context} <- [
                 {issue_id, context},
                 {issue_id, context},
-                {other_issue, %{context | issue_id: other_issue}},
+                {other_issue, %{context | issue_id: other_issue, cwd: other_cwd}},
                 {issue_id, nil},
-                {other_issue, context},
                 {issue_id, %{context | agent_id: Ecto.UUID.generate()}},
                 {issue_id, %{context | company_id: String.duplicate("x", 16)}}
               ] do
             session =
-              sandbox_run(ctx.cwd,
+              sandbox_run(Workspace.workspace_path(id),
                 issue: %{id: id},
                 agent_id: agent_id,
                 runtime_context: run_context
@@ -1237,6 +1320,15 @@ defmodule Cympho.AgentRunnerTest do
         assert Enum.all?(disposable, fn {path, present?} ->
                  not present? and String.starts_with?(Path.basename(Path.dirname(path)), "run-")
                end)
+
+        session =
+          sandbox_run(cwd,
+            issue: %{id: other_issue},
+            agent_id: agent_id,
+            runtime_context: context
+          )
+
+        assert_sandbox_refusal(session, :local_workspace_unavailable)
       end
     end
 
@@ -1450,12 +1542,8 @@ defmodule Cympho.AgentRunnerTest do
   # A CLI that writes `prefix` plus the first half of a run secret, waits for
   # `gate` so the port delivers it as its own chunk, then writes the rest of
   # the line and keeps running.
-  defp split_secret_command(prefix) do
-    tmp_dir =
-      Path.join(System.tmp_dir!(), "cympho-agent-runner-split-#{System.unique_integer()}")
-
-    File.mkdir_p!(tmp_dir)
-    on_exit(fn -> File.rm_rf!(tmp_dir) end)
+  defp split_secret_command(issue, prefix) do
+    tmp_dir = managed_checkout!(issue.id)
 
     secret = "plain-chunk-sentinel-value-0123"
     {first, rest} = String.split_at(secret, 12)
@@ -1473,7 +1561,7 @@ defmodule Cympho.AgentRunnerTest do
     File.chmod!(command, 0o755)
 
     context = %Cympho.RuntimeContext{
-      issue_id: "split",
+      issue_id: issue.id,
       agent_id: "agent-1",
       adapter: :claude_code,
       adapter_config: %{},
@@ -1549,6 +1637,13 @@ defmodule Cympho.AgentRunnerTest do
 
   defp os_process_alive?(os_pid) do
     match?({_output, 0}, System.cmd("kill", ["-0", os_pid], stderr_to_stdout: true))
+  end
+
+  defp managed_checkout!(issue_id) do
+    cwd = Workspace.workspace_path(issue_id)
+    File.mkdir_p!(cwd)
+    on_exit(fn -> File.rm_rf!(cwd) end)
+    cwd
   end
 
   defp new_test_dir!(name) do

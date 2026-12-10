@@ -6,6 +6,7 @@ defmodule Cympho.Adapters.ProcessAdapterTest do
   alias Cympho.AdapterSessions
   alias Cympho.Adapters.{Bubblewrap, LocalSandbox, ProcessAdapter}
   alias Cympho.RuntimeAdmission
+  alias Cympho.Workspace
 
   @linux? :os.type() == {:unix, :linux}
   @receive_timeout 5_000
@@ -369,21 +370,24 @@ defmodule Cympho.Adapters.ProcessAdapterTest do
     secret = "plain-deploy-sentinel-" <> String.duplicate("Q", 20)
     output = "rate limit exceeded " <> String.duplicate("x", 470) <> " " <> secret <> " done"
 
-    with_fake_command("fake-boundary-agent", "printf '%s' '#{output}'\nexit 0", fn workspace ->
-      session_id =
-        ProcessAdapter.run(@issue, "agent-1", self(),
-          cwd: workspace,
-          config: %{"command" => "fake-boundary-agent", "timeout" => 5_000},
-          runtime_context: secret_context(%{"DEPLOY_VALUE" => secret})
-        )
+    issue = %{@issue | id: Ecto.UUID.generate()}
+    workspace = managed_checkout!(issue.id)
 
-      assert_receive {:turn_ended_with_error, ^session_id,
-                      {:provider_failure, :rate_limited, snippet}},
-                     6_000
+    command = executable!(workspace, "fake-boundary-agent", "printf '%s' '#{output}'\nexit 0")
 
-      refute snippet =~ "plain-dep"
-      assert snippet =~ "[REDACTE"
-    end)
+    session_id =
+      ProcessAdapter.run(issue, "agent-1", self(),
+        cwd: workspace,
+        config: %{"command" => command, "timeout" => 5_000},
+        runtime_context: secret_context(issue, workspace, %{"DEPLOY_VALUE" => secret})
+      )
+
+    assert_receive {:turn_ended_with_error, ^session_id,
+                    {:provider_failure, :rate_limited, snippet}},
+                   6_000
+
+    refute snippet =~ "plain-dep"
+    assert snippet =~ "[REDACTE"
   end
 
   test "an output limit tail does not start partway through a secret" do
@@ -784,6 +788,58 @@ defmodule Cympho.Adapters.ProcessAdapterTest do
         refute_receive {:turn_completed, ^session_id, _result}, 100
       end
     )
+  end
+
+  test "only prepares the managed checkout for a sandboxed run with a runtime context" do
+    issue = %{@issue | id: Ecto.UUID.generate()}
+    cwd = managed_checkout!(issue.id)
+    other_id = Ecto.UUID.generate()
+    other_cwd = managed_checkout!(other_id)
+    child = Path.join(cwd, "child")
+    File.mkdir!(child)
+    root = Workspace.workspace_root()
+
+    context = %Cympho.RuntimeContext{
+      issue_id: issue.id,
+      agent_id: "agent-1",
+      adapter: :process,
+      adapter_config: %{},
+      cwd: cwd
+    }
+
+    run = fn selected_config, supplied ->
+      ProcessAdapter.run(issue, "agent-1", self(),
+        cwd: cwd,
+        config: Map.put(selected_config, "command", "/usr/bin/true"),
+        runtime_context: supplied
+      )
+    end
+
+    owner = self()
+
+    with_mock LocalSandbox, [:passthrough],
+      required?: fn -> true end,
+      prepare: fn request ->
+        send(owner, {:sandbox_request, request.workspace})
+        {:error, :local_isolation_unavailable}
+      end do
+      session = run.(%{"cwd" => cwd}, context)
+      assert_receive {:sandbox_request, ^cwd}, @receive_timeout
+      assert_sandbox_refusal(session, :local_isolation_unavailable)
+
+      for {selected_config, supplied} <- [
+            {%{"cwd" => other_cwd}, %{context | issue_id: other_id, cwd: other_cwd}},
+            {%{"cwd" => child}, %{context | cwd: child}},
+            {%{"cwd" => root}, %{context | cwd: root}},
+            {%{"cwd" => other_cwd}, %{context | cwd: other_cwd}},
+            {%{"cwd" => cwd}, %{cwd: cwd}},
+            {%{"cwd" => child}, context}
+          ] do
+        session = run.(selected_config, supplied)
+        assert_sandbox_refusal(session, :local_workspace_unavailable)
+        refute_received {:sandbox_request, _}
+      end
+    end
   end
 
   describe "sandboxed run/4" do
@@ -1348,6 +1404,13 @@ defmodule Cympho.Adapters.ProcessAdapterTest do
     end
   end
 
+  defp managed_checkout!(issue_id) do
+    cwd = Workspace.workspace_path(issue_id)
+    File.mkdir_p!(cwd)
+    on_exit(fn -> File.rm_rf!(cwd) end)
+    cwd
+  end
+
   defp new_test_dir!(label) do
     path =
       Path.join(
@@ -1386,13 +1449,13 @@ defmodule Cympho.Adapters.ProcessAdapterTest do
   defp restore_test_config(key, {:ok, value}), do: Application.put_env(:cympho, key, value)
   defp restore_test_config(key, :error), do: Application.delete_env(:cympho, key)
 
-  defp secret_context(env) do
+  defp secret_context(issue, workspace, env) do
     %Cympho.RuntimeContext{
-      issue_id: @issue.id,
+      issue_id: issue.id,
       agent_id: "agent-1",
       adapter: :process,
       adapter_config: %{},
-      cwd: System.tmp_dir!(),
+      cwd: workspace,
       env: env,
       secret_keys: Map.keys(env)
     }

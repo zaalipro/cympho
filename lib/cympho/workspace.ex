@@ -9,7 +9,8 @@ defmodule Cympho.Workspace do
   @workspace_root Application.compile_env(:cympho, :workspace_root, "/tmp/cympho/workspaces")
   @recoverable_scaffold_dirs [".agents", ".codex", ".git"]
 
-  alias Cympho.PullRequestContract
+  alias Cympho.Adapters.LocalSandbox
+  alias Cympho.{PullRequestContract, RuntimeContext}
 
   @doc """
   Returns the workspace root directory.
@@ -59,6 +60,57 @@ defmodule Cympho.Workspace do
 
   def workspace_path(%{id: issue_id}) do
     workspace_path(to_string(issue_id))
+  end
+
+  @doc false
+  def check_managed_checkout(issue_id, mode \\ :strict, root \\ workspace_root())
+
+  def check_managed_checkout(issue_id, mode, root)
+      when is_binary(issue_id) and issue_id not in ["", ".", ".."] do
+    with false <- String.contains?(issue_id, "/"),
+         path = Path.join(root, "issue-#{issue_id}"),
+         true <- managed_directory?(Path.dirname(path), mode),
+         true <- managed_directory?(path, mode) do
+      {:ok, path}
+    else
+      _ -> {:error, :managed_checkout_unavailable}
+    end
+  end
+
+  def check_managed_checkout(_issue_id, _mode, _root), do: {:error, :managed_checkout_unavailable}
+
+  # On Linux, a launch with a runtime context may bind only its own issue's
+  # managed checkout. Other launches are not checked here.
+  @doc false
+  def verify_launch_checkout(issue, context, selected_cwd) do
+    if not is_nil(context) and LocalSandbox.required?() do
+      verify_context_checkout(issue, context, selected_cwd)
+    else
+      :ok
+    end
+  end
+
+  defp verify_context_checkout(issue, %RuntimeContext{issue_id: id, cwd: cwd}, selected_cwd)
+       when is_map(issue) and is_binary(id) and is_binary(cwd) do
+    with true <- id == (Map.get(issue, :id) || Map.get(issue, "id")),
+         true <- cwd == workspace_path(id),
+         true <- selected_cwd == cwd,
+         {:ok, ^cwd} <- check_managed_checkout(id) do
+      :ok
+    else
+      _ -> {:error, :local_workspace_unavailable}
+    end
+  end
+
+  defp verify_context_checkout(_issue, _context, _selected_cwd),
+    do: {:error, :local_workspace_unavailable}
+
+  defp managed_directory?(path, mode) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :directory}} -> true
+      {:error, :enoent} -> mode == :provision
+      _ -> false
+    end
   end
 
   @doc """

@@ -3,7 +3,6 @@ defmodule CymphoWeb.ReviewReworkProcessTest do
 
   alias Cympho.{
     AdapterSessions,
-    Adapters.Bubblewrap,
     AgentPrompt,
     AgentPromptBudget,
     Agents,
@@ -11,7 +10,8 @@ defmodule CymphoWeb.ReviewReworkProcessTest do
     HeartbeatEngine,
     Issues,
     Orchestrator,
-    RuntimeAdmission
+    RuntimeAdmission,
+    Workspace
   }
 
   @moduletag :capture_log
@@ -108,15 +108,14 @@ defmodule CymphoWeb.ReviewReworkProcessTest do
       |> AgentPromptBudget.assemble_prompt(nil)
 
     budget = byte_size(protected) + 1_024
-    root = Path.join(System.tmp_dir!(), "cympho-review-rework-#{Ecto.UUID.generate()}")
-    File.mkdir!(root)
+    root = Workspace.workspace_path(issue.id)
+    File.mkdir_p!(root)
 
     on_exit(fn ->
       :ok = Orchestrator.stop(issue.id, :test_cleanup)
       File.rm_rf!(root)
     end)
 
-    root = if @linux?, do: Bubblewrap.direct_real_directory!(root, "Test workspace"), else: root
     script = Path.join(root, "capture.sh")
     capture = Path.join(root, "prompt.txt")
     child_pid = Path.join(root, "child.pid")
@@ -140,7 +139,7 @@ defmodule CymphoWeb.ReviewReworkProcessTest do
     {:ok, pid} =
       Orchestrator.start_and_run(checked_out, engineer.id,
         adapter: :process,
-        adapter_config: %{"command" => script, "cwd" => root, "max_run_ms" => 5_000},
+        adapter_config: %{"command" => script, "max_run_ms" => 5_000},
         input_budget_bytes: budget
       )
 

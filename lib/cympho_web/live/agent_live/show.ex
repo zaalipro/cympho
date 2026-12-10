@@ -1532,6 +1532,7 @@ defmodule CymphoWeb.AgentLive.Show do
 
   defp do_build_adapter_config(config, "process", runtime) do
     preset_defaults = RuntimeOptions.process_defaults(runtime.process_preset)
+    config = if runtime[:clear_cwd?], do: Map.delete(config, "cwd"), else: config
 
     config
     |> Map.merge(preset_defaults)
@@ -1709,13 +1710,16 @@ defmodule CymphoWeb.AgentLive.Show do
         |> param_string("runtime_command", fallback.command)
         |> default_process_value(selected_adapter, fallback.command, preset_defaults["command"])
 
+      cwd = param_string(params, "runtime_cwd", fallback.cwd)
+
       %{
         model: param_string(params, "model", fallback.model),
         provider: provider,
         command: command,
         process_preset: process_preset,
         process_args: param_string(params, "process_args", fallback.process_args),
-        cwd: param_string(params, "runtime_cwd", fallback.cwd),
+        cwd: cwd,
+        clear_cwd?: is_binary(params["runtime_cwd"]) and cwd == "",
         openai_chat_endpoint:
           param_string(params, "openai_chat_endpoint", fallback.openai_chat_endpoint),
         openclaw_endpoint: param_string(params, "openclaw_endpoint", fallback.openclaw_endpoint),

@@ -58,33 +58,32 @@ defmodule Cympho.Adapters.ProcessAdapter do
   defp do_run(session_id, issue, agent_id, recipient_pid, opts) do
     config = runtime_config(opts[:config] || %{}, opts)
 
-    case command(config) do
+    with :ok <-
+           Cympho.Workspace.verify_launch_checkout(
+             issue,
+             opts[:runtime_context],
+             configured_cwd(config)
+           ),
+         command when command not in [nil, ""] <- command(config),
+         {:ok, prompt} <- build_prompt(issue, agent_id, opts, config) do
+      Cympho.PromptTelemetry.attach_to_run(opts, prompt, %{"adapter" => "process"})
+
+      start = if LocalSandbox.required?(), do: &start_sandboxed_process/7, else: &start_process/7
+
+      case start.(issue, agent_id, config, recipient_pid, session_id, prompt, opts) do
+        {:ok, _pid} ->
+          # Process started successfully
+          :ok
+
+        {:error, reason} ->
+          send(recipient_pid, {:turn_ended_with_error, session_id, reason})
+      end
+    else
       command when command in [nil, ""] ->
         send(recipient_pid, {:turn_ended_with_error, session_id, :no_command})
 
-      _command ->
-        case build_prompt(issue, agent_id, opts, config) do
-          {:ok, prompt} ->
-            Cympho.PromptTelemetry.attach_to_run(opts, prompt, %{"adapter" => "process"})
-
-            start =
-              if LocalSandbox.required?(), do: &start_sandboxed_process/7, else: &start_process/7
-
-            case start.(issue, agent_id, config, recipient_pid, session_id, prompt, opts) do
-              {:ok, _pid} ->
-                # Process started successfully
-                :ok
-
-              {:error, reason} ->
-                send(recipient_pid, {:turn_ended_with_error, session_id, reason})
-            end
-
-          {:error, {:prompt_input_budget_exceeded, details}} ->
-            send(
-              recipient_pid,
-              {:turn_ended_with_error, session_id, {:prompt_input_budget_exceeded, details}}
-            )
-        end
+      {:error, reason} ->
+        send(recipient_pid, {:turn_ended_with_error, session_id, reason})
     end
   end
 
@@ -97,7 +96,7 @@ defmodule Cympho.Adapters.ProcessAdapter do
          prompt,
          runtime_opts
        ) do
-    if workspace = config[:cwd] || config["cwd"] do
+    if workspace = configured_cwd(config) do
       stdin = if write_prompt_stdin?(config), do: {:prompt, prompt <> "\n"}, else: :port
 
       request = %{
@@ -168,7 +167,7 @@ defmodule Cympho.Adapters.ProcessAdapter do
     else
       args = build_args(issue, agent_id, config, prompt)
       env = build_env(issue, agent_id, config)
-      cwd = config[:cwd] || config["cwd"]
+      cwd = configured_cwd(config)
 
       port_opts = [:binary, :exit_status, :use_stdio, :stderr_to_stdout]
 
@@ -202,6 +201,8 @@ defmodule Cympho.Adapters.ProcessAdapter do
   end
 
   defp command(config), do: config[:command] || config["command"]
+
+  defp configured_cwd(config), do: config[:cwd] || config["cwd"]
 
   defp build_prompt(issue, agent_id, opts, config) do
     case Keyword.get(opts, :budgeted_prompt) do

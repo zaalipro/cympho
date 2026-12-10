@@ -16,6 +16,8 @@ defmodule Cympho.RuntimeTest do
     Workspaces
   }
 
+  alias Cympho.Adapters.{LocalSandbox, Registry}
+
   setup do
     unique = System.unique_integer([:positive])
     original_key = Application.get_env(:cympho, :encryption_key)
@@ -514,7 +516,15 @@ defmodule Cympho.RuntimeTest do
         project_workspace_id: project_workspace.id
       })
 
-    assert {:error, {:workspace_unavailable, ^missing_cwd}} = Runtime.preflight(issue, agent)
+    result = Runtime.preflight(issue, agent)
+
+    if LocalSandbox.required?() do
+      assert result == Runtime.local_workspace_refusal()
+      assert {:error, {:workspace_unavailable, reason}} = result
+      refute reason =~ missing_cwd
+    else
+      assert {:error, {:workspace_unavailable, ^missing_cwd}} = result
+    end
   end
 
   test "preflight rejects unsafe configured cwd", %{
@@ -545,7 +555,15 @@ defmodule Cympho.RuntimeTest do
         project_workspace_id: project_workspace.id
       })
 
-    assert {:error, {:workspace_unavailable, "/etc"}} = Runtime.preflight(issue, agent)
+    result = Runtime.preflight(issue, agent)
+
+    if LocalSandbox.required?() do
+      assert result == Runtime.local_workspace_refusal()
+      assert {:error, {:workspace_unavailable, reason}} = result
+      refute reason =~ "/etc"
+    else
+      assert {:error, {:workspace_unavailable, "/etc"}} = result
+    end
   end
 
   test "does not inject a company OpenAI key to a private endpoint", %{
@@ -759,11 +777,351 @@ defmodule Cympho.RuntimeTest do
     end
   end
 
+  describe "managed checkout preflight" do
+    test "provisions the plain issue and makes both directory keys use its checkout", %{
+      agent: agent,
+      issue: issue
+    } do
+      path = Workspace.workspace_path(issue.id)
+      refute File.exists?(path)
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        assert {:ok, context} =
+                 Runtime.preflight(issue, agent,
+                   adapter_config: %{
+                     "cwd" => nil,
+                     "workspace_path" => nil,
+                     cwd: nil,
+                     workspace_path: nil
+                   }
+                 )
+
+        assert context.cwd == path
+        assert File.dir?(path)
+        assert context.adapter_config["cwd"] == path
+        assert context.adapter_config["workspace_path"] == path
+        refute Map.has_key?(context.adapter_config, :cwd)
+        refute Map.has_key?(context.adapter_config, :workspace_path)
+        assert context.metadata["workspace_source"] == "issue_workspace"
+      end
+    end
+
+    test "refuses all recorded sources even when their directories could otherwise be used", %{
+      agent: agent,
+      company: company,
+      issue: issue
+    } do
+      other_issue = issue_checkout_fixture!(company)
+      other_cwd = Workspace.workspace_path(other_issue.id)
+      own_cwd = Workspace.workspace_path(issue.id)
+      project = workspace_project!(company)
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        refusal = Runtime.local_workspace_refusal()
+        inherited = %{issue | project_id: project.id}
+
+        # The first refusal must provision nothing and must not acquire an environment.
+        pw = project_workspace!(project, other_cwd, is_primary: true, visibility: "archived")
+
+        {:ok, ew} =
+          Workspaces.create_execution_workspace(%{
+            name: "Provider-backed checkout",
+            status: "open",
+            cwd: other_cwd,
+            project_id: project.id,
+            company_id: company.id,
+            project_workspace_id: pw.id,
+            provider_type: "fake"
+          })
+
+        assert Runtime.preflight(%{inherited | execution_workspace_id: ew.id}, agent) == refusal
+        assert is_nil(Workspaces.get_execution_workspace!(ew.id).provider_ref)
+        refute File.exists?(own_cwd)
+
+        {:ok, pw} = Workspaces.update_project_workspace(pw, %{visibility: "active"})
+        File.mkdir_p!(own_cwd)
+
+        for cwd <- [other_cwd, Workspace.workspace_root(), own_cwd] do
+          assert File.dir?(cwd)
+          {:ok, pw} = Workspaces.update_project_workspace(pw, %{cwd: cwd})
+          {:ok, ew} = Workspaces.update_execution_workspace(ew, %{cwd: cwd})
+
+          assert Runtime.preflight(%{inherited | execution_workspace_id: ew.id}, agent) == refusal
+          assert Runtime.preflight(%{inherited | project_workspace_id: pw.id}, agent) == refusal
+          assert Runtime.preflight(inherited, agent) == refusal
+        end
+      end
+    end
+
+    test "a recorded directory is not provisioned on refusal", %{
+      agent: agent,
+      company: company,
+      issue: issue
+    } do
+      project = workspace_project!(company)
+      missing = Path.join(scratch_dir!(), "missing")
+      pw = project_workspace!(project, missing)
+      issue = %{issue | project_id: project.id, project_workspace_id: pw.id}
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        assert Runtime.preflight(issue, agent) == Runtime.local_workspace_refusal()
+        refute File.exists?(missing)
+        refute File.exists?(Workspace.workspace_path(issue.id))
+      end
+    end
+
+    test "refuses a company's record naming another company's issue checkout", %{
+      agent: agent,
+      company: company,
+      issue: issue
+    } do
+      {:ok, other_company} =
+        Companies.create_company(%{name: "Other Runtime Company", slug: "other-runtime-company"})
+
+      other_issue = issue_checkout_fixture!(other_company)
+      project = workspace_project!(company)
+      pw = project_workspace!(project, Workspace.workspace_path(other_issue.id))
+      issue = %{issue | project_id: project.id, project_workspace_id: pw.id}
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        assert Runtime.preflight(issue, agent) == Runtime.local_workspace_refusal()
+        refute File.exists?(Workspace.workspace_path(issue.id))
+      end
+    end
+
+    test "skips an archived inherited winner but refuses it when selected on the issue", %{
+      agent: agent,
+      company: company,
+      issue: issue
+    } do
+      project = workspace_project!(company)
+      cwd = scratch_dir!()
+      archived = project_workspace!(project, cwd, is_primary: true, visibility: "archived")
+      project_workspace!(project, cwd, visibility: "active")
+      issue = %{issue | project_id: project.id}
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        assert {:ok, context} = Runtime.preflight(issue, agent)
+        assert context.cwd == Workspace.workspace_path(issue.id)
+        assert is_nil(context.project_workspace)
+        assert is_nil(context.execution_workspace)
+
+        assert Runtime.preflight(%{issue | project_workspace_id: archived.id}, agent) ==
+                 Runtime.local_workspace_refusal()
+      end
+    end
+
+    test "refuses every configured directory key before resolving any local adapter", %{
+      agent: agent,
+      issue: issue
+    } do
+      path = Workspace.workspace_path(issue.id)
+      File.mkdir_p!(path)
+      other_cwd = scratch_dir!()
+      # Also allow the default (nil) adapter to reach the directory check.
+      issue = %{issue | assigned_role: "product_manager"}
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        refusal = Runtime.local_workspace_refusal()
+
+        for adapter <- [:process, :cursor, :codex, :claude_code, nil],
+            key <- ["cwd", :cwd, "workspace_path", :workspace_path],
+            source <- [:config, :runtime_config, :adapter_config],
+            value <- [path, other_cwd, nil, "", "  "] do
+          {agent, opts} = put_directory_config(%{agent | adapter: adapter}, source, key, value)
+
+          results = [
+            Runtime.preflight(issue, agent, opts),
+            Runtime.dispatchable?(issue, agent, opts)
+          ]
+
+          if value in [nil, "", "  "] do
+            refute refusal in results
+          else
+            assert results == [refusal, refusal],
+                   "expected early refusal for #{inspect({adapter, key, source})}"
+          end
+        end
+      end
+    end
+
+    test "checks the merged configuration without letting a blank alias hide a directory", %{
+      agent: agent,
+      issue: issue
+    } do
+      path = Workspace.workspace_path(issue.id)
+      agent = %{agent | config: Map.put(agent.config, "cwd", path), runtime_config: %{cwd: nil}}
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        assert Runtime.preflight(issue, agent) == Runtime.local_workspace_refusal()
+        assert :ok = Runtime.pricing_refusal(issue, agent)
+        assert {:error, {:config_invalid, [process: _]}} = Runtime.resolve_adapter_config(agent)
+        refute File.exists?(path)
+
+        assert {:ok, _context} = Runtime.preflight(issue, agent, adapter_config: %{"cwd" => nil})
+      end
+    end
+
+    test "a local profile fallback cannot carry a configured directory from a remote agent", %{
+      agent: agent,
+      issue: issue
+    } do
+      cwd = scratch_dir!()
+
+      remote = %{
+        agent
+        | adapter: :http,
+          config: %{"url" => "https://example.test/hook", "cwd" => cwd}
+      }
+
+      issue = %{issue | assigned_role: "product_manager"}
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        assert Runtime.preflight(issue, remote,
+                 adapter: :process,
+                 adapter_config: %{"command" => "echo"}
+               ) == Runtime.local_workspace_refusal()
+
+        assert {:ok, context} = Runtime.preflight(issue, remote)
+        assert context.adapter_config["cwd"] == cwd
+      end
+    end
+
+    test "requires a managed checkout when a gateway adapter is not registered", %{
+      agent: agent,
+      issue: issue
+    } do
+      agent = %{
+        agent
+        | adapter: :http,
+          config: %{"url" => "https://example.test/hook", "cwd" => scratch_dir!()}
+      }
+
+      issue = %{issue | assigned_role: "product_manager"}
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        refute Runtime.managed_checkout_required?(:http)
+
+        assert {:ok, %RuntimeContext{adapter: Cympho.Adapters.HttpAdapter}} =
+                 Runtime.preflight(issue, agent)
+
+        with_mock Registry, [:passthrough],
+          lookup: fn
+            :http -> :error
+            type -> :meck.passthrough([type])
+          end do
+          assert Runtime.preflight(issue, agent) == Runtime.local_workspace_refusal()
+          assert Runtime.managed_checkout_required?(:http)
+        end
+      end
+    end
+
+    test "dispatch eligibility selects no directory even when a workspace is selected", %{
+      agent: agent,
+      company: company,
+      issue: issue
+    } do
+      project = workspace_project!(company)
+      pw = project_workspace!(project, scratch_dir!())
+      issue = %{issue | project_id: project.id, project_workspace_id: pw.id}
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        assert :ok = Runtime.dispatchable?(issue, agent)
+        refute File.exists?(Workspace.workspace_path(issue.id))
+      end
+    end
+
+    test "the cwd option qualifies only with the exact managed path", %{
+      agent: agent,
+      issue: issue
+    } do
+      path = Workspace.workspace_path(issue.id)
+      other_cwd = scratch_dir!()
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        assert Runtime.preflight(issue, agent, cwd: other_cwd) ==
+                 Runtime.local_workspace_refusal()
+
+        assert Runtime.preflight(issue, agent, cwd: nil) == Runtime.local_workspace_refusal()
+        refute File.exists?(path)
+
+        assert {:ok, %{cwd: ^path, metadata: %{"workspace_source" => "issue_workspace"}}} =
+                 Runtime.preflight(issue, agent, cwd: path)
+      end
+    end
+
+    test "when isolation is not required, recorded and configured working directories still apply",
+         %{
+           agent: agent,
+           company: company,
+           issue: issue
+         } do
+      cwd = scratch_dir!()
+      configured_cwd = scratch_dir!()
+      project = workspace_project!(company)
+      pw = project_workspace!(project, cwd)
+      issue = %{issue | project_id: project.id, project_workspace_id: pw.id}
+      agent = %{agent | config: Map.put(agent.config, "cwd", configured_cwd)}
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> false end do
+        assert {:ok, context} = Runtime.preflight(issue, agent)
+        assert context.project_workspace.id == pw.id
+        assert context.cwd == cwd
+        assert context.adapter_config["cwd"] == configured_cwd
+        assert context.adapter_config["workspace_path"] == cwd
+      end
+    end
+
+    test "a failed checkout check stops preflight before provisioning", %{
+      agent: agent,
+      issue: issue
+    } do
+      path = Workspace.workspace_path(issue.id)
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        with_mock Workspace, [:passthrough],
+          check_managed_checkout: fn _, _mode -> {:error, :managed_checkout_unavailable} end do
+          assert {:error, {:workspace_error, :managed_checkout_unavailable}} =
+                   Runtime.preflight(issue, agent)
+
+          refute File.exists?(path)
+        end
+      end
+    end
+
+    test "checks the managed directory again after provisioning", %{agent: agent, issue: issue} do
+      path = Workspace.workspace_path(issue.id)
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        with_mock Workspace, [:passthrough],
+          check_managed_checkout: fn
+            id, :provision -> :meck.passthrough([id, :provision])
+            _id, :strict -> {:error, :managed_checkout_unavailable}
+          end do
+          assert {:error, {:workspace_error, :managed_checkout_unavailable}} =
+                   Runtime.preflight(issue, agent)
+
+          assert File.dir?(path)
+        end
+      end
+    end
+  end
+
   describe "provider environment preflight" do
     alias Cympho.Workspaces.Drivers.Fake
 
     setup %{company: company, issue: issue} do
       unique = System.unique_integer([:positive])
+
+      {:ok, agent} =
+        Agents.create_agent(%{
+          company_id: company.id,
+          name: "Provider Runtime PM",
+          role: :product_manager,
+          status: :idle,
+          adapter: :http,
+          config: %{"url" => "https://example.test/hook"}
+        })
 
       {:ok, project} =
         Projects.create_project(%{
@@ -789,10 +1147,12 @@ defmodule Cympho.RuntimeTest do
       {:ok, issue} =
         Issues.update_issue(issue, %{
           project_id: project.id,
-          project_workspace_id: project_workspace.id
+          project_workspace_id: project_workspace.id,
+          assigned_role: "product_manager"
         })
 
       %{
+        agent: agent,
         project: project,
         project_workspace: project_workspace,
         issue: issue,
@@ -948,6 +1308,50 @@ defmodule Cympho.RuntimeTest do
       assert {:error, :released} = Fake.execute(ref, "echo", %{})
     end
   end
+
+  defp workspace_project!(company) do
+    {:ok, project} =
+      Projects.create_project(%{company_id: company.id, name: "Workspace project", prefix: "WSP"})
+
+    project
+  end
+
+  defp project_workspace!(project, cwd, attrs \\ []) do
+    {:ok, workspace} =
+      Workspaces.create_project_workspace(
+        Enum.into(attrs, %{
+          name: "Recorded checkout",
+          project_id: project.id,
+          company_id: project.company_id,
+          cwd: cwd
+        })
+      )
+
+    workspace
+  end
+
+  defp issue_checkout_fixture!(company) do
+    {:ok, issue} =
+      Issues.create_issue(%{company_id: company.id, title: "Other checkout", status: :todo})
+
+    path = Workspace.workspace_path(issue.id)
+    on_exit(fn -> File.rm_rf!(path) end)
+    File.mkdir_p!(path)
+    issue
+  end
+
+  defp scratch_dir! do
+    path = Path.join("/tmp", "cympho-runtime-#{Ecto.UUID.generate()}")
+    File.mkdir!(path)
+    on_exit(fn -> File.rm_rf!(path) end)
+    path
+  end
+
+  defp put_directory_config(agent, :adapter_config, key, value),
+    do: {agent, [adapter_config: %{key => value}]}
+
+  defp put_directory_config(agent, field, key, value),
+    do: {Map.update!(agent, field, &Map.put(&1 || %{}, key, value)), []}
 
   defp local_git_repo! do
     repo_dir =

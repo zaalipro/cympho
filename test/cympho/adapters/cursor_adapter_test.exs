@@ -6,6 +6,7 @@ defmodule Cympho.Adapters.CursorAdapterTest do
   alias Cympho.AdapterSessions
   alias Cympho.Adapters.{Bubblewrap, CursorAdapter, LocalSandbox}
   alias Cympho.RuntimeAdmission
+  alias Cympho.Workspace
 
   @linux? :os.type() == {:unix, :linux}
   @probe_shell if(@linux?, do: "/usr/bin/sh", else: "/bin/sh")
@@ -238,7 +239,8 @@ defmodule Cympho.Adapters.CursorAdapterTest do
   end
 
   test "redacts a run secret that spans the provider failure snippet cut" do
-    root = new_test_dir!("snippet")
+    issue = %{@issue | id: Ecto.UUID.generate()}
+    root = managed_checkout!(issue.id)
 
     agent_path = Path.join(root, "agent")
     secret = "plain-deploy-sentinel-" <> String.duplicate("Q", 20)
@@ -247,7 +249,7 @@ defmodule Cympho.Adapters.CursorAdapterTest do
     File.chmod!(agent_path, 0o755)
 
     context = %Cympho.RuntimeContext{
-      issue_id: @issue.id,
+      issue_id: issue.id,
       agent_id: "agent-1",
       adapter: :cursor,
       adapter_config: %{},
@@ -257,8 +259,9 @@ defmodule Cympho.Adapters.CursorAdapterTest do
     }
 
     session_id =
-      CursorAdapter.run(@issue, "agent-1", self(),
+      CursorAdapter.run(issue, "agent-1", self(),
         config: %{command: agent_path, workspace_path: root, timeout: 5_000},
+        cwd: root,
         runtime_context: context
       )
 
@@ -271,7 +274,8 @@ defmodule Cympho.Adapters.CursorAdapterTest do
   end
 
   test "redacts a run secret holding a quote or backslash from the CLI's JSON error" do
-    root = new_test_dir!("escaped")
+    issue = %{@issue | id: Ecto.UUID.generate()}
+    root = managed_checkout!(issue.id)
 
     agent_path = Path.join(root, "agent")
     error_path = Path.join(root, "error.json")
@@ -282,7 +286,7 @@ defmodule Cympho.Adapters.CursorAdapterTest do
     File.chmod!(agent_path, 0o755)
 
     context = %Cympho.RuntimeContext{
-      issue_id: @issue.id,
+      issue_id: issue.id,
       agent_id: "agent-1",
       adapter: :cursor,
       adapter_config: %{},
@@ -292,8 +296,9 @@ defmodule Cympho.Adapters.CursorAdapterTest do
     }
 
     session_id =
-      CursorAdapter.run(@issue, "agent-1", self(),
+      CursorAdapter.run(issue, "agent-1", self(),
         config: %{command: agent_path, workspace_path: root, timeout: 5_000},
+        cwd: root,
         runtime_context: context
       )
 
@@ -343,6 +348,59 @@ defmodule Cympho.Adapters.CursorAdapterTest do
     refute File.exists?(marker)
     refute_receive {:session_started, ^session_id}, 100
     refute_receive {:turn_completed, ^session_id, _}, 100
+  end
+
+  test "only prepares the managed checkout for a sandboxed run with a runtime context" do
+    issue = %{@issue | id: Ecto.UUID.generate()}
+    cwd = managed_checkout!(issue.id)
+    other_id = Ecto.UUID.generate()
+    other_cwd = managed_checkout!(other_id)
+    child = Path.join(cwd, "child")
+    File.mkdir!(child)
+    root = Workspace.workspace_root()
+
+    context = %Cympho.RuntimeContext{
+      issue_id: issue.id,
+      agent_id: "agent-1",
+      adapter: :cursor,
+      adapter_config: %{},
+      cwd: cwd
+    }
+
+    run = fn selected_config, supplied ->
+      CursorAdapter.run(issue, "agent-1", self(),
+        cwd: cwd,
+        config: Map.put(selected_config, "command", "/usr/bin/true"),
+        runtime_context: supplied
+      )
+    end
+
+    owner = self()
+
+    with_mock LocalSandbox, [:passthrough],
+      required?: fn -> true end,
+      prepare: fn request ->
+        send(owner, {:sandbox_request, request.workspace})
+        {:error, :local_isolation_unavailable}
+      end do
+      session = run.(%{"workspace_path" => cwd}, context)
+      assert_receive {:sandbox_request, ^cwd}, @receive_timeout
+      assert_sandbox_refusal(session, :local_isolation_unavailable)
+
+      for {selected_config, supplied} <- [
+            {%{"workspace_path" => other_cwd}, %{context | issue_id: other_id, cwd: other_cwd}},
+            {%{"workspace_path" => child}, %{context | cwd: child}},
+            {%{"workspace_path" => root}, %{context | cwd: root}},
+            {%{"workspace_path" => other_cwd}, %{context | cwd: other_cwd}},
+            {%{"workspace_path" => cwd}, %{cwd: cwd}},
+            {%{"workspace_path" => child}, context},
+            {%{"cwd" => child}, context}
+          ] do
+        session = run.(selected_config, supplied)
+        assert_sandbox_refusal(session, :local_workspace_unavailable)
+        refute_received {:sandbox_request, _}
+      end
+    end
   end
 
   describe "sandboxed run/4" do
@@ -768,6 +826,13 @@ defmodule Cympho.Adapters.CursorAdapterTest do
       nil -> []
       root -> Path.wildcard(Path.join(root, "runs/run-*"))
     end
+  end
+
+  defp managed_checkout!(issue_id) do
+    cwd = Workspace.workspace_path(issue_id)
+    File.mkdir_p!(cwd)
+    on_exit(fn -> File.rm_rf!(cwd) end)
+    cwd
   end
 
   defp new_test_dir!(name) do

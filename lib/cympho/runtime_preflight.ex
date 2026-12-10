@@ -131,7 +131,17 @@ defmodule Cympho.RuntimePreflight do
         items = preflight.items ++ issue_items
         status = status_for_items(items, preflight.status != :review_mode)
         attention_count = Enum.count(items, &(&1.status == :attention))
-        summary = summary(preflight.adapter, status, attention_count)
+        first_action = first_action(items)
+
+        summary =
+          case first_action do
+            %{status: :blocked, label: "Workspace isolation"} ->
+              "#{adapter_label(agent.adapter || :claude_code)} cannot use this issue's workspace settings on this server."
+
+            _ ->
+              summary(preflight.adapter, status, attention_count)
+          end
+
         routed? = is_nil(map_value(issue, :assignee_id))
 
         %{
@@ -140,7 +150,7 @@ defmodule Cympho.RuntimePreflight do
             label: status_label(status, attention_count),
             summary: issue_summary(issue, agent, %{preflight | status: status, summary: summary}),
             items: items,
-            first_action: first_action(items)
+            first_action: first_action
         }
         |> Map.merge(%{
           agent_id: agent.id,
@@ -320,7 +330,63 @@ defmodule Cympho.RuntimePreflight do
 
   defp repo_delivery_runtime_item(_issue, _agent, _adapter, _secret_keys), do: nil
 
-  defp workspace_isolation_item(
+  defp workspace_isolation_item(issue, agent, adapter, secret_keys) do
+    if Runtime.managed_checkout_required?(agent.adapter) do
+      managed_workspace_isolation_item(issue, agent)
+    else
+      shared_workspace_isolation_item(issue, agent, adapter, secret_keys)
+    end
+  end
+
+  defp managed_workspace_isolation_item(issue, agent) do
+    config = Map.merge(agent.config || %{}, agent.runtime_config || %{})
+
+    cond do
+      Runtime.configured_working_directory?(config) ->
+        blocked_workspace_item(
+          "This agent has a working directory set.",
+          "Remove the working directory from the agent's settings"
+        )
+
+      issue.execution_workspace_id ->
+        blocked_workspace_item(
+          "An execution workspace is selected on this issue.",
+          "Clear the selection on the issue"
+        )
+
+      issue.project_workspace_id ->
+        blocked_workspace_item(
+          "A project workspace is selected on this issue.",
+          "Clear the selection on the issue"
+        )
+
+      true ->
+        case shared_project_workspace(issue) do
+          %ProjectWorkspace{visibility: visibility} = project_workspace
+          when visibility != "archived" ->
+            blocked_workspace_item(
+              "This issue inherits a workspace from its project.",
+              "Archive that workspace",
+              target_path: project_workspace_path(project_workspace),
+              target_label: "Open workspace"
+            )
+
+          _ ->
+            nil
+        end
+    end
+  end
+
+  defp blocked_workspace_item(source, action, opts \\ []) do
+    item(
+      :blocked,
+      "Workspace isolation",
+      "#{source} Local agents on this server run only in the issue's own checkout. #{action}, or assign a remote agent.",
+      opts
+    )
+  end
+
+  defp shared_workspace_isolation_item(
          %Issue{} = issue,
          %Agent{role: role} = agent,
          adapter,
@@ -345,7 +411,7 @@ defmodule Cympho.RuntimePreflight do
     end
   end
 
-  defp workspace_isolation_item(_issue, _agent, _adapter, _secret_keys), do: nil
+  defp shared_workspace_isolation_item(_issue, _agent, _adapter, _secret_keys), do: nil
 
   defp adapter_uses_local_workspace?(adapter),
     do: normalize_adapter(adapter) in ~w(claude_code codex cursor openclaw process)

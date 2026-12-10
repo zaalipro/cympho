@@ -4,7 +4,7 @@ defmodule Cympho.Adapters.CodexAdapterTest do
   import Mock
 
   alias Cympho.AdapterSessions
-  alias Cympho.Adapters.{CodexAdapter, ProviderProxy}
+  alias Cympho.Adapters.{Bubblewrap, CodexAdapter, LocalSandbox, ProviderProxy}
   alias Cympho.RuntimeContext
   alias Cympho.RuntimeAdmission
   alias Cympho.Workspace
@@ -154,21 +154,24 @@ defmodule Cympho.Adapters.CodexAdapterTest do
     secret = ~s(pa"ss\\word-sentinel-0123)
     event = Jason.encode!(%{"type" => "error", "message" => "rate limit exceeded for #{secret}"})
 
+    issue = %{@issue | id: Ecto.UUID.generate()}
+    cwd = managed_checkout!(issue.id)
+
     context = %RuntimeContext{
-      issue_id: @issue.id,
+      issue_id: issue.id,
       agent_id: "agent-1",
       adapter: :codex,
       adapter_config: %{},
-      cwd: System.tmp_dir!(),
+      cwd: cwd,
       env: %{"DEPLOY_VALUE" => secret},
       secret_keys: ["DEPLOY_VALUE"]
     }
 
     with_fake_codex("printf '%s\\n' '#{event}'", fn ->
       session_id =
-        CodexAdapter.run(@issue, "agent-1", self(),
+        CodexAdapter.run(issue, "agent-1", self(),
           config: %{"timeout" => 5_000},
-          cwd: System.tmp_dir!(),
+          cwd: cwd,
           runtime_context: context
         )
 
@@ -443,7 +446,7 @@ defmodule Cympho.Adapters.CodexAdapterTest do
     )
   end
 
-  test "keeps workspace-write sandbox outside the canonical issue workspace" do
+  test "only permits a context outside the canonical checkout off Linux" do
     issue = %{
       id: "codex-shared-#{System.unique_integer([:positive])}",
       project_id: "project-shared",
@@ -469,8 +472,14 @@ defmodule Cympho.Adapters.CodexAdapterTest do
             runtime_context: trusted_runtime_context(issue, workspace, configured_repo_url)
           )
 
-        assert_receive {:session_started, ^session_id}, 3_000
-        assert_receive {:turn_completed, ^session_id, %{"result" => "SHARED_WORKSPACE_OK"}}, 6_000
+        if LocalSandbox.required?() do
+          assert_workspace_refusal(session_id)
+        else
+          assert_receive {:session_started, ^session_id}, 3_000
+
+          assert_receive {:turn_completed, ^session_id, %{"result" => "SHARED_WORKSPACE_OK"}},
+                         6_000
+        end
       end
     )
   end
@@ -738,16 +747,20 @@ defmodule Cympho.Adapters.CodexAdapterTest do
             runtime_context: trusted_runtime_context(issue, workspace, configured_repo_url)
           )
 
-        assert_receive {:turn_ended_with_error, ^session_id, reason}, 6_000
-        assert reason =~ "Codex workspace must be a direct, existing directory"
-        refute_receive {:session_started, ^session_id}, 100
+        if LocalSandbox.required?() do
+          assert_workspace_refusal(session_id)
+        else
+          assert_receive {:turn_ended_with_error, ^session_id, reason}, 6_000
+          assert reason =~ "Codex workspace must be a direct, existing directory"
+          refute_receive {:session_started, ^session_id}, 100
+        end
       end
     )
   end
 
-  test "keeps workspace-write sandbox for traversal-shaped issue ids" do
+  test "only permits a nested checkout for a traversal-shaped issue id off Linux" do
     issue = %{
-      id: "../codex-traversal-#{System.unique_integer([:positive])}",
+      id: "#{Ecto.UUID.generate()}/nested/../checkout",
       project_id: "project-traversal",
       title: "Test issue",
       description: "Exercise the adapter."
@@ -755,8 +768,10 @@ defmodule Cympho.Adapters.CodexAdapterTest do
 
     workspace = Workspace.workspace_path(issue)
     configured_repo_url = "https://github.com/example/configured.git"
-    File.mkdir_p!(workspace)
-    on_exit(fn -> File.rm_rf!(Path.join(Workspace.workspace_root(), "issue-..")) end)
+    [id | _] = String.split(issue.id, "/")
+    leaf = managed_checkout!(id)
+    File.mkdir!(Path.join(leaf, "nested"))
+    File.mkdir!(Path.join(leaf, "checkout"))
 
     with_fake_codex(
       ~S'''
@@ -773,8 +788,14 @@ defmodule Cympho.Adapters.CodexAdapterTest do
             runtime_context: trusted_runtime_context(issue, workspace, configured_repo_url)
           )
 
-        assert_receive {:session_started, ^session_id}, 3_000
-        assert_receive {:turn_completed, ^session_id, %{"result" => "TRAVERSAL_GUARD_OK"}}, 6_000
+        if LocalSandbox.required?() do
+          assert_workspace_refusal(session_id)
+        else
+          assert_receive {:session_started, ^session_id}, 3_000
+
+          assert_receive {:turn_completed, ^session_id, %{"result" => "TRAVERSAL_GUARD_OK"}},
+                         6_000
+        end
       end
     )
   end
@@ -824,6 +845,72 @@ defmodule Cympho.Adapters.CodexAdapterTest do
         end)
       end)
     end
+  end
+
+  test "only binds the managed checkout for a sandboxed run with a runtime context" do
+    issue = %{@issue | id: Ecto.UUID.generate()}
+    cwd = managed_checkout!(issue.id)
+    other_id = Ecto.UUID.generate()
+    other_cwd = managed_checkout!(other_id)
+    child = Path.join(cwd, "child")
+    File.mkdir!(child)
+    root = Workspace.workspace_root()
+
+    context = %RuntimeContext{
+      issue_id: issue.id,
+      agent_id: "agent-1",
+      adapter: :codex,
+      adapter_config: %{},
+      cwd: cwd
+    }
+
+    {:ok, real_cwd} = Bubblewrap.realpath(cwd)
+
+    with_fake_codex(~S(printf '%s\n' '{"result":"ok"}'), true, fn dir ->
+      argv_path = Path.join(dir, "bwrap.argv")
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        session = CodexAdapter.run(issue, "agent-1", self(), cwd: cwd, runtime_context: context)
+        assert_receive {:session_started, ^session}, 3_000
+        assert_receive {:turn_completed, ^session, %{"result" => "ok"}}, 6_000
+        argv = argv_path |> File.read!() |> :binary.split(<<0>>, [:global])
+        assert ["--bind", real_cwd, "/workspace"] in Enum.chunk_every(argv, 3, 1, :discard)
+        File.rm!(argv_path)
+
+        for {selected, supplied} <- [
+              {other_cwd, %{context | issue_id: other_id, cwd: other_cwd}},
+              {child, context},
+              {child, %{context | cwd: child}},
+              {root, %{context | cwd: root}},
+              {other_cwd, %{context | cwd: other_cwd}},
+              {cwd, %{cwd: cwd}}
+            ] do
+          session =
+            CodexAdapter.run(issue, "agent-1", self(), cwd: selected, runtime_context: supplied)
+
+          assert_workspace_refusal(session)
+          refute File.exists?(argv_path)
+        end
+
+        session = CodexAdapter.run(issue, "agent-1", self(), cwd: child)
+        assert_receive {:session_started, ^session}, 3_000
+        assert_receive {:turn_completed, ^session, %{"result" => "ok"}}, 6_000
+        argv = argv_path |> File.read!() |> :binary.split(<<0>>, [:global])
+
+        assert ["--bind", Path.join(real_cwd, "child"), "/workspace"] in Enum.chunk_every(
+                 argv,
+                 3,
+                 1,
+                 :discard
+               )
+      end
+    end)
+  end
+
+  defp assert_workspace_refusal(session) do
+    assert_receive {:turn_ended_with_error, ^session, :local_workspace_unavailable}, 6_000
+    assert :ok = AdapterSessions.wait_for_exit(session)
+    refute_received {:session_started, ^session}
   end
 
   describe "probe/3" do
@@ -1273,6 +1360,13 @@ defmodule Cympho.Adapters.CodexAdapterTest do
     }
   end
 
+  defp managed_checkout!(issue_id) do
+    cwd = Workspace.workspace_path(issue_id)
+    File.mkdir_p!(cwd)
+    on_exit(fn -> File.rm_rf!(cwd) end)
+    cwd
+  end
+
   defp init_git_repo!(workspace, origin) do
     File.mkdir_p!(workspace)
     assert {_output, 0} = System.cmd("git", ["init", "--quiet"], cd: workspace)
@@ -1431,14 +1525,17 @@ defmodule Cympho.Adapters.CodexAdapterTest do
   end
 
   test "direct CodexAdapter.run builds prompt with projected /workspace runtime context" do
+    issue = %{@issue | id: Ecto.UUID.generate()}
+    cwd = managed_checkout!(issue.id)
+
     host_context = %RuntimeContext{
       run_id: "run-codex-direct-1",
-      issue_id: "issue-1",
+      issue_id: issue.id,
       agent_id: "agent-1",
       adapter: :codex,
       adapter_config: %{},
-      cwd: "/host/path/to/repo",
-      env: %{"CYMPHO_WORKSPACE" => "/host/path/to/repo"}
+      cwd: cwd,
+      env: %{"CYMPHO_WORKSPACE" => cwd}
     }
 
     test_pid = self()
@@ -1450,14 +1547,15 @@ defmodule Cympho.Adapters.CodexAdapterTest do
           :ok
         end do
         session_id =
-          CodexAdapter.run(@issue, "agent-1", self(),
+          CodexAdapter.run(issue, "agent-1", self(),
             config: %{"timeout" => 5_000},
+            cwd: cwd,
             runtime_context: host_context
           )
 
         assert_receive {:captured_prompt, prompt}, 3_000
         assert prompt =~ "Workspace: /workspace"
-        refute prompt =~ "/host/path/to/repo"
+        refute prompt =~ cwd
 
         assert_receive {:turn_ended_with_error, ^session_id, _}, 5_000
       end

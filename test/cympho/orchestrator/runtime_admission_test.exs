@@ -4,7 +4,7 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
   import Mock
 
   alias Cympho.Adapters
-  alias Cympho.Adapters.Bubblewrap
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.Agents
   alias Cympho.Comments
   alias Cympho.Companies
@@ -13,8 +13,10 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
   alias Cympho.Issues
   alias Cympho.Orchestrator
   alias Cympho.Repo
+  alias Cympho.Runtime
   alias Cympho.RuntimeAdmission
   alias Cympho.Wakes.AgentWake
+  alias Cympho.Workspace
 
   @linux? :os.type() == {:unix, :linux}
 
@@ -314,20 +316,54 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
     assert :ok = RuntimeAdmission.release(held_token, admission)
   end
 
+  test "a legacy local run is refused before adapter resolution", %{agent: agent, issue: issue} do
+    {:ok, checked_out} = Issues.checkout_issue(issue, agent)
+    agent_id = agent.id
+    parent = self()
+
+    with_mocks [
+      {LocalSandbox, [:passthrough], required?: fn -> true end},
+      {Agents, [:passthrough],
+       get_agent: fn
+         ^agent_id ->
+           # Let the pending run bind its checkout before simulating the failed reload.
+           if Repo.get!(Issues.Issue, issue.id).checkout_run_id do
+             {:error, :not_found}
+           else
+             :meck.passthrough([agent_id])
+           end
+
+         id ->
+           :meck.passthrough([id])
+       end},
+      {Adapters, [:passthrough],
+       resolve: fn _agent_map ->
+         send(parent, :legacy_adapter_resolved)
+         {:error, {:workspace_unavailable, "unexpected legacy resolution"}}
+       end}
+    ] do
+      assert {:ok, pid} = Orchestrator.start_and_run(checked_out, agent_id)
+      monitor = Process.monitor(pid)
+      assert_receive {:DOWN, ^monitor, :process, ^pid, reason}, 2_000
+      assert reason in [:normal, :noproc]
+      refute_received :legacy_adapter_resolved
+    end
+
+    {:error, {:workspace_unavailable, reason}} = Runtime.local_workspace_refusal()
+    body = "Runtime preflight failed: workspace cwd is unavailable: #{reason}"
+    assert {:ok, %{status: :blocked}} = Issues.get_issue(issue.id)
+    assert [%{body: ^body}] = Comments.list_comments(issue.id)
+  end
+
   test "a second local claim waits until the prior adapter child has exited", %{
     admission: admission,
     agent: agent,
     issue: issue
   } do
-    root =
-      Path.join(
-        System.tmp_dir!(),
-        "cympho-admission-exit-order-#{System.unique_integer([:positive])}"
-      )
+    root = Workspace.workspace_path(issue.id)
 
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)
-    root = if @linux?, do: Bubblewrap.direct_real_directory!(root, "Test workspace"), else: root
 
     gate = Path.join(root, "exit-gate")
     pid_path = Path.join(root, "child.pid")
@@ -355,8 +391,7 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
       end do
       assert {:ok, pid} =
                Orchestrator.start_and_run(checked_out, agent.id,
-                 runtime_admission_server: admission,
-                 cwd: if(@linux?, do: root)
+                 runtime_admission_server: admission
                )
 
       assert eventually(fn -> File.exists?(pid_path) end)

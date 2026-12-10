@@ -2338,6 +2338,44 @@ defmodule CymphoWeb.AgentLiveTest do
       assert updated.config["args"] == ["--force", "--output-format json"]
       assert updated.config["cwd"] == "/tmp"
     end
+
+    test "saving an empty Process working directory removes it", %{conn: conn} do
+      {:ok, agent} =
+        create_agent(%{
+          name: "Process Agent",
+          role: :engineer,
+          status: :idle,
+          adapter: :process,
+          config: %{"command" => "echo", "cwd" => "/tmp"}
+        })
+
+      {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+
+      view
+      |> form("form[phx-submit='config_save']", %{"agent" => %{"runtime_cwd" => ""}})
+      |> render_submit()
+
+      refute Map.has_key?(Agents.get_agent!(agent.id).config, "cwd")
+    end
+
+    test "saving Process configuration without the directory field keeps it", %{conn: conn} do
+      {:ok, agent} =
+        create_agent(%{
+          name: "Process Agent",
+          role: :engineer,
+          status: :idle,
+          adapter: :process,
+          config: %{"command" => "echo", "cwd" => "/tmp"}
+        })
+
+      {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+
+      render_submit(view, "config_save", %{"agent" => %{"title" => "Updated Process title"}})
+
+      updated = Agents.get_agent!(agent.id)
+      assert updated.title == "Updated Process title"
+      assert updated.config["cwd"] == "/tmp"
+    end
   end
 
   describe "Adapter Selection" do

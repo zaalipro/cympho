@@ -593,8 +593,7 @@ defmodule Cympho.RunAccountingTest do
       %{company: company, ceo: ceo, issue: issue, codex: codex} =
         process_codex_ceo_fixture(:gated)
 
-      cwd = if @linux?, do: Path.dirname(codex)
-      {:ok, pid} = Orchestrator.start_and_run(issue, ceo.id, cwd: cwd)
+      {:ok, pid} = Orchestrator.start_and_run(issue, ceo.id)
       run = wait_for_running_run(issue.id)
       wait_until(fn -> assert File.exists?(codex <> ".started") end, 10_000)
 
@@ -1074,15 +1073,17 @@ defmodule Cympho.RunAccountingTest do
   end
 
   defp process_codex_ceo_fixture(mode) do
-    codex = fake_codex!(mode)
-    if @linux? and mode != :gated, do: allow_in_local_sandbox(Path.dirname(codex))
-
     {:ok, %{company: company, agents: [ceo | _], seed_issues: [issue | _]}} =
       Companies.create_autonomous_company(%{
         name: "Process Codex Co #{System.unique_integer([:positive])}",
         issue_prefix: "PCX",
         engineer_count: 1
       })
+
+    checkout = Cympho.Workspace.workspace_path(issue.id)
+    on_exit(fn -> File.rm_rf(checkout) end)
+    codex = if mode == :gated, do: fake_codex!(mode, checkout), else: fake_codex!(mode)
+    if @linux? and mode != :gated, do: allow_in_local_sandbox(Path.dirname(codex))
 
     config =
       "process-codex"
@@ -1092,7 +1093,6 @@ defmodule Cympho.RunAccountingTest do
 
     {:ok, ceo} = Agents.update_agent(ceo, %{adapter: :process, config: config})
     {:ok, issue} = Issues.checkout_issue(issue, ceo, :ceo)
-    on_exit(fn -> File.rm_rf(Cympho.Workspace.workspace_path(issue.id)) end)
     %{company: company, ceo: ceo, issue: issue, codex: codex}
   end
 
@@ -1348,8 +1348,12 @@ defmodule Cympho.RunAccountingTest do
   # running; `:over_limit` prints a usage event followed by more output.
   defp fake_codex!(mode) do
     dir = Path.join(System.tmp_dir!(), "cympho-fake-codex-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(dir)
     on_exit(fn -> File.rm_rf(dir) end)
+    fake_codex!(mode, dir)
+  end
+
+  defp fake_codex!(mode, dir) do
+    File.mkdir_p!(dir)
     dir = if @linux?, do: Bubblewrap.direct_real_directory!(dir, "Test fixture"), else: dir
     path = Path.join(dir, "codex")
 

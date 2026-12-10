@@ -1134,9 +1134,13 @@ defmodule Cympho.Orchestrator do
   defp prepare_legacy_runtime(%__MODULE__{} = session) do
     agent_map = build_agent_map(session)
 
-    case Adapters.resolve(agent_map) do
-      {:ok, module, config} -> {:ok, module, config, nil}
-      {:error, reason} -> {:error, reason}
+    if Runtime.managed_checkout_required?(agent_map.adapter) do
+      Runtime.local_workspace_refusal()
+    else
+      case Adapters.resolve(agent_map) do
+        {:ok, module, config} -> {:ok, module, config, nil}
+        {:error, reason} -> {:error, reason}
+      end
     end
   end
 

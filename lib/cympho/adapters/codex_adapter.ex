@@ -96,26 +96,28 @@ defmodule Cympho.Adapters.CodexAdapter do
   def adapter_additions_bytes(_config \\ %{}), do: 1
 
   defp do_run(session_id, issue, agent_id, recipient_pid, config, opts) do
-    case build_prompt(issue, agent_id, opts, config) do
-      {:ok, prompt} ->
-        Cympho.PromptTelemetry.attach_to_run(opts, prompt, %{"adapter" => "codex"})
+    with :ok <-
+           Cympho.Workspace.verify_launch_checkout(
+             issue,
+             opts[:runtime_context],
+             configured_cwd(config, opts)
+           ),
+         {:ok, prompt} <- build_prompt(issue, agent_id, opts, config) do
+      Cympho.PromptTelemetry.attach_to_run(opts, prompt, %{"adapter" => "codex"})
 
-        case run_codex(session_id, issue, prompt, config, opts, recipient_pid) do
-          {:ok, output} ->
-            send(recipient_pid, {:turn_completed, session_id, output})
+      case run_codex(session_id, issue, prompt, config, opts, recipient_pid) do
+        {:ok, output} ->
+          send(recipient_pid, {:turn_completed, session_id, output})
 
-          {:error, reason, raw} ->
-            send(recipient_pid, turn_error(session_id, reason, raw))
+        {:error, reason, raw} ->
+          send(recipient_pid, turn_error(session_id, reason, raw))
 
-          {:error, reason} ->
-            send(recipient_pid, {:turn_ended_with_error, session_id, reason})
-        end
-
-      {:error, {:prompt_input_budget_exceeded, details}} ->
-        send(
-          recipient_pid,
-          {:turn_ended_with_error, session_id, {:prompt_input_budget_exceeded, details}}
-        )
+        {:error, reason} ->
+          send(recipient_pid, {:turn_ended_with_error, session_id, reason})
+      end
+    else
+      {:error, reason} ->
+        send(recipient_pid, {:turn_ended_with_error, session_id, reason})
     end
   end
 

@@ -1,6 +1,9 @@
 defmodule Cympho.WorkspaceTest do
   use ExUnit.Case, async: false
 
+  import Mock
+
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.Workspace
 
   describe "workspace_path/1" do
@@ -12,6 +15,99 @@ defmodule Cympho.WorkspaceTest do
     test "generates path from issue struct" do
       path = Workspace.workspace_path(%{id: "xyz-456"})
       assert path =~ "issue-xyz-456"
+    end
+  end
+
+  describe "check_managed_checkout/3" do
+    @describetag :tmp_dir
+
+    setup %{tmp_dir: root} do
+      on_exit(fn -> File.rm_rf!(root) end)
+    end
+
+    test "returns the path without resolving it for an existing directory", %{tmp_dir: tmp} do
+      root = Path.join(tmp, "real")
+      File.mkdir!(root)
+      root = Path.join(root, "..")
+      path = Path.join(root, "issue-test")
+      File.mkdir!(path)
+
+      assert Workspace.check_managed_checkout("test", :strict, root) == {:ok, path}
+    end
+
+    test "rejects a linked root", %{tmp_dir: tmp} do
+      File.mkdir!(Path.join(tmp, "issue-test"))
+      root = Path.join(tmp, "linked-root")
+      File.ln_s!(tmp, root)
+
+      for mode <- [:strict, :provision] do
+        assert {:error, :managed_checkout_unavailable} =
+                 Workspace.check_managed_checkout("test", mode, root)
+      end
+    end
+
+    test "rejects a linked leaf, a dangling link, and a regular file", %{tmp_dir: root} do
+      File.ln_s!(root, Path.join(root, "issue-linked"))
+      File.ln_s!(Path.join(root, "absent"), Path.join(root, "issue-dangling"))
+      File.write!(Path.join(root, "issue-file"), "not a directory")
+
+      for id <- ["linked", "dangling", "file"], mode <- [:strict, :provision] do
+        assert {:error, :managed_checkout_unavailable} =
+                 Workspace.check_managed_checkout(id, mode, root)
+      end
+    end
+
+    test "only provisioning accepts a missing root or leaf, without creating either", %{
+      tmp_dir: tmp
+    } do
+      for root <- [tmp, Path.join(tmp, "missing-root")] do
+        path = Path.join(root, "issue-test")
+
+        assert {:error, :managed_checkout_unavailable} =
+                 Workspace.check_managed_checkout("test", :strict, root)
+
+        assert Workspace.check_managed_checkout("test", :provision, root) == {:ok, path}
+        refute File.exists?(path)
+      end
+
+      refute File.exists?(Path.join(tmp, "missing-root"))
+    end
+
+    test "rejects IDs that are not a single path component", %{tmp_dir: root} do
+      for id <- [nil, "", ".", "..", "a/b"] do
+        assert {:error, :managed_checkout_unavailable} =
+                 Workspace.check_managed_checkout(id, :provision, root)
+      end
+    end
+  end
+
+  test "launch checkout checks the current directory entry" do
+    issue = %{id: Ecto.UUID.generate()}
+    cwd = Workspace.workspace_path(issue.id)
+
+    context = %Cympho.RuntimeContext{
+      issue_id: issue.id,
+      agent_id: "agent-1",
+      adapter: :process,
+      adapter_config: %{},
+      cwd: cwd
+    }
+
+    File.mkdir_p!(cwd)
+    on_exit(fn -> File.rm_rf!(cwd) end)
+
+    with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+      assert :ok = Workspace.verify_launch_checkout(issue, context, cwd)
+
+      other_issue = %{id: Ecto.UUID.generate()}
+
+      assert {:error, :local_workspace_unavailable} =
+               Workspace.verify_launch_checkout(other_issue, context, cwd)
+
+      File.rmdir!(cwd)
+
+      assert {:error, :local_workspace_unavailable} =
+               Workspace.verify_launch_checkout(issue, context, cwd)
     end
   end
 

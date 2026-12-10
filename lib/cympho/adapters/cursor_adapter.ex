@@ -56,23 +56,25 @@ defmodule Cympho.Adapters.CursorAdapter do
   def adapter_additions_bytes(_config \\ %{}), do: 1
 
   defp do_run(session_id, issue, agent_id, recipient_pid, config, opts) do
-    case build_prompt(issue, agent_id, opts, config) do
-      {:ok, prompt} ->
-        Cympho.PromptTelemetry.attach_to_run(opts, prompt, %{"adapter" => "cursor"})
+    with :ok <-
+           Cympho.Workspace.verify_launch_checkout(
+             issue,
+             opts[:runtime_context],
+             cursor_cwd_opt(config)[:cd]
+           ),
+         {:ok, prompt} <- build_prompt(issue, agent_id, opts, config) do
+      Cympho.PromptTelemetry.attach_to_run(opts, prompt, %{"adapter" => "cursor"})
 
-        case run_cursor(session_id, prompt, config, opts, recipient_pid, issue) do
-          {:ok, output} ->
-            send(recipient_pid, {:turn_completed, session_id, output})
+      case run_cursor(session_id, prompt, config, opts, recipient_pid, issue) do
+        {:ok, output} ->
+          send(recipient_pid, {:turn_completed, session_id, output})
 
-          {:error, reason} ->
-            send(recipient_pid, {:turn_ended_with_error, session_id, reason})
-        end
-
-      {:error, {:prompt_input_budget_exceeded, details}} ->
-        send(
-          recipient_pid,
-          {:turn_ended_with_error, session_id, {:prompt_input_budget_exceeded, details}}
-        )
+        {:error, reason} ->
+          send(recipient_pid, {:turn_ended_with_error, session_id, reason})
+      end
+    else
+      {:error, reason} ->
+        send(recipient_pid, {:turn_ended_with_error, session_id, reason})
     end
   end
 
