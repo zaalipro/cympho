@@ -1012,6 +1012,8 @@ const TeamRailToggle = {
   },
   applyDefault() {
     if (window.location.pathname === '/agents') return this.setOpen(false);
+    // The control room has its own Agents list, so the rail starts closed here (N2).
+    if (/^\/goals\/[^/]+\/run\/?$/.test(window.location.pathname)) return this.setOpen(false);
     const stored = this.stored();
     if (stored === 'open' || stored === 'closed') return this.setOpen(stored === 'open');
     this.setOpen(window.innerHeight >= 800);

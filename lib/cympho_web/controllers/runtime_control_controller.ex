@@ -6,6 +6,7 @@ defmodule CymphoWeb.RuntimeControlController do
   alias Cympho.AuditTrail
   alias Cympho.CompanyRBAC
   alias Cympho.Companies
+  alias Cympho.GoalRuns
   alias CymphoWeb.UserAuth
 
   def low_power(conn, params) do
@@ -22,7 +23,11 @@ defmodule CymphoWeb.RuntimeControlController do
 
   def stop(conn, params) do
     control(conn, params, fn company ->
-      Companies.stop_company_runtime(company, "Stopped from global runtime controls")
+      with {:ok, _company, _runtime_stop} = stopped <-
+             Companies.stop_company_runtime(company, "Stopped from global runtime controls"),
+           :ok <- stop_open_goal_run(conn, company) do
+        stopped
+      end
     end)
   end
 
@@ -85,6 +90,35 @@ defmodule CymphoWeb.RuntimeControlController do
       :ok
     else
       {:error, :forbidden}
+    end
+  end
+
+  # Spec 5.6: company Stop cancels pending and running company wakes, then attempts
+  # to stop the captured open run. Only a winning Stop is "Stopped by you";
+  # a prior finish keeps its reason and actor.
+  defp stop_open_goal_run(conn, company) do
+    case GoalRuns.active_run(company.id) do
+      nil ->
+        :ok
+
+      run ->
+        case GoalRuns.stop(run, conn.assigns.current_user) do
+          {:ok, _run} ->
+            :ok
+
+          {:error, :already_ended} ->
+            :ok
+
+          {:error, reason} ->
+            Logger.warning("company stop failed to close the hands-off run",
+              company_id: company.id,
+              goal_run_id: run.id,
+              component: "goal_runs",
+              reason: inspect(reason)
+            )
+
+            {:error, reason}
+        end
     end
   end
 

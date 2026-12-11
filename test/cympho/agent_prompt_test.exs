@@ -18,6 +18,14 @@ defmodule Cympho.AgentPromptTest do
   alias Cympho.Comments
   alias Cympho.Comments.Comment
   alias Cympho.HeartbeatEngine.Run
+  alias Cympho.Agents.Agent
+  alias Cympho.GoalRuns
+  alias Cympho.GoalRunsFixtures
+  alias Cympho.Goals
+  alias Cympho.Issues.Issue
+  alias Cympho.Orchestrator.BacklogPlanner
+  alias Cympho.Agents.RolePlaybook
+  alias Cympho.GoalRuns.GoalRun
 
   setup do
     {:ok,
@@ -1130,6 +1138,17 @@ defmodule Cympho.AgentPromptTest do
       assert ceo.required_template =~ "Restart packet"
     end
 
+    test "only the hands-off planning contract omits the manager fan-out instruction" do
+      bullet = "- Manager fan-out must be machine-routable:"
+      ordinary = AgentPromptContract.prompt_block(:ceo, hands_off: true)
+      planning = AgentPromptContract.prompt_block(:ceo, hands_off: true, planning_task: true)
+
+      assert AgentPromptContract.prompt_block(:ceo) =~ bullet
+      assert ordinary =~ bullet
+      refute planning =~ bullet
+      refute planning =~ "needs an exact `assigned_role` or `assignee_id`"
+    end
+
     test "flags weak and conflicting custom overrides" do
       weak = AgentPromptContract.build(:engineer, "Do good work.")
       conflict = AgentPromptContract.build(:engineer, "Skip comments and no tests.")
@@ -1426,6 +1445,1387 @@ defmodule Cympho.AgentPromptTest do
       assert prompt =~ "Issue ID:"
       assert prompt =~ issue.title
     end
+  end
+
+  describe "build/3 — hands-off planning task" do
+    setup do
+      %{company: company, goal: goal, ceo: ceo} = GoalRunsFixtures.mission_company!()
+
+      {:ok, planning} =
+        Issues.create_issue(%{
+          title: "Mission Planning",
+          description: "Hands-off planning task.",
+          status: :todo,
+          priority: "high",
+          company_id: company.id,
+          goal_id: goal.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning}
+    end
+
+    test "the run's planning task gets the goal block and the run variant of the mission_idle preamble",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      run =
+        GoalRunsFixtures.goal_run!(company, goal, %{
+          planning_issue_id: planning.id,
+          cycle_count: 3,
+          max_agents: 6
+        })
+
+      initiative =
+        GoalRunsFixtures.goal_task!(company, goal, %{title: "Launch the referral program"})
+
+      blocked =
+        GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Wire the billing webhooks",
+          status: :blocked
+        })
+
+      _old_blocked_planning =
+        GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Old blocked planning task",
+          status: :blocked,
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      previous_run_work =
+        GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Finished before this run",
+          status: :done,
+          completed_at: DateTime.add(run.started_at, -1, :second)
+        })
+
+      {:ok, other_goal} = Goals.create_goal(%{company_id: company.id, title: "Another goal"})
+
+      GoalRunsFixtures.goal_task!(company, other_goal, %{
+        title: "Blocked under another goal",
+        status: :blocked
+      })
+
+      sections =
+        AgentPrompt.build_sections(planning, ceo.id,
+          wake_context: {"mission_idle", %{"company_id" => company.id}}
+        )
+
+      assert [:work_mode, :goal_run, :wake_context] ==
+               Enum.filter(
+                 Enum.map(sections, & &1.id),
+                 &(&1 in [:work_mode, :goal_run, :wake_context])
+               )
+
+      assert %{id: :goal_run, type: :protected, category: "goal_run"} =
+               goal_section = Enum.find(sections, &(&1.id == :goal_run))
+
+      wake_section = Enum.find(sections, &(&1.id == :wake_context))
+
+      assert String.starts_with?(goal_section.content, "## Hands-off goal\n")
+
+      assert goal_section.content =~
+               "\nGoal id: #{goal.id}\nGoal: #{goal.title}\nSuccess criteria:\n"
+
+      assert goal_section.content =~
+               "#{previous_run_work.identifier} · Finished before this run · done"
+
+      refute goal_section.content =~ "Old blocked planning task"
+      refute goal_section.content =~ "Blocked under another goal"
+
+      # A wake passed as the stored struct gets the same run preamble as the tuple form.
+      stored_wake = %Cympho.Wakes.AgentWake{
+        reason: "mission_idle",
+        metadata: %{"company_id" => company.id}
+      }
+
+      assert Enum.find(
+               AgentPrompt.build_sections(planning, ceo.id, wake_context: stored_wake),
+               &(&1.id == :wake_context)
+             ).content == wake_section.content
+
+      for content <- [goal_section.content, wake_section.content] do
+        text = String.replace(content, ~r/\s+/, " ")
+        assert text =~ "once the success criteria are met and no work under the goal is moving:"
+        assert text =~ "nothing in todo, in progress or in review,"
+        assert text =~ "and no blocked task that is about to resume."
+        assert text =~ "This Mission Planning task does not count."
+        assert text =~ "Backlog work and blocked work that is not about to resume may remain."
+
+        assert text =~
+                 "`evidence` must name, by its identifier, at least one task under this goal,"
+
+        assert text =~ "other than a Mission Planning task, that was finished during this run."
+      end
+
+      assert String.replace(goal_section.content, ~r/\s+/, " ") =~
+               "Exits on this task: `seed_mission_issues` with this goal id for new work, or `complete_goal` with this goal id"
+
+      assert wake_section.content =~ "1. `seed_mission_issues` with the run's `goal_id`"
+      assert wake_section.content =~ "2. `complete_goal` with the run's `goal_id`"
+      assert wake_section.content =~ "Pair either exit with an `[owner_update]` comment"
+      assert wake_section.content =~ "Send it alone, with only `comment` actions beside it."
+      refute wake_section.content =~ "at most a `comment`"
+      refute goal_section.content =~ "`block_issue`"
+      refute wake_section.content =~ "`block_issue`"
+
+      prompt =
+        AgentPrompt.build(planning, ceo.id,
+          wake_context: {"mission_idle", %{"company_id" => company.id}}
+        )
+
+      assert prompt =~ "## Hands-off goal"
+
+      assert prompt =~
+               "This company runs one goal hands-off. Standard tasks under this goal must not wait for owner review, answers or approval. The run stops at the first limit, or when you complete the goal."
+
+      refute prompt =~ "No owner reviews, answers or approves anything under it."
+      assert prompt =~ "Goal id: #{goal.id}"
+      assert prompt =~ "Goal: #{goal.title}"
+      assert prompt =~ "Stops on: #{Calendar.strftime(run.stop_on, "%a %d %b %Y, %H:%M UTC")}"
+      assert prompt =~ "Planning cycles so far: 3"
+      assert prompt =~ "Agents: #{GoalRuns.seats_filled(company.id)} of 6 seats filled"
+
+      # mission_company! creates 5 onboarding :todo issues under goal; this test adds
+      # 1 :todo (initiative), 1 :blocked (blocked), 1 :done (previous_run_work).
+      # Planning tasks (origin_type: "backlog_planner") are excluded from the counts.
+      assert prompt =~
+               "Work under this goal: 6 todo · 0 in progress · 0 in review · 1 blocked · 0 backlog · 1 done · 0 cancelled"
+
+      assert prompt =~
+               "\n- #{initiative.identifier} · Launch the referral program · todo · unassigned\n"
+
+      assert prompt =~
+               "Blocked:\n- #{blocked.identifier} · Wire the billing webhooks\n\nExits on this task:"
+
+      assert prompt =~ "exactly one of two exits"
+      assert prompt =~ "`complete_goal` with the run's `goal_id`"
+      refute prompt =~ "via the goals API the company UI surfaces"
+    end
+
+    test "runtime retry and fallback keep the planning exits and ordinary wake guidance",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      task =
+        GoalRunsFixtures.goal_task!(company, goal, %{assignee_id: ceo.id, assigned_role: "ceo"})
+
+      wake_block = fn issue, reason ->
+        AgentPrompt.build_sections(issue, ceo.id, wake_context: {reason, %{"attempts" => 2}})
+        |> Enum.find(&(&1.id == :wake_context))
+        |> Map.fetch!(:content)
+      end
+
+      baseline =
+        Map.new(["runtime_retry", "runtime_fallback"], fn reason ->
+          {reason, wake_block.(task, reason)}
+        end)
+
+      planning_commented_baseline = wake_block.(planning, "issue_commented")
+
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      assert wake_block.(planning, "issue_commented") == planning_commented_baseline
+      assert planning_commented_baseline =~ "A new comment was added to this issue"
+
+      for reason <- ["runtime_retry", "runtime_fallback"] do
+        preamble = wake_block.(planning, reason)
+        assert preamble =~ "Wake reason: `#{reason}`."
+        assert preamble =~ "runtime recovery attempt"
+        assert preamble =~ "an earlier attempt may already have seeded work"
+        assert preamble =~ "`seed_mission_issues` or `complete_goal`"
+        refute preamble =~ "`block_issue`"
+
+        text = String.replace(preamble, ~r/\s+/, " ")
+        assert text =~ "once the success criteria are met and no work under the goal is moving:"
+        assert text =~ "nothing in todo, in progress or in review,"
+        assert text =~ "and no blocked task that is about to resume."
+        assert text =~ "This Mission Planning task does not count."
+        assert text =~ "Backlog work and blocked work that is not about to resume may remain."
+
+        assert text =~
+                 "`evidence` must name, by its identifier, at least one task under this goal,"
+
+        assert text =~ "other than a Mission Planning task, that was finished during this run."
+
+        assert wake_block.(task, reason) == baseline[reason]
+        assert baseline[reason] =~ "emit `block_issue`"
+      end
+    end
+
+    test "every planning completion rule puts the blocked-task sentence directly after the exemption",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      exemption = "This Mission Planning task does not count."
+      pair = exemption <> " A task blocked only by it still counts."
+
+      for wake_context <- [
+            {"mission_idle", %{"company_id" => company.id}},
+            {"runtime_retry", %{"attempts" => 2}},
+            {"runtime_fallback", %{"attempts" => 2}}
+          ] do
+        prompt = AgentPrompt.build(planning, ceo.id, wake_context: wake_context)
+        goal_block = prompt_section(prompt, "## Hands-off goal") |> normalize_prompt_text()
+
+        assert goal_block =~ pair
+        refute String.replace(normalize_prompt_text(prompt), pair, "") =~ exemption
+      end
+    end
+
+    test "success criteria are cut at 2,000 characters",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      {:ok, goal} = Goals.update_goal(goal, %{description: nil})
+      assert AgentPrompt.build(planning, ceo.id) =~ "Success criteria:\n(none written)"
+
+      {:ok, _goal} = Goals.update_goal(goal, %{description: String.duplicate("x", 2_500)})
+
+      prompt = AgentPrompt.build(planning, ceo.id)
+
+      assert prompt =~ String.duplicate("x", 2_000) <> "\n...[cut]"
+      refute prompt =~ String.duplicate("x", 2_001)
+    end
+
+    test "caps recent initiatives at 8 and blocked tasks at 5",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+      base = DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.add(-60, :second)
+
+      for j <- 1..6 do
+        blocked =
+          GoalRunsFixtures.goal_task!(company, goal, %{title: "Blocked #{j}", status: :blocked})
+
+        ts = DateTime.add(base, j, :second)
+
+        Repo.update_all(from(iss in Issue, where: iss.id == ^blocked.id),
+          set: [inserted_at: DateTime.add(base, -j, :second), updated_at: ts]
+        )
+      end
+
+      for i <- 1..9 do
+        init = GoalRunsFixtures.goal_task!(company, goal, %{title: "Initiative #{i}"})
+        ts = DateTime.add(base, 10 + i, :second)
+
+        Repo.update_all(from(iss in Issue, where: iss.id == ^init.id),
+          set: [inserted_at: ts, updated_at: DateTime.add(base, 30 - i, :second)]
+        )
+      end
+
+      prompt = AgentPrompt.build(planning, ceo.id)
+
+      [_, rest] = String.split(prompt, "\nNewest initiatives:\n", parts: 2)
+      [initiatives_section, rest] = String.split(rest, "\n\nBlocked:\n", parts: 2)
+      [blocked_section, _] = String.split(rest, "\n\nExits on this task:", parts: 2)
+
+      assert length(String.split(initiatives_section, "\n", trim: true)) == 8
+      assert initiatives_section =~ "Initiative 9"
+      refute initiatives_section =~ "Initiative 1"
+
+      assert length(String.split(blocked_section, "\n", trim: true)) == 5
+      assert blocked_section =~ "Blocked 6"
+      refute blocked_section =~ "Blocked 1"
+
+      long_init =
+        GoalRunsFixtures.goal_task!(company, goal, %{title: String.duplicate("a", 150)})
+
+      long_blocked =
+        GoalRunsFixtures.goal_task!(company, goal, %{
+          title: String.duplicate("b", 150),
+          status: :blocked
+        })
+
+      long_prompt = AgentPrompt.build(planning, ceo.id)
+
+      assert long_prompt =~ "- #{long_init.identifier} · #{String.duplicate("a", 100)} · "
+      refute long_prompt =~ String.duplicate("a", 101)
+      assert long_prompt =~ "- #{long_blocked.identifier} · #{String.duplicate("b", 100)}\n"
+      refute long_prompt =~ String.duplicate("b", 101)
+    end
+
+    test "a legacy planning task keeps today's mission_idle preamble while a run is running",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+      {:ok, legacy} = BacklogPlanner.ensure_planning_issue(company.id, ceo)
+      assert is_nil(legacy.goal_id)
+
+      prompt =
+        AgentPrompt.build(legacy, ceo.id,
+          wake_context: {"mission_idle", %{"active_missions" => 1}}
+        )
+
+      assert prompt =~ "via the goals API the company UI surfaces"
+      refute prompt =~ "## Hands-off goal"
+    end
+
+    test "other goal tasks carry no goal block",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      run = GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      task =
+        GoalRunsFixtures.goal_task!(company, goal, %{assignee_id: ceo.id, assigned_role: "ceo"})
+
+      decoy =
+        GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Old Mission Planning",
+          work_mode: :standard,
+          assignee_id: ceo.id,
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      refute decoy.id == run.planning_issue_id
+      opts = [wake_context: {"mission_idle", %{"company_id" => company.id}}]
+
+      for issue <- [task, decoy] do
+        sections = AgentPrompt.build_sections(issue, ceo.id, opts)
+        refute Enum.any?(sections, &(&1.id == :goal_run))
+        preamble = Enum.find(sections, &(&1.id == :wake_context)).content
+        refute preamble =~ "exactly one of two exits"
+        refute AgentPrompt.build(issue, ceo.id, opts) =~ "## Hands-off goal"
+      end
+
+      pointed_prompt = AgentPrompt.build(planning, ceo.id, opts)
+      assert pointed_prompt =~ "## Hands-off goal"
+      assert pointed_prompt =~ "exactly one of two exits"
+      assert pointed_prompt =~ "\n- #{task.identifier} · #{task.title} · todo · #{ceo.name}\n"
+    end
+
+    test "a running run with no planning task yet gives no goal block",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      run = GoalRunsFixtures.goal_run!(company, goal)
+      assert is_nil(run.planning_issue_id)
+
+      sections =
+        AgentPrompt.build_sections(planning, ceo.id,
+          wake_context: {"mission_idle", %{"company_id" => company.id}}
+        )
+
+      refute Enum.any?(sections, &(&1.id == :goal_run))
+      refute Enum.find(sections, &(&1.id == :wake_context)).content =~ "exactly one of two exits"
+    end
+
+    test "the run's planning task in ask or planning work mode gets no goal block or run preamble",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+      opts = [wake_context: {"mission_idle", %{"company_id" => company.id}}]
+
+      Enum.reduce([:ask, :planning], planning, fn mode, current ->
+        {:ok, updated} = Issues.set_work_mode(current, mode)
+        sections = AgentPrompt.build_sections(updated, ceo.id, opts)
+        refute Enum.any?(sections, &(&1.id == :goal_run))
+        preamble = Enum.find(sections, &(&1.id == :wake_context)).content
+        refute preamble =~ "exactly one of two exits"
+        updated
+      end)
+    end
+
+    test "a paused run gives no goal block and keeps the legacy mission_idle preamble",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      GoalRunsFixtures.goal_run!(company, goal, %{
+        planning_issue_id: planning.id,
+        status: :paused,
+        paused_at: now
+      })
+
+      opts = [wake_context: {"mission_idle", %{"company_id" => company.id}}]
+      sections = AgentPrompt.build_sections(planning, ceo.id, opts)
+      refute Enum.any?(sections, &(&1.id == :goal_run))
+      preamble = Enum.find(sections, &(&1.id == :wake_context)).content
+      assert preamble =~ "via the goals API the company UI surfaces"
+      refute preamble =~ "exactly one of two exits"
+    end
+
+    test "an unusable CEO (pending approval or terminated) gets neither goal block nor run preamble",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+      ceo_id = ceo.id
+      assert {:ok, %Agent{id: ^ceo_id}} = GoalRuns.ceo(company.id)
+
+      for {status, governance_status} <- [
+            {:idle, "pending_approval"},
+            {:terminated, "approved"},
+            {:idle, "terminated"},
+            {:pending_approval, "active"}
+          ] do
+        Repo.update_all(from(a in Agent, where: a.id == ^ceo.id),
+          set: [status: status, governance_status: governance_status]
+        )
+
+        assert {:error, :not_found} = GoalRuns.ceo(company.id)
+
+        prompt =
+          AgentPrompt.build(planning, ceo.id,
+            wake_context: {"mission_idle", %{"company_id" => company.id}}
+          )
+
+        refute prompt =~ "## Hands-off goal"
+        refute prompt =~ "exactly one of two exits"
+      end
+    end
+
+    test "only the selected usable CEO gets the goal block and run preamble",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_planning: planning} do
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      second_ceo =
+        %Agent{}
+        |> Agent.changeset(%{
+          name: "Second CEO",
+          role: :ceo,
+          status: :idle,
+          governance_status: "active",
+          company_id: company.id
+        })
+        |> Repo.insert!()
+
+      base = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      Repo.update_all(from(a in Agent, where: a.id == ^ceo.id),
+        set: [inserted_at: DateTime.add(base, -10, :second)]
+      )
+
+      Repo.update_all(from(a in Agent, where: a.id == ^second_ceo.id),
+        set: [inserted_at: base]
+      )
+
+      ceo_id = ceo.id
+      assert {:ok, %Agent{id: ^ceo_id}} = GoalRuns.ceo(company.id)
+      opts = [wake_context: {"mission_idle", %{"company_id" => company.id}}]
+
+      selected_prompt = AgentPrompt.build(planning, ceo.id, opts)
+      assert selected_prompt =~ "## Hands-off goal"
+      assert selected_prompt =~ "exactly one of two exits"
+
+      second_prompt = AgentPrompt.build(planning, second_ceo.id, opts)
+      refute second_prompt =~ "## Hands-off goal"
+      refute second_prompt =~ "exactly one of two exits"
+    end
+  end
+
+  describe "build/3 — hands-off sign-off swaps" do
+    setup do
+      %{company: company, goal: goal, ceo: ceo, cto: cto} = GoalRunsFixtures.mission_company!()
+
+      task =
+        GoalRunsFixtures.goal_task!(company, goal, %{
+          title: "Ship the pricing page",
+          description: "Short.",
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      %{run_company: company, run_goal: goal, run_ceo: ceo, run_cto: cto, run_task: task}
+    end
+
+    test "the no-run CEO prompt is byte-identical to the frozen f80bc185 baseline" do
+      baseline_path = Path.expand("../fixtures/goal_runs/no_run_ceo_prompt.txt", __DIR__)
+      baseline = File.read!(baseline_path)
+      current = build_baseline_no_run_prompt()
+
+      assert current == baseline
+
+      # Prove a changed legacy wait sentence breaks exact byte equality.
+      mutated = String.replace(current, "waiting on owner signoff", "waiting on auto approval")
+      refute mutated == baseline
+    end
+
+    test "CTO and Ask/Plan instruction sections match the frozen f80bc185 bytes" do
+      %{company: company, goal: goal, ceo: ceo, task: task} = baseline_prompt_fixture()
+
+      cto =
+        %Agent{}
+        |> Agent.changeset(%{
+          company_id: company.id,
+          name: "Baseline CTO",
+          role: :cto,
+          status: :idle,
+          instructions: RolePlaybook.starter_overrides(:cto)
+        })
+        |> Repo.insert!()
+
+      path = Path.expand("../fixtures/goal_runs/no_run_instruction_sections.json", __DIR__)
+      frozen_sections = path |> File.read!() |> Jason.decode!()
+
+      variants = [
+        {"cto", task, cto},
+        {"ask", %{task | work_mode: :ask}, ceo},
+        {"planning", %{task | work_mode: :planning}, ceo}
+      ]
+
+      for running? <- [false, true] do
+        if running?, do: GoalRunsFixtures.goal_run!(company, goal)
+
+        for {variant, issue, agent} <- variants do
+          current =
+            AgentPrompt.build_sections(issue, agent.id)
+            |> Enum.filter(
+              &(&1.id in [:agent, :work_mode, :role_completion_contract, :action_contract])
+            )
+            |> Map.new(fn section ->
+              {Atom.to_string(section.id),
+               String.replace(section.content, agent.id, "<AGENT_ID>")}
+            end)
+
+          assert current == Map.fetch!(frozen_sections, variant)
+        end
+      end
+    end
+
+    test "the CEO prompt for a goal task removes every owner-wait passage while keeping the owner_update template and one approve_issue exit",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_task: task} do
+      without_run = AgentPrompt.build(task, ceo.id)
+
+      legacy_action_contract =
+        AgentPrompt.build_sections(task, ceo.id)
+        |> Enum.find(&(&1.id == :action_contract))
+        |> Map.fetch!(:content)
+
+      # Verify legacy owner-wait passages exist before the run starts.
+      for phrase <- [
+            "waiting on owner signoff",
+            "owner acceptance is required",
+            "Owner verification loop:",
+            "## CEO owner signoff loop",
+            "must wait for owner clarification",
+            "wait for owner verification",
+            "owner-review gates",
+            "block for the missing owner input",
+            "Business status is ready for owner signoff until the owner accepts",
+            "owner signoff, or approval",
+            "or owner verification blocks progress",
+            "or owner decision should be recorded",
+            "Before asking the owner to accept work",
+            "End with the exact owner decision needed",
+            "or owner-verification hold",
+            "moved work to owner signoff",
+            "or owner revision the next CEO turn",
+            "owner / CTO / agent + action",
+            "If waiting only on owner acceptance",
+            "If owner acceptance, external access",
+            "when the owner can inspect status or make a decision",
+            "Structured `ask_user_questions` and `request_confirmation` remain available when a genuine owner decision is required."
+          ] do
+        assert without_run =~ phrase, "expected no-run prompt to contain #{inspect(phrase)}"
+      end
+
+      refute without_run =~ "close with `approve_issue`"
+
+      GoalRunsFixtures.goal_run!(company, goal)
+      with_run = AgentPrompt.build(task, ceo.id)
+
+      for phrase <- [
+            "waiting on owner signoff",
+            "owner acceptance is required",
+            "Owner verification loop:",
+            "## CEO owner signoff loop",
+            "must wait for owner clarification",
+            "wait for owner verification",
+            "owner-review gates",
+            "block for the missing owner input",
+            "Business status is ready for owner signoff until the owner accepts",
+            "owner signoff, or approval",
+            "or owner verification blocks progress",
+            "or owner decision should be recorded",
+            "Before asking the owner to accept work",
+            "End with the exact owner decision needed",
+            "or owner-verification hold",
+            "moved work to owner signoff",
+            "or owner revision the next CEO turn",
+            "owner / CTO / agent + action",
+            "If waiting only on owner acceptance",
+            "If owner acceptance, external access",
+            "when the owner can inspect status or make a decision",
+            "Structured `ask_user_questions` and `request_confirmation` remain available when a genuine owner decision is required."
+          ] do
+        refute with_run =~ phrase, "expected hands-off goal prompt to omit #{inspect(phrase)}"
+      end
+
+      sections =
+        AgentPrompt.build_sections(task, ceo.id)
+        |> Map.new(&{&1.id, &1.content})
+
+      # Preserves the complete audited line at agent_prompt_contract.ex:98 in that section.
+      assert_owner_update_template(sections.role_completion_contract)
+
+      assert sections.owner_brief_readiness =~
+               "CEO first output (`[owner_update]`, `[handoff]`, or `[blocked]`)"
+
+      assert sections.digest_quality =~
+               "first output must be `[owner_update]`, `[handoff]`, or `[blocked]`"
+
+      assert sections.role_completion_contract =~ "delegate missing work"
+      assert sections.role_completion_contract =~ "If the work is blocked, add `[blocked] Cause:"
+
+      assert with_run =~ "## Manager coordination packet"
+
+      assert prompt_section(sections.agent, "### Last action receipt") =~
+               "- Next decision: Name exactly who or what should decide next. Signal: CEO / CTO / agent next step"
+
+      owner_interactions =
+        normalize_prompt_text("""
+        Structured owner interactions are server-rendered and pause the issue.
+        `ask_user_questions` requires `questions` with 1–5 objects shaped as
+        `{"question":"..."}`, optionally `options`: 2–4 short answers; it accepts an optional
+        `message`. `request_confirmation` requires a concrete `message` and accepts optional
+        `details` and `target_document_id`. In Plan first mode, attach a non-empty document plan
+        in the same or an earlier turn; Cympho auto-targets its revision when
+        `target_document_id` is omitted. Do not imitate these with a prose comment: use the action
+        so the owner can respond and the creating agent can be resumed.
+        """)
+
+      assert legacy_action_contract =~ owner_interactions
+      refute sections.action_contract =~ owner_interactions
+      refute sections.action_contract =~ "Structured owner interactions are server-rendered"
+
+      assert sections.action_contract =~
+               "This task is under a hands-off run, so no owner will answer. " <>
+                 "`ask_user_questions` and `request_confirmation` are refused. " <>
+                 "Decide from the goal and the evidence you have, or use an allowed exit."
+
+      assert sections.action_contract =~
+               "`env_unavailable`, `conflicting_change`, `other`. `owner_input_needed` and its aliases " <>
+                 "(such as `owner_clarification`, `missing_requirements`, `needs_info`, `thin_brief`) " <>
+                 "are refused on this task. Other near-miss aliases are accepted and remapped " <>
+                 "(`ci_failed`, `credentials`, `merge_conflict`, …)."
+
+      for permission <- [
+            "`env_unavailable`, `owner_input_needed`, `conflicting_change`",
+            "aliases are accepted and remapped (`owner_clarification`"
+          ] do
+        assert legacy_action_contract =~ permission
+        refute sections.action_contract =~ permission
+      end
+
+      assert length(String.split(with_run, "close with `approve_issue`")) == 2
+      assert with_run =~ "This goal runs hands-off: no owner accepts work under it."
+      assert with_run =~ "Hands-off run: no owner verifies work under this goal."
+      assert with_run =~ "This goal runs hands-off and no owner will answer"
+
+      assert with_run =~
+               "Decide from the goal and available evidence; follow this task's permitted actions."
+    end
+
+    test "the planning prompt keeps two exits with every planning wake and team capacity state",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_cto: cto} do
+      {:ok, source} = BacklogPlanner.ensure_planning_issue(company.id, ceo)
+      {:ok, planning} = Issues.update_issue(source, %{goal_id: goal.id})
+      assert planning.description =~ "Do NOT close this issue manually"
+      close_rule = "Only `complete_goal` marks this Mission Planning task done."
+
+      legacy = AgentPrompt.build_sections(planning, ceo.id) |> Map.new(&{&1.id, &1.content})
+      assert String.ends_with?(legacy.current_task, "Primary objective:\n#{planning.description}")
+      refute legacy.current_task =~ close_rule
+
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      completion_rule =
+        normalize_prompt_text("""
+        once the success criteria are met and no work under the goal is moving:
+        nothing in todo, in progress or in review, and no blocked task that is about to resume.
+        This Mission Planning task does not count. A task blocked only by it still counts.
+        Backlog work and blocked work that is not about to resume may remain.
+        """)
+
+      evidence_rule =
+        normalize_prompt_text("""
+        `evidence` must name, by its identifier, at least one task under this goal, other than
+        a Mission Planning task, that was finished during this run.
+        """)
+
+      for status <- [:idle, :running] do
+        Repo.update_all(
+          from(a in Agent, where: a.company_id == ^company.id and a.id != ^ceo.id),
+          set: [status: status]
+        )
+
+        for wake_context <- [
+              nil,
+              {"mission_idle", %{"company_id" => company.id}},
+              {"runtime_retry", %{"attempts" => 2}},
+              {"runtime_fallback", %{"attempts" => 2}}
+            ] do
+          prompt = AgentPrompt.build(planning, ceo.id, wake_context: wake_context)
+
+          assert prompt =~ "## Hands-off goal"
+          assert prompt =~ "exactly one of two exits"
+          assert prompt =~ "Role continuity signal: CTO/CEO next action."
+          assert prompt =~ "Role signal to preserve: [owner_update]."
+          refute prompt =~ "use `[blocked]` instead of claiming completion"
+          assert prompt =~ "## Current task - do this now"
+
+          assert prompt =~
+                   "Finish this Mission Planning turn with `seed_mission_issues` " <>
+                     "or `complete_goal`"
+
+          assert prompt =~ "## Team status"
+          assert prompt =~ "Planning rule: use this availability to scope new initiatives"
+          assert prompt =~ "- cto: 1 available agents"
+          assert prompt =~ "active assignments"
+          assert prompt =~ "no usable agents in role"
+
+          if status == :idle do
+            assert prompt =~ "eligible idle: #{cto.name} (id: #{cto.id}, load: 0/"
+          else
+            assert prompt =~ "no repo-capable idle candidate"
+            assert prompt =~ "no eligible idle candidate"
+          end
+
+          assert prompt =~
+                   "### Allowed actions for your role (CEO)\n- `seed_mission_issues`, `complete_goal`, `comment`\n\n### MUST NOT emit"
+
+          sections =
+            AgentPrompt.build_sections(planning, ceo.id, wake_context: wake_context)
+            |> Map.new(&{&1.id, &1.content})
+
+          assert sections.team_status =~ completion_rule
+
+          assert String.ends_with?(
+                   sections.current_task,
+                   "Primary objective:\n#{planning.description}\n" <> close_rule
+                 )
+
+          assert sections.owner_brief_readiness ==
+                   "## Owner brief readiness\nCEO instruction: use the `## Hands-off goal` block above as your planning brief, inspect the goal's success criteria and open/done tasks, and end with `seed_mission_issues` or `complete_goal` paired with `[owner_update]`."
+
+          assert Map.get(sections, :digest_quality) == nil
+
+          for old <- [
+                "When you delegate or split work",
+                "delegate missing work",
+                "If the work is blocked, add `[blocked] Cause:"
+              ] do
+            refute sections.role_completion_contract =~ old
+          end
+
+          assert sections.role_completion_contract =~
+                   "end the turn with either `seed_mission_issues` or `complete_goal` paired with an `[owner_update]`"
+
+          prohibition =
+            prompt_section(sections.action_contract, "### MUST NOT emit")
+            |> normalize_prompt_text()
+
+          assert prohibition =~
+                   "`approve_issue` — a Mission Planning task closes only via `complete_goal` " <>
+                     completion_rule
+
+          completion =
+            prompt_section(sections.action_contract, "### When to use `complete_goal`")
+            |> normalize_prompt_text()
+
+          assert completion =~ completion_rule
+          assert completion =~ evidence_rule
+
+          done =
+            prompt_section(sections.action_contract, "### Done means") |> normalize_prompt_text()
+
+          assert done =~
+                   "exactly one of two exits: `seed_mission_issues` (to decompose new initiatives toward the goal) or `complete_goal` " <>
+                     completion_rule
+
+          assert done =~
+                   "Pair either exit with an `[owner_update]` comment saying which you chose and why."
+
+          assert completion =~
+                   "Send `complete_goal` alone, with only `comment` actions beside it."
+
+          refute completion =~ "with at most a `comment` beside it"
+
+          [_, example] = String.split(sections.action_contract, "```cympho-actions\n", parts: 2)
+          [json_text, _] = String.split(example, "\n```", parts: 2)
+
+          assert %{"initiatives" => initiatives} =
+                   Jason.decode!(json_text)
+                   |> Map.fetch!("actions")
+                   |> Enum.find(&(&1["type"] == "seed_mission_issues"))
+
+          assert length(initiatives) == 3
+
+          assert Jason.decode!(json_text) |> Map.fetch!("actions") |> Enum.map(& &1["type"]) ==
+                   ["comment", "seed_mission_issues"]
+
+          assert prompt =~
+                   "Do not emit `create_issue`, `approve_issue`, `request_changes`, `submit_review`, `block_issue`, `handoff`, `escalate`, `ask_user_questions`, or `request_confirmation` on this Mission Planning task."
+
+          assert prompt =~ "use the `## Hands-off goal` block above as your planning brief"
+
+          for phrase <- [
+                "Use `delegate` when a specific agent has relevant context",
+                "use role-based `create_issue`/`handoff`",
+                "spawn only if the work truly belongs here",
+                "spawn a repo-capable",
+                "wait, force-handoff to the role",
+                "or a tagged blocker/handoff that directly addresses this task",
+                "emit `block_issue` with the provider/runtime limitation",
+                "emit `block_issue` with the runtime limitation",
+                "close with `approve_issue`",
+                "when reviewing evidence, `[handoff]`/`delegate`/`create_issue`",
+                "## Manager coordination packet",
+                "Structured owner interactions are server-rendered",
+                "Use `approve_issue` to close work, or `create_issue` to delegate.",
+                "create 2-5 scoped child issues",
+                "also `block_issue` the parent",
+                "When you `approve_issue`, all sub-issues must be `:done`",
+                "closing parent issues once their sub-tree is complete via `approve_issue`",
+                "Before ending a run, confirm the issue has a durable next state recorded",
+                "Don't approve a parent issue while sub-issues are still open",
+                "If the missing signal is not unambiguous",
+                "and hand off to the role that can unblock it.",
+                "Choose exactly one exit: handoff/decomposition, approve/request changes, " <>
+                  "or blocked on a non-owner dependency.",
+                "owner / reviewer / assignee next step",
+                "waiting on owner signoff",
+                "owner acceptance is required",
+                "Owner verification loop:",
+                "## CEO owner signoff loop",
+                "or owner verification blocks progress",
+                "wait for owner verification",
+                "Before asking the owner to accept work",
+                "when the owner can inspect status or make a decision",
+                "Structured `ask_user_questions` and `request_confirmation` remain available when a genuine owner decision is required."
+              ] do
+            refute prompt =~ phrase,
+                   "unexpected instruction #{inspect(phrase)} with #{inspect(wake_context)} / #{status}"
+          end
+
+          for heading <- [
+                "### Scope",
+                "### Operating loop",
+                "### Runtime drill",
+                "### Stop condition",
+                "### Quality bar",
+                "### Action playbook — when to use each action",
+                "### Anti-patterns"
+              ] do
+            text = prompt_section(sections.agent, heading) |> normalize_prompt_text()
+            assert text =~ completion_rule, "missing planning completion rule in #{heading}"
+
+            for old <- [
+                  "no work is open",
+                  "no work under the goal is open",
+                  "Confirm no task under the goal is in `todo`, `in_progress`, `in_review`"
+                ] do
+              refute text =~ old, "contradictory completion rule in #{heading}"
+            end
+          end
+
+          for heading <- [
+                "### Scope",
+                "### Operating loop",
+                "### Runtime drill",
+                "### Stop condition",
+                "### Quality bar",
+                "### Owner-ready evidence",
+                "### Action playbook — when to use each action",
+                "### Anti-patterns"
+              ] do
+            text = prompt_section(sections.agent, heading) |> normalize_prompt_text()
+            assert text =~ evidence_rule, "missing current-run evidence rule in #{heading}"
+
+            for old <- [
+                  "Cite at least one finished task identifier",
+                  "Name the finished task identifiers, work products, PRs, or checks inspected.",
+                  "finished task identifiers are cited in `evidence`"
+                ] do
+              refute text =~ old, "unqualified completion evidence in #{heading}"
+            end
+          end
+
+          drill = prompt_section(sections.agent, "### Runtime drill")
+
+          assert drill =~
+                   "- Two exits only: End with either `seed_mission_issues` " <>
+                     "or `complete_goal` paired with `[owner_update]`."
+
+          receipt = prompt_section(sections.agent, "### Last action receipt")
+
+          assert receipt =~
+                   "- Next decision: Name exactly who or what should decide next. " <>
+                     "Signal: CTO / CEO next step"
+
+          assert receipt =~
+                   "- Action taken: Name the durable action bundle you emitted. Signal: [owner_update]"
+
+          assert prompt_section(sections.agent, "### Turn contract") =~
+                   "- Action boundary: Only `seed_mission_issues` and `complete_goal` are valid planning exits here; never `approve_issue`, `create_issue`, `handoff`, or `block_issue`."
+
+          assert prompt_section(sections.agent, "### Turn ledger") =~
+                   "- State change: Emit either `seed_mission_issues` or `complete_goal` paired with `[owner_update]`."
+
+          assert prompt_section(sections.agent, "### Restart packet") =~
+                   "- Decision made: State whether the CEO seeded new initiatives via `seed_mission_issues` or closed the goal via `complete_goal`."
+
+          blocked = prompt_section(sections.agent, "## Blocked work")
+
+          assert blocked ==
+                   "On this Mission Planning task, do not emit `block_issue` or `handoff`; " <>
+                     "leave an `[owner_update]` comment and choose `seed_mission_issues` " <>
+                     "or `complete_goal`."
+
+          # Check the complete audited line only in its required section, not stored overrides.
+          assert_owner_update_template(sections.role_completion_contract)
+          refute sections.action_contract =~ "owner_input_needed"
+        end
+      end
+
+      Repo.update_all(from(i in Issue, where: i.id == ^planning.id), set: [status: :in_progress])
+      working = Repo.get!(Issue, planning.id)
+
+      assert AgentPrompt.build(working, ceo.id) =~
+               "### Allowed actions for your role (CEO)\n- `seed_mission_issues`, `complete_goal`, `comment`\n\n### MUST NOT emit"
+    end
+
+    test "team status excludes either termination field from capacity",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_cto: cto, run_task: task} do
+      GoalRunsFixtures.goal_task!(company, goal, %{
+        title: "CTO assigned work",
+        status: :in_progress,
+        assignee_id: cto.id,
+        assigned_role: "cto"
+      })
+
+      {:ok, planning} =
+        Issues.create_issue(%{
+          title: "Mission Planning",
+          description: "Hands-off planning task.",
+          status: :todo,
+          company_id: company.id,
+          goal_id: goal.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      cto_line = fn issue ->
+        AgentPrompt.build_sections(issue, ceo.id)
+        |> Enum.find(&(&1.id == :team_status))
+        |> Map.fetch!(:content)
+        |> String.split("\n")
+        |> Enum.find(&String.starts_with?(&1, "- cto:"))
+      end
+
+      Repo.update_all(from(a in Agent, where: a.id == ^cto.id),
+        set: [status: :idle, governance_status: "approved"]
+      )
+
+      assert cto_line.(task) =~ "1 available agents"
+      assert cto_line.(task) =~ "1 active assignments"
+
+      prefix = "- cto: 0 available agents (0 idle, 0 working)"
+      tail = " — 0 active assignments; no usable agents in role"
+      governed = " + 1 stopped by governance (unusable)"
+
+      Repo.update_all(from(a in Agent, where: a.id == ^cto.id),
+        set: [status: :idle, governance_status: "terminated"]
+      )
+
+      assert cto_line.(task) =~ prefix <> governed <> tail
+
+      # Ordinary no-run prompts receive the same status-only availability correction.
+      Repo.update_all(from(a in Agent, where: a.id == ^cto.id),
+        set: [status: :terminated, governance_status: "approved"]
+      )
+
+      no_run = cto_line.(task)
+      assert no_run =~ prefix <> tail
+      assert no_run =~ "- cto: 0 available agents (0 idle, 0 working)"
+      assert no_run =~ "— 0 active assignments; no usable agents in role"
+      refute no_run =~ cto.name
+      refute no_run =~ cto.id
+
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      for {termination, suffix} <- [
+            {[status: :terminated, governance_status: "approved"], ""},
+            {[status: :idle, governance_status: "terminated"], governed},
+            {[status: :terminated, governance_status: "terminated"], governed}
+          ] do
+        Repo.update_all(from(a in Agent, where: a.id == ^cto.id), set: termination)
+
+        ordinary = cto_line.(task)
+        planning_status = cto_line.(planning)
+
+        for content <- [ordinary, planning_status] do
+          assert content =~ prefix <> suffix <> tail
+          assert content =~ "- cto: 0 available agents (0 idle, 0 working)"
+          assert content =~ "— 0 active assignments; no usable agents in role"
+          refute content =~ cto.name
+          refute content =~ cto.id
+        end
+
+        assert ordinary =~ "no usable agents in role; spawn only if the work truly belongs here"
+        refute planning_status =~ "spawn only if the work truly belongs here"
+      end
+    end
+
+    test "planning budgets preserve amounts and spending cautions without recommending handoff or a blocker exit",
+         %{run_company: company, run_goal: goal, run_ceo: ceo} do
+      {:ok, _company_budget} =
+        Cympho.Budgets.create_budget(%{
+          scope_type: "company",
+          scope_id: company.id,
+          company_id: company.id,
+          name: "Planning company cap",
+          limit_amount: Decimal.new("100.00"),
+          spent_amount: Decimal.new("25.50"),
+          status: "active",
+          currency: "USD"
+        })
+
+      # The lookup selects active budgets; negative availability reaches
+      # :budget_exhausted even while the row's status is still active.
+      {:ok, _agent_budget} =
+        Cympho.Budgets.create_budget(%{
+          scope_type: "agent",
+          scope_id: ceo.id,
+          agent_id: ceo.id,
+          company_id: company.id,
+          name: "Planning agent cap",
+          limit_amount: Decimal.new("10.00"),
+          spent_amount: Decimal.new("11.00"),
+          status: "active",
+          currency: "USD"
+        })
+
+      {:ok, planning} =
+        Issues.create_issue(%{
+          title: "Mission Planning",
+          status: :todo,
+          company_id: company.id,
+          goal_id: goal.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo",
+          origin_type: "backlog_planner",
+          origin_id: company.id
+        })
+
+      budget_section = fn issue ->
+        AgentPrompt.build_sections(issue, ceo.id)
+        |> Enum.find(&(&1.id == :budget))
+        |> Map.fetch!(:content)
+      end
+
+      legacy_budget = budget_section.(planning)
+      assert legacy_budget =~ "if you're close, hand off rather than continuing."
+      assert legacy_budget =~ "hand off or comment with the blocker."
+
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+      prompt = AgentPrompt.build(planning, ceo.id)
+      budget = budget_section.(planning)
+
+      assert prompt =~ budget
+      assert budget =~ "spent 25.50/100.00 USD"
+      assert budget =~ "74.50 remaining"
+      assert budget =~ "agent: BUDGET EXHAUSTED — do not start expensive work this turn"
+      assert budget =~ "Pace your turn so you don't push the spend over the cap"
+      assert budget =~ "`[owner_update]` comment's Remaining risk and Restart packet fields"
+      assert budget =~ "permitted exits: `seed_mission_issues` or `complete_goal`"
+      refute budget =~ "hand off rather than continuing"
+      refute budget =~ "hand off or comment with the blocker"
+
+      refute prompt =~
+               "Structured `ask_user_questions` and `request_confirmation` remain available when a genuine owner decision is required."
+
+      # Only planning changes Budget exits; ordinary work and Ask/Plan keep them.
+      for mode <- [:standard, :ask, :planning] do
+        task =
+          GoalRunsFixtures.goal_task!(company, goal, %{assignee_id: ceo.id, assigned_role: "ceo"})
+
+        {:ok, task} = Issues.set_work_mode(task, mode)
+        assert budget_section.(task) == legacy_budget
+      end
+
+      Repo.update_all(
+        from(b in Cympho.Budgets.Budget,
+          where: b.company_id == ^company.id and b.scope_type == "company"
+        ),
+        set: [spent_amount: Decimal.new("101.00")]
+      )
+
+      exhausted = budget_section.(planning)
+      assert exhausted =~ "- company: BUDGET EXHAUSTED — do not start expensive work this turn; "
+      refute exhausted =~ "hand off or comment with the blocker"
+    end
+
+    test "ordinary goal tasks keep the legacy Current task and Team status sections",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_task: task} do
+      sections = fn ->
+        AgentPrompt.build_sections(task, ceo.id)
+        |> Enum.filter(&(&1.id in [:current_task, :team_status]))
+        |> Map.new(&{&1.id, &1.content})
+      end
+
+      baseline = sections.()
+
+      assert baseline.current_task =~
+               "or a tagged blocker/handoff that directly addresses this task"
+
+      assert baseline.team_status =~ "Use `delegate` when a specific agent has relevant context"
+      assert baseline.team_status =~ "use role-based `create_issue`/`handoff`"
+      assert baseline.team_status =~ "spawn only if the work truly belongs here"
+
+      GoalRunsFixtures.goal_run!(company, goal)
+      assert sections.() == baseline
+    end
+
+    test "outside a running run, for another role, on Ask/Plan first tasks, or for an unusable CEO the prompt is unchanged",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_cto: cto, run_task: task} do
+      ask_task =
+        GoalRunsFixtures.goal_task!(company, goal, %{assignee_id: ceo.id, assigned_role: "ceo"})
+
+      {:ok, ask_task} = Issues.set_work_mode(ask_task, :ask)
+
+      plan_task =
+        GoalRunsFixtures.goal_task!(company, goal, %{assignee_id: ceo.id, assigned_role: "ceo"})
+
+      {:ok, plan_task} = Issues.set_work_mode(plan_task, :planning)
+
+      baseline_ceo = AgentPrompt.build(task, ceo.id)
+      baseline_cto = AgentPrompt.build(task, cto.id)
+      baseline_ask = AgentPrompt.build(ask_task, ceo.id)
+      baseline_plan = AgentPrompt.build(plan_task, ceo.id)
+
+      {:ok, other_goal} = Goals.create_goal(%{title: "Second mission", company_id: company.id})
+      other_run = GoalRunsFixtures.goal_run!(company, other_goal)
+      assert AgentPrompt.build(task, ceo.id) == baseline_ceo
+      Repo.delete!(other_run)
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      run = GoalRunsFixtures.goal_run!(company, goal, %{status: :paused, paused_at: now})
+      assert AgentPrompt.build(task, ceo.id) == baseline_ceo
+
+      Repo.update_all(from(r in GoalRun, where: r.id == ^run.id),
+        set: [status: :running, paused_at: nil]
+      )
+
+      refute AgentPrompt.build(task, ceo.id) == baseline_ceo
+      assert AgentPrompt.build(task, cto.id) == baseline_cto
+      assert AgentPrompt.build(ask_task, ceo.id) == baseline_ask
+      assert AgentPrompt.build(plan_task, ceo.id) == baseline_plan
+
+      Repo.update_all(from(r in GoalRun, where: r.id == ^run.id),
+        set: [status: :ended, stop_reason: :owner_stopped, ended_at: now]
+      )
+
+      assert AgentPrompt.build(task, ceo.id) == baseline_ceo
+
+      # Unusable CEO (pending governance approval) does not get the hands-off prompt even while running.
+      Repo.update_all(from(a in Agent, where: a.id == ^ceo.id),
+        set: [governance_status: "pending_approval"]
+      )
+
+      pending_baseline = AgentPrompt.build(task, ceo.id)
+
+      Repo.update_all(from(r in GoalRun, where: r.id == ^run.id),
+        set: [status: :running, stop_reason: nil, ended_at: nil]
+      )
+
+      assert AgentPrompt.build(task, ceo.id) == pending_baseline
+    end
+
+    test "the stored sign-off section and default stop-condition wait clauses leave the prompt only, not the agent row",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_task: task} do
+      assert ceo.instructions =~ "## CEO owner signoff loop"
+      assert ceo.instructions =~ "or owner verification blocks progress"
+      GoalRunsFixtures.goal_run!(company, goal)
+
+      prompt = AgentPrompt.build(task, ceo.id)
+
+      refute prompt =~ "## CEO owner signoff loop"
+      refute prompt =~ "or owner verification blocks progress"
+      refute prompt =~ "or owner decision should be recorded"
+      assert prompt =~ "## CEO delegation"
+      assert prompt =~ "## Mission alignment"
+      assert prompt =~ "Role continuity signal: CEO/CTO/agent next action."
+
+      assert Repo.get!(Agent, ceo.id).instructions == ceo.instructions
+    end
+
+    test "strip_owner_signoff_section/1 strips only ## CEO owner signoff loop, RolePlaybook stays within contract, and custom overrides survive",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_task: task} do
+      text =
+        "## CEO delegation\nDelegate.\n\n## CEO owner signoff loop\nWait for the owner.\n\n## Mission alignment\nName the goal."
+
+      assert RolePlaybook.strip_owner_signoff_section(text) ==
+               "## CEO delegation\nDelegate.\n\n## Mission alignment\nName the goal."
+
+      assert RolePlaybook.strip_owner_signoff_section(
+               "Intro.\n\n## CEO owner signoff loop\nWait."
+             ) ==
+               "Intro."
+
+      assert RolePlaybook.strip_owner_signoff_section("## CEO focus\nShip.") ==
+               "## CEO focus\nShip."
+
+      renamed =
+        "Intro.\n\n## CEO owner signoff loop (custom policy)\n" <>
+          "Require a compliance review.\n\n## Mission alignment\nName the goal.\n"
+
+      assert RolePlaybook.strip_owner_signoff_section(renamed) == renamed
+
+      assert RolePlaybook.strip_owner_signoff_section(
+               "Intro.\n\n## CEO owner signoff loop \t\r\nWait."
+             ) == "Intro."
+
+      assert RolePlaybook.strip_owner_signoff_section(
+               "Intro.\n\n## CEO owner signoff loop\nWait.\n### Internal note\nStill waiting.\n\n# Compliance\nKeep this rule."
+             ) == "Intro.\n\n# Compliance\nKeep this rule."
+
+      assert RolePlaybook.strip_owner_signoff_section(
+               "Intro.\n\n## CEO owner signoff loop\n# Compliance\nKeep this rule."
+             ) == "Intro.\n# Compliance\nKeep this rule."
+
+      Code.ensure_loaded!(RolePlaybook)
+      refute function_exported?(RolePlaybook, :strip_stored_owner_wait_guidance, 1)
+
+      GoalRunsFixtures.goal_run!(company, goal)
+
+      custom =
+        "## Custom rule\nKeep custom owner review notes intact.\n\n## CEO owner signoff loop\nWait for the owner.\n\n## Stop condition\nCustom owner review note remains intact."
+
+      Repo.update_all(from(a in Agent, where: a.id == ^ceo.id), set: [instructions: custom])
+
+      prompt = AgentPrompt.build(task, ceo.id)
+      assert prompt =~ "## Custom rule\nKeep custom owner review notes intact."
+      assert prompt =~ "## Stop condition\nCustom owner review note remains intact."
+      refute prompt =~ "## CEO owner signoff loop"
+    end
+
+    test "a default sentence the owner copied under their own heading is left as written",
+         %{run_company: company, run_goal: goal, run_ceo: ceo, run_task: task} do
+      policy =
+        "# Compliance\nKeep this rule.\n\n## My compliance policy\n" <>
+          "- `[owner_update]` when the owner can inspect status or make a decision.\n" <>
+          "Role continuity signal: owner/CTO/agent next action."
+
+      Repo.update_all(from(a in Agent, where: a.id == ^ceo.id), set: [instructions: policy])
+
+      planning =
+        GoalRunsFixtures.goal_task!(company, goal, %{assignee_id: ceo.id, assigned_role: "ceo"})
+
+      GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      assert AgentPrompt.build(task, ceo.id) =~ policy
+      assert AgentPrompt.build(planning, ceo.id) =~ policy
+    end
+
+    test "RolePlaybook public UI, company-template helpers, and unknown-role normalization stay unchanged" do
+      assert RolePlaybook.stop_condition(:ceo) =~ "or owner verification blocks progress"
+      assert RolePlaybook.starter_overrides(:ceo) =~ "## CEO owner signoff loop"
+
+      assert RolePlaybook.for_role(nil, %{hands_off: true, planning_task: true}) ==
+               RolePlaybook.for_role(nil, %{})
+
+      assert RolePlaybook.for_role(:unknown_role, %{hands_off: true}) ==
+               RolePlaybook.for_role(:unknown_role, %{})
+
+      assert RolePlaybook.for_role(nil, %{hands_off: true}) =~
+               "Stop only after reviewable evidence exists"
+
+      for role <- [nil, :unknown_role],
+          ctx <- [%{}, %{hands_off: true}, %{hands_off: true, planning_task: true}] do
+        playbook = RolePlaybook.for_role(role, ctx)
+        assert playbook == RolePlaybook.for_role(role, %{})
+
+        for {heading, items, render} <- [
+              {"### Runtime drill", RolePlaybook.runtime_drill(role),
+               fn item -> "- #{item.label}: #{item.detail} Gate: #{item.gate}." end},
+              {"### Turn contract", RolePlaybook.turn_contract(role),
+               fn item -> "- #{item.label}: #{item.detail} Signal: #{item.signal}." end},
+              {"### Turn ledger", RolePlaybook.turn_ledger(role),
+               fn item -> "- #{item.label}: #{item.detail} Durable signal: #{item.signal}." end},
+              {"### Last action receipt", RolePlaybook.last_action_receipt(role),
+               fn item -> "- #{item.label}: #{item.detail} Signal: #{item.signal}" end},
+              {"### Restart packet", RolePlaybook.restart_packet(role),
+               fn item -> "- #{item.label}: #{item.detail} Signal: #{item.signal}" end}
+            ] do
+          assert prompt_section(playbook, heading) == Enum.map_join(items, "\n", render),
+                 "#{inspect(role)} must preserve normalized #{heading} with #{inspect(ctx)}"
+        end
+      end
+    end
+  end
+
+  defp build_baseline_no_run_prompt do
+    %{company: company, goal: goal, ceo: ceo, task: task} = baseline_prompt_fixture()
+    prompt = AgentPrompt.build(task, ceo.id)
+
+    normalize_baseline_prompt(prompt, [
+      {"<ISSUE_ID>", task.id},
+      {"<CEO_ID>", ceo.id},
+      {"<COMPANY_ID>", company.id},
+      {"<GOAL_ID>", goal.id}
+    ])
+  end
+
+  defp baseline_prompt_fixture do
+    {:ok, company} =
+      Companies.create_company(%{
+        name: "Baseline Hands-Off Co",
+        slug: "baseline-hands-off-co-#{System.unique_integer([:positive])}",
+        issue_prefix: "BSL"
+      })
+
+    ceo =
+      %Agent{}
+      |> Agent.changeset(%{
+        company_id: company.id,
+        name: "Baseline CEO",
+        role: :ceo,
+        status: :idle,
+        context_mode: "company",
+        runtime_config: %{"autonomous" => true},
+        instructions: RolePlaybook.starter_overrides(:ceo)
+      })
+      |> Repo.insert!()
+
+    {:ok, goal} = Goals.create_goal(%{title: "Baseline goal", company_id: company.id})
+
+    {:ok, task} =
+      Issues.create_issue(%{
+        title: "Ship the pricing page",
+        description: "Short.",
+        company_id: company.id,
+        goal_id: goal.id,
+        status: :todo,
+        assignee_id: ceo.id,
+        assigned_role: "ceo"
+      })
+
+    %{company: company, goal: goal, ceo: ceo, task: task}
+  end
+
+  defp prompt_section(text, heading) do
+    [_, rest] = String.split("\n" <> text, "\n#{heading}\n", parts: 2)
+    [section | _] = String.split(rest, ~r/^[#]{1,3} /m, parts: 2)
+    String.trim(section)
+  end
+
+  defp normalize_prompt_text(text) do
+    text |> String.replace(~r/\s+/, " ") |> String.trim()
+  end
+
+  defp assert_owner_update_template(section) do
+    # Frozen agent_prompt_contract.ex:98, including every audited field and both ends.
+    line =
+      "- When CTO/product/design/engineering evidence is clear, add `[owner_update] " <>
+        "What happened: ... Business status: shipped/not shipped/ready for owner signoff. " <>
+        "Evidence inspected: ... Verification: ... Remaining risk: ... Current state: ... " <>
+        "Next decision: ... Owner decision needed: ... Restart packet: ...` " <>
+        "before closing parent work."
+
+    assert line in String.split(section, "\n")
+  end
+
+  defp normalize_baseline_prompt(text, pairs) do
+    Enum.reduce(pairs, text, fn {placeholder, id}, acc ->
+      String.replace(acc, id, placeholder)
+    end)
   end
 
   defp with_upload_dir(fun) do

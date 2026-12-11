@@ -1,8 +1,9 @@
 defmodule Cympho.Notifications.AlertEventsTest do
   @moduledoc """
-  B6: the five alert events of Settings' "Tell me when…". The four new ones are
+  B6: the alert events of Settings' "Tell me when…". The four B6 events are
   opt-in, so nobody gets a surprise email; each is sent to the members of the
-  company it happened in who chose it.
+  company it happened in who chose it. The hands-off run event
+  (`goal_run_ended`) is on by default, like approvals.
   """
   use Cympho.DataCase, async: false
 
@@ -12,6 +13,7 @@ defmodule Cympho.Notifications.AlertEventsTest do
     Finances,
     HeartbeatEngine,
     IssueThreadInteractions,
+    Notifications,
     Users,
     Wakes
   }
@@ -43,14 +45,31 @@ defmodule Cympho.Notifications.AlertEventsTest do
       assert Dispatcher.event_allowed?(%NotificationPreference{config: nil}, "issue_assigned")
     end
 
-    test "the default event config lists all five events, only the approval one on" do
+    test "the default event config lists all six events, approvals and hands-off runs on" do
       assert Users.default_event_config() == %{
                "human_approval_required" => true,
                "agent_question" => false,
                "review_ready" => false,
                "work_stopped" => false,
-               "spend_threshold" => false
+               "spend_threshold" => false,
+               "goal_run_ended" => true
              }
+
+      assert Dispatcher.event_allowed?(%NotificationPreference{config: %{}}, "goal_run_ended")
+
+      refute Dispatcher.event_allowed?(
+               %NotificationPreference{config: %{"events" => %{"goal_run_ended" => false}}},
+               "goal_run_ended"
+             )
+
+      for channel_type <- ~w(email telegram) do
+        pref = %NotificationPreference{
+          channel_type: channel_type,
+          config: %{"events" => %{"human_approval_required" => false}}
+        }
+
+        assert Dispatcher.event_allowed?(pref, "goal_run_ended")
+      end
     end
   end
 
@@ -72,6 +91,27 @@ defmodule Cympho.Notifications.AlertEventsTest do
         agent: agent,
         issue: issue
       }
+    end
+
+    test "creating default preferences refreshes a cached empty preference list" do
+      unique = System.unique_integer([:positive])
+
+      {:ok, user} =
+        Users.create_user(%{email: "new-user-#{unique}@example.com", name: "New User #{unique}"})
+
+      assert Users.list_notification_prefs(user.id) == []
+      subject = "Hands-off run ended"
+      body = "Open the run report."
+      metadata = %{type: "goal_run_ended"}
+      address = user.email
+
+      assert :ok = Notifications.notify(subject, body, user.id, metadata)
+      refute_received {:email, %{to: [{_, ^address}]}}
+
+      Users.ensure_default_prefs(user.id)
+
+      assert :ok = Notifications.notify(subject, body, user.id, metadata)
+      assert_email(user, subject)
     end
 
     test "an agent's question emails the members who chose it", ctx do
@@ -119,6 +159,16 @@ defmodule Cympho.Notifications.AlertEventsTest do
     test "a paused agent emails work stopped", ctx do
       assert {:ok, _} = Agents.pause_agent(ctx.agent, "3 failed attempts in a row on AL-1")
 
+      assert_email(ctx.chooser, "Ravi was paused")
+      refute_email(ctx.quiet)
+      refute_email(ctx.outsider)
+    end
+
+    test "keeping the queue still emails work stopped", ctx do
+      reason = "3 failed attempts in a row on AL-1"
+      assert {:ok, _} = Agents.pause_agent(ctx.agent, reason, rehome?: false)
+
+      assert Repo.get!(Issue, ctx.issue.id).assignee_id == ctx.agent.id
       assert_email(ctx.chooser, "Ravi was paused")
       refute_email(ctx.quiet)
       refute_email(ctx.outsider)

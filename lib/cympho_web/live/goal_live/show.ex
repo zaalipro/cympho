@@ -1,7 +1,7 @@
 defmodule CymphoWeb.GoalLive.Show do
   use CymphoWeb, :live_view
   import Ecto.Query
-  alias Cympho.{Goals, Repo}
+  alias Cympho.{GoalRuns, Goals, Repo}
   alias Cympho.Issues.Issue
 
   @impl true
@@ -20,7 +20,8 @@ defmodule CymphoWeb.GoalLive.Show do
   end
 
   @impl true
-  def handle_params(%{"id" => id}, _url, socket) do
+  def handle_params(%{"id" => id} = params, _url, socket) do
+    socket = assign(socket, :from, CymphoWeb.UserAuth.safe_from(params["from"]))
     {:noreply, apply_action(socket, socket.assigns.live_action, id)}
   end
 
@@ -34,6 +35,7 @@ defmodule CymphoWeb.GoalLive.Show do
         |> assign(:goal, goal)
         |> assign(:issues, list_goal_issues(goal))
         |> assign(:status_counts, status_counts(goal))
+        |> assign(:run_pill, run_pill(goal))
 
       {:error, :not_found} ->
         socket
@@ -127,18 +129,32 @@ defmodule CymphoWeb.GoalLive.Show do
   def priority_atom("high"), do: :high
   def priority_atom(_priority), do: :medium
 
+  # Spec 8.1, 8.7: the goal is read inside the current company only.
   defp get_scoped_goal(socket, id) do
-    with {:ok, goal} <- Goals.get_goal(id),
-         :ok <- authorize_goal(socket, goal) do
-      {:ok, goal}
+    case socket.assigns[:current_company] do
+      %{id: company_id} -> Goals.get_company_goal(company_id, id)
+      _ -> {:error, :not_found}
     end
   end
 
-  defp authorize_goal(socket, goal) do
-    case socket.assigns[:current_company] do
-      %{id: company_id} when goal.company_id == company_id -> :ok
-      nil -> :ok
-      _ -> {:error, :not_found}
+  # Spec 8.1: "Open the control room" while this goal's newest run is open or
+  # its report is unread; "Run hands-off" on an active mission when the
+  # company has no open run; else no pill. Both open /goals/:id/run, which
+  # picks its own state.
+  defp run_pill(goal) do
+    case GoalRuns.latest_run(goal.id) do
+      %{acknowledged_at: nil} ->
+        "Open the control room"
+
+      _ when goal.goal_type == :mission and goal.status == "active" ->
+        case GoalRuns.active_run(goal.company_id) do
+          nil -> "Run hands-off"
+          %{goal_id: goal_id} when goal_id == goal.id -> "Open the control room"
+          _ -> nil
+        end
+
+      _ ->
+        nil
     end
   end
 end

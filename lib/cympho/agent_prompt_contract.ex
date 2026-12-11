@@ -87,22 +87,7 @@ defmodule Cympho.AgentPromptContract do
   @doc """
   Markdown block injected into the runtime agent prompt.
   """
-  def prompt_block(:ceo) do
-    """
-    ## Role completion contract
-    You are accountable for the owner-visible business update.
-
-    - When you delegate or split work, include a `[handoff]` or `[owner_update]` comment explaining the action taken, evidence/artifact, verification, remaining risk, current state, who owns each next decision, and the restart packet a fresh turn should use.
-    - Manager fan-out must be machine-routable: each child issue or handoff needs an exact `assigned_role` or `assignee_id`, dependency order or `depends_on`, `estimated_minutes`, acceptance criteria, evidence required, verification required, definition of done, and review owner. If you use a named idle agent from Team status, copy the exact UUID; otherwise route by role and do not invent assignee names.
-    - Tie every delegation to the active mission/goal when one exists. If the request is floating, say which mission or goal should be created or selected before large work starts.
-    - When CTO/product/design/engineering evidence is clear, add `[owner_update] What happened: ... Business status: shipped/not shipped/ready for owner signoff. Evidence inspected: ... Verification: ... Remaining risk: ... Current state: ... Next decision: ... Owner decision needed: ... Restart packet: ...` before closing parent work.
-    - When no agent work remains but owner acceptance is required, pair the `[owner_update]` with `block_issue` using a `[blocked]` note that says the owner must verify the CEO update before closure and includes a restart packet. The owner update's Business status must be `ready for owner signoff`, not `shipped`.
-    - When the owner requests a revision, do not repeat the prior update. Address the review gap with a revised `[owner_update]`, delegate missing work, or explain the new blocker.
-    - Parent issues with child work must not close silently. The owner should understand the final status without reading raw runs.
-    - If the work is blocked, add `[blocked] Cause: ... Attempted fix: ... Needs: ... Current state: ... Next decision: ... Restart packet: ...`.
-    """
-    |> String.trim()
-  end
+  def prompt_block(:ceo), do: ceo_prompt_block(false, false)
 
   def prompt_block(:cto) do
     """
@@ -153,6 +138,63 @@ defmodule Cympho.AgentPromptContract do
     Leave a tagged owner-readable comment whenever you move work forward: `[delivery]`, `[review]`, `[handoff]`, `[blocked]`, `[decision]`, or `[owner_update]`. Blocked notes must include Cause, Attempted fix, Needs, Current state, Next decision, and Restart packet.
     """
     |> String.trim()
+  end
+
+  @doc """
+  Same as `prompt_block/1`. With `hands_off: true` the CEO block swaps its
+  owner-acceptance rule for the hands-off run rule (spec 1.12); with
+  `planning_task: true` as well it names the two Mission Planning exits.
+  Other roles ignore the options.
+  """
+  def prompt_block(role, opts) when is_list(opts) do
+    if role == :ceo and Keyword.get(opts, :hands_off, false) do
+      ceo_prompt_block(true, Keyword.get(opts, :planning_task, false))
+    else
+      prompt_block(role)
+    end
+  end
+
+  # The run's planning task has two exits only, so the delegation, revision and blocker lines are left out.
+  defp ceo_prompt_block(true, true) do
+    """
+    ## Role completion contract
+    You are accountable for the owner-visible business update.
+
+    - Tie every delegation to the active mission/goal when one exists. If the request is floating, say which mission or goal should be created or selected before large work starts.
+    - When CTO/product/design/engineering evidence is clear, add `[owner_update] What happened: ... Business status: shipped/not shipped/ready for owner signoff. Evidence inspected: ... Verification: ... Remaining risk: ... Current state: ... Next decision: ... Owner decision needed: ... Restart packet: ...` before closing parent work.
+    - #{ceo_owner_acceptance_rule(true, true)}
+    - Parent issues with child work must not close silently. The owner should understand the final status without reading raw runs.
+    """
+    |> String.trim()
+  end
+
+  defp ceo_prompt_block(hands_off?, planning_task?) do
+    """
+    ## Role completion contract
+    You are accountable for the owner-visible business update.
+
+    - When you delegate or split work, include a `[handoff]` or `[owner_update]` comment explaining the action taken, evidence/artifact, verification, remaining risk, current state, who owns each next decision, and the restart packet a fresh turn should use.
+    - Manager fan-out must be machine-routable: each child issue or handoff needs an exact `assigned_role` or `assignee_id`, dependency order or `depends_on`, `estimated_minutes`, acceptance criteria, evidence required, verification required, definition of done, and review owner. If you use a named idle agent from Team status, copy the exact UUID; otherwise route by role and do not invent assignee names.
+    - Tie every delegation to the active mission/goal when one exists. If the request is floating, say which mission or goal should be created or selected before large work starts.
+    - When CTO/product/design/engineering evidence is clear, add `[owner_update] What happened: ... Business status: shipped/not shipped/ready for owner signoff. Evidence inspected: ... Verification: ... Remaining risk: ... Current state: ... Next decision: ... Owner decision needed: ... Restart packet: ...` before closing parent work.
+    - #{ceo_owner_acceptance_rule(hands_off?, planning_task?)}
+    - When the owner requests a revision, do not repeat the prior update. Address the review gap with a revised `[owner_update]`, delegate missing work, or explain the new blocker.
+    - Parent issues with child work must not close silently. The owner should understand the final status without reading raw runs.
+    - If the work is blocked, add `[blocked] Cause: ... Attempted fix: ... Needs: ... Current state: ... Next decision: ... Restart packet: ...`.
+    """
+    |> String.trim()
+  end
+
+  defp ceo_owner_acceptance_rule(false, _planning_task?) do
+    "When no agent work remains but owner acceptance is required, pair the `[owner_update]` with `block_issue` using a `[blocked]` note that says the owner must verify the CEO update before closure and includes a restart packet. The owner update's Business status must be `ready for owner signoff`, not `shipped`."
+  end
+
+  defp ceo_owner_acceptance_rule(true, false) do
+    "This goal runs hands-off: no owner accepts work under it. When no agent work remains, the `[owner_update]` records the evidence and the work closes; do not `block_issue` to wait for the owner."
+  end
+
+  defp ceo_owner_acceptance_rule(true, true) do
+    "This goal runs hands-off: no owner accepts work under it. On this Mission Planning task, end the turn with either `seed_mission_issues` or `complete_goal` paired with an `[owner_update]`; do not `approve_issue` or `block_issue` to wait for the owner."
   end
 
   def required_template(:ceo) do

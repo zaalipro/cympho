@@ -1,0 +1,18 @@
+<.page_frame
+  page="goal-run"
+  kind={:deep}
+  parent={{"/goals", "Goals"}}
+  current={crumb(@state)}
+  from={@from}
+  data-ui-complex-page
+>
+  <:head>
+    <.launch_head :if={@state == :launch} goal={@goal} flash={@flash} />
+    <.room_head :if={@state == :room} goal={@goal} run={@run} view={@view} flash={@flash} />
+    <.report_head :if={@state == :report} goal={@goal} run={@run} view={@view} flash={@flash} />
+  </:head>
+
+  <.launch_sheet :if={@state == :launch} form={@form} view={@view} />
+  <.control_room :if={@state == :room} goal={@goal} run={@run} view={@view} />
+  <.run_report :if={@state == :report} goal={@goal} run={@run} view={@view} />
+</.page_frame>

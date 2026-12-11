@@ -10,6 +10,7 @@ defmodule Cympho.AgentActions.Validation do
     AgentPromptContract,
     Agents,
     DeliveryBriefReadiness,
+    GoalRuns,
     HeartbeatEngine,
     IssueBriefReadiness,
     IssueDigest,
@@ -30,6 +31,9 @@ defmodule Cympho.AgentActions.Validation do
   @ask_mode_action_types ~w(comment ask_user_questions)
   @planning_mode_action_types ~w(comment attach_work_product ask_user_questions request_confirmation)
   @interaction_action_types ~w(ask_user_questions request_confirmation)
+  @complete_goal_companion_types ~w(complete_goal comment)
+  @planning_task_moves ~w(create_issue submit_review approve_issue request_changes block_issue handoff
+                          delegate escalate intervene merge_pr force_fix_pr cancel_issue swarm_worker_complete)
   @blocked_declaration_patterns [
     ~r/(^|\s)\[blocked\]/i,
     ~r/\b(unable|can't|cannot|can not)\s+(to\s+)?(proceed|continue|complete|finish|do|perform)\b/i,
@@ -55,7 +59,51 @@ defmodule Cympho.AgentActions.Validation do
     end
   end
 
-  def ensure_work_mode_actions(%Issue{}, _actions), do: :ok
+  # Spec 1.12 / contract H.19: on a standard goal task of a running hands-off
+  # run nothing waits for the owner, so questions, confirmations and
+  # owner-input blocks are contract mistakes. Ask me first and Plan first
+  # tasks keep the two clauses above. On the run's own planning task, actions
+  # that move the task are refused too; an owner wait is reported first. The
+  # run is read only when a goal task's batch holds one of those actions.
+  def ensure_work_mode_actions(%Issue{} = issue, actions) do
+    owner_wait = owner_wait_action_type(actions)
+
+    move =
+      Enum.find_value(actions, fn
+        %{"type" => type} when type in @planning_task_moves -> type
+        _ -> nil
+      end)
+
+    run =
+      if is_binary(issue.goal_id) and (owner_wait != nil or move != nil),
+        do: GoalRuns.running_run(issue.company_id)
+
+    case run do
+      %{goal_id: goal_id} when owner_wait != nil and goal_id == issue.goal_id ->
+        {:error, {:hands_off_owner_wait, owner_wait}}
+
+      %{planning_issue_id: planning_id}
+      when move != nil and is_binary(planning_id) and planning_id == issue.id ->
+        {:error, {:hands_off_planning_move, move}}
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp owner_wait_action_type(actions) do
+    Enum.find_value(actions, fn
+      %{"type" => type} when type in @interaction_action_types ->
+        type
+
+      %{"type" => "block_issue"} = action ->
+        if canonicalize_blocker_kind(action)["blocker_kind"] == "owner_input_needed",
+          do: "block_issue"
+
+      _ ->
+        nil
+    end)
+  end
 
   defp ensure_mode_action_types(actions, mode, allowed_types) do
     case Enum.find(actions, fn action -> Map.get(action, "type") not in allowed_types end) do
@@ -101,6 +149,34 @@ defmodule Cympho.AgentActions.Validation do
 
       true ->
         :ok
+    end
+  end
+
+  @doc """
+  Only one `complete_goal` is accepted in a batch, beside `comment` actions
+  only (spec 5.2), so its refusal can never roll back a seed or a hire.
+  Called by the parser and again by `Cympho.AgentActions.execute/4` for callers
+  that skip the parser.
+  """
+  def ensure_complete_goal_alone(actions) when is_list(actions) do
+    case Enum.count(actions, &match?(%{"type" => "complete_goal"}, &1)) do
+      0 ->
+        :ok
+
+      1 ->
+        case Enum.find(actions, &(Map.get(&1, "type") not in @complete_goal_companion_types)) do
+          nil ->
+            :ok
+
+          %{"type" => "skip_unsupported", "original_type" => type} ->
+            {:error, {:complete_goal_not_alone, type}}
+
+          action ->
+            {:error, {:complete_goal_not_alone, Map.get(action, "type")}}
+        end
+
+      _ ->
+        {:error, {:complete_goal_not_alone, "complete_goal"}}
     end
   end
 

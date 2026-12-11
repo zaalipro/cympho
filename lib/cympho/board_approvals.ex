@@ -1280,7 +1280,11 @@ defmodule Cympho.BoardApprovals do
       Map.get(proposal_data, "attrs") || Map.get(proposal_data, "agent_attrs") ||
         Map.get(proposal_data, "agent_params") || %{}
 
-    case Cympho.Agents.do_create_agent(agent_attrs) do
+    # The executor's path: approval linkage, heartbeat and committed-effect replay.
+    # Agent-requested/unproven-origin hires are capped; proven owner hires are exempt.
+    hire = %{"attrs" => agent_attrs, "parent_agent_id" => proposal_data["parent_agent_id"]}
+
+    case Cympho.Agents.execute_approved_hire(board_approval.id, hire) do
       {:ok, agent} ->
         GovernanceAuditLogs.log_action(
           "agent_hire_executed",
@@ -1298,17 +1302,23 @@ defmodule Cympho.BoardApprovals do
 
         {:ok, agent}
 
-      {:error, changeset} ->
+      {:error, :already_executed} ->
+        {:error, :already_executed}
+
+      {:error, reason} ->
         GovernanceAuditLogs.log_action(
           "agent_hire_failed",
           {"board_approval", board_approval.id},
           "Agent hire failed after board approval",
-          metadata: %{board_approval_id: board_approval.id, errors: inspect(changeset.errors)}
+          metadata: %{board_approval_id: board_approval.id, errors: hire_failure_errors(reason)}
         )
 
-        {:error, changeset}
+        {:error, reason}
     end
   end
+
+  defp hire_failure_errors(%Ecto.Changeset{errors: errors}), do: inspect(errors)
+  defp hire_failure_errors(reason), do: inspect(reason)
 
   defp trigger_agent_termination(board_approval) do
     agent_id = get_in(board_approval.proposal_data, ["agent_id"])

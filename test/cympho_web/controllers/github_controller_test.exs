@@ -1,6 +1,8 @@
 defmodule CymphoWeb.GithubControllerTest do
   use CymphoWeb.ConnCase, async: true
 
+  import Ecto.Query
+
   alias Cympho.Issues
   alias Cympho.Projects
   alias Cympho.Agents
@@ -449,6 +451,72 @@ defmodule CymphoWeb.GithubControllerTest do
       # the ensure_approval_quality gate that the auto-:done path bypassed.
       updated_issue = Issues.get_issue!(issue.id)
       assert updated_issue.status == :in_review
+    end
+
+    test "a merged PR leaves the running run's planning task out of review", %{
+      issue: issue,
+      project: project,
+      agent: agent
+    } do
+      company = Cympho.Repo.get!(Cympho.Companies.Company, issue.company_id)
+      {:ok, goal} = Cympho.Goals.create_goal(%{title: "Hands-off goal", company_id: company.id})
+
+      {:ok, planning} =
+        Issues.update_issue(issue, %{goal_id: goal.id, assignee_id: agent.id, status: :todo})
+
+      Cympho.GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+
+      {:ok, control} =
+        Issues.create_issue(%{
+          title: "Same-goal work",
+          status: :in_progress,
+          priority: :high,
+          project_id: project.id,
+          company_id: company.id,
+          goal_id: goal.id,
+          assignee_id: agent.id,
+          github_pr_url: "https://github.com/owner/repo/pull/124"
+        })
+
+      for url <- [planning.github_pr_url, control.github_pr_url] do
+        payload = build_pr_payload("closed", url, %{"merged" => true})
+
+        assert build_conn()
+               |> post_signed_webhook(payload, project.github_webhook_secret)
+               |> response(:ok) == ""
+      end
+
+      assert Issues.get_issue!(planning.id).status == :todo
+
+      refute Cympho.Repo.exists?(
+               from w in Cympho.Wakes.AgentWake,
+                 where: w.issue_id == ^planning.id and w.reason == "final_review_required"
+             )
+
+      refute Cympho.Repo.exists?(
+               from c in Cympho.Comments.Comment,
+                 where: c.issue_id == ^planning.id and like(c.body, "[review] PR merged%")
+             )
+
+      assert Issues.get_issue!(control.id).status == :in_review
+
+      assert Cympho.Repo.exists?(
+               from w in Cympho.Wakes.AgentWake,
+                 where: w.issue_id == ^control.id and w.reason == "final_review_required"
+             )
+
+      assert Cympho.Repo.exists?(
+               from c in Cympho.Comments.Comment,
+                 where: c.issue_id == ^control.id and like(c.body, "[review] PR merged%")
+             )
+
+      unmerged = build_pr_payload("closed", planning.github_pr_url, %{"merged" => false})
+
+      assert build_conn()
+             |> post_signed_webhook(unmerged, project.github_webhook_secret)
+             |> response(:ok) == ""
+
+      assert Issues.get_issue!(planning.id).status == :blocked
     end
 
     test "PR closed without merge transitions issue to blocked", %{

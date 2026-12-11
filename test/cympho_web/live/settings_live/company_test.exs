@@ -26,13 +26,16 @@ defmodule CymphoWeb.SettingsLive.CompanyTest do
       assert text(main, ".next .paper .nt") == "Choose your alerts"
 
       assert text(main, ".next .paper .obj") ==
-               "Today Cympho only emails you when an approval is needed."
+               "Today Cympho only emails you when an approval is needed or " <>
+                 "a hands-off run ends or nears a limit."
 
       assert coverage(main) == [
-               {"Email", "On", [false, true, false, false, false]},
-               {"Telegram", "Off", [false, false, false, false, false]},
-               {"Webhook", "Off", [false, false, false, false, false]}
+               {"Email", "On", [false, true, false, false, false, true]},
+               {"Telegram", "Off", [false, false, false, false, false, false]},
+               {"Webhook", "Off", [false, false, false, false, false, false]}
              ]
+
+      assert texts(main, ".cov-n > span") == ~w(1 2 3 4 5 6)
 
       assert text(main, ".pf-m") == "Email on · Telegram off · Webhook off"
       assert hrefs(Floki.find(main, ".next .paper .pf a")) == ["/settings/notifications"]
@@ -46,11 +49,12 @@ defmodule CymphoWeb.SettingsLive.CompanyTest do
                "An approval is waiting",
                "Work is ready for my review",
                "Work stopped: a run failed or an agent was paused",
-               "Spending reaches 80% or 100% of the limit"
+               "Spending reaches 80% or 100% of the limit",
+               "A hands-off run ends or nears a limit"
              ]
 
       checked = form |> Floki.find("input[type=checkbox][checked]") |> Floki.attribute("value")
-      assert checked == ["human_approval_required"]
+      assert checked == ["human_approval_required", "goal_run_ended"]
 
       assert text(form, ".ink-note") ==
                "After you choose: Cympho emails #{nw.user.email} once per item you picked."
@@ -78,14 +82,15 @@ defmodule CymphoWeb.SettingsLive.CompanyTest do
                "human_approval_required" => true,
                "review_ready" => false,
                "work_stopped" => false,
-               "spend_threshold" => false
+               "spend_threshold" => false,
+               "goal_run_ended" => false
              }
 
       main = main_doc(view)
       assert text(main, ".next .paper .eyebrow") == "All clear"
       assert text(main, ".next .paper .nt") == "Everything is set up"
       assert Floki.find(main, ".next .ink") == []
-      assert {"Email", "On", [true, true, false, false, false]} = hd(coverage(main))
+      assert {"Email", "On", [true, true, false, false, false, false]} = hd(coverage(main))
     end
 
     test "choosing nothing saves every event off", %{conn: conn, nw: nw} do
@@ -98,6 +103,18 @@ defmodule CymphoWeb.SettingsLive.CompanyTest do
     end
 
     test "choosing turns email on when it was off, so the promise holds", %{conn: conn, nw: nw} do
+      Users.ensure_default_prefs(nw.user.id)
+      {:ok, _} = Users.upsert_notification_pref(nw.user.id, "email", %{enabled: false})
+
+      {:ok, view, _html} = live(conn, "/settings/company")
+      view |> form(".next form.ink", %{"events" => ["goal_run_ended"]}) |> render_submit()
+
+      email = Repo.get_by!(NotificationPreference, user_id: nw.user.id, channel_type: "email")
+      assert email.enabled
+      assert email.config["events"]["goal_run_ended"] == true
+    end
+
+    test "choosing any event turns email on when it was off", %{conn: conn, nw: nw} do
       Users.ensure_default_prefs(nw.user.id)
       {:ok, _} = Users.upsert_notification_pref(nw.user.id, "email", %{enabled: false})
 
@@ -126,10 +143,54 @@ defmodule CymphoWeb.SettingsLive.CompanyTest do
     test "an older saved choice without the new events still asks", %{conn: conn, nw: nw} do
       prefs = Users.ensure_default_prefs(nw.user.id)
       email = Enum.find(prefs, &(&1.channel_type == "email"))
-      {:ok, _} = Users.update_pref_events(email.id, %{"human_approval_required" => true})
+      {:ok, _} = Users.update_pref_events(email.id, %{"human_approval_required" => false})
 
       {:ok, view, _html} = live(conn, "/settings/company")
-      assert text(main_doc(view), ".next .paper .nt") == "Choose your alerts"
+      main = main_doc(view)
+      assert text(main, ".next .paper .nt") == "Choose your alerts"
+      assert text(main, ".next .paper .obj") == "Today Cympho alerts you about 1 of 6 events."
+    end
+
+    test "an older saved choice with the run alert off keeps the approval-only words", %{
+      conn: conn,
+      nw: nw
+    } do
+      prefs = Users.ensure_default_prefs(nw.user.id)
+      email = Enum.find(prefs, &(&1.channel_type == "email"))
+
+      {:ok, _} =
+        Users.update_pref_events(email.id, %{
+          "human_approval_required" => true,
+          "goal_run_ended" => false
+        })
+
+      {:ok, view, _html} = live(conn, "/settings/company")
+      main = main_doc(view)
+      assert text(main, ".next .paper .nt") == "Choose your alerts"
+
+      assert text(main, ".next .paper .obj") ==
+               "Today Cympho only emails you when an approval is needed."
+    end
+
+    test "counts distinct default events across enabled channels", %{conn: conn, nw: nw} do
+      Users.ensure_default_prefs(nw.user.id)
+      {:ok, _} = Users.upsert_notification_pref(nw.user.id, "telegram", %{enabled: true})
+
+      {:ok, view, _html} = live(conn, "/settings/company")
+
+      assert text(main_doc(view), ".next .paper .obj") ==
+               "Today Cympho alerts you about 2 of 6 events."
+    end
+
+    test "Telegram alone gets the count, never the email sentence", %{conn: conn, nw: nw} do
+      Users.ensure_default_prefs(nw.user.id)
+      {:ok, _} = Users.upsert_notification_pref(nw.user.id, "email", %{enabled: false})
+      {:ok, _} = Users.upsert_notification_pref(nw.user.id, "telegram", %{enabled: true})
+
+      {:ok, view, _html} = live(conn, "/settings/company")
+
+      assert text(main_doc(view), ".next .paper .obj") ==
+               "Today Cympho alerts you about 2 of 6 events."
     end
 
     test "a viewer sees where to choose instead of a form", %{nw: nw} do
@@ -237,7 +298,7 @@ defmodule CymphoWeb.SettingsLive.CompanyTest do
                [
                  "Switch to low power? Only urgent work keeps running.",
                  "Pause your agents? Queued work is saved for later.",
-                 "Stop your agents and clear the queue?"
+                 "Stop your agents and clear the queue? An open hands-off run ends too."
                ]
     end
 

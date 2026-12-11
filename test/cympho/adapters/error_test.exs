@@ -187,4 +187,55 @@ defmodule Cympho.Adapters.ErrorTest do
     assert Error.from_map(map).category == :nonzero_exit
     assert Error.from_map(map).detail == "bad flags"
   end
+
+  test "classifies a CLI result_error with its subtype instead of reporting an unclassified failure" do
+    error = Error.normalize({:result_error, "error_max_turns"}, adapter: "claude_code")
+
+    assert error.category == :unknown
+    assert error.title == "Adapter result error"
+    assert error.message =~ "error_max_turns"
+    assert error.detail == "error_max_turns"
+
+    refute Error.comment({:result_error, "error_max_turns"}, adapter: "claude_code") =~
+             "before Cympho could classify"
+  end
+
+  test "names a nil result_error subtype without claiming an unclassified failure" do
+    for subtype <- [nil, %{"insufficient_quota" => true}] do
+      error = Error.normalize({:result_error, subtype}, adapter: "claude_code")
+
+      assert error.category == :unknown
+      assert error.title == "Adapter result error"
+      assert error.message =~ "marked its turn result as an error"
+      assert is_nil(error.detail)
+    end
+  end
+
+  test "preserves provider categories when a result_error subtype carries provider limit text" do
+    for {subtype, category} <- [
+          {"rate limit exceeded", :rate_limited},
+          {"insufficient_quota", :quota_exceeded},
+          {"service unavailable", :provider_unavailable},
+          {"monthly spending limit", :quota_exceeded}
+        ] do
+      error = Error.normalize({:result_error, subtype}, adapter: "claude_code")
+      assert error.category == category
+    end
+  end
+
+  test "gives a flagged result with the subtype success the generic sentence, not its subtype" do
+    error = Error.normalize({:result_error, "success"}, adapter: "claude_code")
+
+    assert error.category == :unknown
+    assert error.title == "Adapter result error"
+    assert error.message =~ "marked its turn result as an error"
+    assert is_nil(error.detail)
+
+    refute Error.comment({:result_error, "success"}, adapter: "claude_code") =~ "success"
+  end
+
+  test "redacts a credential in a result_error subtype from the comment" do
+    subtype = "error sk-ant-api03-" <> String.duplicate("A", 40)
+    refute Error.comment({:result_error, subtype}, adapter: "claude_code") =~ "sk-ant"
+  end
 end

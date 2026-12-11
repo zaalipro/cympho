@@ -201,6 +201,224 @@ defmodule Cympho.AgentsTest do
     end
   end
 
+  describe "pause_agent/3 rehome?" do
+    setup [:create_company, :create_agent]
+
+    @no_progress_pause_reason "No-progress circuit breaker paused this agent after 3 " <>
+                                "consecutive no-progress turns. Fix its instructions, " <>
+                                "runtime profile, or model choice, then resume the agent."
+
+    test "rehome?: false keeps the agent's queue and wakes in place", %{
+      company: company,
+      agent: agent
+    } do
+      alias Cympho.Issues
+      alias Cympho.Wakes
+      alias Cympho.Wakes.AgentWake
+
+      {:ok, todo} =
+        Issues.create_issue(%{
+          title: "Queued work",
+          company_id: company.id,
+          status: :todo,
+          assignee_id: agent.id
+        })
+
+      {:ok, wake} =
+        Wakes.do_wake_agent(agent.id, todo.id, "manual_dispatch", "system", nil, %{
+          "source" => "test"
+        })
+
+      assert {:ok, paused} = Agents.pause_agent(agent, @no_progress_pause_reason, rehome?: false)
+
+      assert paused.status == :paused
+      assert paused.pause_reason == @no_progress_pause_reason
+      assert paused.paused_by_user_id == nil
+
+      stored = Repo.get!(Agent, agent.id)
+      assert stored.status == :paused
+      assert stored.governance_status == "paused"
+      assert %DateTime{} = stored.paused_at
+      assert stored.pause_reason == @no_progress_pause_reason
+
+      kept = Issues.get_issue!(todo.id)
+      assert kept.assignee_id == agent.id
+      assert kept.status == :todo
+      assert Repo.get!(AgentWake, wake.id).status == "pending"
+    end
+
+    test "rehome?: true rehomes the queue, as the default does", %{
+      company: company,
+      agent: agent
+    } do
+      alias Cympho.Issues
+      alias Cympho.Wakes
+      alias Cympho.Wakes.AgentWake
+
+      {:ok, todo} =
+        Issues.create_issue(%{
+          title: "Queued work",
+          company_id: company.id,
+          status: :todo,
+          assignee_id: agent.id
+        })
+
+      {:ok, wake} =
+        Wakes.do_wake_agent(agent.id, todo.id, "manual_dispatch", "system", nil, %{
+          "source" => "test"
+        })
+
+      assert {:ok, _paused} = Agents.pause_agent(agent, @no_progress_pause_reason, rehome?: true)
+
+      assert Issues.get_issue!(todo.id).assignee_id == nil
+      assert Repo.get!(AgentWake, wake.id).status == "cancelled"
+    end
+
+    test "a late breaker preserves the owner's pause marker", %{agent: agent} do
+      owner_id = Ecto.UUID.generate()
+      assert {:ok, _} = Agents.pause_agent(agent, "Agent paused", paused_by_user_id: owner_id)
+      assert Repo.get!(Agent, agent.id).paused_by_user_id == owner_id
+
+      # An older time on the row shows that the breaker's pause sets its own.
+      earlier = ~U[2026-01-01 00:00:00Z]
+
+      Repo.get!(Agent, agent.id)
+      |> Ecto.Changeset.change(%{paused_at: earlier})
+      |> Repo.update!()
+
+      # Only the locked row has the owner marker, not the original agent struct.
+      assert {:ok, paused} = Agents.pause_agent(agent, @no_progress_pause_reason, rehome?: false)
+
+      assert paused.paused_by_user_id == owner_id
+      stored = Repo.get!(Agent, agent.id)
+      assert stored.paused_by_user_id == owner_id
+      assert stored.pause_reason == @no_progress_pause_reason
+      assert stored.governance_reasoning == @no_progress_pause_reason
+      assert DateTime.compare(stored.paused_at, earlier) == :gt
+
+      # A person's pause still replaces the marker.
+      other_id = Ecto.UUID.generate()
+      assert {:ok, _} = Agents.pause_agent(agent, "Agent paused", paused_by_user_id: other_id)
+      assert Repo.get!(Agent, agent.id).paused_by_user_id == other_id
+    end
+  end
+
+  describe "pause_agent/3 over a budget hard stop" do
+    setup [:create_company, :create_agent]
+
+    @budget_stop_reason "Budget hard stop 00000000-0000-0000-0000-000000000001: agent spend " <>
+                          "101.00 USD exceeded 100.00 USD. Raise or resolve the budget " <>
+                          "before resuming."
+
+    @provider_pause_reason "Provider circuit breaker paused this agent after provider rate " <>
+                             "limiting. The hands-off run resumes this agent automatically; " <>
+                             "check credentials, quota or fallback profiles if it keeps " <>
+                             "happening."
+
+    test "a breaker's pause leaves a budget hard stop in place", %{
+      company: company,
+      agent: agent
+    } do
+      assert {:ok, _stopped} = Agents.pause_agent(agent, @budget_stop_reason)
+
+      # An older time on the row shows that the breaker's pause does not set its own.
+      earlier = ~U[2026-01-01 00:00:00Z]
+
+      Repo.get!(Agent, agent.id)
+      |> Ecto.Changeset.change(%{paused_at: earlier})
+      |> Repo.update!()
+
+      Phoenix.PubSub.subscribe(Cympho.PubSub, "company:#{company.id}:agents")
+
+      assert {:ok, kept} = Agents.pause_agent(agent, @provider_pause_reason, rehome?: false)
+      assert kept.pause_reason == @budget_stop_reason
+
+      stored = Repo.get!(Agent, agent.id)
+      assert stored.status == :paused
+      assert stored.governance_status == "paused"
+      assert stored.pause_reason == @budget_stop_reason
+      assert stored.governance_reasoning == @budget_stop_reason
+      assert stored.paused_at == earlier
+      assert Cympho.GoalRuns.breaker_pause_kind(stored) == nil
+      refute_received {:agent_paused, _agent}
+    end
+
+    test "a budget hard stop replaces a breaker's pause", %{agent: agent} do
+      assert {:ok, _paused} = Agents.pause_agent(agent, @provider_pause_reason, rehome?: false)
+      assert Cympho.GoalRuns.breaker_pause_kind(Repo.get!(Agent, agent.id)) == :provider
+
+      assert {:ok, stopped} = Agents.pause_agent(agent, @budget_stop_reason)
+      assert stopped.pause_reason == @budget_stop_reason
+      assert Cympho.GoalRuns.breaker_pause_kind(Repo.get!(Agent, agent.id)) == nil
+    end
+
+    test "a person's pause still replaces a budget hard stop", %{agent: agent} do
+      assert {:ok, _stopped} = Agents.pause_agent(agent, @budget_stop_reason)
+      user_id = Ecto.UUID.generate()
+
+      assert {:ok, paused} =
+               Agents.pause_agent(agent, "Agent paused", paused_by_user_id: user_id)
+
+      assert paused.pause_reason == "Agent paused"
+      assert Repo.get!(Agent, agent.id).paused_by_user_id == user_id
+    end
+
+    test "a leftover budget reason on a row that is not paused does not stop a breaker", %{
+      agent: agent
+    } do
+      Repo.get!(Agent, agent.id)
+      |> Ecto.Changeset.change(%{pause_reason: @budget_stop_reason})
+      |> Repo.update!()
+
+      assert {:ok, paused} = Agents.pause_agent(agent, @provider_pause_reason, rehome?: false)
+      assert paused.status == :paused
+      assert paused.pause_reason == @provider_pause_reason
+    end
+
+    test "another budget hard stop still takes over and rehomes what is left", %{
+      company: company,
+      agent: agent
+    } do
+      {:ok, todo} =
+        Cympho.Issues.create_issue(%{
+          title: "Still assigned",
+          company_id: company.id,
+          status: :todo,
+          assignee_id: agent.id
+        })
+
+      # A stop whose rehome did not finish: the task is still the agent's.
+      assert {:ok, _stopped} = Agents.pause_agent(agent, @budget_stop_reason, rehome?: false)
+      assert Cympho.Issues.get_issue!(todo.id).assignee_id == agent.id
+
+      second_stop = String.replace(@budget_stop_reason, "000000000001", "000000000002")
+      assert {:ok, stopped} = Agents.pause_agent(agent, second_stop)
+
+      assert stopped.pause_reason == second_stop
+      assert Repo.get!(Agent, agent.id).pause_reason == second_stop
+      assert Cympho.Issues.get_issue!(todo.id).assignee_id == nil
+    end
+
+    test "a budget hard stop still holds when only the governance pause is left", %{
+      agent: agent
+    } do
+      assert {:ok, _stopped} = Agents.pause_agent(agent, @budget_stop_reason)
+
+      # A racing status write can set the runtime status back while the stop still holds.
+      Repo.get!(Agent, agent.id)
+      |> Ecto.Changeset.change(%{status: :idle})
+      |> Repo.update!()
+
+      assert {:ok, kept} = Agents.pause_agent(agent, @provider_pause_reason, rehome?: false)
+      assert kept.pause_reason == @budget_stop_reason
+
+      stored = Repo.get!(Agent, agent.id)
+      assert stored.status == :idle
+      assert stored.governance_status == "paused"
+      assert stored.pause_reason == @budget_stop_reason
+    end
+  end
+
   describe "dispatch eligibility" do
     setup [:create_company]
 
@@ -1013,6 +1231,48 @@ defmodule Cympho.AgentsTest do
       assert stats.by_role == %{ceo: 1, cto: 1, engineer: 2}
       assert stats.by_status == %{idle: 2, running: 2}
       assert stats.idle_ratio == 50.0
+    end
+  end
+
+  describe "terminate_agent/1" do
+    setup [:create_company, :create_agent, :start_heartbeat_supervisor]
+
+    test "sets both termination fields and stamps terminated_at", %{agent: agent} do
+      assert {:ok, terminated} = Agents.terminate_agent(agent)
+      assert terminated.status == :terminated
+      assert terminated.governance_status == "terminated"
+      assert %DateTime{} = terminated.terminated_at
+
+      reloaded = Agents.get_agent!(agent.id)
+      assert reloaded.status == :terminated
+      assert reloaded.governance_status == "terminated"
+    end
+
+    test "stops the agent's heartbeat process after cancelling wakes and rehoming", %{
+      agent: agent
+    } do
+      assert {:ok, pid} = Cympho.AgentHeartbeat.start_for_agent(agent.id)
+      ref = Process.monitor(pid)
+
+      assert {:ok, _terminated} = Agents.terminate_agent(agent)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
+      wait_until(fn -> assert :error = Cympho.AgentHeartbeat.whereis(agent.id) end)
+    end
+
+    test "a terminated agent stays terminated after a company pause and resume", %{
+      company: company,
+      agent: agent
+    } do
+      assert {:ok, _terminated} = Agents.terminate_agent(agent)
+
+      assert {:ok, _paused} = Companies.pause_company(company, "Operator hold")
+      assert {:ok, _resumed} = Companies.resume_company(Companies.get_company!(company.id))
+
+      reloaded = Agents.get_agent!(agent.id)
+      assert reloaded.status == :terminated
+      assert reloaded.governance_status == "terminated"
+      refute Map.has_key?(reloaded.runtime_config || %{}, "company_runtime_pause")
     end
   end
 

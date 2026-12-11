@@ -153,8 +153,11 @@ defmodule CymphoWeb.SettingsLive.Company do
       [{"email", "human_approval_required"}] ->
         "Today Cympho only emails you when an approval is needed."
 
+      [{"email", "human_approval_required"}, {"email", "goal_run_ended"}] ->
+        "Today Cympho only emails you when an approval is needed or a hands-off run ends or nears a limit."
+
       _ ->
-        "Today Cympho alerts you about #{sent |> Enum.uniq_by(&elem(&1, 1)) |> length()} of 5 events."
+        "Today Cympho alerts you about #{sent |> Enum.uniq_by(&elem(&1, 1)) |> length()} of #{length(SettingsLive.Index.alert_events())} events."
     end
   end
 
@@ -166,7 +169,7 @@ defmodule CymphoWeb.SettingsLive.Company do
     <div class="cov">
       <p class="cov-k">
         <span class="cov-l">Where alerts go</span><span class="cov-n mono" aria-hidden="true"><span :for={
-          n <- 1..5
+          n <- 1..length(SettingsLive.Index.alert_events())
         }>{n}</span></span>
       </p>
       <ul>
@@ -261,7 +264,7 @@ defmodule CymphoWeb.SettingsLive.Company do
         action: "/runtime-control/stop",
         button: "Stop company",
         tone: "stop",
-        confirm: "Stop your agents and clear the queue?"
+        confirm: "Stop your agents and clear the queue? An open hands-off run ends too."
       }
     ]
     |> Enum.filter(& &1)

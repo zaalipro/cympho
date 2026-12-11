@@ -16,6 +16,10 @@ defmodule CymphoWeb.NextStep do
   `respond_questions` (read it with `answer_from_params/1`), and for an owner
   sign-off `accept_owner_verification` / `request_owner_revision`
   (`phx-value-issue-id`).
+
+  An ended hands-off run (`:goal_run_ended`) links to the goal's run page. It
+  shows this run's report only while the run is the newest and unacknowledged.
+  The report draws the same `run_problem_card/1`.
   """
   use Phoenix.Component
 
@@ -23,6 +27,7 @@ defmodule CymphoWeb.NextStep do
   import CymphoWeb.Format, only: [money: 1, window: 1]
 
   alias Cympho.Agents.Agent
+  alias Cympho.GoalRuns.GoalRun
   alias Cympho.OwnerAttention
 
   @words %{
@@ -40,6 +45,20 @@ defmodule CymphoWeb.NextStep do
     approval: "i-shield"
   }
   @tiles %{stopped: :problem, problem: :problem, question: :question}
+
+  # Spec 8.4: the Next step title of an ended run, verb-first, by stop reason.
+  @run_titles %{
+    goal_met: "Review the finished goal",
+    spend_limit: "Raise this goal's spending limit",
+    run_limit: "Raise the run limit",
+    deadline: "Set a new stop date",
+    stalled: "See why work stalled",
+    no_capacity: "Free memory on the server",
+    ceo_unrecoverable: "Fix the CEO",
+    provider_limit: "Check the model provider",
+    company_spend_limit: "Raise the company's spending limit",
+    owner_stopped: "Choose what happens next"
+  }
 
   @doc """
   The answer of a Next-step question form: the chosen option, or the own
@@ -78,6 +97,8 @@ defmodule CymphoWeb.NextStep do
         <.paused_step spending={@spending} />
       <% :question -> %>
         <.question_pair v={@v} />
+      <% :goal_run -> %>
+        <.goal_run_pair item={@item} v={@v} from={@from} />
       <% :generic -> %>
         <.generic_pair v={@v} />
     <% end %>
@@ -325,6 +346,94 @@ defmodule CymphoWeb.NextStep do
     """
   end
 
+  ## ── An ended hands-off run (spec 8.4, 8.5) ────────────────────
+
+  @doc "The verb-first Next step title for a run's stop reason (spec 8.4)."
+  def run_title(reason), do: Map.fetch!(@run_titles, reason)
+
+  attr :run, :map, required: true, doc: "ended %GoalRun{} with its same-company goal preloaded"
+  attr :spent, :any, required: true, doc: "Decimal: the goal's spend since the run started"
+  attr :quote, :string, default: nil, doc: "the CEO's summary (goal met) or latest update"
+  attr :open_count, :integer, default: 0, doc: "open goal work, for the label without a quote"
+  attr :from, :string, default: nil, doc: "the page it is drawn on, for ?from="
+  slot :foot_extra, doc: "a second footer link (the report's Close report)"
+
+  @doc """
+  The problem card of an ended run: when it ended, the verb-first title, the
+  CEO's words (or the stop reason's label for a missing or blank quote), the
+  goal's spend against its limit, and the goal. Home, Inbox and the run's report draw it.
+  """
+  def run_problem_card(assigns) do
+    run = assigns.run
+    limit = run.spend_limit_usd
+    full = Decimal.compare(assigns.spent, limit) != :lt
+    percent = if full, do: 100, else: assigns.spent |> Decimal.div(limit) |> Decimal.mult(100)
+
+    assigns =
+      assign(assigns,
+        title: run_title(run.stop_reason),
+        day: Calendar.strftime(run.ended_at, "%a %-d %b"),
+        clock: Calendar.strftime(run.ended_at, "%H:%M"),
+        label: GoalRun.reason_label(run.stop_reason, assigns.open_count),
+        percent: percent,
+        full: full,
+        spend_line: "#{money(assigns.spent)} of #{money(limit)} spent on this goal",
+        goal_href: with_from("/goals/#{run.goal_id}", assigns.from)
+      )
+
+    ~H"""
+    <.problem_card title={@title}>
+      <:eyebrow>
+        Run ended<span aria-hidden="true">·</span>
+        <span>{@day}, <span class="mono">{@clock}</span></span>
+      </:eyebrow>
+      <p class="obj pn-wrap">
+        {if is_binary(@quote) and String.trim(@quote) != "", do: @quote, else: @label <> "."}
+      </p>
+      <p class="meta">{@spend_line}<span :if={@full} class="sr">; the limit is reached</span></p>
+      <.tick_meter percent={@percent} class={if @full, do: "full"}>
+        <:legend>
+          <span :if={@full} class="z st">limit reached</span>
+          <span :if={!@full} class="w">80%</span>
+        </:legend>
+      </.tick_meter>
+      <:foot>
+        <.link class="ul" navigate={@goal_href}>Open the goal</.link>
+        {render_slot(@foot_extra)}
+      </:foot>
+    </.problem_card>
+    """
+  end
+
+  attr :item, :map, required: true
+  attr :v, :map, required: true
+  attr :from, :string, default: "/"
+
+  # The one primary opens the goal's run page; the decision is made on the report (S7).
+  defp goal_run_pair(assigns) do
+    ~H"""
+    <.next_step>
+      <:problem>
+        <.run_problem_card
+          run={@item.run}
+          spent={@item.spent}
+          quote={@item.quote}
+          open_count={@item.open_count}
+          from={@from}
+        />
+      </:problem>
+      <:resolution>
+        <.ink_card heading={@v.heading}>
+          <.consequences rows={@v.effects} />
+          <.ink_foot verb={@v.verb}>
+            <:primary><.action pill={:primary} action={@v.primary} /></:primary>
+          </.ink_foot>
+        </.ink_card>
+      </:resolution>
+    </.next_step>
+    """
+  end
+
   ## ── Needs-you rows ────────────────────────────────────────────
 
   attr :item, :map, required: true
@@ -352,6 +461,8 @@ defmodule CymphoWeb.NextStep do
         <%= case part do %>
           <% {:mono, text} -> %>
             <span class="mono">{text}</span>
+          <% {:goal_title, text} -> %>
+            <span class="pn-wrap">{text}</span>
           <% text -> %>
             {text}
         <% end %>
@@ -433,6 +544,24 @@ defmodule CymphoWeb.NextStep do
       meta: Enum.reject([{:mono, id}, ceo], &is_nil/1),
       row_verb: "Review",
       row_href: issue_href(issue, from)
+    }
+  end
+
+  # An ended hands-off run (spec 8.5): report the run's end and its goal's open task count.
+  defp details(%{kind: :goal_run_ended, run: run} = item, _issue, _agents, from) do
+    report = with_from("/goals/#{run.goal_id}/run", from)
+
+    %{
+      layout: :goal_run,
+      word: "Run ended",
+      title: run_title(run.stop_reason),
+      heading: "Until you choose",
+      effects: [{:stopped, "This hands-off run has ended."}] ++ open_task_rows(item.open_count),
+      verb: "open",
+      primary: {:link, "Open the report", report},
+      meta: [{:goal_title, run.goal.title}],
+      row_verb: "Open",
+      row_href: report
     }
   end
 
@@ -636,6 +765,10 @@ defmodule CymphoWeb.NextStep do
     do: "On #{id} you accept or reject the proposed tasks."
 
   defp interaction_note(_kind, id), do: "On #{id} you answer each question."
+
+  defp open_task_rows(0), do: []
+  defp open_task_rows(1), do: [{:waiting, "1 task under this goal is still open."}]
+  defp open_task_rows(count), do: [{:waiting, "#{count} tasks under this goal are still open."}]
 
   ## ── Helpers ───────────────────────────────────────────────────
 

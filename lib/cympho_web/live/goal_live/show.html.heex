@@ -3,6 +3,7 @@
   kind={:deep}
   parent={{"/goals", "Goals"}}
   current={@goal.title}
+  from={@from}
   tray_class="split"
   data-ui-complex-page
 >
@@ -14,6 +15,7 @@
         <span :if={@goal.status != "active"} class="tag">{String.capitalize(@goal.status)}</span>
         <CymphoWeb.IssueLive.Tasks.priority priority={priority_atom(@goal.priority)} />
         <.pill navigate={~p"/goals/#{@goal.id}/edit"}><.r3_icon name="i-pencil" />Edit</.pill>
+        <.pill :if={@run_pill} navigate={"/goals/#{@goal.id}/run"}>{@run_pill}</.pill>
       </div>
     </section>
   </:head>

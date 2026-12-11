@@ -39,6 +39,10 @@ defmodule Cympho.Orchestrator.Dispatcher do
   alias Cympho.Issues.Issue
   alias Cympho.Wakes.AgentWake
   alias Cympho.Workspaces
+  alias Cympho.Finances.TokenUsage
+  alias Cympho.GoalRuns
+  alias Cympho.GoalRuns.GoalRun
+  alias Cympho.Repo
 
   @poll_interval Application.compile_env(:cympho, [:orchestrator, :poll_interval], 30_000)
   @active_states Application.compile_env(:cympho, [:orchestrator, :active_states], [
@@ -680,33 +684,22 @@ defmodule Cympho.Orchestrator.Dispatcher do
 
   @impl true
   def handle_info({:session_ended, issue_id, _reason}, %State{} = state) do
-    {running_issue_ids, running_classes} =
-      if live_orchestrator?(issue_id) do
-        {MapSet.put(state.running_issue_ids, issue_id), state.running_classes}
-      else
-        {MapSet.delete(state.running_issue_ids, issue_id),
-         Map.delete(state.running_classes, issue_id)}
-      end
-
-    new_state = %{state | running_issue_ids: running_issue_ids, running_classes: running_classes}
-    {:noreply, new_state}
+    {:noreply, reconcile_issue_tracking(state, issue_id)}
   end
+
+  def handle_info(
+        {:timeout, ref, :retry_issue_tracking},
+        %State{tracking_retry: {ref, ids}} = state
+      ) do
+    {:noreply, Enum.reduce(ids, %{state | tracking_retry: nil}, &recheck_existing/2)}
+  end
+
+  def handle_info({:timeout, _stale_ref, :retry_issue_tracking}, %State{} = state),
+    do: {:noreply, state}
 
   def handle_info({:company_stop_finished, issue_ids}, %State{} = state)
       when is_list(issue_ids) do
-    removable_issue_ids =
-      Enum.reject(issue_ids, fn issue_id ->
-        live_orchestrator?(issue_id) or adapter_cleanup_pending?(state.monitors, issue_id)
-      end)
-
-    new_state = %{
-      state
-      | running_issue_ids:
-          MapSet.difference(state.running_issue_ids, MapSet.new(removable_issue_ids)),
-        running_classes: Map.drop(state.running_classes, removable_issue_ids)
-    }
-
-    {:noreply, new_state}
+    {:noreply, Enum.reduce(issue_ids, state, &recheck_existing/2)}
   end
 
   def handle_info({:defer_adapter_cleanup, issue_id, worker_pid, reason}, %State{} = state)
@@ -761,18 +754,17 @@ defmodule Cympho.Orchestrator.Dispatcher do
     end
   end
 
-  def handle_info({:retry_controller_cleanup, issue_id, controller_pid, reason}, %State{} = state) do
+  def handle_info(
+        {:retry_controller_cleanup, issue_id, controller_pid, reason},
+        %State{} = state
+      ) do
     case Cympho.AdapterSessions.owners_for_controller(controller_pid) do
       {:ok, []} ->
-        if live_orchestrator?(issue_id) do
-          {:noreply, %{state | running_issue_ids: MapSet.put(state.running_issue_ids, issue_id)}}
-        else
-          unless graceful_down_reason?(reason),
-            do: release_crashed_session_issue(issue_id, reason)
-
-          {:noreply,
-           %{state | running_issue_ids: MapSet.delete(state.running_issue_ids, issue_id)}}
+        unless graceful_down_reason?(reason) or live_orchestrator?(issue_id) do
+          release_crashed_session_issue(issue_id, reason)
         end
+
+        {:noreply, reconcile_issue_tracking(state, issue_id)}
 
       {:ok, workers} ->
         action = if(graceful_down_reason?(reason), do: :stop, else: :crash)
@@ -816,21 +808,11 @@ defmodule Cympho.Orchestrator.Dispatcher do
             {:noreply, monitor_adapter_workers(state, issue_id, workers, reason, action)}
 
           {:ok, []} ->
-            if live_orchestrator?(issue_id) do
-              {:noreply,
-               %{state | running_issue_ids: MapSet.put(state.running_issue_ids, issue_id)}}
-            else
-              unless graceful_down_reason?(reason) do
-                release_crashed_session_issue(issue_id, reason)
-              end
-
-              {:noreply,
-               %{
-                 state
-                 | running_issue_ids: MapSet.delete(state.running_issue_ids, issue_id),
-                   running_classes: Map.delete(state.running_classes, issue_id)
-               }}
+            unless graceful_down_reason?(reason) or live_orchestrator?(issue_id) do
+              release_crashed_session_issue(issue_id, reason)
             end
+
+            {:noreply, reconcile_issue_tracking(state, issue_id)}
 
           {:error, :not_started} ->
             Process.send_after(
@@ -1004,65 +986,58 @@ defmodule Cympho.Orchestrator.Dispatcher do
     end)
   end
 
-  defp finish_adapter_cleanup(state, monitors, issue_id, reason, :stop) do
-    case safe_stop_issue_for_retry(issue_id, reason) do
-      {:ok, %{deferred_issue_ids: deferred}} ->
-        running_issue_ids =
-          if issue_id in deferred,
-            do: MapSet.put(state.running_issue_ids, issue_id),
-            else: MapSet.delete(state.running_issue_ids, issue_id)
-
-        running_classes =
-          if issue_id in deferred,
-            do: state.running_classes,
-            else: Map.delete(state.running_classes, issue_id)
-
-        {:noreply,
-         %{
-           state
-           | monitors: monitors,
-             running_issue_ids: running_issue_ids,
-             running_classes: running_classes
-         }}
-
-      {:error, :retry} ->
-        Process.send_after(
-          self(),
-          {:retry_issue_cleanup, issue_id, reason},
-          @adapter_ledger_retry_ms
-        )
-
-        {:noreply,
-         %{
-           state
-           | monitors: monitors,
-             running_issue_ids: MapSet.put(state.running_issue_ids, issue_id)
-         }}
-
-      _completed ->
-        {:noreply,
-         %{
-           state
-           | monitors: monitors,
-             running_issue_ids: MapSet.delete(state.running_issue_ids, issue_id)
-         }}
-    end
+  defp finish_adapter_cleanup(state, monitors, issue_id, _reason, :stop) do
+    {:noreply, reconcile_issue_tracking(%{state | monitors: monitors}, issue_id)}
   end
 
   defp finish_adapter_cleanup(state, monitors, issue_id, reason, :crash) do
     release_crashed_session_issue(issue_id, reason)
+    {:noreply, reconcile_issue_tracking(%{state | monitors: monitors}, issue_id)}
+  end
 
-    running_issue_ids =
-      if live_orchestrator?(issue_id),
-        do: MapSet.put(state.running_issue_ids, issue_id),
-        else: MapSet.delete(state.running_issue_ids, issue_id)
+  defp reconcile_issue_tracking(%State{} = state, issue_id) do
+    cond do
+      adapter_cleanup_pending?(state.monitors, issue_id) ->
+        %{state | running_issue_ids: MapSet.put(state.running_issue_ids, issue_id)}
 
-    {:noreply,
-     %{
-       state
-       | monitors: monitors,
-         running_issue_ids: running_issue_ids
-     }}
+      live_orchestrator?(issue_id) ->
+        {ref, ids} =
+          state.tracking_retry ||
+            {:erlang.start_timer(@adapter_ledger_retry_ms, self(), :retry_issue_tracking),
+             MapSet.new()}
+
+        %{
+          state
+          | running_issue_ids: MapSet.put(state.running_issue_ids, issue_id),
+            tracking_retry: {ref, MapSet.put(ids, issue_id)}
+        }
+
+      true ->
+        remove_issue_tracking(state, issue_id)
+    end
+  end
+
+  defp recheck_existing(issue_id, %State{} = state) do
+    if MapSet.member?(state.running_issue_ids, issue_id) do
+      reconcile_issue_tracking(state, issue_id)
+    else
+      remove_issue_tracking(state, issue_id)
+    end
+  end
+
+  defp remove_issue_tracking(%State{} = state, issue_id) do
+    tracking_retry =
+      case state.tracking_retry do
+        nil -> nil
+        {ref, ids} -> {ref, MapSet.delete(ids, issue_id)}
+      end
+
+    %{
+      state
+      | running_issue_ids: MapSet.delete(state.running_issue_ids, issue_id),
+        running_classes: Map.delete(state.running_classes, issue_id),
+        tracking_retry: tracking_retry
+    }
   end
 
   defp safe_stop_issue_for_retry(issue_id, reason) do
@@ -1635,27 +1610,57 @@ defmodule Cympho.Orchestrator.Dispatcher do
   end
 
   defp do_reconcile_running(%State{running_issue_ids: running} = state) do
-    # One lightweight id-only query instead of a fully-preloaded get_issue
-    # per running issue per poll.
-    stopped_ids =
+    controllers = Map.new(running, fn issue_id -> {issue_id, Orchestrator.whereis(issue_id)} end)
+
+    stopped_issues =
       Cympho.Repo.all(
         from i in Issue,
-          where: i.id in ^MapSet.to_list(running) and i.status in ^@terminal_states,
-          select: i.id
+          where: i.id in ^MapSet.to_list(running) and i.status in ^@terminal_states
       )
 
-    Enum.each(stopped_ids, &Orchestrator.stop(&1, :issue_terminal))
-
-    case stopped_ids do
-      [] ->
-        state
-
-      ids ->
-        new_running = MapSet.difference(state.running_issue_ids, MapSet.new(ids))
-        new_classes = Map.drop(state.running_classes, ids)
-        %{state | running_issue_ids: new_running, running_classes: new_classes}
-    end
+    Enum.reduce(stopped_issues, state, fn issue, acc ->
+      _ = stop_terminal_owner(issue, Map.get(controllers, issue.id))
+      reconcile_issue_tracking(acc, issue.id)
+    end)
   end
+
+  defp stop_terminal_owner(%Issue{id: issue_id} = snapshot, pid) when is_pid(pid) do
+    with ^pid <- Orchestrator.whereis(issue_id),
+         %{issue_id: ^issue_id, agent_id: agent_id, run_id: run_id} <-
+           GenServer.call(pid, :get_session_state, 5_000),
+         {:ok, true} <-
+           Cympho.Repo.transaction(fn ->
+             current =
+               Cympho.Repo.one(
+                 from i in Issue, where: i.id == ^issue_id, lock: "FOR UPDATE SKIP LOCKED"
+               )
+
+             current == snapshot and current.status in @terminal_states and
+               (current.assignee_id == agent_id or
+                  (is_nil(current.assignee_id) and is_nil(current.checkout_run_id) and
+                     is_nil(current.checked_out_at))) and
+               is_binary(agent_id) and
+               (is_nil(current.checkout_run_id) or current.checkout_run_id == run_id) and
+               Orchestrator.whereis(issue_id) == pid
+           end) do
+      Orchestrator.stop_owned(pid, agent_id, run_id, :issue_terminal)
+    else
+      _ -> :ok
+    end
+  catch
+    :exit, {:timeout, {GenServer, :call, [^pid, :get_session_state, 5_000]}} ->
+      Logger.warning("[Dispatcher] controller of a finished task did not answer; stop skipped",
+        component: "dispatcher",
+        issue_id: issue_id
+      )
+
+      :ok
+
+    :exit, _ ->
+      :ok
+  end
+
+  defp stop_terminal_owner(_snapshot, _pid), do: :ok
 
   defp fetch_and_dispatch(%State{} = state, company_id) do
     admission_server = runtime_admission_server(state)
@@ -1680,8 +1685,12 @@ defmodule Cympho.Orchestrator.Dispatcher do
       # company, then drop candidates whose company has hit its
       # `max_concurrent_runs` limit. The count is updated as dispatches
       # succeed within this poll so a single poll cannot burst a company past
-      # its cap.
+      # its cap. A company with a running hands-off run is capped at its seats
+      # plus the CEO instead, read once per poll from the run rows (spec 5.4).
+      # Nothing is written to governance_config; the override is refreshed
+      # on the next poll.
       running_by_company = running_issues_by_company(state.running_issue_ids)
+      run_caps = GoalRuns.running_max_agents()
 
       ready_candidates =
         Enum.reject(candidates, fn issue ->
@@ -1689,27 +1698,32 @@ defmodule Cympho.Orchestrator.Dispatcher do
             match?(%{next_retry_at: t} when t > now, Map.get(state.retry_attempts, issue.id))
         end)
 
-      {state, _by_company, _total_slots, _local_slots} =
+      goal_allowances = goal_run_allowances(ready_candidates)
+
+      {state, _by_company, _total_slots, _local_slots, _goal_allowances} =
         Enum.reduce_while(
           ready_candidates,
-          {state, running_by_company, available_total_slots, available_local_slots},
+          {state, running_by_company, available_total_slots, available_local_slots,
+           goal_allowances},
           fn
-            _issue, {state, by_co, 0, local_slots} ->
-              {:halt, {state, by_co, 0, local_slots}}
+            _issue, {state, by_co, 0, local_slots, allowances} ->
+              {:halt, {state, by_co, 0, local_slots, allowances}}
 
-            issue, {state, by_co, total_slots, local_slots} ->
-              if company_at_capacity?(issue, by_co) do
-                {:cont, {state, by_co, total_slots, local_slots}}
+            issue, {state, by_co, total_slots, local_slots, allowances} ->
+              if company_at_capacity?(issue, by_co, run_caps) or
+                   goal_run_exhausted?(issue, allowances) do
+                {:cont, {state, by_co, total_slots, local_slots, allowances}}
               else
                 case preview_agent_for_issue(issue) do
                   {:error, :no_agent_available} ->
                     # Routing exclusion occurs before local capacity accounting;
                     # failed candidates do not consume local quota.
-                    new_state = dispatch_issue(issue, state)
+                    {new_state, next_allowances} = dispatch_issue(issue, state, allowances)
 
                     {:cont,
                      record_dispatch_outcome(
                        new_state,
+                       next_allowances,
                        issue,
                        :local_process,
                        by_co,
@@ -1726,7 +1740,7 @@ defmodule Cympho.Orchestrator.Dispatcher do
                           "[Dispatcher] Runtime admission deferred local issue #{issue.id}"
                         )
 
-                        {:cont, {state, by_co, total_slots, local_slots}}
+                        {:cont, {state, by_co, total_slots, local_slots, allowances}}
 
                       {:error, reason} ->
                         # Preflight exclusion occurs before local capacity accounting;
@@ -1735,12 +1749,13 @@ defmodule Cympho.Orchestrator.Dispatcher do
                           "[Dispatcher] Runtime preflight blocked issue #{issue.id}: #{inspect(reason)}"
                         )
 
-                        new_state = dispatch_issue(issue, state)
+                        {new_state, next_allowances} = dispatch_issue(issue, state, allowances)
                         execution_class = execution_class_for_agent(agent)
 
                         {:cont,
                          record_dispatch_outcome(
                            new_state,
+                           next_allowances,
                            issue,
                            execution_class,
                            by_co,
@@ -1758,13 +1773,14 @@ defmodule Cympho.Orchestrator.Dispatcher do
                             "[Dispatcher] Local capacity saturated; deferring local issue #{issue.id}"
                           )
 
-                          {:cont, {state, by_co, total_slots, local_slots}}
+                          {:cont, {state, by_co, total_slots, local_slots, allowances}}
                         else
-                          new_state = dispatch_issue(issue, state)
+                          {new_state, next_allowances} = dispatch_issue(issue, state, allowances)
 
                           {:cont,
                            record_dispatch_outcome(
                              new_state,
+                             next_allowances,
                              issue,
                              execution_class,
                              by_co,
@@ -1782,7 +1798,15 @@ defmodule Cympho.Orchestrator.Dispatcher do
     end
   end
 
-  defp record_dispatch_outcome(new_state, issue, fallback_class, by_co, total_slots, local_slots) do
+  defp record_dispatch_outcome(
+         new_state,
+         allowances,
+         issue,
+         fallback_class,
+         by_co,
+         total_slots,
+         local_slots
+       ) do
     if MapSet.member?(new_state.running_issue_ids, issue.id) do
       dispatched_class = Map.get(new_state.running_classes, issue.id, fallback_class)
 
@@ -1798,7 +1822,7 @@ defmodule Cympho.Orchestrator.Dispatcher do
           by_co
         end
 
-      {new_state, new_by_co, total_slots - 1, new_local_slots}
+      {new_state, new_by_co, total_slots - 1, new_local_slots, allowances}
     else
       new_state =
         if issue.company_id && Map.has_key?(new_state.retry_attempts, issue.id) do
@@ -1808,7 +1832,7 @@ defmodule Cympho.Orchestrator.Dispatcher do
           new_state
         end
 
-      {new_state, by_co, total_slots, local_slots}
+      {new_state, by_co, total_slots, local_slots, allowances}
     end
   end
 
@@ -1828,10 +1852,18 @@ defmodule Cympho.Orchestrator.Dispatcher do
     end
   end
 
-  defp company_at_capacity?(%Cympho.Issues.Issue{company_id: nil}, _by_co), do: false
+  defp company_at_capacity?(%Cympho.Issues.Issue{company_id: nil}, _by_co, _run_caps), do: false
 
-  defp company_at_capacity?(%Cympho.Issues.Issue{company_id: company_id}, by_co) do
-    cap = Cympho.Companies.runtime_limit(company_id, "max_concurrent_runs", default_company_cap())
+  defp company_at_capacity?(%Cympho.Issues.Issue{company_id: company_id}, by_co, run_caps) do
+    cap =
+      case Map.fetch(run_caps, company_id) do
+        {:ok, max_agents} ->
+          max_agents + 1
+
+        :error ->
+          Cympho.Companies.runtime_limit(company_id, "max_concurrent_runs", default_company_cap())
+      end
+
     Map.get(by_co, company_id, 0) >= cap
   end
 
@@ -2158,6 +2190,7 @@ defmodule Cympho.Orchestrator.Dispatcher do
                 %{next_retry_at: t} when t > now,
                 Map.get(state.retry_attempts, issue.id)
               ) and
+              not planning_held_by_other?(issue) and
               not locally_saturated?(issue, available_local_slots)
           end)
           |> Enum.map(fn {issue, idx} -> {issue, offset + idx} end)
@@ -2251,8 +2284,27 @@ defmodule Cympho.Orchestrator.Dispatcher do
     end
   end
 
+  @doc false
+  # Public for testing — ids the automatic poll would consider for one company.
+  def candidate_ids(company_id) when is_binary(company_id) do
+    company_id
+    |> candidate_query()
+    |> exclude(:preload)
+    |> select([i], i.id)
+    |> Cympho.Repo.all()
+  end
+
   defp candidate_query(company_id) do
     active_states = @active_states
+
+    # Hands-off runs (spec 5.5): a goal whose newest run is paused, ended and
+    # not acknowledged, or running past its date, run total or spend is closed,
+    # and its tasks are not candidates. Embed GoalRuns.closed_goal_ids_query/0
+    # directly. A goal that never had a run is never closed, so a company with
+    # no run selects what it did before. Separately exclude every ended run's
+    # planning task, even if its goal has reopened; the subquery selects no NULLs.
+    closed_goal_ids = GoalRuns.closed_goal_ids_query()
+    ended_planning_issue_ids = GoalRuns.ended_planning_issue_ids_query()
 
     query =
       from i in Cympho.Issues.Issue,
@@ -2267,9 +2319,13 @@ defmodule Cympho.Orchestrator.Dispatcher do
                    where:
                      w.issue_id == parent_as(:issue).id and
                        w.status == "pending" and
-                       w.reason in ^["escalation_from_subordinate", "issue_children_completed"]
+                       w.reason in ^["escalation_from_subordinate", "issue_children_completed"] and
+                       (is_nil(parent_as(:issue).assignee_id) or
+                          w.agent_id == parent_as(:issue).assignee_id)
                )),
-        where: not is_nil(i.company_id) and c.status == "active"
+        where: not is_nil(i.company_id) and c.status == "active",
+        where: is_nil(i.goal_id) or i.goal_id not in subquery(closed_goal_ids),
+        where: i.id not in subquery(ended_planning_issue_ids)
 
     query =
       if company_id do
@@ -2307,13 +2363,20 @@ defmodule Cympho.Orchestrator.Dispatcher do
   # Blocked issues are only dispatcher-eligible when a resume wake is pending
   # (escalation to a manager, or children-completed after soft-park).
   # Do not include runtime_retry here — those issues are released to :todo.
+  # An assigned issue needs its own assignee's wake: the turn goes to the
+  # assignee and consumes only that agent's wakes, so a previous assignee's
+  # wake would admit the issue again after every turn. `candidate_query/1` and
+  # `BacklogPlanner.moving_goal_work_query/2` carry the same condition.
   defp pending_blocked_resume_wake?(issue_id) when is_binary(issue_id) do
     Cympho.Repo.exists?(
       from w in AgentWake,
+        join: i in Cympho.Issues.Issue,
+        on: i.id == w.issue_id,
         where:
           w.issue_id == ^issue_id and
             w.status == "pending" and
-            w.reason in ^["escalation_from_subordinate", "issue_children_completed"]
+            w.reason in ^["escalation_from_subordinate", "issue_children_completed"] and
+            (is_nil(i.assignee_id) or w.agent_id == i.assignee_id)
     )
   end
 
@@ -2329,9 +2392,9 @@ defmodule Cympho.Orchestrator.Dispatcher do
   # the wakeup queue should have caused us to pick it up far sooner.
   @stalled_wakeup_threshold_ms 60_000
 
-  defp dispatch_issue(%Cympho.Issues.Issue{} = issue, %State{} = state) do
+  defp dispatch_issue(%Cympho.Issues.Issue{} = issue, %State{} = state, goal_allowances) do
     if MapSet.member?(state.running_issue_ids, issue.id) do
-      state
+      {state, goal_allowances}
     else
       maybe_emit_stalled_wakeup(issue)
 
@@ -2341,30 +2404,34 @@ defmodule Cympho.Orchestrator.Dispatcher do
 
           case Runtime.dispatchable?(issue, agent) do
             :ok ->
-              checkout_and_start(issue, agent, required_role, state)
+              checkout_and_start(issue, agent, required_role, state, goal_allowances)
 
             {:error, {:runtime_admission_deferred, _reason}} ->
               # Known local capacity / admission deferred at preflight time:
               # defer without retry churn or backoff increment.
-              state
+              {state, goal_allowances}
 
             {:error, reason} ->
               Logger.warning(
                 "[Dispatcher] Runtime preflight blocked issue #{issue.id}: #{inspect(reason)}"
               )
 
-              record_dispatch_failure(issue, state, {:preflight_failed, reason})
+              {record_dispatch_failure(issue, state, {:preflight_failed, reason}),
+               goal_allowances}
           end
 
         {:error, :no_agent_available} ->
           Logger.info("[Dispatcher] No eligible agent available for issue #{issue.id}")
-          record_dispatch_failure(issue, state, :no_agent)
+          {record_dispatch_failure(issue, state, :no_agent), goal_allowances}
       end
     end
   end
 
-  defp checkout_and_start(issue, agent, required_role, %State{} = state) do
-    case Issues.checkout_issue(issue, agent, required_role) do
+  defp checkout_and_start(issue, agent, required_role, %State{} = state, goal_allowances) do
+    # Checkout is the admission boundary (spec 5.5): recheck and bind under
+    # Company -> optional GoalRun -> Agent -> Issue locks, then commit BEFORE
+    # Orchestrator.start_and_run/2,3 so init/1 does not wait on these checkout locks.
+    case admit_and_checkout(issue, agent, required_role, goal_allowances) do
       {:ok, checked_out} ->
         start_result =
           case state.runtime_admission_server do
@@ -2388,13 +2455,15 @@ defmodule Cympho.Orchestrator.Dispatcher do
 
             execution_class = execution_class_for_agent(agent)
 
-            %{
+            next_state = %{
               state
               | running_issue_ids: MapSet.put(state.running_issue_ids, issue.id),
                 running_classes: Map.put(state.running_classes, issue.id, execution_class),
                 retry_attempts: Map.delete(state.retry_attempts, issue.id),
                 monitors: Map.put(state.monitors, ref, issue.id)
             }
+
+            {next_state, decrement_goal_allowance(goal_allowances, issue.goal_id)}
 
           {:error, reason} ->
             Logger.warning(
@@ -2407,20 +2476,258 @@ defmodule Cympho.Orchestrator.Dispatcher do
             # would clear that successor's lock and double-dispatch the issue.
             _ = Issues.release_unbound_checkout(checked_out, :todo)
 
-            record_dispatch_failure(issue, state, :orchestrator_start_failed)
+            {record_dispatch_failure(issue, state, :orchestrator_start_failed), goal_allowances}
         end
+
+      {:skip, _reason} ->
+        # Admission refusal: skip quietly without checkout, start or retry strike.
+        {state, goal_allowances}
 
       {:error, :already_assigned} ->
         Logger.info(
           "[Dispatcher] Issue #{issue.id} already assigned by another process (race condition handled)"
         )
 
-        state
+        {state, goal_allowances}
 
       {:error, reason} ->
         Logger.warning("[Dispatcher] Failed to checkout issue #{issue.id}: #{inspect(reason)}")
 
-        record_dispatch_failure(issue, state, :checkout_failed)
+        {record_dispatch_failure(issue, state, :checkout_failed), goal_allowances}
+    end
+  end
+
+  defp goal_run_allowances(ready_candidates) do
+    pairs =
+      Enum.reduce(ready_candidates, MapSet.new(), fn
+        %Issue{company_id: company_id, goal_id: goal_id}, acc
+        when is_binary(company_id) and is_binary(goal_id) ->
+          MapSet.put(acc, {company_id, goal_id})
+
+        _issue, acc ->
+          acc
+      end)
+
+    Enum.reduce(pairs, %{}, fn {company_id, goal_id}, acc ->
+      case newest_goal_run(company_id, goal_id) do
+        %GoalRun{status: :running} = run ->
+          consumed = goal_consumed_runs(run.company_id, run.goal_id, run.started_at)
+          Map.put(acc, run.goal_id, max(0, run.max_runs - consumed))
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
+  defp goal_run_exhausted?(%Issue{goal_id: goal_id}, goal_allowances) when is_binary(goal_id) do
+    case Map.fetch(goal_allowances, goal_id) do
+      {:ok, remaining} -> remaining <= 0
+      :error -> false
+    end
+  end
+
+  defp goal_run_exhausted?(_issue, _goal_allowances), do: false
+
+  # D116: the running run's planning task runs only for the CEO GoalRuns.ceo/1 selects.
+  # Any other holder, or none, is skipped quietly: no preflight, checkout or retry strike.
+  # BacklogPlanner's next planning pass returns it to that CEO (reset_run_planning_issue/2);
+  # its wake cooldown can delay that pass.
+  defp planning_held_by_other?(
+         %Issue{origin_type: "backlog_planner", id: id, assignee_id: assignee_id} = issue
+       ) do
+    case GoalRuns.running_run(issue.company_id) do
+      %GoalRun{planning_issue_id: ^id} ->
+        not match?({:ok, %Agent{id: ^assignee_id}}, GoalRuns.ceo(issue.company_id))
+
+      _ ->
+        false
+    end
+  end
+
+  defp planning_held_by_other?(_issue), do: false
+
+  defp decrement_goal_allowance(goal_allowances, goal_id) when is_binary(goal_id) do
+    if Map.has_key?(goal_allowances, goal_id) do
+      Map.update!(goal_allowances, goal_id, &max(&1 - 1, 0))
+    else
+      goal_allowances
+    end
+  end
+
+  defp decrement_goal_allowance(goal_allowances, _goal_id), do: goal_allowances
+
+  defp admit_and_checkout(
+         %Issue{company_id: company_id, goal_id: goal_id} = candidate,
+         agent,
+         required_role,
+         goal_allowances
+       )
+       when is_binary(company_id) do
+    result =
+      Cympho.Repo.transaction(fn ->
+        # FOR UPDATE blocks every insert referencing the company and can deadlock
+        # with an issue-lock holder inserting such a row; keep the mutex weaker.
+        case Cympho.Repo.one(
+               from c in Company,
+                 where: c.id == ^company_id,
+                 lock: "FOR NO KEY UPDATE"
+             ) do
+          nil ->
+            {:skip, :company_missing}
+
+          _company ->
+            newest_run =
+              if is_binary(goal_id),
+                do: newest_goal_run(company_id, goal_id, lock?: true),
+                else: nil
+
+            case Cympho.Repo.one(
+                   from a in Agent,
+                     where: a.id == ^agent.id,
+                     lock: "FOR UPDATE"
+                 ) do
+              nil ->
+                {:skip, :agent_missing}
+
+              %Agent{status: :terminated} ->
+                {:skip, :agent_terminated}
+
+              %Agent{governance_status: "terminated"} ->
+                {:skip, :agent_terminated}
+
+              %Agent{} ->
+                case Cympho.Repo.one(
+                       from i in Issue,
+                         where: i.id == ^candidate.id,
+                         lock: "FOR UPDATE NOWAIT"
+                     ) do
+                  nil ->
+                    {:skip, :issue_missing}
+
+                  %Issue{company_id: ^company_id, goal_id: ^goal_id} = issue ->
+                    if Repo.exists?(
+                         from r in GoalRuns.ended_planning_issue_ids_query(),
+                           where: r.planning_issue_id == ^issue.id
+                       ) do
+                      {:skip, :ended_planning_task}
+                    else
+                      case goal_run_checkout_eligibility(newest_run, goal_id, goal_allowances) do
+                        :ok ->
+                          {:checkout, Issues.checkout_issue(candidate, agent, required_role)}
+
+                        {:skip, _reason} = skip ->
+                          skip
+                      end
+                    end
+
+                  %Issue{} ->
+                    {:skip, :goal_changed}
+                end
+            end
+        end
+      end)
+
+    case result do
+      {:ok, {:checkout, checkout_result}} -> checkout_result
+      {:ok, {:skip, _reason} = skip} -> skip
+      {:error, reason} -> {:error, reason}
+    end
+  rescue
+    # D116: a busy issue is a quiet retry on a later poll, not a missing issue or a strike.
+    # Only this final Issue lock is NOWAIT; the Company wait stays unbounded (D69).
+    error in Postgrex.Error ->
+      case error.postgres do
+        %{code: :lock_not_available} -> {:skip, :issue_busy}
+        _ -> reraise error, __STACKTRACE__
+      end
+  end
+
+  defp admit_and_checkout(issue, agent, required_role, _goal_allowances) do
+    Issues.checkout_issue(issue, agent, required_role)
+  end
+
+  defp newest_goal_run(company_id, goal_id, opts \\ []) do
+    base =
+      from r in GoalRun,
+        where: r.company_id == ^company_id and r.goal_id == ^goal_id,
+        order_by: [desc: r.started_at, desc: r.inserted_at],
+        limit: 1
+
+    query =
+      if Keyword.get(opts, :lock?, false),
+        do: lock(base, "FOR UPDATE"),
+        else: base
+
+    Cympho.Repo.one(query)
+  end
+
+  defp goal_consumed_runs(company_id, goal_id, since) do
+    Cympho.Repo.one!(
+      from hr in Run,
+        join: i in Issue,
+        on: i.id == hr.issue_id,
+        where:
+          hr.company_id == ^company_id and i.company_id == ^company_id and i.goal_id == ^goal_id,
+        where:
+          (not is_nil(hr.started_at) and hr.started_at >= ^since) or
+            (hr.status == "pending" and is_nil(hr.started_at)),
+        select: count(hr.id)
+    )
+  end
+
+  defp goal_spend_since(company_id, goal_id, since) do
+    Cympho.Repo.one!(
+      from tu in TokenUsage,
+        where:
+          tu.company_id == ^company_id and tu.goal_id == ^goal_id and tu.inserted_at >= ^since,
+        select: sum(tu.cost_usd)
+    ) || Decimal.new("0")
+  end
+
+  defp goal_run_checkout_eligibility(nil, _goal_id, _goal_allowances), do: :ok
+
+  defp goal_run_checkout_eligibility(
+         %GoalRun{status: :ended, acknowledged_at: acknowledged_at},
+         _goal_id,
+         _goal_allowances
+       )
+       when not is_nil(acknowledged_at),
+       do: :ok
+
+  defp goal_run_checkout_eligibility(%GoalRun{status: :paused}, _goal_id, _goal_allowances),
+    do: {:skip, :goal_run_closed}
+
+  defp goal_run_checkout_eligibility(%GoalRun{status: :ended}, _goal_id, _goal_allowances),
+    do: {:skip, :goal_run_closed}
+
+  defp goal_run_checkout_eligibility(%GoalRun{status: :running} = run, goal_id, goal_allowances) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    db_remaining =
+      max(0, run.max_runs - goal_consumed_runs(run.company_id, run.goal_id, run.started_at))
+
+    effective_remaining =
+      case Map.fetch(goal_allowances, goal_id) do
+        {:ok, poll_remaining} -> min(db_remaining, poll_remaining)
+        :error -> db_remaining
+      end
+
+    cond do
+      DateTime.compare(run.stop_on, now) != :gt ->
+        {:skip, :deadline}
+
+      not Decimal.lt?(
+        goal_spend_since(run.company_id, run.goal_id, run.started_at),
+        run.spend_limit_usd
+      ) ->
+        {:skip, :spend_limit}
+
+      effective_remaining <= 0 ->
+        {:skip, :run_limit}
+
+      true ->
+        :ok
     end
   end
 
@@ -2515,12 +2822,27 @@ defmodule Cympho.Orchestrator.Dispatcher do
   # goes idle (which won't help, but at least nothing crashes).
   defp escalate_no_agent_for_role(%Cympho.Issues.Issue{company_id: nil}), do: :ok
 
-  defp escalate_no_agent_for_role(%Cympho.Issues.Issue{
-         id: issue_id,
-         company_id: company_id,
-         assigned_role: role
-       }) do
-    case staffing_owner(company_id, role) do
+  defp escalate_no_agent_for_role(
+         %Cympho.Issues.Issue{id: issue_id, company_id: company_id, assigned_role: role} =
+           issue
+       ) do
+    run = GoalRuns.running_run(company_id)
+
+    # During a running run the recipient and the wake's role follow the inferred
+    # role, as the hire check does: a task with no role written on it must still
+    # reach the CTO for a delivery role. With no running run nothing changes.
+    role = if run, do: Router.infer_role(issue), else: role
+
+    owner =
+      case run do
+        nil ->
+          staffing_owner(company_id, role)
+
+        _run ->
+          if goal_run_hire_wanted?(issue), do: goal_run_staffing_owner(company_id, role)
+      end
+
+    case owner do
       {:ok, %Cympho.Agents.Agent{id: owner_id}} ->
         # Coalesce: don't spam if a recent no_agent_for_role already exists
         # for this issue. The wake queue dedups on agent+issue+reason, so
@@ -2543,6 +2865,42 @@ defmodule Cympho.Orchestrator.Dispatcher do
       )
 
       :ok
+  end
+
+  # Called only on the running-run branch, for goal and non-goal work alike.
+  # A hire is asked for only when the task is unassigned and nobody holds its
+  # inferred role. Paused permanent staff count; temporary workers do not (spec 5.7).
+  defp goal_run_hire_wanted?(%Issue{company_id: company_id} = issue) do
+    is_nil(issue.assignee_id) and
+      not goal_run_role_staffed?(company_id, Router.infer_role(issue))
+  end
+
+  defp goal_run_role_staffed?(company_id, role) do
+    company_id
+    |> Agents.list_agents_by_company()
+    |> Enum.any?(fn a ->
+      a.role == role and a.status != :terminated and a.governance_status != "terminated"
+    end)
+  end
+
+  defp goal_run_staffing_owner(company_id, role) do
+    cto =
+      if Agent.normalize_role(role) in @cto_staffed_roles do
+        Cympho.Repo.one(
+          from a in Agent,
+            where:
+              a.company_id == ^company_id and a.role == :cto and
+                a.status not in [:terminated, :pending_approval] and
+                a.governance_status not in ["terminated", "pending_approval"],
+            order_by: [asc: a.inserted_at, asc: a.id],
+            limit: 1
+        )
+      end
+
+    case cto do
+      %Agent{} -> {:ok, cto}
+      nil -> GoalRuns.ceo(company_id)
+    end
   end
 
   # Engineering staffing belongs to the CTO, who outranks every delivery role

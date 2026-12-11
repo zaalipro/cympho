@@ -922,7 +922,11 @@ defmodule CymphoWeb.Components.R3 do
 
   ## ── Helpers ───────────────────────────────────────────────────
 
-  defp to_number(%Decimal{} = d), do: Decimal.to_float(d)
+  # Decimal.to_float/1 raises below the smallest float; a share that small draws as zero.
+  defp to_number(%Decimal{} = d) do
+    if Decimal.lt?(d, Decimal.new("0.0001")), do: 0, else: Decimal.to_float(d)
+  end
+
   defp to_number(n) when is_number(n), do: n
   defp to_number(_), do: 0
 

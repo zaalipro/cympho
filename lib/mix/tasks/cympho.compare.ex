@@ -1341,7 +1341,7 @@ defmodule Mix.Tasks.Cympho.Compare do
     source = source_for(Cympho.AgentPrompt)
 
     checks = [
-      String.contains?(source, "current_task_block(issue, agent)"),
+      String.contains?(source, "content: current_task_block(issue, agent, planning_task?)"),
       String.contains?(source, "defp current_task_assignee"),
       String.contains?(source, "triggering_comment_block(issue, wake_context)"),
       String.contains?(source, "load_triggering_comment"),

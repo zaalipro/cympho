@@ -79,15 +79,14 @@ defmodule Cympho.OrchestratorPromptBudgetTest do
           )
 
         # Wait until orchestrator stops
-        ref = Process.monitor(pid)
-        assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 3_000
+        wait_for_budget_abort(pid)
 
         # 1. Adapter run/4 was NEVER invoked (invocation count = 0)
         refute_received :adapter_should_not_be_invoked
 
-        # 2. Issue checkout was released back to :todo with checkout_run_id nil
+        # 2. The issue is blocked once (stage 1 global change 4) with checkout_run_id nil
         reloaded_issue = Issues.get_issue!(issue.id)
-        assert reloaded_issue.status == :todo
+        assert reloaded_issue.status == :blocked
         assert is_nil(reloaded_issue.checkout_run_id)
 
         # 3. Runtime admission claim is released
@@ -117,24 +116,17 @@ defmodule Cympho.OrchestratorPromptBudgetTest do
           started_at: now
         })
 
-      # Measure protected content size
-      sections = Cympho.AgentPrompt.build_sections(checked_out, agent.id)
-      protected_sections = Enum.filter(sections, &(&1.type == :protected))
-      protected_prompt = Cympho.AgentPromptBudget.assemble_prompt(protected_sections, nil)
-      protected_bytes = byte_size(protected_prompt)
+      budget_bytes = 100_000
 
-      # Set budget such that protected content alone fits (+ 50 bytes),
-      # but protected content + ~522 byte system prompt exceeds budget
-      budget_bytes = protected_bytes + 50
+      config = %{
+        "api_key" => "sk-test",
+        "endpoint" => "https://dashscope.example.com/v1",
+        "system_prompt" => String.duplicate("s", budget_bytes)
+      }
 
       with_mocks([
-        {Adapters, [],
-         [
-           resolve: fn _ ->
-             {:ok, Adapters.OpenAIChatAdapter,
-              %{"api_key" => "sk-test", "endpoint" => "https://dashscope.example.com/v1"}}
-           end
-         ]},
+        {Adapters, [], [resolve: fn _ -> {:ok, Adapters.OpenAIChatAdapter, config} end]},
+        {Cympho.AgentPromptBudget, [:passthrough], []},
         {Adapters.OpenAIChatAdapter, [:passthrough],
          [
            run: fn _issue, _agent_id, _pid, _opts ->
@@ -146,20 +138,21 @@ defmodule Cympho.OrchestratorPromptBudgetTest do
         {:ok, pid} =
           Orchestrator.start_and_run(checked_out, agent.id,
             adapter: :openai_chat,
-            adapter_config: %{
-              "api_key" => "sk-test",
-              "endpoint" => "https://dashscope.example.com/v1"
-            },
+            adapter_config: config,
             input_budget_bytes: budget_bytes
           )
 
-        ref = Process.monitor(pid)
-        assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 3_000
+        wait_for_budget_abort(pid)
 
         refute_received :openai_adapter_should_not_be_invoked
 
+        # Without the system prompt, this controller's full runtime prompt fits without trimming.
+        args = [:_, budget_bytes, :_]
+        sections = :meck.capture(:first, Cympho.AgentPromptBudget, :budget_sections, args, 1, pid)
+        assert byte_size(Cympho.AgentPromptBudget.assemble_prompt(sections, nil)) < budget_bytes
+
         reloaded_issue = Issues.get_issue!(issue.id)
-        assert reloaded_issue.status == :todo
+        assert reloaded_issue.status == :blocked
 
         admission_state = RuntimeAdmission.snapshot()
         assert admission_state.total_running == 0
@@ -238,6 +231,19 @@ defmodule Cympho.OrchestratorPromptBudgetTest do
       assert {:ok, context} = result
       assert context.adapter == Adapters.CodexAdapter
       assert context.adapter_config["api_key"] == "codex-preflight-test-key"
+    end
+  end
+
+  defp wait_for_budget_abort(pid) do
+    ref = Process.monitor(pid)
+
+    try do
+      assert_receive {:DOWN, ^ref, :process, ^pid, reason}, 3_000
+      assert reason in [:normal, :noproc]
+    after
+      Process.demonitor(ref, [:flush])
+      send(pid, {:stop_orchestrator, :operator_stop})
+      wait_until(fn -> refute Process.alive?(pid) end, 3_000)
     end
   end
 end

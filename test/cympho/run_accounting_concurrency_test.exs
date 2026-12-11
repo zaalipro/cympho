@@ -214,6 +214,67 @@ defmodule Cympho.RunAccountingConcurrencyTest do
     end)
   end
 
+  test "two first ledger writes for one run settle one row through the duplicate fallback", %{
+    company: company,
+    run: run
+  } do
+    attrs =
+      outside_sandbox(fn ->
+        # Below the budget: no hard stop takes part in this race.
+        run
+        |> Ecto.Changeset.change(
+          input_tokens: 1_000,
+          output_tokens: 100,
+          cost_usd: Decimal.new("0.01")
+        )
+        |> Repo.update!()
+
+        issue = Repo.get!(Issues.Issue, run.issue_id)
+        assert Finances.list_token_usages(company.id) == []
+
+        %{
+          company_id: company.id,
+          agent_id: run.agent_id,
+          project_id: issue.project_id,
+          goal_id: issue.goal_id,
+          issue_id: issue.id,
+          heartbeat_run_id: run.id,
+          provider: "openai",
+          model: "gpt-5.4-mini",
+          input_tokens: 1_000,
+          output_tokens: 100,
+          cost_usd: Decimal.new("0.01"),
+          metadata: %{}
+        }
+      end)
+
+    # Both writers look for a row and find none. The first insert then waits on this lock
+    # holding the run row; the second waits on the run row and meets the first one's row.
+    holder = hold_lock("LOCK TABLE token_usages IN SHARE ROW EXCLUSIVE MODE")
+
+    tasks =
+      for _ <- 1..2 do
+        Task.async(fn -> outside_sandbox(fn -> Finances.record_token_usage(attrs) end) end)
+      end
+
+    wait_for_lock_waiters(2)
+    release_lock(holder)
+    assert [{:ok, first}, {:ok, second}] = Task.await_many(tasks, 10_000)
+    assert first.id == second.id
+
+    outside_sandbox(fn ->
+      assert [ledger] = Finances.list_token_usages(company.id)
+      assert ledger.id == first.id
+      assert ledger.heartbeat_run_id == run.id
+      assert {ledger.input_tokens, ledger.output_tokens} == {1_000, 100}
+      assert Decimal.eq?(ledger.cost_usd, Decimal.new("0.01"))
+      assert [event] = Finances.list_finance_events(company.id)
+      assert event.event_type == "token_usage"
+      assert event.token_usage_id == ledger.id
+      assert Decimal.eq?(event.amount_usd, Decimal.new("0.01"))
+    end)
+  end
+
   defp committed_fixture do
     unique = System.unique_integer([:positive])
 

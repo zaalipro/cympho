@@ -89,14 +89,15 @@ defmodule CymphoWeb.SettingsLiveTest do
       assert has_element?(view, "#channel-email span.sr-only", "On")
     end
 
-    test "shows the five alert events", %{conn: conn, user: user} do
+    test "shows the six alert events", %{conn: conn, user: user} do
       Users.ensure_default_prefs(user.id)
       {:ok, _view, html} = live(conn, "/settings/notifications")
 
-      # r3: one events × channels matrix replaces the per-channel event cards (B6: five events).
+      # r3: one events × channels matrix replaces the per-channel event cards (B6 and hands-off runs: six events).
       assert html =~ "Tell me when…"
       assert html =~ "An approval is waiting"
       assert html =~ "Spending reaches 80% or 100% of the limit"
+      assert html =~ "A hands-off run ends or nears a limit"
     end
   end
 
@@ -115,8 +116,8 @@ defmodule CymphoWeb.SettingsLiveTest do
       assert texts(doc, ".set-main .card-h h2") == ["Alerts", "Channels"]
 
       switches = Floki.find(doc, ".mx input[type=checkbox][role=switch]")
-      assert length(switches) == 15
-      assert length(Floki.find(doc, ".mx label.tg .sr")) == 15
+      assert length(switches) == 18
+      assert length(Floki.find(doc, ".mx label.tg .sr")) == 18
 
       assert Floki.find(doc, ".set-main .kt svg use[href='#i-inbox']") != []
       assert Floki.find(doc, ".fld input[name=telegram_chat_id]") != []
@@ -284,18 +285,42 @@ defmodule CymphoWeb.SettingsLiveTest do
 
       {:ok, view, _html} = live(conn, "/settings/notifications")
 
-      # r3: five events × three channels in one matrix.
+      # r3: six events × three channels in one matrix.
       doc = view |> render() |> Floki.parse_fragment!()
 
       for pref <- prefs do
-        assert length(
-                 Floki.find(
-                   doc,
-                   "input[phx-click='toggle_event'][phx-value-pref_id='#{pref.id}']"
-                 )
-               ) ==
-                 5
+        events =
+          doc
+          |> Floki.find("input[phx-click='toggle_event'][phx-value-pref_id='#{pref.id}']")
+          |> Floki.attribute("phx-value-event")
+
+        assert events == [
+                 "agent_question",
+                 "human_approval_required",
+                 "review_ready",
+                 "work_stopped",
+                 "spend_threshold",
+                 "goal_run_ended"
+               ]
       end
+    end
+
+    test "the hands-off run row is on by default", %{conn: conn, user: user} do
+      Users.ensure_default_prefs(user.id)
+      email = Repo.get_by!(NotificationPreference, user_id: user.id, channel_type: "email")
+
+      {:ok, view, _html} = live(conn, "/settings/notifications")
+
+      selector =
+        "input[phx-click='toggle_event'][phx-value-pref_id='#{email.id}']" <>
+          "[phx-value-event='goal_run_ended']"
+
+      assert has_element?(view, selector <> "[checked]")
+      view |> element(selector) |> render_click()
+
+      refute has_element?(view, selector <> "[checked]")
+      email = Repo.get!(NotificationPreference, email.id)
+      assert email.config["events"]["goal_run_ended"] == false
     end
 
     test "toggle event type for a channel", %{conn: conn, user: user} do

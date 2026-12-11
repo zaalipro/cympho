@@ -103,14 +103,14 @@
    2. Settings
    ================================================================ */
 
-/* "Where alerts go" (011's matrix in miniature): channel · status word · one dot per event 1–5, numbered like the
+/* "Where alerts go" (011's matrix in miniature): channel · status word · one dot per event 1–6, numbered like the
    chooser's rows. On = an ink disc (an ink object on paper, a paper object in dark), off = a dots-line ring. */
 .cy-r3 [data-page="settings"] .cov{margin:auto -8px 0;padding:10px 8px 0;border-top:1px solid var(--hair)}
 .cy-r3 [data-page="settings"] .cov-k{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:24px;padding:0 4px}
 .cy-r3 [data-page="settings"] .cov-l{font-size:12px;line-height:16px;font-weight:500;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-2)}
-.cy-r3 [data-page="settings"] .cov-n,.cy-r3 [data-page="settings"] .cov-d{display:grid;grid-template-columns:repeat(5,28px);justify-items:center}
+.cy-r3 [data-page="settings"] .cov-n,.cy-r3 [data-page="settings"] .cov-d{display:grid;grid-template-columns:repeat(6,28px);justify-items:center}
 .cy-r3 [data-page="settings"] .cov-n{font-size:12px;line-height:16px;color:var(--ink-2)}
-.cy-r3 [data-page="settings"] .cov li{display:grid;grid-template-columns:minmax(0,1fr) auto 140px;align-items:center;gap:12px;min-height:40px;padding:0 4px;border-top:1px solid var(--hair)}
+.cy-r3 [data-page="settings"] .cov li{display:grid;grid-template-columns:minmax(0,1fr) auto 168px;align-items:center;gap:12px;min-height:40px;padding:0 4px;border-top:1px solid var(--hair)}
 .cy-r3 [data-page="settings"] .cov li:first-child{border-top:0}
 .cy-r3 [data-page="settings"] .cov-c{font-size:14px;line-height:20px;font-weight:500;color:var(--ink)}
 .cy-r3 [data-page="settings"] .cov-s{display:inline-flex;align-items:center;gap:6px;min-width:48px;font-size:13px;line-height:18px;color:var(--ink-2)}

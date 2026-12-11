@@ -35,42 +35,46 @@ defmodule Cympho.AgentGovernance do
   def resume_agent(agent_id, reason, actor) do
     agent = Repo.get!(Agent, agent_id)
 
-    if agent.governance_status == "paused" do
-      agent
-      |> Ecto.Changeset.change(%{
-        status: :idle,
-        governance_status: "active",
-        governance_reasoning: reason,
-        paused_at: nil,
-        pause_reason: nil,
-        paused_by_user_id: nil
-      })
-      |> Repo.update()
-      |> case do
-        {:ok, updated} ->
-          GovernanceAuditLogs.log_action(
-            "agent_resumed",
-            actor,
-            "Agent resumed: #{updated.name}",
-            resource: updated,
-            reasoning: reason
-          )
-
-          Decisions.record_governance_decision(updated, "resume", "approved", actor)
-
-          Cympho.PubSubGuard.company_broadcast(
-            updated.company_id,
-            "agents",
-            {:agent_resumed, updated}
-          )
-
-          {:ok, updated}
-
-        error ->
-          error
+    Cympho.Agents.with_nonterminated_agent(agent, fn locked ->
+      if locked.governance_status == "paused" do
+        locked
+        |> Ecto.Changeset.change(%{
+          status: :idle,
+          governance_status: "active",
+          governance_reasoning: reason,
+          paused_at: nil,
+          pause_reason: nil,
+          paused_by_user_id: nil,
+          # As in `Agents.resume_agent/1`: drop the company-pause marker.
+          runtime_config: Map.delete(locked.runtime_config || %{}, "company_runtime_pause")
+        })
+        |> Repo.update()
+      else
+        {:error, :not_paused}
       end
-    else
-      {:error, :not_paused}
+    end)
+    |> case do
+      {:ok, updated} ->
+        GovernanceAuditLogs.log_action(
+          "agent_resumed",
+          actor,
+          "Agent resumed: #{updated.name}",
+          resource: updated,
+          reasoning: reason
+        )
+
+        Decisions.record_governance_decision(updated, "resume", "approved", actor)
+
+        Cympho.PubSubGuard.company_broadcast(
+          updated.company_id,
+          "agents",
+          {:agent_resumed, updated}
+        )
+
+        {:ok, updated}
+
+      error ->
+        error
     end
   end
 
@@ -187,18 +191,20 @@ defmodule Cympho.AgentGovernance do
   defp do_pause_agent(agent, opts, actor) do
     reason = Keyword.get(opts, :reason)
 
-    agent
-    |> Ecto.Changeset.change(%{
-      status: :paused,
-      governance_status: "paused",
-      governance_reasoning: reason,
-      pause_reason: reason,
-      # `paused_at` is `:utc_datetime`, so an untruncated stamp made every
-      # governance pause raise on dump. `Agents.pause_agent/2` truncates.
-      paused_at: DateTime.utc_now() |> DateTime.truncate(:second),
-      paused_by_user_id: extract_user_id(actor)
-    })
-    |> Repo.update()
+    Cympho.Agents.with_nonterminated_agent(agent, fn locked ->
+      locked
+      |> Ecto.Changeset.change(%{
+        status: :paused,
+        governance_status: "paused",
+        governance_reasoning: reason,
+        pause_reason: reason,
+        # `paused_at` is `:utc_datetime`, so an untruncated stamp made every
+        # governance pause raise on dump. `Agents.pause_agent/2` truncates.
+        paused_at: DateTime.utc_now() |> DateTime.truncate(:second),
+        paused_by_user_id: extract_user_id(actor)
+      })
+      |> Repo.update()
+    end)
     |> case do
       {:ok, updated} ->
         _ =

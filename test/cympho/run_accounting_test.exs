@@ -104,6 +104,87 @@ defmodule Cympho.RunAccountingTest do
   end
 
   describe "usage reported after the run is already terminal" do
+    test "confirmed stopped-turn usage settles an active run without changing ownership" do
+      %{company: company, agent: agent, issue: issue} = runtime_fixture("stopped-active")
+      {:ok, run} = create_started_run(company, agent, issue, %{"pricing" => mini_snapshot()})
+
+      run =
+        run
+        |> Ecto.Changeset.change(last_heartbeat_at: ~U[2020-01-01 00:00:00Z])
+        |> Repo.update!()
+
+      bound = Issues.get_issue!(issue.id)
+      fields = [:status, :assignee_id, :checkout_run_id, :checked_out_at, :lock_version]
+      lifecycle = [:status, :started_at, :completed_at, :last_heartbeat_at]
+
+      assert_unchanged = fn ->
+        assert Map.take(Issues.get_issue!(issue.id), fields) == Map.take(bound, fields)
+        assert Map.take(Repo.get!(Run, run.id), lifecycle) == Map.take(run, lifecycle)
+      end
+
+      assert {:error, {:invalid_status, "running"}} =
+               HeartbeatEngine.record_late_usage(run, @input_report)
+
+      assert Finances.list_token_usages(company.id) == []
+      assert Repo.get!(Run, run.id).input_tokens == 0
+      assert {:ok, first} = HeartbeatEngine.record_stopped_turn_usage(run, @input_report)
+      assert first.status == "running"
+      assert first.input_tokens == 1_000_000
+      assert Decimal.eq?(first.cost_usd, Decimal.new("0.07"))
+      assert_ledger_settled(company, run, Decimal.new("0.07"))
+      assert_unchanged.()
+
+      assert {:ok, merged} = HeartbeatEngine.record_stopped_turn_usage(run, @output_report)
+      assert {merged.input_tokens, merged.output_tokens} == {1_000_000, 100_000}
+      assert Decimal.eq?(merged.cost_usd, Decimal.new("0.27"))
+      bill = stopped_bill_snapshot!(company, Repo.get!(Run, run.id))
+      assert_unchanged.()
+
+      assert {:ok, replayed} = HeartbeatEngine.record_stopped_turn_usage(run, @input_report)
+      assert {replayed.input_tokens, replayed.output_tokens} == {1_000_000, 100_000}
+      assert Decimal.eq?(replayed.cost_usd, Decimal.new("0.27"))
+      assert stopped_bill_snapshot!(company, Repo.get!(Run, run.id)) == bill
+      assert_unchanged.()
+
+      assert_billed_shutdown(company, agent, bound, run, :operator_stop, "cancelled")
+    end
+
+    test "failure with no fresh stopped-turn report keeps the settled bill" do
+      %{company: company, agent: agent, issue: issue} = runtime_fixture("stopped-failure")
+      {:ok, run} = create_started_run(company, agent, issue, %{"pricing" => mini_snapshot()})
+      assert {:ok, first} = HeartbeatEngine.record_stopped_turn_usage(run, @input_report)
+      assert Decimal.eq?(first.cost_usd, Decimal.new("0.07"))
+      assert {:ok, _} = HeartbeatEngine.record_stopped_turn_usage(run, @output_report)
+
+      assert_billed_shutdown(company, agent, issue, run, :shutdown_test_failure, "failed")
+    end
+
+    test "confirmed stopped-turn usage preserves pending and queued lifecycle state" do
+      for status <- ["pending", "queued"] do
+        %{company: company, agent: agent, issue: issue} = runtime_fixture("stopped-#{status}")
+
+        {:ok, run} =
+          HeartbeatEngine.create_run(%{
+            company_id: company.id,
+            agent_id: agent.id,
+            issue_id: issue.id,
+            adapter: "openai_chat",
+            status: status,
+            bind_checkout: true
+          })
+
+        assert run.status == status
+        assert run.input_tokens == 0
+        report = %{input_tokens: 25, cost_usd: Decimal.new("0.01")}
+        assert {:ok, updated} = HeartbeatEngine.record_stopped_turn_usage(run, report)
+        assert updated.status == status
+        persisted = Repo.get!(Run, run.id)
+        assert persisted.input_tokens == 25
+        lifecycle = [:status, :started_at, :completed_at, :last_heartbeat_at]
+        assert Map.take(persisted, lifecycle) == Map.take(run, lifecycle)
+      end
+    end
+
     test "settles onto the run without changing its status, idempotently" do
       %{company: company, agent: agent, issue: issue} = runtime_fixture("late")
       {:ok, run} = create_started_run(company, agent, issue)
@@ -1015,6 +1096,69 @@ defmodule Cympho.RunAccountingTest do
       end)
 
     assert Decimal.eq?(events_total, total)
+  end
+
+  defp stopped_bill_snapshot!(company, run) do
+    total = Decimal.new("0.27")
+    assert {run.input_tokens, run.output_tokens} == {1_000_000, 100_000}
+    assert Decimal.eq?(run.cost_usd, total)
+
+    assert run.run_metadata["accounting"] == %{
+             "cost_source" => "priced",
+             "cached_input_tokens" => 800_000
+           }
+
+    assert_ledger_settled(company, run, total)
+    assert [ledger] = Finances.list_token_usages(company.id)
+    assert ledger.heartbeat_run_id == run.id
+
+    assert {ledger.input_tokens, ledger.output_tokens, ledger.total_tokens} ==
+             {1_000_000, 100_000, 1_100_000}
+
+    assert Decimal.eq?(ledger.cost_usd, total)
+
+    events = Finances.list_finance_events(company.id)
+    assert Enum.sort(Enum.map(events, & &1.event_type)) == ["adjustment", "token_usage"]
+    assert Enum.all?(events, &(&1.token_usage_id == ledger.id))
+    {ledger.id, Map.new(events, &{&1.id, {&1.event_type, &1.amount_usd}})}
+  end
+
+  defp assert_billed_shutdown(company, agent, issue, run, reason, status) do
+    bound = Issues.get_issue!(issue.id)
+    assert bound.status == :in_progress
+    assert bound.assignee_id == agent.id
+    assert bound.checkout_run_id == run.id
+    refute is_nil(bound.checked_out_at)
+    active = Repo.get!(Run, run.id)
+    assert active.status == "running"
+    refute Map.has_key?(active.run_metadata, "adapter_error")
+    bill = stopped_bill_snapshot!(company, active)
+
+    session_id = "session-already-billed-#{run.id}"
+    assert {:error, :not_found} = Cympho.AdapterSessions.owner(session_id)
+
+    session = %Orchestrator{
+      issue: bound,
+      agent_id: agent.id,
+      session_id: session_id,
+      run_id: run.id
+    }
+
+    assert :ok = Orchestrator.terminate(reason, session)
+
+    terminal = Repo.get!(Run, run.id)
+    assert terminal.status == status
+
+    if status == "failed" do
+      assert %{"category" => _} = terminal.run_metadata["adapter_error"]
+    end
+
+    released = Issues.get_issue!(issue.id)
+    assert released.status == :todo
+    assert released.assignee_id == agent.id
+    assert is_nil(released.checkout_run_id)
+    assert is_nil(released.checked_out_at)
+    assert stopped_bill_snapshot!(company, terminal) == bill
   end
 
   # Finance events after the ledger row's first `token_usage` event.

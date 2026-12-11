@@ -86,6 +86,9 @@ defmodule Cympho.Orchestrator do
   @stop_timeout 5_000
   @adapter_failure_circuit_breaker_threshold 3
   @no_progress_circuit_breaker_threshold 3
+  # Hands-off goal runs (spec 5.7): failed agent runs in a row, none a
+  # provider failure, after which a goal task is blocked instead of released.
+  @goal_run_failed_runs_to_block 4
   @completion_contract_blocker_keys MapSet.new([
                                       :agent_note,
                                       :owner_summary,
@@ -247,9 +250,16 @@ defmodule Cympho.Orchestrator do
     {:via, Registry, {@registry, issue_id}}
   end
 
+  # The checkout preloads every comment on the task, and this process can live for an
+  # hour, so the session does not keep them. The prompt loads comments by query; its
+  # two owner-feedback lookups use the preloaded list only as a fallback when their
+  # own query returns nothing.
+  defp without_comments(%Issue{} = issue), do: Ecto.reset_fields(issue, [:comments])
+  defp without_comments(issue), do: issue
+
   @impl true
   def init({issue, agent_id, opts}) do
-    session = %__MODULE__{issue: issue, agent_id: agent_id, opts: opts}
+    session = %__MODULE__{issue: without_comments(issue), agent_id: agent_id, opts: opts}
 
     case create_pending_run(session, issue, agent_id) do
       {:ok, session} -> {:ok, session, {:continue, :start_session}}
@@ -370,13 +380,14 @@ defmodule Cympho.Orchestrator do
 
     create_agent_comment(issue, agent_id, body)
 
-    action_result = handle_agent_actions(issue, agent_id, body, session.run_id)
-
-    finalize_engine_run_for_action_result(
-      %{session | tool_traces: updated_tool_traces},
-      result,
-      action_result
-    )
+    action_result =
+      run_turn_actions_and_finalize(
+        %{session | tool_traces: updated_tool_traces},
+        issue,
+        agent_id,
+        body,
+        result
+      )
 
     maybe_queue_completion_contract_nudge(issue, agent_id, action_result)
 
@@ -443,7 +454,11 @@ defmodule Cympho.Orchestrator do
     # Adapter failure reasons can carry raw CLI output or provider error
     # bodies. Strip this run's secrets before the reason is logged, persisted
     # on the run or traces, or put in a comment.
-    reason = Redaction.redact_term(reason, Redaction.runtime_secrets(session.runtime_context))
+    reason =
+      reason
+      |> Redaction.redact_term(Redaction.runtime_secrets(session.runtime_context))
+      |> normalize_result_error_provider(session_adapter_name(session))
+
     session = release_after_adapter_exit(session)
     issue = session.issue
     agent_id = session.agent_id
@@ -516,6 +531,14 @@ defmodule Cympho.Orchestrator do
   def handle_info(:heartbeat_tick, %__MODULE__{} = session),
     do: handle_heartbeat_tick(session, false)
 
+  def handle_info({:stop_orchestrator_if_owner, agent_id, run_id, reason}, session) do
+    if session.agent_id == agent_id and session.run_id == run_id do
+      {:stop, reason, session}
+    else
+      {:noreply, session}
+    end
+  end
+
   def handle_info({:stop_orchestrator, reason}, session) do
     {:stop, reason, session}
   end
@@ -534,6 +557,46 @@ defmodule Cympho.Orchestrator do
     {:noreply, state}
   end
 
+  defp run_turn_actions_and_finalize(session, issue, agent_id, body, result) do
+    previous = Process.get(:cympho_goal_run_end_alerts, :absent)
+    Process.put(:cympho_goal_run_end_alerts, [])
+
+    try do
+      action_result = handle_agent_actions(issue, agent_id, body, session.run_id)
+      finalize_engine_run_for_action_result(session, result, action_result)
+      Cympho.GoalRuns.flush_end_alerts()
+      action_result
+    catch
+      kind, reason ->
+        case Process.delete(:cympho_goal_run_end_alerts) do
+          [_ | _] = abandoned_ids ->
+            abandoned_ids
+            |> Enum.reverse()
+            |> Enum.uniq()
+            |> Enum.each(fn run_id ->
+              Logger.warning("GoalRuns: discarded queued end alerts on turn error",
+                component: "goal_runs",
+                company_id: issue.company_id,
+                issue_id: issue.id,
+                agent_id: agent_id,
+                goal_run_id: run_id,
+                error_kind: kind
+              )
+            end)
+
+          _ ->
+            :ok
+        end
+
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    after
+      case previous do
+        :absent -> Process.delete(:cympho_goal_run_end_alerts)
+        ids -> Process.put(:cympho_goal_run_end_alerts, ids)
+      end
+    end
+  end
+
   defp handle_heartbeat_tick(%__MODULE__{run_id: run_id} = session, timer_fired?)
        when run_id != nil do
     record_heartbeat(session)
@@ -548,23 +611,20 @@ defmodule Cympho.Orchestrator do
         check_adapter_session_liveness(session)
 
       {:stop, :company_paused} ->
-        Logger.warning(
-          "[Orchestrator] Company paused during active session for issue #{session.issue.id}, stopping gracefully"
+        Logger.warning("[Orchestrator] Company paused during active session, stopping gracefully",
+          component: "orchestrator",
+          issue_id: session.issue.id
         )
 
         create_agent_comment(
           session.issue,
           session.agent_id,
-          "Session stopped: company was paused. Issue released for re-dispatch when company resumes."
+          "Session stopped: company was paused. Cleanup waits for execution to stop " <>
+            "and preserves newer ownership."
         )
 
-        release_issue_after_adapter_error(session.issue)
-        set_agent_idle(session.agent_id)
-
         # A shutdown-shaped reason (unlike :normal) makes terminate/2 cancel
-        # the live adapter session and the engine run. Stopping :normal here
-        # left the CLI process running and the run stuck in "running" until
-        # the watchdog noticed.
+        # the live adapter session and attempt guarded run cancellation.
         {:stop, {:shutdown, :company_paused}, session}
     end
   end
@@ -627,42 +687,62 @@ defmodule Cympho.Orchestrator do
     case Issues.get_issue(issue.id) do
       {:ok, latest} ->
         if session_still_owns_failure_path?(latest, session) do
-          release_result =
-            case Issues.clear_checkout_lock(latest, :todo) do
-              {:ok, _} = ok ->
-                ok
+          disposition =
+            cond do
+              not goal_run_task?(latest) or not goal_run_failed_streak?(latest.id) ->
+                {:release, latest}
 
-              {:error, _} ->
-                Issues.update_issue(latest, %{
-                  status: :todo,
-                  checkout_run_id: nil,
-                  checked_out_at: nil
-                })
+              session_owns_exact_checkout?(latest, session) ->
+                block_reason =
+                  "Blocked after #{@goal_run_failed_runs_to_block} failed runs in a row " <>
+                    "on this task. No retry was queued."
+
+                goal_run_block_if_owned(session, latest, block_reason)
+
+              true ->
+                :ok
             end
 
-          case release_result do
-            {:ok, released} ->
-              create_agent_comment(
-                released,
-                agent_id,
-                "No usable adapter output released for redispatch. Reason: #{format_no_work_reason(reason)}."
-              )
+          with {:release, owned} <- disposition do
+            release_result =
+              case Issues.clear_checkout_lock(owned, :todo) do
+                {:ok, _} = ok ->
+                  ok
 
-              _ =
-                Cympho.Orchestrator.Dispatcher.enqueue_wake(
-                  released.id,
-                  "runtime_retry",
-                  %{"attempts" => max(session.no_work_retry_count, 1)}
+                {:error, _} ->
+                  Issues.update_issue(owned, %{
+                    status: :todo,
+                    checkout_run_id: nil,
+                    checked_out_at: nil
+                  })
+              end
+
+            case release_result do
+              {:ok, released} ->
+                create_agent_comment(
+                  released,
+                  agent_id,
+                  "No usable adapter output released for redispatch. " <>
+                    "Reason: #{format_no_work_reason(reason)}."
                 )
 
-            {:error, _} ->
-              :ok
+                _ =
+                  Cympho.Orchestrator.Dispatcher.enqueue_wake(
+                    released.id,
+                    "runtime_retry",
+                    %{"attempts" => max(session.no_work_retry_count, 1)}
+                  )
+
+              {:error, _} ->
+                :ok
+            end
           end
         else
           _ = maybe_clear_session_owned_checkout(session, latest)
 
           Logger.info(
-            "[Orchestrator] finish_retriable_no_work_session skipped release — ownership already moved",
+            "[Orchestrator] finish_retriable_no_work_session skipped release — " <>
+              "ownership already moved",
             issue_id: issue.id,
             agent_id: agent_id,
             current_assignee_id: latest.assignee_id,
@@ -687,45 +767,82 @@ defmodule Cympho.Orchestrator do
   defp finish_failed_session(%__MODULE__{} = session, reason) do
     issue = session.issue
     agent_id = session.agent_id
-
+    provider_failure? = provider_fallback_failure?(reason)
     error_body = Error.comment(reason, adapter: session_adapter_name(session))
 
-    # Best-effort comment: a comment failure must never prevent the issue
-    # from being blocked and the agent from being released below.
-    create_agent_comment(issue, agent_id, error_body)
+    if not provider_failure? or match?({:ok, _}, Issues.get_issue(issue.id)) do
+      create_agent_comment(issue, agent_id, error_body)
+    end
 
-    # Intervene reassign / crash reclaim / successor bind may have already
-    # moved ownership. Re-blocking would undo that recovery (stuck sessions
-    # thrash between :todo reassignment and :blocked from a dying session).
     case Issues.get_issue(issue.id) do
       {:ok, latest} ->
-        if session_still_owns_failure_path?(latest, session) do
-          block_issue(latest)
-        else
-          _ = maybe_clear_session_owned_checkout(session, latest)
+        provider_wait? = provider_failure? and goal_run_task?(latest)
+        result_error? = match?({:result_error, _}, reason)
+        owned_result_error? = result_error? and session_owns_exact_checkout?(latest, session)
 
-          Logger.info(
-            "[Orchestrator] finish_failed_session skipped block — ownership already moved",
-            issue_id: issue.id,
-            agent_id: agent_id,
-            current_assignee_id: latest.assignee_id,
-            current_status: latest.status,
-            checkout_run_id: latest.checkout_run_id
-          )
+        cond do
+          owned_result_error? ->
+            if latest.status == :in_progress do
+              _ = Issues.clear_checkout_lock(latest, :todo)
+            end
+
+            reset_adapter_failure(agent_id)
+            finalize_agent_after_completed_turn(latest, agent_id, {:error, reason})
+
+          result_error? or not session_still_owns_failure_path?(latest, session) ->
+            _ = maybe_clear_session_owned_checkout(session, latest)
+
+            Logger.info(
+              "[Orchestrator] finish_failed_session skipped block — ownership already moved",
+              issue_id: issue.id,
+              agent_id: agent_id,
+              current_assignee_id: latest.assignee_id,
+              current_status: latest.status,
+              checkout_run_id: latest.checkout_run_id
+            )
+
+          provider_wait? ->
+            if session_owns_exact_checkout?(latest, session) do
+              goal_run_release_for_provider(latest)
+            end
+
+          true ->
+            block_issue(latest)
         end
+
+        unless owned_result_error? do
+          if provider_limit_failure?(reason) or provider_wait? do
+            opts = if provider_wait?, do: [keep_queue?: true], else: []
+            pause_agent_for_provider_limit(agent_id, latest, reason, opts)
+          else
+            set_agent_idle(agent_id)
+          end
+        end
+
+      {:error, _} when provider_failure? ->
+        set_agent_idle(agent_id)
 
       {:error, _} ->
         block_issue(issue)
-    end
-
-    if provider_limit_failure?(reason) do
-      pause_agent_for_provider_limit(agent_id, issue, reason)
-    else
-      set_agent_idle(agent_id)
+        set_agent_idle(agent_id)
     end
 
     {:stop, :normal, session}
   end
+
+  defp normalize_result_error_provider({:result_error, subtype} = reason, adapter)
+       when is_binary(subtype) and subtype != "" do
+    case Error.normalize(reason, adapter: adapter) do
+      %{category: category}
+      when category in [:quota_exceeded, :rate_limited, :provider_unavailable] ->
+        {:provider_failure, category, subtype}
+
+      _ ->
+        reason
+    end
+  end
+
+  defp normalize_result_error_provider(reason, _adapter), do: reason
 
   # Only park when this session still owns the live failure path. A reassign,
   # force handoff, or successor run bind means someone else owns recovery.
@@ -744,6 +861,18 @@ defmodule Cympho.Orchestrator do
     already_terminal? = latest.status in [:done, :cancelled]
 
     not successor_owns_checkout? and not reassigned_to_other? and not already_terminal?
+  end
+
+  # Stricter than session_still_owns_failure_path?/2: when the session has a
+  # run, the row is this session's only if it shows that exact run, or is the
+  # row this session's own failure already released (todo, no checkout).
+  defp session_owns_exact_checkout?(%Issue{} = latest, %__MODULE__{} = session) do
+    session_still_owns_failure_path?(latest, session) and
+      (is_nil(session.run_id) or
+         (latest.assignee_id == session.agent_id and
+            (latest.checkout_run_id == session.run_id or
+               (latest.status == :todo and is_nil(latest.checkout_run_id) and
+                  is_nil(latest.checked_out_at)))))
   end
 
   defp maybe_clear_session_owned_checkout(%__MODULE__{run_id: nil}, _latest), do: :ok
@@ -833,32 +962,25 @@ defmodule Cympho.Orchestrator do
     cleanup_result = cleanup_adapter_session(session.session_id, reason)
 
     if cleanup_result == :ok do
-      _ = release_runtime_admission(session)
-    end
-
-    if cleanup_result == :ok do
-      finalize_active_run_on_shutdown(session, reason)
       settle_cancelled_turn_usage(session)
-    end
+      _ = release_runtime_admission(session)
+      finalize_active_run_on_shutdown(session, reason)
 
-    if cleanup_result == :ok do
       if dispatcher = Process.whereis(Cympho.Orchestrator.Dispatcher) do
         send(dispatcher, {:session_ended, session.issue.id, reason})
       end
     end
 
-    _ =
-      Logger.info(
-        "[Orchestrator] terminated for issue #{session.issue.id}, agent #{session.agent_id}, reason: #{inspect(reason)}"
-      )
+    Logger.info("[Orchestrator] terminated",
+      issue_id: session.issue.id,
+      agent_id: session.agent_id,
+      reason: inspect(reason)
+    )
 
     :ok
   end
 
-  # A stopped adapter's terminal message lands here during cleanup: an error
-  # carrying the usage its turn had already billed, or a turn that completed
-  # as it was stopped. Settle that usage onto the now-terminal run; the
-  # stopped turn's actions are not run.
+  # A stopped turn can still be billed while its run is active. Do not run its actions.
   defp settle_cancelled_turn_usage(%__MODULE__{session_id: session_id, run_id: run_id})
        when not is_nil(session_id) and is_binary(run_id) do
     usage =
@@ -869,12 +991,34 @@ defmodule Cympho.Orchestrator do
         0 -> nil
       end
 
-    with %{} <- usage, {:ok, run} <- HeartbeatEngine.get_run(run_id) do
-      HeartbeatEngine.record_late_usage(run, extract_run_attrs(usage))
+    if is_map(usage) do
+      attrs = extract_run_attrs(usage)
+
+      with {:ok, run} <- HeartbeatEngine.get_run(run_id),
+           {:ok, _} <- HeartbeatEngine.record_stopped_turn_usage(run, attrs) do
+        :ok
+      else
+        {:error, reason} -> log_usage_drain_failure(run_id, reason)
+      end
     end
+
+    :ok
+  rescue
+    error -> log_usage_drain_failure(run_id, error)
+  catch
+    :exit, why -> log_usage_drain_failure(run_id, {:exit, why})
   end
 
   defp settle_cancelled_turn_usage(_session), do: :ok
+
+  defp log_usage_drain_failure(run_id, reason) do
+    Logger.warning("[Orchestrator] failed to settle stopped-turn usage",
+      run_id: run_id,
+      reason: inspect(reason)
+    )
+
+    :ok
+  end
 
   defp cleanup_adapter_session(nil, _reason), do: :ok
 
@@ -887,76 +1031,172 @@ defmodule Cympho.Orchestrator do
   end
 
   defp finalize_active_run_on_shutdown(%__MODULE__{run_id: nil} = session, reason) do
-    # No run row — still drop any remote env bound to the issue on cancel/stop.
     if cancellation_shutdown_reason?(reason) do
-      _ = cancel_issue_environment(session)
+      handle_owned_shutdown_result(session, fn -> cancel_issue_environment(session) end)
+    else
+      :ok
     end
-
-    :ok
   end
 
   defp finalize_active_run_on_shutdown(%__MODULE__{}, :normal), do: :ok
 
   defp finalize_active_run_on_shutdown(%__MODULE__{} = session, reason) do
-    with {:ok, run} <- HeartbeatEngine.get_run(session.run_id),
-         true <- active_run_status?(Map.get(run, :status)) do
-      result =
-        if cancellation_shutdown_reason?(reason) do
-          HeartbeatEngine.cancel_run(run)
-        else
-          HeartbeatEngine.fail_run(run, {:orchestrator_terminated, reason})
-        end
+    cancel? = cancellation_shutdown_reason?(reason)
 
-      case result do
-        {:ok, _updated} ->
-          :ok
+    handle_owned_shutdown_result(session, fn ->
+      case HeartbeatEngine.get_run(session.run_id) do
+        {:ok, run} ->
+          if active_run_status?(run.status) or cancel? do
+            cancel_owned_active_run(session, reason)
+          else
+            :skipped
+          end
 
-        {:error, error} ->
-          Logger.warning(
-            "[Orchestrator] failed to finalize run #{session.run_id} during shutdown: #{inspect(error)}"
-          )
-
-          # Run finalize failed; still attempt env release so stop paths cannot
-          # leak sandbox spend when provider_ref is present.
-          _ = cancel_issue_environment(session)
+        {:error, :not_found} ->
+          if cancel?, do: cancel_owned_active_run(session, reason), else: :skipped
       end
-    else
-      _ ->
-        if cancellation_shutdown_reason?(reason) do
-          _ = cancel_issue_environment(session)
-        end
+    end)
+  end
 
-        :ok
+  defp cancel_owned_active_run(%{issue: %{id: issue_id}, run_id: run_id} = session, reason)
+       when is_binary(issue_id) do
+    cancel? = cancellation_shutdown_reason?(reason)
+
+    Cympho.Repo.transaction(fn ->
+      case Cympho.Repo.one(from(i in Issue, where: i.id == ^issue_id, lock: "FOR UPDATE")) do
+        nil ->
+          # A deleted task has no checkout or workspace left to guard; its run still has to end.
+          run =
+            Cympho.Repo.one(
+              from(r in HeartbeatEngine.Run, where: r.id == ^run_id, lock: "FOR UPDATE")
+            )
+
+          cond do
+            is_nil(run) or not active_run_status?(run.status) -> :skipped
+            cancel? -> HeartbeatEngine.cancel_run(run)
+            true -> HeartbeatEngine.fail_run(run, {:orchestrator_terminated, reason})
+          end
+
+        %Issue{} = current ->
+          run =
+            Cympho.Repo.one(
+              from(r in HeartbeatEngine.Run, where: r.id == ^run_id, lock: "FOR UPDATE")
+            )
+
+          cond do
+            run && active_run_status?(run.status) ->
+              with :ok <- release_locked(current, session) do
+                if cancel? do
+                  HeartbeatEngine.cancel_run(run)
+                else
+                  HeartbeatEngine.fail_run(run, {:orchestrator_terminated, reason})
+                end
+              end
+
+            cancel? ->
+              release_locked(current, session)
+
+            true ->
+              :skipped
+          end
+      end
+    end)
+  end
+
+  defp cancel_owned_active_run(_session, _reason), do: :skipped
+
+  defp handle_owned_shutdown_result(session, cleanup) do
+    case cleanup.() do
+      {:ok, {:ok, _run}} -> :ok
+      {:ok, :ok} -> :ok
+      {:ok, :skipped} -> :skipped
+      :skipped -> :skipped
+      {:ok, {:error, why}} -> log_owned_shutdown_failure(session, why)
+      {:error, why} -> log_owned_shutdown_failure(session, why)
     end
   rescue
-    error ->
-      Logger.warning(
-        "[Orchestrator] failed to finalize run #{session.run_id} during shutdown: #{Exception.message(error)}"
-      )
+    error -> log_owned_shutdown_failure(session, Exception.message(error))
+  catch
+    kind, why -> log_owned_shutdown_failure(session, {kind, why})
   end
 
-  defp cancel_issue_environment(%__MODULE__{issue: issue}) when not is_nil(issue) do
-    issue_id = Map.get(issue, :id)
+  defp log_owned_shutdown_failure(session, why) do
+    Logger.warning("shutdown cleanup incomplete",
+      component: "orchestrator",
+      company_id: Map.get(session.issue, :company_id),
+      issue_id: Map.get(session.issue, :id),
+      agent_id: session.agent_id,
+      run_id: session.run_id,
+      reason: inspect(why)
+    )
 
-    try do
-      Cympho.Workspaces.cancel_and_release_for_issue(issue, %{
-        reason: "orchestrator_shutdown",
-        company_id: Map.get(issue, :company_id)
-      })
-    rescue
-      error ->
-        Logger.warning(
-          "[Orchestrator] environment cancel/release failed during shutdown",
-          component: "orchestrator",
-          issue_id: issue_id,
-          error: Exception.message(error)
-        )
+    {:error, why}
+  end
 
-        :ok
+  defp cancel_issue_environment(%__MODULE__{issue: %{id: issue_id}} = session)
+       when is_binary(issue_id) do
+    Cympho.Repo.transaction(fn ->
+      case Cympho.Repo.one(from(i in Issue, where: i.id == ^issue_id, lock: "FOR UPDATE")) do
+        %Issue{} = current -> release_locked(current, session)
+        nil -> :skipped
+      end
+    end)
+  end
+
+  defp cancel_issue_environment(_session), do: :skipped
+
+  defp release_locked(current, session) do
+    cond do
+      not session_owns_issue_environment?(current, session.issue, session) ->
+        :skipped
+
+      not shutdown_execution_stopped?(current.id) ->
+        {:error, :cleanup_pending}
+
+      true ->
+        Cympho.Workspaces.cancel_and_release_for_issue(current, %{
+          reason: "orchestrator_shutdown",
+          company_id: current.company_id
+        })
     end
   end
 
-  defp cancel_issue_environment(_session), do: :ok
+  defp shutdown_execution_stopped?(issue_id) do
+    controller = whereis(issue_id)
+    other_controller? = is_pid(controller) and controller != self() and Process.alive?(controller)
+
+    not other_controller? and Cympho.AdapterSessions.owners_for_issue(issue_id) == {:ok, []}
+  end
+
+  defp session_owns_issue_environment?(%Issue{} = current, snapshot, %__MODULE__{} = session) do
+    same_company? =
+      is_binary(current.company_id) and current.company_id == Map.get(snapshot, :company_id)
+
+    same_agent? = is_binary(session.agent_id) and current.assignee_id == session.agent_id
+
+    same_company? and same_agent? and
+      current.execution_workspace_id == Map.get(snapshot, :execution_workspace_id) and
+      execution_ownership_matches?(current, snapshot, session.run_id)
+  end
+
+  defp execution_ownership_matches?(%Issue{} = current, _snapshot, run_id)
+       when is_binary(run_id) do
+    current.checkout_run_id == run_id
+  end
+
+  defp execution_ownership_matches?(%Issue{} = current, snapshot, nil) do
+    snapshot_checked_out_at = Map.get(snapshot, :checked_out_at)
+    snapshot_lock_version = Map.get(snapshot, :lock_version)
+
+    is_nil(current.checkout_run_id) and
+      not is_nil(current.checked_out_at) and
+      match?(%DateTime{}, snapshot_checked_out_at) and
+      DateTime.compare(current.checked_out_at, snapshot_checked_out_at) == :eq and
+      is_integer(snapshot_lock_version) and
+      current.lock_version == snapshot_lock_version
+  end
+
+  defp execution_ownership_matches?(_current, _snapshot, _other), do: false
 
   defp active_run_status?(status), do: status in ["pending", "queued", "running"]
 
@@ -1455,22 +1695,48 @@ defmodule Cympho.Orchestrator do
     end
   end
 
-  defp pause_agent_for_provider_limit(agent_id, %Issue{} = issue, reason) do
+  defp pause_agent_for_provider_limit(agent_id, %Issue{} = issue, reason, opts \\ []) do
+    # The queued work remains available if the agent is resumed.
+    keep_queue? =
+      Keyword.get_lazy(opts, :keep_queue?, fn -> goal_run_running?(issue.company_id) end)
+
     reason_text =
-      "Provider circuit breaker paused this agent after #{provider_limit_label(reason)}. Fix credentials, quota, or fallback profiles, then resume the agent."
+      if keep_queue? do
+        "Provider circuit breaker paused this agent after #{provider_limit_label(reason)}. " <>
+          "The hands-off run resumes this agent automatically; check credentials, quota or " <>
+          "fallback profiles if it keeps happening."
+      else
+        "Provider circuit breaker paused this agent after #{provider_limit_label(reason)}. " <>
+          "Fix credentials, quota, or fallback profiles, then resume the agent."
+      end
 
-    {:ok, cancelled_wakes} = Cympho.Wakes.cancel_agent_wakes(agent_id, reason_text)
+    comment_body =
+      if keep_queue? do
+        "Provider circuit breaker paused this agent and kept its queue and wakes for the " <>
+          "hands-off run. #{reason_text}"
+      else
+        {:ok, cancelled_wakes} = Cympho.Wakes.cancel_agent_wakes(agent_id, reason_text)
 
-    case Agents.pause_agent(agent_id, reason_text) do
-      {:ok, _agent} ->
-        create_system_comment(
-          issue,
-          "Provider circuit breaker paused this agent and cancelled #{cancelled_wakes} queued #{pluralize(cancelled_wakes, "wake")} for this agent. #{reason_text}"
-        )
+        "Provider circuit breaker paused this agent and cancelled #{cancelled_wakes} queued " <>
+          "#{pluralize(cancelled_wakes, "wake")} for this agent. #{reason_text}"
+      end
+
+    case Agents.pause_agent(agent_id, reason_text, rehome?: not keep_queue?) do
+      {:ok, %{pause_reason: ^reason_text}} ->
+        create_system_comment(issue, comment_body)
+
+      # A budget hard stop already holds the agent and stands (`Agents.pause_agent/3`):
+      # this breaker paused nothing, so it announces nothing.
+      {:ok, _budget_stop_stands} ->
+        :ok
 
       {:error, error} ->
-        Logger.warning(
-          "[Orchestrator] Failed to pause agent #{agent_id} after provider circuit breaker trip: #{inspect(error)}"
+        Logger.warning("[Orchestrator] Failed to pause agent after provider circuit breaker trip",
+          component: "orchestrator",
+          company_id: issue.company_id,
+          issue_id: issue.id,
+          agent_id: agent_id,
+          reason: inspect(error)
         )
 
         set_agent_error(agent_id)
@@ -1483,6 +1749,13 @@ defmodule Cympho.Orchestrator do
     do: "provider rate limiting"
 
   defp provider_limit_label({:http_error, 429, _detail}), do: "provider rate limiting"
+
+  defp provider_limit_label({:provider_failure, :provider_unavailable, _detail}),
+    do: "a provider outage"
+
+  defp provider_limit_label({:http_error, status, _detail})
+       when status in [500, 502, 503, 504, 529],
+       do: "a provider outage"
 
   defp provider_limit_label(_reason), do: "provider limit failure"
 
@@ -1573,14 +1846,43 @@ defmodule Cympho.Orchestrator do
     {:stop, :normal, session}
   end
 
+  # Global change 4: overflow of the attempted profile (including a fallback) parks an owned
+  # task. It does not mean the primary profile would exceed the budget on the next poll.
   defp stop_before_adapter_dispatch(
          %__MODULE__{} = session,
          {:prompt_input_budget_exceeded, details}
        ) do
-    create_system_comment(
-      session.issue,
-      "Runtime start aborted: Protected prompt content (#{details.required_bytes} bytes) exceeds the configured input budget (#{details.budget_bytes} bytes) by #{details.excess_bytes} bytes."
-    )
+    with {:ok, latest} <- Issues.get_issue(session.issue.id),
+         true <- session_owns_exact_checkout?(latest, session) || {:error, :ownership_changed},
+         {:ok, blocked} <-
+           Issues.update_issue(latest, %{
+             status: :blocked,
+             assignee_id: nil,
+             checkout_run_id: nil,
+             checked_out_at: nil
+           }) do
+      create_system_comment(
+        blocked,
+        "Runtime start aborted: Protected prompt content (#{details.required_bytes} bytes) " <>
+          "exceeds the configured input budget (#{details.budget_bytes} bytes) " <>
+          "by #{details.excess_bytes} bytes. Task blocked so it is not retried on every poll. " <>
+          "Shorten its description or its latest review feedback, or raise the input budget, " <>
+          "then move it back to todo."
+      )
+
+      _ =
+        Cympho.Wakes.cancel_issue_wakes(blocked.id, "Prompt input budget exceeded; task blocked")
+    else
+      {:error, reason} ->
+        Logger.info("Skipped over-budget task block",
+          component: "orchestrator",
+          company_id: session.issue.company_id,
+          issue_id: session.issue.id,
+          agent_id: session.agent_id,
+          run_id: session.run_id,
+          reason: inspect(reason)
+        )
+    end
 
     set_agent_idle(session.agent_id)
     {:stop, :normal, session}
@@ -1844,18 +2146,36 @@ defmodule Cympho.Orchestrator do
           # preserving assignee so the agent can self-correct on the next wake.
           set_agent_idle(agent_id)
 
+        {:tripped, failure_count, :kept} ->
+          park_issue_for_repeated_contract_failure(issue, agent_id, failure_count, reason)
+          # The parked task leaves this agent; its own wakes on it would never be read.
+          consume_pending_wakes(agent_id, issue.id)
+
+          create_system_comment(
+            issue,
+            "No-progress circuit breaker paused this agent after #{failure_count} consecutive " <>
+              "no-progress turns and kept its queue and wakes for the hands-off run. " <>
+              "The agent kept producing non-resolving work; fix its instructions, runtime " <>
+              "profile, or model choice, then resume it."
+          )
+
         {:tripped, failure_count, cancelled_wakes} ->
           park_issue_for_repeated_contract_failure(issue, agent_id, failure_count, reason)
 
           create_system_comment(
             issue,
-            "No-progress circuit breaker paused this agent after #{failure_count} consecutive action-contract failures and cancelled #{cancelled_wakes} queued #{pluralize(cancelled_wakes, "wake")}. The agent kept producing non-resolving work; fix its instructions, runtime profile, or model choice, then resume it."
+            "No-progress circuit breaker paused this agent after #{failure_count} consecutive " <>
+              "no-progress turns and cancelled #{cancelled_wakes} queued " <>
+              "#{pluralize(cancelled_wakes, "wake")}. The agent kept producing non-resolving " <>
+              "work; fix its instructions, runtime profile, or model choice, then resume it."
           )
 
         {:failed_to_trip, failure_count} ->
           create_system_comment(
             issue,
-            "No-progress circuit breaker reached #{failure_count} consecutive action-contract failures, but Cympho could not pause the agent automatically. The agent was left in error state for operator repair."
+            "No-progress circuit breaker reached #{failure_count} consecutive no-progress " <>
+              "turns, but Cympho could not pause the agent automatically. The agent was left " <>
+              "in error state for operator repair."
           )
       end
     else
@@ -1894,21 +2214,32 @@ defmodule Cympho.Orchestrator do
 
   defp pause_agent_for_no_progress_circuit_breaker(agent_id, failure_count) do
     reason =
-      "No-progress circuit breaker paused this agent after #{failure_count} consecutive action-contract failures. Fix its instructions, runtime profile, or model choice, then resume the agent."
+      "No-progress circuit breaker paused this agent after #{failure_count} consecutive " <>
+        "no-progress turns. Fix its instructions, runtime profile, or model choice, then " <>
+        "resume the agent."
 
-    cancelled_wakes =
-      case Cympho.Wakes.cancel_agent_wakes(agent_id, reason) do
-        {:ok, count} -> count
+    keep_queue? = goal_run_running_for_agent?(agent_id)
+
+    wake_outcome =
+      if keep_queue? do
+        :kept
+      else
+        case Cympho.Wakes.cancel_agent_wakes(agent_id, reason) do
+          {:ok, count} -> count
+        end
       end
 
-    case Agents.pause_agent(agent_id, reason) do
+    case Agents.pause_agent(agent_id, reason, rehome?: not keep_queue?) do
       {:ok, _agent} ->
         reset_no_progress_failure(agent_id)
-        {:ok, cancelled_wakes}
+        {:ok, wake_outcome}
 
       {:error, error} ->
         Logger.warning(
-          "[Orchestrator] Failed to pause agent #{agent_id} after no-progress circuit breaker trip: #{inspect(error)}"
+          "[Orchestrator] Failed to pause agent after no-progress circuit breaker trip",
+          component: "orchestrator",
+          agent_id: agent_id,
+          reason: inspect(error)
         )
 
         set_agent_error(agent_id)
@@ -1947,22 +2278,175 @@ defmodule Cympho.Orchestrator do
 
   defp pause_agent_for_adapter_circuit_breaker(agent_id, failure_count) do
     reason =
-      "Adapter circuit breaker paused this agent after #{failure_count} consecutive adapter resolution failures. Fix the runtime/provider configuration, then resume the agent."
+      "Adapter circuit breaker paused this agent after #{failure_count} consecutive adapter " <>
+        "resolution failures. Fix the runtime/provider configuration, then resume the agent."
 
-    case Agents.pause_agent(agent_id, reason) do
+    keep_queue? = goal_run_running_for_agent?(agent_id)
+
+    case Agents.pause_agent(agent_id, reason, rehome?: not keep_queue?) do
       {:ok, _agent} ->
         reset_adapter_failure(agent_id)
         :ok
 
       {:error, error} ->
-        Logger.warning(
-          "[Orchestrator] Failed to pause agent #{agent_id} after adapter circuit breaker trip: #{inspect(error)}"
+        Logger.warning("[Orchestrator] Failed to pause agent after adapter circuit breaker trip",
+          component: "orchestrator",
+          agent_id: agent_id,
+          reason: inspect(error)
         )
 
         set_agent_error(agent_id)
         :error
     end
   end
+
+  # Hands-off goal runs (spec 5.7). These read the company's running run; a
+  # company with no run takes none of the run paths.
+  defp goal_run_running?(company_id) when is_binary(company_id),
+    do: not is_nil(Cympho.GoalRuns.running_run(company_id))
+
+  defp goal_run_running?(_company_id), do: false
+
+  defp goal_run_running_for_agent?(agent_id) do
+    case safe_get_agent(agent_id) do
+      {:ok, %{company_id: company_id}} -> goal_run_running?(company_id)
+      _ -> false
+    end
+  end
+
+  defp goal_run_task?(%Issue{goal_id: goal_id, company_id: company_id})
+       when is_binary(goal_id) and is_binary(company_id) do
+    match?(%{goal_id: ^goal_id}, Cympho.GoalRuns.running_run(company_id))
+  end
+
+  defp goal_run_task?(_issue), do: false
+
+  # The caller checked ownership. fail_run/3 normally did the only release needed.
+  defp goal_run_release_for_provider(%Issue{
+         status: :todo,
+         checkout_run_id: nil,
+         checked_out_at: nil
+       }),
+       do: :ok
+
+  # CAS checkout clear only (D8): sets todo, clears checkout, keeps assignee,
+  # and refuses to clobber a raced ownership change on conflict.
+  defp goal_run_release_for_provider(%Issue{} = latest) do
+    case Issues.clear_checkout_lock(latest, :todo) do
+      {:ok, _issue} ->
+        :ok
+
+      {:error, error} ->
+        Logger.warning("[Orchestrator] could not release goal task after provider failure",
+          issue_id: latest.id,
+          company_id: latest.company_id,
+          component: "goal_runs",
+          error: inspect(error)
+        )
+    end
+  end
+
+  # Only block the observed goal's task, still owned at the issue lock.
+  defp goal_run_block_if_owned(%__MODULE__{} = session, %Issue{} = latest, block_reason) do
+    issue_id = latest.id
+
+    result =
+      Cympho.Repo.transaction(fn ->
+        query = from(i in Issue, where: i.id == ^issue_id, lock: "FOR UPDATE")
+
+        case Cympho.Repo.one(query) do
+          %Issue{} = current ->
+            cond do
+              not session_owns_exact_checkout?(current, session) ->
+                {:skipped, current}
+
+              current.goal_id != latest.goal_id ->
+                {:release, current}
+
+              true ->
+                case Issues.update_issue(current, %{
+                       status: :blocked,
+                       assignee_id: nil,
+                       checkout_run_id: nil,
+                       checked_out_at: nil
+                     }) do
+                  {:ok, blocked} -> {:blocked, blocked}
+                  {:error, reason} -> Cympho.Repo.rollback(reason)
+                end
+            end
+
+          nil ->
+            :not_found
+        end
+      end)
+
+    case result do
+      {:ok, {:blocked, blocked}} ->
+        create_system_comment(blocked, block_reason)
+
+      {:ok, {:release, current}} ->
+        {:release, current}
+
+      {:ok, {:skipped, current}} ->
+        _ = maybe_clear_session_owned_checkout(session, current)
+
+        Logger.info(
+          "[Orchestrator] finish_retriable_no_work_session skipped block — " <>
+            "ownership already moved",
+          issue_id: issue_id,
+          agent_id: session.agent_id,
+          current_assignee_id: current.assignee_id,
+          current_status: current.status,
+          checkout_run_id: current.checkout_run_id,
+          company_id: current.company_id,
+          component: "goal_runs"
+        )
+
+      {:ok, :not_found} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "[Orchestrator] Failed to block goal task",
+          issue_id: issue_id,
+          agent_id: session.agent_id,
+          company_id: session.issue.company_id,
+          component: "goal_runs",
+          reason: inspect(reason)
+        )
+
+        :ok
+    end
+  end
+
+  # The task's newest agent runs all failed, none a provider failure (those
+  # wait out the provider instead, Task 5.9).
+  defp goal_run_failed_streak?(issue_id) do
+    runs =
+      from(r in HeartbeatEngine.Run,
+        where: r.issue_id == ^issue_id,
+        order_by: [
+          desc_nulls_last: r.creation_ordinal,
+          desc: r.inserted_at,
+          desc_nulls_last: r.started_at,
+          desc_nulls_last: r.completed_at,
+          desc: r.id
+        ],
+        limit: @goal_run_failed_runs_to_block,
+        select: {r.status, r.run_metadata}
+      )
+      |> Cympho.Repo.all()
+
+    length(runs) == @goal_run_failed_runs_to_block and
+      Enum.all?(runs, fn {status, metadata} ->
+        status == "failed" and not goal_run_provider_category?(metadata)
+      end)
+  end
+
+  defp goal_run_provider_category?(%{"adapter_error" => %{"category" => category}}),
+    do: category in ~w(quota_exceeded rate_limited provider_unavailable)
+
+  defp goal_run_provider_category?(_metadata), do: false
 
   defp start_engine_run(%__MODULE__{run_id: nil}, _resolved_metadata), do: :ok
 
@@ -2322,11 +2806,27 @@ defmodule Cympho.Orchestrator do
           # Comment-only / non-resolving batches are retriable contract failures.
           # Do not force-park or clear assignee — only N consecutive failures
           # (or a true block_issue wait) park with a structured blocker_packet.
-          create_system_comment(
-            issue,
-            "Agent actions did not resolve the current issue. Emit a resolving action: handoff, block_issue, submit_review, approve_issue, or swarm_worker_complete. " <>
-              "Assignment is kept so you can self-correct on the next turn."
-          )
+          empty_run_seed? =
+            Enum.any?(result.results, &match?(%{type: "seed_mission_issues", run_seed: true}, &1))
+
+          unless empty_run_seed? do
+            run =
+              if result.issue.work_mode == :standard,
+                do: Cympho.GoalRuns.running_run(issue.company_id)
+
+            instruction =
+              if run && is_binary(run.planning_issue_id) && run.planning_issue_id == issue.id do
+                "End the turn with `seed_mission_issues` or `complete_goal`."
+              else
+                "Emit a resolving action: handoff, block_issue, submit_review, approve_issue, or swarm_worker_complete."
+              end
+
+            create_system_comment(
+              issue,
+              "Agent actions did not resolve the current issue. #{instruction} " <>
+                "Assignment is kept so you can self-correct on the next turn."
+            )
+          end
 
           {:error, :unresolved_current_issue}
         else
@@ -2361,28 +2861,39 @@ defmodule Cympho.Orchestrator do
   defp park_issue_for_repeated_contract_failure(issue, agent_id, failure_count, reason) do
     now = DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
 
+    attempted_fix =
+      if match?({:result_error, _}, reason) do
+        "See the turn output or the adapter error comment for the latest failed turn."
+      else
+        "Server rejection comments listed the contract repair; agent did not self-correct in time."
+      end
+
     packet = %{
       "schema" => "cympho.blocker_packet.v1",
       "kind" => "other",
       "reason" =>
-        "Paused after #{failure_count} consecutive action-contract failures: #{inspect(reason)}",
+        "Paused after #{failure_count} consecutive no-progress turns: #{inspect(reason)}",
       "cause" =>
         "Agent produced #{failure_count} consecutive non-resolving or contract-invalid turns.",
-      "attempted_fix" =>
-        "Server rejection comments listed the contract repair; agent did not self-correct in time.",
+      "attempted_fix" => attempted_fix,
       "needs" =>
-        "Operator repair of agent instructions, runtime profile, or model choice; then resume the agent.",
+        "Operator repair of agent instructions, runtime profile, or model choice; " <>
+          "then resume the agent.",
       "current_state" =>
         "Agent paused by no-progress circuit breaker; issue parked for owner recovery.",
       "next_decision" =>
         "Fix the agent, resume it, and re-dispatch this issue — or reassign ownership.",
       "restart_packet" =>
-        "After resume, re-read the latest system rejection comments and emit a valid resolving action.",
+        "After resume, re-read the latest system rejection comments " <>
+          "and emit a valid resolving action.",
       "blocked_by_agent_id" => agent_id,
       "blocked_at" => now
     }
 
     case Issues.get_issue(issue.id) do
+      {:ok, latest} when latest.status in [:done, :cancelled] ->
+        :ok
+
       {:ok, latest} ->
         monitor =
           (latest.monitor_state || %{})
@@ -2552,7 +3063,7 @@ defmodule Cympho.Orchestrator do
 
   defp create_agent_comment(issue, agent_id, body) do
     case Comments.create_comment(%{
-           body: body,
+           body: Comments.cut_stored_body(body),
            author_type: "agent",
            author_id: agent_id,
            issue_id: issue.id

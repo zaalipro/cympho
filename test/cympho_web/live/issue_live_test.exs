@@ -120,6 +120,34 @@ defmodule CymphoWeb.IssueLiveTest do
       assert html =~ issue.title
     end
 
+    @tag membership_role: "admin"
+    test "deleting a hands-off run's planning task shows why it stays listed", %{
+      current_company: company,
+      issue: ordinary
+    } do
+      {:ok, goal} = create_goal(%{title: "A hands-off mission"})
+
+      {:ok, planning} =
+        create_issue(%{title: "Plan the mission", goal_id: goal.id, status: :todo})
+
+      Cympho.GoalRunsFixtures.goal_run!(company, goal, %{planning_issue_id: planning.id})
+      {:ok, view, _html} = live(conn(), "/issues?density=detailed")
+
+      delete = fn issue ->
+        view
+        |> element("[phx-click='delete_issue'][phx-value-id='#{issue.id}']")
+        |> render_click()
+      end
+
+      message = "This planning task belongs to a hands-off run and cannot be deleted."
+      delete.(planning)
+      assert has_element?(view, ".flash-line [role='alert']", message)
+      assert has_element?(view, "a[href='/issues/#{planning.id}']", planning.title)
+      refute delete.(ordinary) =~ ordinary.title
+      assert Repo.reload(planning)
+      refute Repo.reload(ordinary)
+    end
+
     test "renders the accessible task view switch with list selected" do
       {:ok, _view, html} = live(conn(), "/issues")
       document = Floki.parse_document!(html)

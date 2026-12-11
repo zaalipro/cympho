@@ -209,6 +209,12 @@ defmodule Cympho.Oversight.Patrol do
   # Union of time-threshold stuck issues and immediate dead-assignee issues.
   # Deduped by issue id so a dead assignee who is also past the staleness
   # window is only handled once.
+  #
+  # Under a running hands-off run, an assignee that auto-resume will lift is
+  # waiting (even past timed staleness thresholds such as a 4-hour provider
+  # wait), so both timed and dead-assignee candidates are filtered before this
+  # sweep can add a new stall wake. Existing queued or running wakes are not
+  # cancelled (spec 5.7, D18).
   defp list_patrol_stuck_issues(company_id, opts) do
     timed = Issues.list_stuck_issues(company_id, opts)
     dead = list_dead_assignee_issues(company_id)
@@ -216,7 +222,39 @@ defmodule Cympho.Oversight.Patrol do
     timed
     |> Enum.concat(dead)
     |> Enum.uniq_by(& &1.id)
+    |> skip_patrol_for_auto_resume(company_id)
   end
+
+  defp skip_patrol_for_auto_resume(issues, company_id) do
+    assignee_ids =
+      issues
+      |> Enum.map(& &1.assignee_id)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    if assignee_ids == [] do
+      issues
+    else
+      case Cympho.GoalRuns.running_run(company_id) do
+        nil ->
+          issues
+
+        run ->
+          now = DateTime.utc_now()
+
+          resumable_ids =
+            from(a in Agent, where: a.id in ^assignee_ids and a.company_id == ^run.company_id)
+            |> Repo.all()
+            |> Enum.filter(&(not is_nil(Cympho.GoalRuns.next_resume_at(run, &1, now))))
+            |> MapSet.new(& &1.id)
+
+          Enum.reject(issues, &auto_resume_pending?(&1, resumable_ids))
+      end
+    end
+  end
+
+  defp auto_resume_pending?(issue, resumable_ids),
+    do: MapSet.member?(resumable_ids, issue.assignee_id)
 
   # Non-terminal issues whose assignee is paused or terminated are stuck
   # *now* — no wall-clock wait. Live runs are ignored: a paused agent cannot

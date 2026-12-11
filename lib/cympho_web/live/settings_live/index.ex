@@ -5,14 +5,16 @@ defmodule CymphoWeb.SettingsLive.Index do
   alias Cympho.Notifications
   alias Cympho.Notifications.Dispatcher
 
-  # The five alert events of "Tell me when…" (B6), numbered 1–5 in this order
-  # wherever they are shown (the Company page's chooser and summary, this matrix).
+  # The six alert events of "Tell me when…" (B6 and hands-off runs), numbered
+  # 1–6 in this order wherever they are shown (the Company page's chooser and
+  # summary, this matrix).
   @alert_events [
     {"agent_question", "An agent asks me something"},
     {"human_approval_required", "An approval is waiting"},
     {"review_ready", "Work is ready for my review"},
     {"work_stopped", "Work stopped: a run failed or an agent was paused"},
-    {"spend_threshold", "Spending reaches 80% or 100% of the limit"}
+    {"spend_threshold", "Spending reaches 80% or 100% of the limit"},
+    {"goal_run_ended", "A hands-off run ends or nears a limit"}
   ]
 
   def alert_events, do: @alert_events

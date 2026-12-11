@@ -17,6 +17,7 @@ defmodule Cympho.HeartbeatEngine do
   alias Cympho.Adapters.Error, as: AdapterError
   alias Cympho.Budgets.Budget
   alias Cympho.Finances.{Pricing, TokenUsage}
+  alias Cympho.Goals.Goal
   alias Cympho.HeartbeatEngine.Run
   alias Cympho.Recovery.Fingerprint
   alias Cympho.{Agents, Finances, Issues, Workspace, Workspaces}
@@ -109,17 +110,24 @@ defmodule Cympho.HeartbeatEngine do
       when status in @active_run_statuses do
     run
     |> finalize_terminal_run(@active_run_statuses, fn current ->
-      attrs =
+      failure_attrs =
         AdapterError.run_attrs(error_reason, current.run_metadata || %{},
           adapter: current.adapter,
           detail: current.log_excerpt
         )
         |> Map.take([:error_reason, :log_excerpt, :run_metadata])
-        |> Map.merge(
-          Map.take(usage_attrs, [:input_tokens, :output_tokens, :cost_usd, :cached_input_tokens])
-        )
 
-      Run.fail_changeset(current, settle_usage(attrs, current))
+      usage =
+        Map.take(usage_attrs, [:input_tokens, :output_tokens, :cost_usd, :cached_input_tokens])
+
+      attrs =
+        if usage_reported?(usage) do
+          settle_usage(Map.merge(failure_attrs, usage), current)
+        else
+          failure_attrs
+        end
+
+      Run.fail_changeset(current, attrs)
     end)
     |> tap_ok(fn updated ->
       release_terminal_run_checkout(updated)
@@ -158,9 +166,20 @@ defmodule Cympho.HeartbeatEngine do
   """
   @spec record_late_usage(Run.t(), map()) :: {:ok, Run.t()} | {:error, term()}
   def record_late_usage(%Run{} = run, usage_attrs) do
+    record_reported_usage(run, usage_attrs, @terminal_run_statuses)
+  end
+
+  @doc false
+  @spec record_stopped_turn_usage(Run.t(), map()) :: {:ok, Run.t()} | {:error, term()}
+  def record_stopped_turn_usage(%Run{} = run, usage_attrs) do
+    statuses = Enum.uniq(@terminal_run_statuses ++ @active_run_statuses)
+    record_reported_usage(run, usage_attrs, statuses)
+  end
+
+  defp record_reported_usage(run, usage_attrs, expected_statuses) do
     if usage_reported?(usage_attrs) do
       run
-      |> finalize_run_only(@terminal_run_statuses, fn current ->
+      |> finalize_run_only(expected_statuses, fn current ->
         settled = current |> merge_reported_usage(usage_attrs) |> settle_usage(current)
 
         change(
@@ -662,6 +681,31 @@ defmodule Cympho.HeartbeatEngine do
     company_id
     |> runs_since_query(since)
     |> select([r], count(r.id))
+    |> Repo.one()
+  end
+
+  @doc """
+  How many agent runs on the goal's tasks started at or after `since`, any
+  status. A run that never started (`started_at` nil) does not count. This is
+  "Most runs" of a hands-off goal run; `count_runs_since/2` counts the whole
+  company and is not used for it. Joins `Goal` so runs or tasks from another
+  company can never be counted through a historical cross-company link.
+  """
+  @spec count_goal_runs_since(String.t(), DateTime.t()) :: non_neg_integer()
+  def count_goal_runs_since(goal_id, %DateTime{} = since) when is_binary(goal_id) do
+    from(r in Run,
+      join: i in Issue,
+      on: i.id == r.issue_id,
+      join: g in Goal,
+      on: g.id == i.goal_id,
+      where:
+        g.id == ^goal_id and
+          i.company_id == g.company_id and
+          r.company_id == g.company_id and
+          not is_nil(r.started_at) and
+          r.started_at >= ^since,
+      select: count(r.id)
+    )
     |> Repo.one()
   end
 
@@ -1584,7 +1628,7 @@ defmodule Cympho.HeartbeatEngine do
         :ok
 
       {:error, reason} ->
-        Logger.error("HeartbeatEngine: failed to persist runtime usage; watchdog will retry",
+        Logger.error("HeartbeatEngine: ledger write failed; only terminal runs are reconciled",
           run_id: run.id,
           company_id: run.company_id,
           error: inspect(reason)
@@ -1594,7 +1638,7 @@ defmodule Cympho.HeartbeatEngine do
     :ok
   rescue
     error ->
-      Logger.error("HeartbeatEngine: runtime usage persistence raised; watchdog will retry",
+      Logger.error("HeartbeatEngine: ledger write raised; only terminal runs are reconciled",
         run_id: run.id,
         company_id: run.company_id,
         error: inspect(error)

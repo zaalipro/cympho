@@ -19,6 +19,7 @@ defmodule Cympho.Workspaces do
   alias Cympho.Workspaces.EnvironmentProbe
   alias Cympho.Workspaces.ExecutionWorkspacePolicy
   alias Cympho.Workspaces.EnvironmentDrivers
+  alias Cympho.Workspaces.EnvironmentConfig
   alias Cympho.Issues.Issue
 
   @stale_execution_after_seconds 4 * 60 * 60
@@ -449,12 +450,29 @@ defmodule Cympho.Workspaces do
 
           {:error, :company_mismatch}
         else
-          cancel_and_release_environment(
-            ew,
+          release_opts =
             opts
             |> Map.put(:company_id, issue.company_id || ew.company_id)
             |> Map.put_new(:issue_id, issue.id)
-          )
+
+          settings_result =
+            if present_ref(ew.provider_ref) do
+              EnvironmentConfig.resolve(ew.provider_type, ew.company_id, ew.metadata)
+            else
+              {:ok, %{}}
+            end
+
+          case settings_result do
+            {:ok, settings} ->
+              cancel_and_release_environment(ew, Map.merge(settings, release_opts))
+
+            {:error, :unknown_provider} ->
+              # The release path logs the unknown-provider warning and returns this error.
+              cancel_and_release_environment(ew, release_opts)
+
+            {:error, _reason} = error ->
+              error
+          end
         end
 
       :none ->

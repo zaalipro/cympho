@@ -15,6 +15,8 @@ defmodule Cympho.OwnerAttention do
   alias Cympho.BoardApprovals
   alias Cympho.Budgets
   alias Cympho.Finances.BudgetIncident
+  alias Cympho.GoalRuns
+  alias Cympho.GoalRuns.GoalRun
   alias Cympho.HeartbeatEngine.Run
   alias Cympho.Issues
   alias Cympho.Issues.Issue
@@ -89,20 +91,29 @@ defmodule Cympho.OwnerAttention do
 
   def maybe_notify_human_action_membership(_previous, _current), do: :ok
 
-  @doc "Returns unresolved owner-attention items, highest severity and newest first."
+  @doc """
+  Returns unresolved owner-attention items, highest severity and newest first by default.
+  Pass `order: :owner` to take the top items in Next-step / Needs-you order
+  before `limit`; non-goal-met ended runs rank ahead of ordinary problems.
+  """
   def list_items(company_id, user, opts \\ [])
 
   def list_items(company_id, user, opts) when is_binary(company_id) do
     agent_id = Keyword.get(opts, :agent_id)
     limit = opts |> Keyword.get(:limit, @default_limit) |> normalize_limit()
+    order = Keyword.get(opts, :order, :severity)
 
     company_id
     |> membership_items(user, agent_id)
+    |> apply_order(order)
     |> Enum.take(limit)
     |> hydrate(company_id, user)
   end
 
   def list_items(_company_id, _user, _opts), do: []
+
+  defp apply_order(items, :owner), do: owner_order(items)
+  defp apply_order(items, _severity), do: items
 
   @doc """
   Returns items shown in the Inbox `Needs you` / action lane.
@@ -156,6 +167,26 @@ defmodule Cympho.OwnerAttention do
   end
 
   def counts(_company_id, _user), do: %{total: 0, by_kind: empty_kind_counts(), by_agent: %{}}
+
+  @doc """
+  Number of company owner-queue items held back by the currently open hands-off
+  run (`0` when no run is open). Deduplicates before and after `run_scoped/2`
+  so multi-source issues count once and kept interactions count as zero.
+  """
+  def held_by_run_count(company_id, user) when is_binary(company_id) do
+    case GoalRuns.active_run(company_id) do
+      nil ->
+        0
+
+      run ->
+        items = non_run_source_items(company_id, user, nil)
+        before_count = items |> sort_and_deduplicate() |> length()
+        after_count = items |> run_scoped(run) |> sort_and_deduplicate() |> length()
+        max(before_count - after_count, 0)
+    end
+  end
+
+  def held_by_run_count(_company_id, _user), do: 0
 
   @doc """
   What `user` decided in the company in the last `:days` (default 7), newest
@@ -223,7 +254,14 @@ defmodule Cympho.OwnerAttention do
   defp decision_action("approval_requested_changes"), do: :sent_back
   defp decision_action("status_changed"), do: :cancelled
 
-  @doc "The owner's word for an item: `:stopped`, `:problem`, `:question`, `:review` or `:approval`."
+  @doc """
+  The owner's word for an item: `:stopped`, `:problem`, `:question`, `:review`
+  or `:approval`. An ended hands-off run is a review when its goal was met and
+  a problem otherwise; it is never `:stopped`, which Tasks and Team read as a
+  stopped company.
+  """
+  def owner_kind(%{kind: :goal_run_ended, stop_reason: :goal_met}), do: :review
+  def owner_kind(%{kind: :goal_run_ended}), do: :problem
   def owner_kind(%{kind: :budget_incident, event_type: "budget_exceeded"}), do: :stopped
   def owner_kind(%{kind: kind}) when kind in @problem_kinds, do: :problem
   def owner_kind(%{kind: :interaction}), do: :question
@@ -231,9 +269,11 @@ defmodule Cympho.OwnerAttention do
   def owner_kind(%{kind: kind}) when kind in [:approval, :board_approval], do: :approval
 
   @doc """
-  Display order for the Next step and Needs you: stopped, problems newest first,
-  then questions, reviews and approvals oldest first. `list_items/3` keeps its
-  severity order; this only reorders what a page shows.
+  Display order for the Next step and Needs you: stopped, then an ended
+  hands-off run that did not meet its goal, problems newest first, then
+  questions, reviews (a met goal among them) and approvals oldest first.
+  `list_items/3` defaults to severity order; `order: :owner` applies this order
+  before its limit. Goal-met runs remain reviews.
   """
   def owner_order(items) when is_list(items) do
     Enum.sort_by(items, fn item ->
@@ -241,12 +281,17 @@ defmodule Cympho.OwnerAttention do
       age = timestamp(Map.get(item, :inserted_at))
 
       {
-        Map.fetch!(@owner_rank, owner_kind),
+        owner_rank(item, owner_kind),
         if(owner_kind == :problem, do: -age, else: age),
         to_string(Map.get(item, :id, ""))
       }
     end)
   end
+
+  # Spec 8.5: an ended run that did not meet its goal ranks first with a
+  # stopped company, right after it, before every other problem.
+  defp owner_rank(%{kind: :goal_run_ended}, :problem), do: {0, 1}
+  defp owner_rank(_item, owner_kind), do: {Map.fetch!(@owner_rank, owner_kind), 0}
 
   defp empty_kind_counts, do: Map.new(Map.keys(@owner_rank), &{&1, 0})
 
@@ -295,6 +340,16 @@ defmodule Cympho.OwnerAttention do
   end
 
   defp source_items(company_id, user, agent_id) do
+    # An ended run belongs to no agent: a list for one agent leaves it out,
+    # as it leaves out approvals that agent did not request.
+    run_items = if is_binary(agent_id), do: [], else: goal_run_items(company_id)
+
+    items = non_run_source_items(company_id, user, agent_id)
+
+    run_items ++ run_scoped(items, GoalRuns.active_run(company_id))
+  end
+
+  defp non_run_source_items(company_id, user, agent_id) do
     human_action_items(company_id, user) ++
       review_items(company_id, agent_id) ++
       approval_items(company_id, agent_id) ++
@@ -359,8 +414,11 @@ defmodule Cympho.OwnerAttention do
   end
 
   # The full records (issue preloads, wake agent and task) of the bare
-  # human-action and review rows a list shows, in the same order. A row
-  # resolved since the membership read is dropped.
+  # human-action and review rows a list shows, in the same order, and what an
+  # ended run's Next step draws. Human-action and review rows resolved before
+  # their hydration query are dropped; ended-run membership is as of the source
+  # read, so an acknowledgement or replacement can leave the old row visible
+  # until the next refresh.
   defp hydrate(items, company_id, user) do
     issues =
       case for(%{kind: :human_action, issue_id: id} <- items, do: id) do
@@ -390,6 +448,9 @@ defmodule Cympho.OwnerAttention do
 
       %{kind: :review_queue, wake_id: id} ->
         for review <- List.wrap(reviews[id]), do: review_item(review)
+
+      %{kind: :goal_run_ended} = item ->
+        [hydrate_goal_run(item)]
 
       item ->
         [item]
@@ -637,6 +698,89 @@ defmodule Cympho.OwnerAttention do
     timed_out = if latest.status == "timed_out", do: " — timed out", else: ""
     "#{name} stopped after #{length(streak)} failed #{attempts}#{timed_out}."
   end
+
+  # Spec 8.5: "Open the report" opens the goal's run page. It shows this
+  # report only while this run is the goal's newest and unacknowledged.
+  # The item has no task or agent: Tasks, Team and Agent skip it after the
+  # list's cut, and the "for you" chips do not count it.
+  defp goal_run_items(company_id) do
+    company_id
+    |> GoalRuns.ended_unacknowledged()
+    |> Enum.filter(&match?(%{goal: %{company_id: ^company_id}}, &1))
+    |> Enum.map(fn run ->
+      attention_item(%{
+        id: "goal-run-#{run.id}",
+        dedup_key: "goal-run:#{run.id}",
+        kind: :goal_run_ended,
+        source_id: run.id,
+        run: run,
+        stop_reason: run.stop_reason,
+        target_label_text: "Owner",
+        title: GoalRun.reason_label(run.stop_reason),
+        summary: run.goal.title,
+        target_path: "/goals/#{run.goal_id}/run",
+        target_label: "Open the report",
+        severity: if(run.stop_reason == :goal_met, do: :medium, else: :critical),
+        inserted_at: run.ended_at
+      })
+    end)
+  end
+
+  # Only for runs left after the list's order and limit: the goal's spend, its
+  # open work (which completes "Goal met, 3 tasks left open") and the CEO's words.
+  defp hydrate_goal_run(%{run: run} = item) do
+    open_count = GoalRuns.task_counts(run.goal_id).open
+
+    Map.merge(item, %{
+      title: GoalRun.reason_label(run.stop_reason, open_count),
+      spent: GoalRuns.usage(run).spent,
+      open_count: open_count,
+      quote: goal_run_quote(run)
+    })
+  end
+
+  # Spec 8.4: the CEO's summary when the goal was met, else its latest update.
+  # The shared card falls back to the stop reason for nil or whitespace-only text.
+  defp goal_run_quote(%GoalRun{stop_reason: :goal_met, summary: summary}), do: summary
+
+  defp goal_run_quote(run) do
+    case GoalRuns.latest_ceo_update(run) do
+      %{body: body} -> body
+      nil -> nil
+    end
+  end
+
+  # Spec 5.5: while a hands-off run is open (running or paused, and even if
+  # checks are late) its own problems are its business: a blocked goal task, a
+  # failed run, a stalled task or a waiting review on a goal task.
+  # The queue hides a paused agent for which this open run currently has a retry estimate.
+  # A paused run also holds auto-resume. When the run resumes, automatic recovery
+  # resumes; the owner filter stays active.
+  # Ask-first and Plan-first questions pass the run filter, subject to the existing
+  # rule of one row per task. On a fresh read after the run ends, this filter no
+  # longer hides unresolved items.
+  defp run_scoped(items, nil), do: items
+
+  defp run_scoped(items, run) do
+    now = DateTime.utc_now()
+    Enum.reject(items, &run_owned?(&1, run, now))
+  end
+
+  defp run_owned?(
+         %{kind: :human_action, issue: %{status: :blocked, goal_id: goal_id}},
+         %{goal_id: goal_id},
+         _now
+       ),
+       do: true
+
+  defp run_owned?(%{kind: kind, issue: %{goal_id: goal_id}}, %{goal_id: goal_id}, _now)
+       when kind in [:failed_run, :stuck_issue, :review_queue],
+       do: true
+
+  defp run_owned?(%{kind: :agent_paused, agent: agent}, run, now),
+    do: GoalRuns.next_resume_at(run, agent, now) != nil
+
+  defp run_owned?(_item, _run, _now), do: false
 
   defp attention_item(attrs) do
     Map.merge(

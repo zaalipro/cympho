@@ -708,6 +708,26 @@ defmodule CymphoWeb.InboxLive.Index do
   # One closed Needs-you row: the object in the agent's (or the dataset's)
   # words, its kind, task, person and time, and one verb. Decisions made on
   # this page open in place (`item`); votes and approvals open their page (S7).
+  defp row_view(%{kind: :goal_run_ended} = item, _names, assigns) do
+    owner = OwnerAttention.owner_kind(item)
+    goal_title = item.run.goal.title
+
+    %{
+      tile: Map.get(@row_tiles, owner, :neutral),
+      icon: Map.fetch!(@row_icons, owner),
+      word: "Run ended",
+      title: row_title(item),
+      meta:
+        Enum.reject(
+          [{:goal_title, goal_title}, item.inserted_at && {:mono, stamp(item.inserted_at)}],
+          &(&1 in [nil, false])
+        ),
+      verb: row_verb(item),
+      patch: row_patch(item, assigns),
+      navigate: row_navigate(item)
+    }
+  end
+
   defp row_view(item, names, assigns) do
     owner = OwnerAttention.owner_kind(item)
     issue = item.issue
@@ -847,6 +867,8 @@ defmodule CymphoWeb.InboxLive.Index do
         <%= case part do %>
           <% {:mono, text} -> %>
             <span class="mono">{text}</span>
+          <% {:goal_title, text} -> %>
+            <span class="pn-wrap">{text}</span>
           <% text -> %>
             {text}
         <% end %>
@@ -1275,7 +1297,9 @@ defmodule CymphoWeb.InboxLive.Index do
 
     if is_binary(company_id) and current_user do
       opts =
-        if is_binary(agent_id) and agent_id != "all", do: [agent_id: agent_id], else: []
+        if is_binary(agent_id) and agent_id != "all",
+          do: [agent_id: agent_id, order: :owner],
+          else: [order: :owner]
 
       OwnerAttention.list_items(company_id, current_user, opts)
     else
@@ -1300,8 +1324,14 @@ defmodule CymphoWeb.InboxLive.Index do
   end
 
   defp inbox_item_label(%{kind: kind, title: title})
-       when kind in [:approval, :board_approval, :interaction, :failed_run, :budget_incident] and
-              is_binary(title),
+       when kind in [
+              :approval,
+              :board_approval,
+              :interaction,
+              :failed_run,
+              :budget_incident,
+              :goal_run_ended
+            ] and is_binary(title),
        do: title
 
   defp inbox_item_label(%{issue: %{identifier: identifier, title: title}}) do
@@ -1458,15 +1488,38 @@ defmodule CymphoWeb.InboxLive.Index do
   # new (:unread), and what's already settled (:update / :deferred).
   defp item_kind(item) do
     cond do
-      Map.get(item, :kind) == :human_action -> :human_action
-      Map.get(item, :kind) == :review_queue -> :review
-      Map.get(item, :kind) in [:approval, :board_approval, :interaction] -> :decision
-      Map.get(item, :kind) == :failed_run -> :failure
-      Map.get(item, :kind) == :budget_incident -> :spend
-      Map.get(item, :review_nudge) -> :evidence
-      item.status == "unread" -> :unread
-      item.status in ["dismissed", "archived"] -> :deferred
-      true -> :update
+      Map.get(item, :kind) == :human_action ->
+        :human_action
+
+      Map.get(item, :kind) == :review_queue ->
+        :review
+
+      Map.get(item, :kind) == :goal_run_ended and Map.get(item, :stop_reason) == :goal_met ->
+        :review
+
+      Map.get(item, :kind) == :goal_run_ended ->
+        :failure
+
+      Map.get(item, :kind) in [:approval, :board_approval, :interaction] ->
+        :decision
+
+      Map.get(item, :kind) == :failed_run ->
+        :failure
+
+      Map.get(item, :kind) == :budget_incident ->
+        :spend
+
+      Map.get(item, :review_nudge) ->
+        :evidence
+
+      item.status == "unread" ->
+        :unread
+
+      item.status in ["dismissed", "archived"] ->
+        :deferred
+
+      true ->
+        :update
     end
   end
 
@@ -1600,13 +1653,19 @@ defmodule CymphoWeb.InboxLive.Index do
 
   defp owner_decision_label(item), do: item.target_label || "Open details"
 
+  defp owner_decision_path(%{kind: :goal_run_ended, target_path: path}),
+    do: path <> "?from=/inbox"
+
+  defp owner_decision_path(item), do: item.target_path
+
   defp owner_decision_item?(item) do
     Map.get(item, :kind) in [
       :approval,
       :board_approval,
       :interaction,
       :failed_run,
-      :budget_incident
+      :budget_incident,
+      :goal_run_ended
     ]
   end
 

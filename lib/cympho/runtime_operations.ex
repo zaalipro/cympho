@@ -2545,6 +2545,11 @@ defmodule Cympho.RuntimeOperations do
 
   defp owner_resolution(comment), do: {:unknown, comment}
 
+  # A hire refused by the seat cap is not a block the owner resolves by
+  # accepting or reopening the issue.
+  defp maybe_mark_owner_resolved_block(%{action_type: "spawn_agent"} = entry, _resolutions),
+    do: entry
+
   defp maybe_mark_owner_resolved_block(
          %{outcome: :blocked, issue_id: issue_id} = entry,
          resolutions
@@ -2667,7 +2672,14 @@ defmodule Cympho.RuntimeOperations do
     action_type = metadata_value(metadata, "action_type") || "unknown"
     comment = result |> metadata_value("comment_id") |> then(&Map.get(comments_by_id, &1))
     comment_category = comment && IssueDigest.comment_category(comment)
-    outcome = ceo_outcome_type(action_type, comment_category)
+    # A hire refused by a hands-off run's seat cap is a blocked signal, not a
+    # decomposition.
+    outcome =
+      if action_type == "spawn_agent" and
+           metadata_value(result, "refused") == "agent_limit_reached",
+         do: :blocked,
+         else: ceo_outcome_type(action_type, comment_category)
+
     receipt = ceo_outcome_receipt(comment, outcome)
     issue = activity.issue
 
@@ -2992,6 +3004,9 @@ defmodule Cympho.RuntimeOperations do
 
   defp ceo_outcome_detail("spawn_agent", result, _comment, _category) do
     cond do
+      metadata_value(result, "refused") == "agent_limit_reached" ->
+        "Hire refused: every seat is filled."
+
       metadata_value(result, "pending_approval") == true ->
         "Hiring request is waiting for board approval."
 

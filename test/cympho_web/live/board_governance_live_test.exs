@@ -117,37 +117,55 @@ defmodule CymphoWeb.Live.BoardGovernanceLiveTest do
           "threshold_type" => "any"
         })
 
-      board_user = create_user()
-      create_membership(board_user, company, "member", true)
+      try do
+        board_user = create_user()
+        create_membership(board_user, company, "member", true)
 
-      # Step 1: Propose agent hire (via context — simulates what LiveView/API would trigger)
-      assert {:ok, %BoardApproval{} = approval} =
-               BoardApprovals.propose_agent_hire(company.id, %{
-                 "name" => "E2E Hire Agent",
-                 "role" => "engineer",
-                 "company_id" => company.id
-               })
+        # Step 1: Propose agent hire (via context — simulates what LiveView/API would trigger)
+        assert {:ok, %BoardApproval{} = approval} =
+                 BoardApprovals.propose_agent_hire(company.id, %{
+                   "name" => "E2E Hire Agent",
+                   "role" => "engineer",
+                   "company_id" => company.id
+                 })
 
-      assert approval.category == "agent_hire"
-      assert approval.status == "pending"
+        assert approval.category == "agent_hire"
+        assert approval.status == "pending"
 
-      # Step 2: Board member votes approve
-      {:ok, vote} = BoardApprovals.cast_vote(approval.id, board_user.id, "approve", "Good hire")
-      assert vote.vote == "approve"
+        # Step 2: Board member votes approve
+        {:ok, vote} =
+          BoardApprovals.cast_vote(approval.id, board_user.id, "approve", "Good hire")
 
-      # Step 3: Auto-approve kicks in with "any" threshold
-      updated_approval = BoardApprovals.get_board_approval!(approval.id)
-      assert updated_approval.status == "approved"
+        assert vote.vote == "approve"
 
-      # Step 4: Execute the approved action
-      assert {:ok, agent} = BoardApprovals.execute_approved_action(updated_approval)
-      assert agent.name == "E2E Hire Agent"
-      assert agent.role == :engineer
+        # Step 3: Auto-approve kicks in with "any" threshold
+        updated_approval = BoardApprovals.get_board_approval!(approval.id)
+        assert updated_approval.status == "approved"
 
-      # Step 5: Agent appears in company's agent list
-      agents = Agents.list_agents_by_company(company.id)
-      found = Enum.find(agents, &(&1.name == "E2E Hire Agent"))
-      assert found != nil
+        # Step 4: Execute the approved action
+        assert {:ok, agent} = BoardApprovals.execute_approved_action(updated_approval)
+        assert agent.name == "E2E Hire Agent"
+        assert agent.role == :engineer
+
+        # Step 5: Agent appears in company's agent list
+        agents = Agents.list_agents_by_company(company.id)
+        found = Enum.find(agents, &(&1.name == "E2E Hire Agent"))
+        assert found != nil
+      after
+        agents = Repo.all(from a in Cympho.Agents.Agent, where: a.company_id == ^company.id)
+
+        Enum.each(agents, fn agent ->
+          case Cympho.AgentHeartbeat.whereis(agent.id) do
+            {:ok, pid} ->
+              ref = Process.monitor(pid)
+              Cympho.AgentHeartbeat.stop_for_agent(agent.id)
+              assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 5_000
+
+            :error ->
+              :ok
+          end
+        end)
+      end
     end
 
     test "role change: board member proposes, votes, role is updated" do

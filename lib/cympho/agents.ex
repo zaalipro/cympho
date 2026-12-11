@@ -13,6 +13,7 @@ defmodule Cympho.Agents do
   alias Cympho.Issues.Issue
   alias Cympho.HeartbeatEngine.Run
   alias Cympho.HeartbeatEngine
+  alias Cympho.GoalRuns
 
   # Hard upper bound for unscoped agent listings. Real installs have far
   # fewer agents than this; the cap exists to prevent an unbounded `Repo.all`
@@ -54,6 +55,17 @@ defmodule Cympho.Agents do
       asc: fragment("CASE ? WHEN 'ceo' THEN 0 WHEN 'cto' THEN 1 ELSE 2 END", a.role),
       asc: a.inserted_at
     )
+    |> Repo.all()
+  end
+
+  @doc """
+  Lists a company's paused agents in id order. Recovery includes temporary
+  workers, so this query does not use `exclude_temporary/1`.
+  """
+  def list_paused_agents(company_id) do
+    Agent
+    |> where(company_id: ^company_id, status: :paused)
+    |> order_by([a], asc: a.id)
     |> Repo.all()
   end
 
@@ -446,7 +458,11 @@ defmodule Cympho.Agents do
   defp eligible_after_error_recovery(%Agent{} = agent) do
     case recover_error_status(agent) do
       {:ok, %{status: :idle} = recovered} ->
-        if is_agent_at_capacity?(recovered), do: [], else: [recovered]
+        # Recovery re-reads the row: a governance block that landed after the
+        # candidate query makes the agent ineligible.
+        if governance_active?(recovered) and not is_agent_at_capacity?(recovered),
+          do: [recovered],
+          else: []
 
       _ ->
         []
@@ -589,11 +605,14 @@ defmodule Cympho.Agents do
   Spawns a new agent: creates the agent record and starts its heartbeat process.
   If governance requires approval for agent_hire, creates a BoardApproval instead
   and returns `{:error, :pending_board_approval, approval_id}`.
+  While the company has an open run (running or paused), no vote is opened; the
+  hire goes to the run's seat cap instead.
   Returns {:ok, agent} or {:error, reason}.
   """
   @spec spawn_agent(map(), String.t()) ::
           {:ok, Agent.t()}
           | {:error, Ecto.Changeset.t() | atom()}
+          | {:error, {:agent_limit_reached, non_neg_integer(), pos_integer()}}
           | {:error, :pending_board_approval, String.t()}
   def spawn_agent(attrs \\ %{}, parent_agent_id) when is_binary(parent_agent_id) do
     with {:ok, parent_agent} <- get_agent(parent_agent_id),
@@ -619,6 +638,77 @@ defmodule Cympho.Agents do
   end
 
   defp execute_spawn(attrs) do
+    case Ecto.UUID.cast(get_company_id(attrs)) do
+      {:ok, company_id} -> seat_spawn_for_company(attrs, company_id)
+      :error -> seat_insert_with_heartbeat(attrs)
+    end
+  end
+
+  # Locks the company row FOR NO KEY UPDATE on every company-scoped automated
+  # spawn (including no-cap spawns) so two hires cannot claim the last seat and
+  # a concurrent GoalRuns.start/3 cannot commit a stale seat floor (spec 5.4).
+  # Plain FOR UPDATE blocks inserts referencing the company and can deadlock
+  # with a transaction holding an issue lock before making such an insert.
+  # Refusals return as plain values: inside a CEO action batch this transaction
+  # is not a savepoint, so Repo.rollback would abort the whole batch.
+  defp seat_spawn_for_company(attrs, company_id) do
+    result =
+      Repo.transaction(fn ->
+        company =
+          Repo.one(
+            from c in Cympho.Companies.Company,
+              where: c.id == ^company_id,
+              lock: "FOR NO KEY UPDATE"
+          )
+
+        if company do
+          attrs = seat_apply_open_run_job_limit(attrs, company_id)
+
+          case GoalRuns.seat_cap(company_id) do
+            cap when is_integer(cap) ->
+              if seat_ceo_hire?(attrs) do
+                {:error, :ceo_hire_refused}
+              else
+                filled = GoalRuns.seats_filled(company_id)
+
+                if filled >= cap,
+                  do: {:error, {:agent_limit_reached, filled, cap}},
+                  else: seat_insert_with_heartbeat(attrs)
+              end
+
+            nil ->
+              seat_insert_with_heartbeat(attrs)
+          end
+        else
+          seat_insert_with_heartbeat(attrs)
+        end
+      end)
+
+    case result do
+      {:ok, value} -> value
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # During an open run each automated hire works one task at a time (spec 5.4);
+  # the schema default is 3. This covers agent-requested approved JSON hires
+  # and direct spawns while preserving attr key types; owner hires bypass it.
+  defp seat_apply_open_run_job_limit(attrs, company_id) do
+    if GoalRuns.active_run(company_id) != nil do
+      key =
+        if is_map_key(attrs, :company_id) or is_map_key(attrs, :role),
+          do: :max_concurrent_jobs,
+          else: "max_concurrent_jobs"
+
+      Map.put(attrs, key, 1)
+    else
+      attrs
+    end
+  end
+
+  defp seat_ceo_hire?(attrs), do: Agent.normalize_role(attrs[:role] || attrs["role"]) == :ceo
+
+  defp seat_insert_with_heartbeat(attrs) do
     case do_create_agent(attrs) do
       {:ok, agent} ->
         case Cympho.AgentHeartbeat.start_for_agent(agent.id) do
@@ -646,7 +736,10 @@ defmodule Cympho.Agents do
     # Idempotency check: ensure we don't create duplicate agents
     case Repo.get_by(Agent, board_approval_id: board_approval_id) do
       nil ->
-        attrs = proposal_data["attrs"] || %{}
+        attrs =
+          proposal_data["attrs"] || proposal_data["agent_attrs"] ||
+            proposal_data["agent_params"] || %{}
+
         parent_agent_id = proposal_data["parent_agent_id"]
 
         # Proposal data comes from JSON so keys are strings; keep them strings
@@ -660,12 +753,26 @@ defmodule Cympho.Agents do
             Map.put(attrs, "board_approval_id", board_approval_id)
           end
 
-        execute_spawn(child_attrs)
+        if seat_owner_hire?(board_approval_id, parent_agent_id) do
+          seat_insert_with_heartbeat(child_attrs)
+        else
+          execute_spawn(child_attrs)
+        end
 
       %Agent{} = _existing_agent ->
         # Agent already created for this approval
         {:error, :already_executed}
     end
+  end
+
+  # A missing parent alone does not prove owner origin: require the approval row
+  # and its nil requester too. A missing approval stays on the automated path.
+  defp seat_owner_hire?(board_approval_id, parent_agent_id) do
+    is_nil(parent_agent_id) and
+      Repo.exists?(
+        from a in Cympho.BoardApprovals.BoardApproval,
+          where: a.id == ^board_approval_id and is_nil(a.requested_by_agent_id)
+      )
   end
 
   @doc """
@@ -700,12 +807,21 @@ defmodule Cympho.Agents do
   defp maybe_require_spawn_hire_approval(%Agent{company_id: nil}, _attrs), do: :ok
 
   defp maybe_require_spawn_hire_approval(%Agent{} = parent_agent, attrs) do
-    if BoardApprovals.governance_required?(parent_agent.company_id, "agent_hire") do
-      create_hire_approval(parent_agent.company_id, parent_agent.id, attrs)
-    else
-      :ok
+    cond do
+      # No hire vote opens during a hands-off run: the owner set the seats
+      # for this run (spec 5.4).
+      seat_run_open?(parent_agent.company_id) ->
+        :ok
+
+      BoardApprovals.governance_required?(parent_agent.company_id, "agent_hire") ->
+        create_hire_approval(parent_agent.company_id, parent_agent.id, attrs)
+
+      true ->
+        :ok
     end
   end
+
+  defp seat_run_open?(company_id), do: GoalRuns.active_run(company_id) != nil
 
   defp create_hire_approval(company_id, requester_agent_id, attrs) do
     role = attrs[:role] || attrs["role"]
@@ -880,9 +996,11 @@ defmodule Cympho.Agents do
       end)
       |> Map.put("last_heartbeat_at", now)
 
-    agent
-    |> Agent.status_changeset(normalized)
-    |> Repo.update()
+    with_nonterminated_agent(
+      agent,
+      fn locked -> locked |> Agent.status_changeset(normalized) |> Repo.update() end,
+      governance?: false
+    )
     |> case do
       {:ok, updated} ->
         # Fail-closed tenant PubSub (never company::agents).
@@ -896,6 +1014,33 @@ defmodule Cympho.Agents do
 
       {:error, changeset} ->
         {:error, changeset}
+    end
+  end
+
+  @doc false
+  def with_nonterminated_agent(%Agent{id: id}, write, opts \\ []) when is_function(write, 1) do
+    # FOR NO KEY UPDATE is the row lock these non-key UPDATEs take already: it
+    # conflicts with termination/company/checkout FOR UPDATE, but not with FK
+    # inserts' FOR KEY SHARE (PostgreSQL §13.3.2). Paths that write keep the
+    # lock mode and order they have today; no-op and refusal paths now take
+    # this lock too, until the surrounding transaction ends (the helper's own,
+    # or the caller's when nested).
+    # `governance?: false` is for the runtime status writer only: a row terminated
+    # through governance alone keeps a live runtime status, and that status must
+    # still be able to settle (a run ends, an error heals). Writers of the
+    # governance field never pass it.
+    governance? = Keyword.get(opts, :governance?, true)
+
+    case Repo.transaction(fn ->
+           case Repo.one(from(a in Agent, where: a.id == ^id, lock: "FOR NO KEY UPDATE")) do
+             nil -> {:error, :not_found}
+             %Agent{status: :terminated} -> {:error, :terminated}
+             %Agent{governance_status: "terminated"} when governance? -> {:error, :terminated}
+             %Agent{} = locked -> write.(locked)
+           end
+         end) do
+      {:ok, result} -> result
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -1328,8 +1473,22 @@ defmodule Cympho.Agents do
   @doc """
   Pauses an agent by setting runtime and governance status to paused.
 
-  `paused_by_user_id:` records the person who paused it; without one the pause
-  is automatic (a breaker or a hard stop) and becomes an owner item.
+  `paused_by_user_id:` records the person who paused it. Omitting it or passing
+  nil keeps the locked row's marker. With no marker the pause is automatic
+  (a breaker or a hard stop) and becomes an owner item. The new pause still
+  sets `paused_at`, `pause_reason` and `governance_reasoning`.
+
+  One exception: an automatic pause (no `paused_by_user_id:`) that is not itself
+  a budget hard stop leaves alone an agent that a budget hard stop has already
+  paused. The stop's reason and time stay, and nothing is rehomed, broadcast or
+  notified a second time. Only a person lifts a budget hard stop, so a breaker
+  must not relabel it.
+
+  `rehome?: false` leaves the agent's assigned work and its wakes where they
+  are. It does not stop running issue controllers, log rehome activity, wake
+  a manager or nudge dispatch. The pause broadcast, owner-attention update and
+  opt-in `work_stopped` notification are unchanged.
+  The default, `true`, rehomes the queue through `RehomePaused`.
   """
   def pause_agent(%Agent{} = agent) do
     pause_agent(agent, "Agent paused")
@@ -1344,19 +1503,36 @@ defmodule Cympho.Agents do
   def pause_agent(%Agent{} = agent, reason, opts) when is_binary(reason) do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
 
-    agent
-    |> Ecto.Changeset.change(%{
-      status: :paused,
-      governance_status: "paused",
-      governance_reasoning: reason,
-      paused_at: now,
-      pause_reason: reason,
-      paused_by_user_id: Keyword.get(opts, :paused_by_user_id)
-    })
-    |> Repo.update()
+    with_nonterminated_agent(agent, fn locked ->
+      if budget_hard_stop_stands?(locked, reason, opts) do
+        {:kept, locked}
+      else
+        paused_by_user_id =
+          case Keyword.get(opts, :paused_by_user_id) do
+            nil -> locked.paused_by_user_id
+            id -> id
+          end
+
+        locked
+        |> Ecto.Changeset.change(%{
+          status: :paused,
+          governance_status: "paused",
+          governance_reasoning: reason,
+          paused_at: now,
+          pause_reason: reason,
+          paused_by_user_id: paused_by_user_id
+        })
+        |> Repo.update()
+      end
+    end)
     |> case do
+      {:kept, kept} ->
+        {:ok, kept}
+
       {:ok, updated} ->
-        _ = Cympho.Issues.RehomePaused.rehome_for_paused_agent(updated, reason: reason)
+        if Keyword.get(opts, :rehome?, true) do
+          _ = Cympho.Issues.RehomePaused.rehome_for_paused_agent(updated, reason: reason)
+        end
 
         Cympho.PubSubGuard.company_broadcast(
           updated.company_id,
@@ -1390,20 +1566,41 @@ defmodule Cympho.Agents do
     end
   end
 
+  # A budget hard stop in `Finances` pauses with this reason prefix. Only a
+  # person lifts it: a later automatic pause must not replace the reason with a
+  # breaker's, which `GoalRuns.breaker_pause_kind/1` would read as liftable.
+  # Another budget hard stop is not kept out: `Finances` repeats its stop and
+  # relies on the rehome that comes with it. Either pause field counts: a racing
+  # status write can set `status` back while the stop still holds.
+  defp budget_hard_stop_stands?(%Agent{} = locked, reason, opts) do
+    budget_hard_stop?(locked.pause_reason) and not budget_hard_stop?(reason) and
+      (locked.status == :paused or locked.governance_status == "paused") and
+      is_nil(Keyword.get(opts, :paused_by_user_id))
+  end
+
+  defp budget_hard_stop?("Budget hard stop" <> _rest), do: true
+  defp budget_hard_stop?(_reason), do: false
+
   @doc """
   Resumes a paused agent by setting status to :idle.
   """
   def resume_agent(%Agent{} = agent) do
-    agent
-    |> Ecto.Changeset.change(%{
-      status: :idle,
-      governance_status: "active",
-      governance_reasoning: nil,
-      paused_at: nil,
-      pause_reason: nil,
-      paused_by_user_id: nil
-    })
-    |> Repo.update()
+    with_nonterminated_agent(agent, fn locked ->
+      locked
+      |> Ecto.Changeset.change(%{
+        status: :idle,
+        governance_status: "active",
+        governance_reasoning: nil,
+        paused_at: nil,
+        pause_reason: nil,
+        paused_by_user_id: nil,
+        # A resume by hand ends a company pause for this agent: without the
+        # marker of `Companies.pause_company/2` the row is not read as
+        # company-paused after the company itself resumes.
+        runtime_config: Map.delete(locked.runtime_config || %{}, "company_runtime_pause")
+      })
+      |> Repo.update()
+    end)
     |> case do
       {:ok, updated} ->
         Cympho.PubSubGuard.company_broadcast(
@@ -1428,23 +1625,28 @@ defmodule Cympho.Agents do
   end
 
   @doc """
-  Terminates an agent by setting status to :terminated.
+  Terminates an agent: locks and sets both `status` and `governance_status` to
+  terminated, stamps `terminated_at`, revokes API keys, rehomes its queue
+  (cancelling pending wakes), and stops its heartbeat process after commit.
   """
   def terminate_agent(%Agent{} = agent) do
     result =
       case agent.status do
         :running ->
           case kill_session(agent.id) do
-            :ok -> update_agent(agent, %{status: :terminated, terminated_at: DateTime.utc_now()})
+            :ok -> mark_terminated(agent)
             error -> error
           end
 
         _ ->
-          update_agent(agent, %{status: :terminated, terminated_at: DateTime.utc_now()})
+          mark_terminated(agent)
       end
 
     # Terminating left the agent's whole queue pinned to them. Pause has always
     # rehomed; termination is the more permanent stop and needs it more.
+    # Rehome (which cancels pending wakes) runs before stopping the heartbeat
+    # so a Watchdog tick cannot spot surviving wakes while the heartbeat is
+    # already down.
     with {:ok, terminated} <- result do
       {:ok, _revoked_count} = Authentication.revoke_agent_api_keys(terminated.id)
 
@@ -1452,6 +1654,8 @@ defmodule Cympho.Agents do
         Cympho.Issues.RehomePaused.rehome_for_paused_agent(terminated,
           reason: "Agent terminated"
         )
+
+      _ = Cympho.AgentHeartbeat.stop_for_agent(terminated.id)
 
       {:ok, terminated}
     end
@@ -1461,6 +1665,46 @@ defmodule Cympho.Agents do
     case get_agent(agent_id) do
       {:ok, agent} -> terminate_agent(agent)
       error -> error
+    end
+  end
+
+  # The update changeset does not cast governance_status (agent.ex:170-202),
+  # so both termination fields are written with change/2 inside a row-locked
+  # transaction to serialize against Watchdog restart eligibility checks and
+  # company runtime pause/resume; broadcast runs only after commit.
+  defp mark_terminated(%Agent{} = agent) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    case Repo.transaction(fn ->
+           case Repo.one(from(a in Agent, where: a.id == ^agent.id, lock: "FOR UPDATE")) do
+             nil ->
+               Repo.rollback(:not_found)
+
+             %Agent{} = locked ->
+               locked
+               |> Ecto.Changeset.change(%{
+                 status: :terminated,
+                 governance_status: "terminated",
+                 terminated_at: now
+               })
+               |> Repo.update()
+               |> case do
+                 {:ok, updated} -> updated
+                 {:error, changeset} -> Repo.rollback(changeset)
+               end
+           end
+         end) do
+      {:ok, updated} ->
+        Cympho.PubSubGuard.company_broadcast(
+          updated.company_id,
+          "agents",
+          {:agent_updated, updated}
+        )
+
+        {:ok, updated}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -1774,11 +2018,15 @@ defmodule Cympho.Agents do
         """
         COALESCE((?->>'temporary')::boolean, false) = false
         AND COALESCE((?->>'one_time')::boolean, false) = false
+        AND COALESCE(?->>'temporary' IN ('true', '1'), false) = false
+        AND COALESCE(?->>'one_time' IN ('true', '1'), false) = false
         AND COALESCE((?->'swarm'->>'temporary')::boolean, false) = false
         AND COALESCE((?->'swarm'->>'one_time')::boolean, false) = false
         """,
         a.config,
         a.config,
+        a.runtime_config,
+        a.runtime_config,
         a.runtime_config,
         a.runtime_config
       )

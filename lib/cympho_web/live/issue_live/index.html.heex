@@ -3,6 +3,8 @@
     <.task_view_switch current="list" params={Tasks.filter_params(@view_params)} />
   </:header_end>
 
+  <.flash_line flash={@flash} />
+
   <Tasks.toolbar
     search={@current_search}
     active={filter_count(assigns)}

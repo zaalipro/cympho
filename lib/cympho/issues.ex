@@ -88,14 +88,18 @@ defmodule Cympho.Issues do
 
   @doc """
   Every issue of `list_human_action_issues/3`, bare: only the fields owner
-  attention counts, dedups and attributes by, and no associations, so counting
-  a large backlog never loads its comment histories.
+  attention counts, dedups, attributes and filters by (the goal, while a
+  hands-off run is open), and no associations, so counting a large backlog
+  never loads its comment histories.
   """
   def list_human_action_memberships(company_id, user_id)
       when is_binary(company_id) and is_binary(user_id) do
     Issue
     |> human_action_query(company_id, user_id)
-    |> select([i], struct(i, [:id, :status, :priority, :assignee_id, :inserted_at, :updated_at]))
+    |> select(
+      [i],
+      struct(i, [:id, :status, :priority, :assignee_id, :goal_id, :inserted_at, :updated_at])
+    )
     |> Repo.all()
   end
 
@@ -1480,11 +1484,12 @@ defmodule Cympho.Issues do
 
   defp create_company_scoped_issue(company_id, attrs) do
     Repo.transaction(fn ->
+      # Serialize the counter without blocking company-referencing FK inserts (D46).
       company =
         Repo.one!(
           from c in Company,
             where: c.id == ^company_id,
-            lock: "FOR UPDATE"
+            lock: "FOR NO KEY UPDATE"
         )
 
       attrs =
@@ -3369,28 +3374,38 @@ defmodule Cympho.Issues do
     end
   end
 
+  @doc """
+  Deletes an issue. Returns `{:error, :goal_run_planning_task}` and changes
+  nothing when a hands-off run points at the issue as its planning task: the
+  run's report reads that task, and a delete would take the issue and run locks
+  in the opposite order to the run's clean-up.
+  """
   def delete_issue(%Issue{} = issue) do
-    cancel_pending_approvals(issue.id)
+    if Cympho.GoalRuns.planning_issue?(issue.id) do
+      {:error, :goal_run_planning_task}
+    else
+      cancel_pending_approvals(issue.id)
 
-    case Repo.delete(issue) do
-      {:ok, _issue} ->
-        # Stop the per-issue Orchestrator GenServer so it doesn't outlive the
-        # row. Without this it survives until the dispatcher reconciliation
-        # loop (~30s) and races against issue re-creation.
-        :ok = Cympho.Orchestrator.stop(issue.id, :issue_deleted)
+      case Repo.delete(issue) do
+        {:ok, _issue} ->
+          # Stop the per-issue Orchestrator GenServer so it doesn't outlive the
+          # row. Without this it survives until the dispatcher reconciliation
+          # loop (~30s) and races against issue re-creation.
+          :ok = Cympho.Orchestrator.stop(issue.id, :issue_deleted)
 
-        Approvals.cancel_pending_for_issue(issue.id)
+          Approvals.cancel_pending_for_issue(issue.id)
 
-        Cympho.PubSubGuard.company_broadcast(
-          issue.company_id,
-          "issues",
-          {:issue_deleted, issue.id}
-        )
+          Cympho.PubSubGuard.company_broadcast(
+            issue.company_id,
+            "issues",
+            {:issue_deleted, issue.id}
+          )
 
-        :ok
+          :ok
 
-      {:error, changeset} ->
-        {:error, changeset}
+        {:error, changeset} ->
+          {:error, changeset}
+      end
     end
   end
 

@@ -818,8 +818,8 @@ defmodule Cympho.Wakes do
 
   @doc """
   Every wake of `list_review_queue/2`, bare: the wake's id, agent, task and
-  time and the task's id and assignee, which is what owner attention counts,
-  dedups and attributes by. Nothing is preloaded.
+  time and the task's id, assignee and goal, which is what owner attention
+  counts, dedups, attributes and filters by. Nothing is preloaded.
   """
   @spec list_review_queue_memberships({:agent, binary()} | {:company, binary()}, keyword()) ::
           [%{wake: AgentWake.t(), issue: Issue.t()}]
@@ -833,7 +833,7 @@ defmodule Cympho.Wakes do
     |> review_queue_query(Keyword.get(opts, :company_id))
     |> select([w, i], %{
       wake: struct(w, [:id, :agent_id, :issue_id, :inserted_at]),
-      issue: struct(i, [:id, :assignee_id])
+      issue: struct(i, [:id, :assignee_id, :goal_id])
     })
     |> Repo.all()
   end

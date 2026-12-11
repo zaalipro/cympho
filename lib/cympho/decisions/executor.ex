@@ -379,13 +379,16 @@ defmodule Cympho.Decisions.Executor do
     reason = decision.reasoning || "decision-driven pause"
 
     case Agents.get_agent(agent_id) do
-      {:ok, %{governance_status: "paused"}} ->
-        :ok
-
       {:ok, agent} ->
-        agent
-        |> Ecto.Changeset.change(%{governance_status: "paused", pause_reason: reason})
-        |> Repo.update()
+        Agents.with_nonterminated_agent(agent, fn locked ->
+          if locked.governance_status == "paused" do
+            :ok
+          else
+            locked
+            |> Ecto.Changeset.change(%{governance_status: "paused", pause_reason: reason})
+            |> Repo.update()
+          end
+        end)
         |> case do
           {:ok, _updated} ->
             Logger.info(
@@ -395,8 +398,11 @@ defmodule Cympho.Decisions.Executor do
 
             :ok
 
-          {:error, reason} ->
-            {:error, reason}
+          {:error, :not_found} ->
+            :ok
+
+          result ->
+            result
         end
 
       _ ->

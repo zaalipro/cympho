@@ -550,6 +550,223 @@ defmodule Cympho.Oversight.PatrolTest do
     end
   end
 
+  describe "patrol discovery during a hands-off run" do
+    setup %{issue: issue, engineer: engineer} do
+      goal = Repo.get!(Cympho.Goals.Goal, issue.goal_id)
+      {:ok, issue} = Issues.update_issue(issue, %{status: :todo, assignee_id: engineer.id})
+      %{goal: goal, issue: issue}
+    end
+
+    test "skips both dead-assignee and timed todo hits when auto-resume will lift the assignee",
+         %{
+           company: company,
+           goal: goal,
+           issue: issue,
+           engineer: engineer,
+           cto: cto
+         } do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      three_hours_ago = DateTime.add(now, -3 * 3600, :second)
+
+      stamp1 = now |> DateTime.add(-8 * 3600, :second) |> DateTime.to_iso8601()
+      stamp2 = now |> DateTime.add(-5 * 3600, :second) |> DateTime.to_iso8601()
+
+      _run =
+        Cympho.GoalRunsFixtures.goal_run!(company, goal, %{
+          started_at: DateTime.add(now, -9 * 3600, :second),
+          auto_resumes: %{engineer.id => %{"provider" => [stamp1, stamp2]}}
+        })
+
+      {:ok, paused} = Agents.pause_agent(engineer, provider_breaker_reason(), rehome?: false)
+
+      Repo.update_all(
+        from(a in Cympho.Agents.Agent, where: a.id == ^paused.id),
+        set: [paused_at: three_hours_ago, updated_at: three_hours_ago]
+      )
+
+      control = Repo.get_by!(Cympho.Issues.Issue, company_id: company.id, issue_number: 2)
+      assert control.assignee_id == cto.id
+      ids = [issue.id, control.id]
+
+      Repo.update_all(
+        from(i in Cympho.Issues.Issue, where: i.id in ^ids),
+        set: [updated_at: three_hours_ago]
+      )
+
+      opts = [todo_minutes: 60, in_progress_minutes: 60]
+      preview = Patrol.preview_company(company.id, opts)
+      assert Enum.map(preview, & &1.issue.id) == [control.id]
+
+      stall_wakes =
+        from w in AgentWake,
+          where: w.issue_id in ^ids and w.reason == "issue_stalled_in_progress",
+          select: w.issue_id
+
+      assert Repo.all(stall_wakes) == []
+
+      assert %{stuck_found: 1, waked: 1} =
+               Patrol.patrol_company(company.id, Keyword.put(opts, :cooldown_seconds, 0))
+
+      assert Repo.all(stall_wakes) == [control.id]
+    end
+
+    test "skips a fresh dead-assignee todo whose no-progress resume is already due", %{
+      company: company,
+      goal: goal,
+      issue: issue,
+      engineer: engineer
+    } do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      _run =
+        Cympho.GoalRunsFixtures.goal_run!(company, goal, %{
+          started_at: DateTime.add(now, -3600, :second)
+        })
+
+      reason =
+        "No-progress circuit breaker paused this agent after 3 consecutive no-progress turns. " <>
+          "Fix its instructions, runtime profile, or model choice, then resume the agent."
+
+      {:ok, paused} = Agents.pause_agent(engineer, reason, rehome?: false)
+
+      Repo.update_all(
+        from(a in Cympho.Agents.Agent, where: a.id == ^paused.id),
+        set: [paused_at: DateTime.add(now, -20 * 60, :second)]
+      )
+
+      assert Repo.get!(Cympho.Issues.Issue, issue.id).assignee_id == engineer.id
+
+      refute Enum.any?(
+               Patrol.preview_company(company.id, todo_minutes: 0),
+               &(&1.issue.id == issue.id)
+             )
+    end
+
+    test "still treats a person's pause and an exhausted breaker as stuck during a run", %{
+      company: company,
+      goal: goal,
+      issue: issue,
+      engineer: engineer
+    } do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      stamp = fn m -> now |> DateTime.add(-m * 60, :second) |> DateTime.to_iso8601() end
+
+      run =
+        Cympho.GoalRunsFixtures.goal_run!(company, goal, %{
+          started_at: DateTime.add(now, -9 * 3600, :second),
+          auto_resumes: %{engineer.id => %{"breaker" => [stamp.(65), stamp.(45), stamp.(25)]}}
+        })
+
+      {:ok, paused} =
+        Agents.pause_agent(engineer, provider_breaker_reason(),
+          paused_by_user_id: Ecto.UUID.generate(),
+          rehome?: false
+        )
+
+      assert Enum.any?(
+               Patrol.preview_company(company.id, in_progress_minutes: 60),
+               &(&1.issue.id == issue.id)
+             )
+
+      # Task 5.1 preserves a person's marker on a second pause until the person resumes.
+      {:ok, resumed} = Agents.resume_agent(paused)
+
+      reason =
+        "No-progress circuit breaker paused this agent after 3 consecutive no-progress turns. " <>
+          "Fix its instructions, runtime profile, or model choice, then resume the agent."
+
+      {:ok, %{paused_by_user_id: nil}} = Agents.pause_agent(resumed, reason, rehome?: false)
+
+      assert Enum.any?(
+               Patrol.preview_company(company.id, in_progress_minutes: 60),
+               &(&1.issue.id == issue.id)
+             )
+
+      Repo.update_all(
+        from(r in Cympho.GoalRuns.GoalRun, where: r.id == ^run.id),
+        set: [auto_resumes: %{engineer.id => %{"breaker" => [stamp.(65), stamp.(45)]}}]
+      )
+
+      refute Enum.any?(
+               Patrol.preview_company(company.id, in_progress_minutes: 60),
+               &(&1.issue.id == issue.id)
+             )
+    end
+
+    test "treats a breaker-paused assignee as stuck when the goal run is paused or absent", %{
+      company: company,
+      goal: goal,
+      issue: issue,
+      engineer: engineer
+    } do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      reason =
+        "Provider circuit breaker paused this agent after provider rate limiting. " <>
+          "Fix credentials, quota, or fallback profiles, then resume the agent."
+
+      {:ok, _} = Agents.pause_agent(engineer, reason, rehome?: false)
+
+      assert Enum.any?(
+               Patrol.preview_company(company.id, in_progress_minutes: 60),
+               &(&1.issue.id == issue.id)
+             )
+
+      paused =
+        Cympho.GoalRunsFixtures.goal_run!(company, goal, %{status: :paused, paused_at: now})
+
+      assert Enum.any?(
+               Patrol.preview_company(company.id, in_progress_minutes: 60),
+               &(&1.issue.id == issue.id)
+             )
+
+      Repo.update_all(
+        from(r in Cympho.GoalRuns.GoalRun, where: r.id == ^paused.id),
+        set: [status: :running, paused_at: nil]
+      )
+
+      refute Enum.any?(
+               Patrol.preview_company(company.id, in_progress_minutes: 60),
+               &(&1.issue.id == issue.id)
+             )
+    end
+
+    test "keeps unassigned and other rows in their order while it skips a resumable assignee", %{
+      company: company,
+      goal: goal,
+      issue: issue,
+      engineer: engineer,
+      cto: cto
+    } do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      _run =
+        Cympho.GoalRunsFixtures.goal_run!(company, goal, %{
+          started_at: DateTime.add(now, -3600, :second)
+        })
+
+      {:ok, _paused} = Agents.pause_agent(engineer, provider_breaker_reason(), rehome?: false)
+
+      control = Repo.get_by!(Cympho.Issues.Issue, company_id: company.id, issue_number: 2)
+      unassigned = Repo.get_by!(Cympho.Issues.Issue, company_id: company.id, issue_number: 3)
+      assert control.assignee_id == cto.id
+
+      Repo.update_all(
+        from(i in Cympho.Issues.Issue, where: i.id == ^unassigned.id),
+        set: [assignee_id: nil, updated_at: DateTime.add(now, -4 * 3600, :second)]
+      )
+
+      Repo.update_all(
+        from(i in Cympho.Issues.Issue, where: i.id in ^[control.id, issue.id]),
+        set: [updated_at: DateTime.add(now, -3 * 3600, :second)]
+      )
+
+      preview = Patrol.preview_company(company.id, todo_minutes: 60, in_progress_minutes: 60)
+      assert Enum.map(preview, & &1.issue.id) == [unassigned.id, control.id]
+    end
+  end
+
   ## helpers
 
   defp pending_wakes(agent_id, reason) do
@@ -557,5 +774,11 @@ defmodule Cympho.Oversight.PatrolTest do
       from w in AgentWake,
         where: w.agent_id == ^agent_id and w.reason == ^reason and w.status == "pending"
     )
+  end
+
+  defp provider_breaker_reason do
+    "Provider circuit breaker paused this agent after provider rate limiting. " <>
+      "The hands-off run resumes this agent automatically; check credentials, quota or " <>
+      "fallback profiles if it keeps happening."
   end
 end

@@ -7,17 +7,22 @@ defmodule Cympho.HeartbeatEngine.Watchdog do
     - Finds orphaned runs with no active orchestrator process
     - Fails interrupted running work and cancels never-started orphan work
     - Optionally re-queues the associated issue for another agent
+    - Sweeps hands-off goal runs every 60 seconds on its own message, `:goal_run_tick`
+      (`Cympho.GoalRuns.tick_all/0`)
   """
 
   use GenServer, restart: :permanent
 
   alias Cympho.AgentHeartbeat
   alias Cympho.Finances
+  alias Cympho.GoalRuns
   alias Cympho.HeartbeatEngine
   alias Cympho.HeartbeatEngine.WakeupQueue
   alias Cympho.Orchestrator.Dispatcher
   alias Cympho.Recovery
   alias Cympho.Recovery.RecoveryCase
+  alias Cympho.Agents.Agent
+  alias Cympho.Repo
   require Logger
   import Ecto.Query
 
@@ -43,6 +48,11 @@ defmodule Cympho.HeartbeatEngine.Watchdog do
                    [:heartbeat_engine, :watchdog_initial_delay],
                    @default_initial_delay
                  )
+
+  # Hands-off goal runs (spec 5.5) have their own timer: a raising ordinary
+  # check does not skip their sweep. Judgement values (spec A49).
+  @goal_run_tick_interval :timer.seconds(60)
+  @goal_run_tick_initial_delay :timer.seconds(30)
 
   # Client API
 
@@ -71,7 +81,8 @@ defmodule Cympho.HeartbeatEngine.Watchdog do
   @impl true
   def init(_opts) do
     Process.send_after(self(), :check, @initial_delay)
-    {:ok, %{last_results: %{}, check_count: 0}}
+    goal_run_tick_ref = Process.send_after(self(), :goal_run_tick, @goal_run_tick_initial_delay)
+    {:ok, %{last_results: %{}, check_count: 0, goal_run_tick_ref: goal_run_tick_ref}}
   end
 
   @impl true
@@ -97,6 +108,13 @@ defmodule Cympho.HeartbeatEngine.Watchdog do
     {:noreply, new_state}
   end
 
+  def handle_info(:goal_run_tick, state) do
+    Process.cancel_timer(state.goal_run_tick_ref)
+    goal_run_tick_ref = schedule_goal_run_tick()
+    run_goal_run_tick()
+    {:noreply, %{state | goal_run_tick_ref: goal_run_tick_ref}}
+  end
+
   def handle_info(msg, state) do
     Logger.warning("Watchdog: unexpected message #{inspect(msg)}")
     {:noreply, state}
@@ -106,6 +124,10 @@ defmodule Cympho.HeartbeatEngine.Watchdog do
 
   defp schedule_check do
     Process.send_after(self(), :check, @check_interval)
+  end
+
+  defp schedule_goal_run_tick do
+    Process.send_after(self(), :goal_run_tick, @goal_run_tick_interval)
   end
 
   # A transient DB error must not crash the watchdog: a crash loses the timer
@@ -121,6 +143,26 @@ defmodule Cympho.HeartbeatEngine.Watchdog do
       )
 
       %{state | check_count: state.check_count + 1}
+  end
+
+  # Its own rescue and catch: if the sweep raises, exits or throws (including
+  # while listing runs), log it and retry on the next message. The ordinary
+  # recovery check has its own handler.
+  defp run_goal_run_tick do
+    GoalRuns.tick_all()
+  rescue
+    error ->
+      Logger.error("Watchdog: goal run tick failed, will retry next tick",
+        component: "goal_runs",
+        error: inspect(error)
+      )
+  catch
+    kind, reason ->
+      Logger.error("Watchdog: goal run tick aborted, will retry next tick",
+        component: "goal_runs",
+        kind: kind,
+        error: inspect(reason)
+      )
   end
 
   defp run_check(state) do
@@ -428,9 +470,43 @@ defmodule Cympho.HeartbeatEngine.Watchdog do
     end
   end
 
+  # Lock and reload the agent row before calling start_for_agent/1 so
+  # concurrent termination either wins the eligibility check or waits on the row
+  # lock and then stops the newly started child. AgentHeartbeat.init/1 performs
+  # no DB queries, so holding the lock across start_for_agent/1 creates no lock
+  # cycle. Trigger runs only after the transaction commits.
+  # Starting under lock is a deliberate, narrow exception to post-commit effects.
+  # A restart whose transaction does not commit stops exactly the child it started.
   defp restart_heartbeat(agent_id) do
-    case AgentHeartbeat.start_for_agent(agent_id) do
-      {:ok, _pid} ->
+    started_heartbeat_key = {__MODULE__, :started_heartbeat}
+
+    {start_result, started_pid} =
+      try do
+        result =
+          Repo.transaction(fn ->
+            case Repo.one(from(a in Agent, where: a.id == ^agent_id, lock: "FOR UPDATE")) do
+              %Agent{status: status, governance_status: governance_status}
+              when status != :terminated and governance_status != "terminated" ->
+                AgentHeartbeat.start_for_agent(agent_id)
+                |> tap(fn
+                  {:ok, pid} -> Process.put(started_heartbeat_key, pid)
+                  _ -> :ok
+                end)
+
+              _ ->
+                {:error, :agent_terminated}
+            end
+          end)
+
+        {result, Process.get(started_heartbeat_key)}
+      rescue
+        error -> {{:error, error}, Process.get(started_heartbeat_key)}
+      after
+        Process.delete(started_heartbeat_key)
+      end
+
+    case start_result do
+      {:ok, {:ok, _pid}} ->
         _ = AgentHeartbeat.trigger_heartbeat(agent_id)
 
         Logger.warning("Watchdog: restarted missing heartbeat process after recovery",
@@ -438,10 +514,24 @@ defmodule Cympho.HeartbeatEngine.Watchdog do
           agent_id: agent_id
         )
 
-      {:error, :already_started} ->
+      {:ok, {:error, :already_started}} ->
         _ = AgentHeartbeat.trigger_heartbeat(agent_id)
 
+      {:ok, {:error, :agent_terminated}} ->
+        :ok
+
+      {:ok, {:error, reason}} ->
+        Logger.error("Watchdog: failed to restart heartbeat process",
+          component: "watchdog",
+          agent_id: agent_id,
+          error: inspect(reason)
+        )
+
       {:error, reason} ->
+        if started_pid do
+          _ = DynamicSupervisor.terminate_child(Cympho.AgentHeartbeat.Supervisor, started_pid)
+        end
+
         Logger.error("Watchdog: failed to restart heartbeat process",
           component: "watchdog",
           agent_id: agent_id,

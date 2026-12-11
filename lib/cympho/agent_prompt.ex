@@ -31,6 +31,8 @@ defmodule Cympho.AgentPrompt do
   alias Cympho.HeartbeatEngine.Run
   alias Cympho.Issues.Issue
   alias Cympho.WorkProducts.IssueWorkProduct
+  alias Cympho.GoalRuns
+  alias Cympho.GoalRuns.GoalRun
 
   defmodule InputBudgetOverflowError do
     defexception [:message, :budget_bytes, :required_bytes, :excess_bytes]
@@ -80,6 +82,13 @@ defmodule Cympho.AgentPrompt do
   @business_delivery_roles Agent.business_delivery_roles()
   @pr_role_pool Agent.pr_delivery_roles()
 
+  # Goal block limits (spec 5.1, contract A.4): counts and graphemes, not bytes.
+  # Rebuilt each time; protected overflow is refused by the existing prompt budget check.
+  @goal_run_criteria_char_limit 2_000
+  @goal_run_initiative_limit 8
+  @goal_run_blocked_limit 5
+  @goal_run_title_char_limit 100
+
   @doc """
   Builds a prompt for an issue and optional agent.
   Applies prompt input budgeting according to the configured or default budget.
@@ -114,6 +123,10 @@ defmodule Cympho.AgentPrompt do
     history = load_history(issue, current_run_id(opts))
     wake_context = Keyword.get(opts, :wake_context)
     role = role_of(agent)
+    hands_off_run = hands_off_run(issue, agent)
+    planning_run = planning_goal_run(issue, hands_off_run)
+    hands_off? = hands_off_run != nil
+    planning_task? = planning_run != nil
 
     {older_feedback, latest_feedback} = build_review_feedback_sections(issue, role)
 
@@ -122,19 +135,20 @@ defmodule Cympho.AgentPrompt do
         id: :current_task,
         type: :protected,
         category: "current_task",
-        content: current_task_block(issue, agent)
+        content: current_task_block(issue, agent, planning_task?)
       },
       %{
         id: :work_mode,
         type: :protected,
         category: "work_mode",
-        content: work_mode_block(issue)
+        content: work_mode_block(issue, hands_off?)
       },
+      goal_run_section(issue, planning_run),
       %{
         id: :wake_context,
         type: :optional,
         category: "wake_context",
-        content: wake_context_block(wake_context, agent)
+        content: wake_context_block(wake_context, agent, planning_run)
       },
       %{
         id: :triggering_comment,
@@ -159,13 +173,13 @@ defmodule Cympho.AgentPrompt do
         id: :owner_brief_readiness,
         type: :optional,
         category: "owner_brief_readiness",
-        content: owner_brief_readiness_block(issue, role)
+        content: owner_brief_readiness_block(issue, role, hands_off?, planning_task?)
       },
       %{
         id: :agent,
         type: :protected,
         category: "agent_instructions",
-        content: agent_block(agent_or_id, agent)
+        content: agent_block(agent_or_id, agent, hands_off?, planning_task?)
       },
       %{
         id: :context,
@@ -189,19 +203,19 @@ defmodule Cympho.AgentPrompt do
         id: :team_status,
         type: :optional,
         category: "team_status",
-        content: team_status_block(issue, role)
+        content: team_status_block(issue, role, planning_task?)
       },
       %{
         id: :manager_coordination_packet,
         type: :optional,
         category: "manager_coordination_packet",
-        content: manager_coordination_packet_block(role)
+        content: manager_coordination_packet_block(role, planning_task?)
       },
       %{
         id: :budget,
         type: :optional,
         category: "budget",
-        content: budget_block(issue, agent)
+        content: budget_block(issue, agent, planning_task?)
       },
       %{
         id: :history_comments,
@@ -243,13 +257,13 @@ defmodule Cympho.AgentPrompt do
         id: :digest_quality,
         type: :optional,
         category: "digest_quality",
-        content: digest_quality_block(issue, history)
+        content: if(planning_task?, do: nil, else: digest_quality_block(issue, history))
       },
       %{
         id: :role_completion_contract,
         type: :protected,
         category: "role_completion_contract",
-        content: role_completion_contract_block(role)
+        content: role_completion_contract_block(role, hands_off?, planning_task?)
       },
       %{
         id: :pull_request_contract,
@@ -267,7 +281,7 @@ defmodule Cympho.AgentPrompt do
         id: :action_contract,
         type: :protected,
         category: "action_contract",
-        content: action_contract_block(role)
+        content: action_contract_block(role, hands_off?, planning_task?)
       },
       %{
         id: :skills,
@@ -295,7 +309,7 @@ defmodule Cympho.AgentPrompt do
   # Show the CTO and CEO the engineer pool: who's idle, who's loaded, and
   # the total active assignment count. Without this they fan out work to
   # roles that don't have anyone to absorb it.
-  defp team_status_block(issue, role) when role in [:ceo, :cto] do
+  defp team_status_block(issue, role, planning_task?) when role in [:ceo, :cto] do
     company_id = field(issue, :company_id)
 
     if is_binary(company_id) do
@@ -303,14 +317,18 @@ defmodule Cympho.AgentPrompt do
       # company, then look up per agent — instead of one count query per agent.
       assignments = Cympho.Agents.count_active_assignments_by_company(company_id)
 
-      lines = Enum.map(team_status_roles(role), &team_status_line(&1, company_id, assignments))
+      lines =
+        Enum.map(
+          team_status_roles(role),
+          &team_status_line(&1, company_id, assignments, planning_task?)
+        )
 
       if lines == [] do
         nil
       else
         """
         ## Team status
-        #{team_status_rule(role)}
+        #{team_status_rule(role, planning_task?)}
 
         #{Enum.join(lines, "\n")}
         """
@@ -321,7 +339,7 @@ defmodule Cympho.AgentPrompt do
     end
   end
 
-  defp team_status_block(_issue, _role), do: nil
+  defp team_status_block(_issue, _role, _planning_task?), do: nil
 
   defp team_status_roles(:ceo), do: Enum.uniq(@ceo_core_delegation_roles ++ @delivery_role_pool)
   defp team_status_roles(:cto), do: @cto_core_delegation_roles
@@ -334,15 +352,28 @@ defmodule Cympho.AgentPrompt do
     "Staffing rule: use an eligible idle candidate already listed here before hiring. For engineer, QA, and release work, eligible means repo-capable, not merely text/chat-capable. If an eligible idle name appears for a role, do not spawn that role in this turn unless you explain why the listed capacity cannot take the work. Split technical work across engineer, QA, and release lanes; use `delegate` when a specific agent has relevant context, copying the full `id:` UUID into `delegate.to_agent_id`; use role-based `create_issue`/`handoff` when any eligible candidate can take it, and use `spawn_agent` only when the required role is absent, at capacity, lacks a repo-capable runtime, or a `no_agent_for_role` wake explicitly asks for a hire."
   end
 
-  defp team_status_line(role, company_id, assignments) do
-    # Split on governance, not on `status`: a governance-terminated agent keeps
-    # `status: :idle`, so counting the raw roster advertised dead agents as
-    # idle capacity — and the staffing rule below then forbade hiring the
-    # replacement the role actually needed.
+  defp team_status_rule(:ceo, true) do
+    "Planning rule: use this availability to scope new initiatives for `seed_mission_issues`. " <>
+      "Staffing and routing happen on the resulting work. " <>
+      "End this planning task with `seed_mission_issues`, or `complete_goal` once the success " <>
+      "criteria are met and no work under the goal is moving: nothing in todo, in progress " <>
+      "or in review, and no blocked task that is about to resume. " <>
+      "This Mission Planning task does not count. A task blocked only by it still counts. " <>
+      "Backlog work and blocked work that is not about to resume may remain. " <>
+      "Pair either exit with `[owner_update]`."
+  end
+
+  defp team_status_rule(role, _planning_task?), do: team_status_rule(role)
+
+  defp team_status_line(role, company_id, assignments, planning_task?) do
+    # Keep the governance filter so paused and pending-approval agents stay excluded.
     {available, stopped} =
       role
       |> Cympho.Agents.list_agents_by_role(company_id)
       |> Enum.split_with(&Cympho.Agents.governance_active?/1)
+
+    # A status-only termination is neither capacity nor a governance stop.
+    available = Enum.reject(available, &(&1.status == :terminated))
 
     idle = Enum.count(available, &(&1.status == :idle))
     working = Enum.count(available, &(&1.status == :running))
@@ -356,7 +387,7 @@ defmodule Cympho.AgentPrompt do
       "- #{role}: #{length(available)} available agents (#{idle} idle, #{working} working)" <>
         stopped_suffix(stopped) <> " — #{total_in_flight} active assignments"
 
-    "#{base}; #{team_capacity_guidance(role, available, assignments)}"
+    "#{base}; #{team_capacity_guidance(role, available, assignments, planning_task?)}"
   end
 
   # Name the stopped headcount explicitly. Silently dropping it would let the
@@ -366,7 +397,7 @@ defmodule Cympho.AgentPrompt do
   defp stopped_suffix(stopped),
     do: " + #{length(stopped)} stopped by governance (unusable)"
 
-  defp team_capacity_guidance(role, agents, assignments) do
+  defp team_capacity_guidance(role, agents, assignments, planning_task?) do
     eligible =
       agents
       |> Enum.filter(&eligible_for_prompt?(role, &1, assignments))
@@ -380,13 +411,21 @@ defmodule Cympho.AgentPrompt do
         "eligible idle: #{Enum.map_join(eligible, ", ", &agent_capacity_label(&1, assignments))}"
 
       agents == [] ->
-        "no usable agents in role; spawn only if the work truly belongs here"
+        if planning_task?,
+          do: "no usable agents in role",
+          else: "no usable agents in role; spawn only if the work truly belongs here"
 
       role in Agent.pr_delivery_roles() ->
-        "no repo-capable idle candidate; spawn a repo-capable #{role} or configure an existing delivery agent before creating implementation work"
+        if planning_task?,
+          do: "no repo-capable idle candidate",
+          else:
+            "no repo-capable idle candidate; spawn a repo-capable #{role} or configure an existing delivery agent before creating implementation work"
 
       true ->
-        "no eligible idle candidate; wait, force-handoff to the role, or spawn only if sustained capacity is missing"
+        if planning_task?,
+          do: "no eligible idle candidate",
+          else:
+            "no eligible idle candidate; wait, force-handoff to the role, or spawn only if sustained capacity is missing"
     end
   end
 
@@ -456,16 +495,21 @@ defmodule Cympho.AgentPrompt do
 
   defp manager_coordination_packet_block(_role), do: nil
 
+  defp manager_coordination_packet_block(:ceo, true), do: nil
+
+  defp manager_coordination_packet_block(role, _planning_task?),
+    do: manager_coordination_packet_block(role)
+
   # Show the agent how much budget they have left at the company and agent
   # scopes so they can self-pace. Without this, agents only learn about
   # budget exhaustion via runtime preflight failure (`:budget_blocked`)
   # which wastes a turn. Renders nothing when no budget is configured.
-  defp budget_block(issue, agent) do
+  defp budget_block(issue, agent, planning_task?) do
     company_id = field(issue, :company_id)
     agent_id = agent && Map.get(agent, :id)
 
-    company_line = budget_line("company", company_id)
-    agent_line = budget_line("agent", agent_id)
+    company_line = budget_line("company", company_id, planning_task?)
+    agent_line = budget_line("agent", agent_id, planning_task?)
 
     case Enum.reject([company_line, agent_line], &is_nil/1) do
       [] ->
@@ -475,15 +519,15 @@ defmodule Cympho.AgentPrompt do
         """
         ## Budget
         #{Enum.join(lines, "\n")}
-        Pace your turn so you don't push the spend over the cap; if you're close, hand off rather than continuing.
+        #{budget_pacing_guidance(planning_task?)}
         """
         |> String.trim()
     end
   end
 
-  defp budget_line(_scope_type, nil), do: nil
+  defp budget_line(_scope_type, nil, _planning_task?), do: nil
 
-  defp budget_line(scope_type, scope_id) when is_binary(scope_id) do
+  defp budget_line(scope_type, scope_id, planning_task?) when is_binary(scope_id) do
     case Cympho.Budgets.check_budget_constraint(scope_type, scope_id) do
       {:ok, nil} ->
         nil
@@ -501,10 +545,24 @@ defmodule Cympho.AgentPrompt do
 
       {:error, :budget_exhausted} ->
         "- #{scope_type}: BUDGET EXHAUSTED — do not start expensive work this turn; " <>
-          "hand off or comment with the blocker."
+          budget_exhausted_guidance(planning_task?)
     end
   rescue
     _ -> nil
+  end
+
+  defp budget_pacing_guidance(false) do
+    "Pace your turn so you don't push the spend over the cap; if you're close, hand off rather than continuing."
+  end
+
+  defp budget_pacing_guidance(true) do
+    "Pace your turn so you don't push the spend over the cap. Record any constraint in the `[owner_update]` comment's Remaining risk and Restart packet fields; follow this Mission Planning task's permitted exits: `seed_mission_issues` or `complete_goal`."
+  end
+
+  defp budget_exhausted_guidance(false), do: "hand off or comment with the blocker."
+
+  defp budget_exhausted_guidance(true) do
+    "record the constraint in the `[owner_update]` comment's Remaining risk and Restart packet fields and follow the permitted planning exits."
   end
 
   defp format_amount(%Decimal{} = d), do: Decimal.to_string(d, :normal)
@@ -516,13 +574,18 @@ defmodule Cympho.AgentPrompt do
   # which fails for synthetic wakes like `mission_idle` where the issue is a
   # placeholder. `wake_context` is `{reason :: String.t(), metadata :: map()}`
   # or nil when the agent runs without a wake (e.g. first dispatch).
-  defp wake_context_block(nil, _agent), do: nil
+  defp wake_context_block(nil, _agent, _planning_run), do: nil
 
-  defp wake_context_block(%Cympho.Wakes.AgentWake{reason: reason, metadata: metadata}, agent),
-    do: wake_context_block({reason, metadata || %{}}, agent)
+  defp wake_context_block(
+         %Cympho.Wakes.AgentWake{reason: reason, metadata: metadata},
+         agent,
+         planning_run
+       ),
+       do: wake_context_block({reason, metadata || %{}}, agent, planning_run)
 
-  defp wake_context_block({reason, metadata}, agent) when is_binary(reason) do
-    case wake_preamble(reason, metadata, role_of(agent)) do
+  defp wake_context_block({reason, metadata}, agent, planning_run) when is_binary(reason) do
+    case hands_off_wake_preamble(reason, role_of(agent), planning_run) ||
+           wake_preamble(reason, metadata, role_of(agent)) do
       nil ->
         nil
 
@@ -537,7 +600,7 @@ defmodule Cympho.AgentPrompt do
     end
   end
 
-  defp wake_context_block(_other, _agent), do: nil
+  defp wake_context_block(_other, _agent, _planning_run), do: nil
 
   defp metadata_value(metadata, key) when is_map(metadata) and is_binary(key) do
     Map.get(metadata, key) || Map.get(metadata, String.to_existing_atom(key))
@@ -917,13 +980,53 @@ defmodule Cympho.AgentPrompt do
 
   defp wake_preamble(_other, _metadata, _role), do: nil
 
-  defp current_task_block(issue, agent) do
+  # Run variants of planning wakes (spec 5.1): name the two exits without
+  # the legacy goals API or runtime blocker instructions.
+  # Only on the running run's own planning task.
+  defp hands_off_wake_preamble("mission_idle", :ceo, %GoalRun{}) do
+    """
+    This company runs one goal hands-off (see "## Hands-off goal" above) and no work under it is moving. You are on the run's own Mission Planning task.
+
+    Required this turn: exactly one of two exits.
+    1. `seed_mission_issues` with the run's `goal_id` and 3–5 new initiatives that move the goal toward its success criteria. Every initiative needs a title plus a strategic description with outcome/context/done/evidence signal so the CTO can review it without guessing. Do not repeat an initiative that already exists under the goal: two seeds in a row that add nothing new stop the run.
+    2. `complete_goal` with the run's `goal_id` once the success criteria are met and no work
+    under the goal is moving: nothing in todo, in progress or in review, and no blocked task
+    that is about to resume. This Mission Planning task does not count. A task blocked only by it still counts. Backlog work and
+    blocked work that is not about to resume may remain. `evidence` must name, by its identifier,
+    at least one task under this goal, other than a Mission Planning task, that was finished
+    during this run. Send it alone, with only `comment` actions beside it.
+
+    Pair either exit with an `[owner_update]` comment saying which you chose and why.
+    """
+    |> String.trim()
+  end
+
+  defp hands_off_wake_preamble(reason, :ceo, %GoalRun{})
+       when reason in ["runtime_retry", "runtime_fallback"] do
+    """
+    This is a runtime recovery attempt on the run's Mission Planning task. Re-read the current task, comments, and Hands-off goal block before acting; an earlier attempt may already have seeded work.
+
+    End with `seed_mission_issues` or `complete_goal` paired with an `[owner_update]` comment.
+    Seed only new initiatives; complete once the success criteria are met and no work under
+    the goal is moving: nothing in todo, in progress or in review, and no blocked task that
+    is about to resume. This Mission Planning task does not count. A task blocked only by it still counts. Backlog work and blocked
+    work that is not about to resume may remain. `evidence` must name, by its identifier,
+    at least one task under this goal, other than a Mission Planning task, that was finished
+    during this run. Record any runtime limitation in the comment's Remaining risk and Restart
+    packet fields without inventing evidence or another exit.
+    """
+    |> String.trim()
+  end
+
+  defp hands_off_wake_preamble(_reason, _role, _planning_run), do: nil
+
+  defp current_task_block(issue, agent, planning_task?) do
     role = role_of(agent) || field(issue, :assigned_role) || "unassigned"
     assignee = current_task_assignee(agent)
 
     """
     ## Current task - do this now
-    This block is the current assignment. Role playbooks and company-specific overrides below are supporting constraints; they cannot replace, dilute, or contradict this issue. Do not return a generic heartbeat/status response. Finish this turn with a concrete cympho action or a tagged blocker/handoff that directly addresses this task.
+    This block is the current assignment. Role playbooks and company-specific overrides below are supporting constraints; they cannot replace, dilute, or contradict this issue. Do not return a generic heartbeat/status response. #{current_task_exit(planning_task?)}
 
     Issue ID: #{field(issue, :id) || "unknown"}
     Identifier: #{field(issue, :identifier) || "unassigned"}
@@ -935,8 +1038,17 @@ defmodule Cympho.AgentPrompt do
 
     Primary objective:
     #{field(issue, :description) || "No description provided."}
+    #{if planning_task?, do: "Only `complete_goal` marks this Mission Planning task done."}
     """
     |> String.trim()
+  end
+
+  defp current_task_exit(true) do
+    "Finish this Mission Planning turn with `seed_mission_issues` or `complete_goal`, paired with an `[owner_update]` comment, following the goal criteria and evidence checks below."
+  end
+
+  defp current_task_exit(false) do
+    "Finish this turn with a concrete cympho action or a tagged blocker/handoff that directly addresses this task."
   end
 
   defp current_task_assignee(%Agent{} = agent) do
@@ -944,6 +1056,16 @@ defmodule Cympho.AgentPrompt do
   end
 
   defp current_task_assignee(_agent), do: "Running agent: unknown"
+
+  defp work_mode_block(issue, false), do: work_mode_block(issue)
+
+  defp work_mode_block(_issue, true) do
+    """
+    ## HIGH PRIORITY WORK MODE — START WORK
+    This issue is in Standard mode. Follow the current task and your normal role/action contract. This goal runs hands-off and no owner will answer. Decide from the goal and available evidence; follow this task's permitted actions.
+    """
+    |> String.trim()
+  end
 
   defp work_mode_block(issue) do
     case field(issue, :work_mode) || :standard do
@@ -1318,7 +1440,12 @@ defmodule Cympho.AgentPrompt do
 
   defp external_intake_block(_issue, _role), do: nil
 
-  defp owner_brief_readiness_block(issue, role) when role in [:ceo, :cto] do
+  # The run's planning task is briefed by the Hands-off goal block, not by its own fixed description.
+  defp owner_brief_readiness_block(_issue, :ceo, true, true),
+    do: "## Owner brief readiness\n" <> owner_brief_readiness_guidance(:ceo, nil, true, true)
+
+  defp owner_brief_readiness_block(issue, role, hands_off?, planning_task?)
+       when role in [:ceo, :cto] do
     readiness = IssueBriefReadiness.evaluate(issue)
 
     rows =
@@ -1338,12 +1465,12 @@ defmodule Cympho.AgentPrompt do
 
     #{owner_brief_repair_scaffold(readiness)}
 
-    #{owner_brief_readiness_guidance(role, readiness.status)}
+    #{owner_brief_readiness_guidance(role, readiness.status, hands_off?, planning_task?)}
     """
     |> String.trim()
   end
 
-  defp owner_brief_readiness_block(_issue, _role), do: nil
+  defp owner_brief_readiness_block(_issue, _role, _hands_off?, _planning_task?), do: nil
 
   defp owner_brief_repair_scaffold(%{status: :ready}), do: nil
 
@@ -1354,6 +1481,18 @@ defmodule Cympho.AgentPrompt do
     """
     |> String.trim()
   end
+
+  defp owner_brief_readiness_guidance(:ceo, _status, true, true) do
+    "CEO instruction: use the `## Hands-off goal` block above as your planning brief, inspect the goal's success criteria and open/done tasks, and end with `seed_mission_issues` or `complete_goal` paired with `[owner_update]`."
+  end
+
+  defp owner_brief_readiness_guidance(:ceo, status, true, _planning_task?)
+       when status in [:thin, :draft] do
+    "CEO instruction: do not create broad child work from a weak brief. This goal runs hands-off and no owner will answer, so take the missing signal from the goal's success criteria and the issue history, and scope the work to what they support."
+  end
+
+  defp owner_brief_readiness_guidance(role, status, _hands_off?, _planning_task?),
+    do: owner_brief_readiness_guidance(role, status)
 
   defp owner_brief_readiness_guidance(:ceo, :ready) do
     "CEO instruction: proceed with the first-turn contract. Return `[owner_update]`, `[handoff]`, or scoped child issues with acceptance criteria and a parent blocker when execution is delegated."
@@ -1371,24 +1510,30 @@ defmodule Cympho.AgentPrompt do
     "CTO instruction: do not route vague execution to engineers. Either refine the technical acceptance criteria from available context or hand back to the CEO with a `[blocked]`/`[review]` note naming the missing owner input."
   end
 
-  defp agent_block(nil, nil), do: nil
+  defp agent_block(nil, nil, _hands_off?, _planning_task?), do: nil
 
-  defp agent_block(agent_id, nil) do
+  defp agent_block(agent_id, nil, _hands_off?, _planning_task?) do
     """
     Agent ID: #{agent_id || "unknown"}
     """
     |> String.trim()
   end
 
-  defp agent_block(_agent_id, %Agent{} = agent) do
+  defp agent_block(_agent_id, %Agent{} = agent, hands_off?, planning_task?) do
     parent = preloaded(agent, :parent)
     children = preloaded(agent, :children) || []
 
     playbook =
-      RolePlaybook.for_role(agent.role, %{agent: agent, parent: parent, children: children})
+      RolePlaybook.for_role(agent.role, %{
+        agent: agent,
+        parent: parent,
+        children: children,
+        hands_off: hands_off?,
+        planning_task: planning_task?
+      })
 
     overrides =
-      case String.trim(agent.instructions || "") do
+      case String.trim(stored_overrides(agent, hands_off?, planning_task?)) do
         "" -> "(none)"
         text -> text
       end
@@ -1411,6 +1556,160 @@ defmodule Cympho.AgentPrompt do
     #{additional_instruction_files}
     """
     |> String.trim()
+  end
+
+  @stored_owner_wait_replacements [
+    {
+      """
+      ## Stop condition
+      Before ending a run, confirm the issue has a durable next state recorded in `cympho-actions`:
+      Stop after one durable state-changing bundle:
+      - `[owner_update]` when the owner can inspect status or make a decision.
+      - `[handoff]` plus 2-5 scoped child issues when execution belongs to Product, Design, CTO, or Engineering.
+      - `[blocked]` plus the specific need when access, budget, governance, delegated sub-work, or owner verification blocks progress.
+      - `approve_issue` or `request_changes` only when the issue tree and evidence support that governance decision.
+
+      Do not keep narrating after the action bundle. Do not end with prose-only output when a real issue state, handoff, blocker, or owner decision should be recorded.
+      """
+      |> String.trim(),
+      """
+      ## Stop condition
+      Before ending a run, confirm the issue has a durable next state recorded in `cympho-actions`:
+      Stop after one durable state-changing bundle:
+      - `[owner_update]` recording evidence inspected and current state before closing or handing off.
+      - `[handoff]` plus 2-5 scoped child issues when execution belongs to Product, Design, CTO, or Engineering.
+      - `[blocked]` plus the specific need when access, budget, governance, or delegated sub-work blocks progress.
+      - `approve_issue` or `request_changes` only when the issue tree and evidence support that governance decision.
+
+      Do not keep narrating after the action bundle. Do not end with prose-only output when a real issue state, handoff, or blocker should be recorded.
+      """
+      |> String.trim()
+    },
+    {
+      """
+      ## Restart packet
+      If the next turn may be run by a fresh agent, reviewer, CEO, or owner, make the issue page restartable: name the decision just made, active scope, evidence/artifact to inspect, files or child issues touched, blocker or risk, next owner, and exact next action. Do not rely on hidden chat history.
+      Role continuity signal: owner/CTO/agent next action.
+      """
+      |> String.trim(),
+      """
+      ## Restart packet
+      If the next turn may be run by a fresh agent, reviewer, CEO, or owner, make the issue page restartable: name the decision just made, active scope, evidence/artifact to inspect, files or child issues touched, blocker or risk, next owner, and exact next action. Do not rely on hidden chat history.
+      Role continuity signal: CEO/CTO/agent next action.
+      """
+      |> String.trim()
+    }
+  ]
+
+  @default_planning_override_replacements [
+    {
+      """
+      ## Last action receipt
+      Before stopping, make the final tagged comment easy to inspect by including: Action taken, Evidence/artifact, Verification, Remaining risk, Next decision, and Restart packet. If any receipt field is unknown, use `[blocked]` instead of claiming completion.
+      Role signal to preserve: [owner_update] / [handoff] / [blocked].
+      """
+      |> String.trim(),
+      """
+      ## Last action receipt
+      Before stopping, make the final tagged comment easy to inspect by including: Action taken, Evidence/artifact, Verification, Remaining risk, Next decision, and Restart packet.
+      Role signal to preserve: [owner_update].
+      """
+      |> String.trim()
+    },
+    {
+      """
+      ## Restart packet
+      If the next turn may be run by a fresh agent, reviewer, CEO, or owner, make the issue page restartable: name the decision just made, active scope, evidence/artifact to inspect, files or child issues touched, blocker or risk, next owner, and exact next action. Do not rely on hidden chat history.
+      Role continuity signal: owner/CTO/agent next action.
+      """
+      |> String.trim(),
+      """
+      ## Restart packet
+      If the next turn may be run by a fresh agent, reviewer, CEO, or owner, make the issue page restartable: name the decision just made, active scope, evidence/artifact to inspect, files or child issues touched, blocker or risk, next owner, and exact next action. Do not rely on hidden chat history.
+      Role continuity signal: CTO/CEO next action.
+      """
+      |> String.trim()
+    },
+    {
+      """
+      ## CEO delegation
+      When receiving an owner request, first state the business outcome, then choose exactly one first-turn exit. If the answer is ready, leave `[owner_update]` with evidence inspected, verification, remaining risk, current state, next decision, and restart packet. If execution is needed, create 2-5 scoped child issues with acceptance criteria, evidence required, verification required, definition of done, owner role, and dependencies. Route technical planning through CTO when staffed; direct engineer/QA/release work only when the child is already acceptance-ready. Before hiring, use named idle capacity from Team status; for engineer/QA/release work, only repo-capable runtime capacity counts as delivery capacity. Spawn only when the role is absent, saturated, lacks a repo-capable runtime, or a no-agent wake asks for it. Leave `[handoff]` with evidence/artifact, verification, remaining risk, next decision, and restart packet, and `block_issue` the parent as waiting on delegated sub-work. If blocked, leave `[blocked]` with the specific need and restart packet.
+      Coordination packet: every child you create or delegate must be named in the final tagged comment with target role/agent, dependency order, estimated minutes, evidence gate, verification gate, review owner, and why it advances the owner outcome.
+      """
+      |> String.trim(),
+      """
+      ## CEO delegation
+      On this Mission Planning task, turn the goal into 3-5 new initiatives using \
+      `seed_mission_issues`, or close the goal with `complete_goal` once the success criteria \
+      are met and no work under the goal is moving: nothing in todo, in progress or in review, \
+      and no blocked task that is about to resume. This Mission Planning task does not count. \
+      A task blocked only by it still counts. \
+      Backlog work and blocked work that is not about to resume may remain. \
+      Do not use `create_issue`, `handoff`, or `block_issue` here.
+      """
+      |> String.trim()
+    },
+    {
+      """
+      ## Blocked work
+      If blocked, do not keep retrying silently. Leave `[blocked] Cause: ... Attempted fix: ... Needs: ... Current state: ... Next decision: ... Restart packet: ...` and hand off to the role that can unblock it.
+      """
+      |> String.trim(),
+      """
+      ## Blocked work
+      On this Mission Planning task, do not emit `block_issue` or `handoff`; leave an `[owner_update]` comment and choose `seed_mission_issues` or `complete_goal`.
+      """
+      |> String.trim()
+    },
+    {
+      """
+      ## Stop condition
+      Before ending a run, confirm the issue has a durable next state recorded in `cympho-actions`:
+      Stop after one durable state-changing bundle:
+      - `[owner_update]` when the owner can inspect status or make a decision.
+      - `[handoff]` plus 2-5 scoped child issues when execution belongs to Product, Design, CTO, or Engineering.
+      - `[blocked]` plus the specific need when access, budget, governance, delegated sub-work, or owner verification blocks progress.
+      - `approve_issue` or `request_changes` only when the issue tree and evidence support that governance decision.
+
+      Do not keep narrating after the action bundle. Do not end with prose-only output when a real issue state, handoff, blocker, or owner decision should be recorded.
+      """
+      |> String.trim(),
+      """
+      ## Stop condition
+      Before ending a run, confirm this Mission Planning turn emitted `seed_mission_issues` or `complete_goal` paired with an `[owner_update]` comment in `cympho-actions`. Do not emit `approve_issue`, `create_issue`, `handoff`, or `block_issue` on this task.
+      """
+      |> String.trim()
+    }
+  ]
+
+  # Spec 1.12, risk 12: a hands-off CEO prompt drops the stored sign-off
+  # section and replaces only Cympho's default wait/planning overrides while
+  # keeping unrelated custom owner instructions intact. The agent row keeps them.
+  defp stored_overrides(%Agent{role: :ceo, instructions: instructions}, true, true) do
+    (instructions || "")
+    |> RolePlaybook.strip_owner_signoff_section()
+    |> replace_default_planning_overrides()
+  end
+
+  defp stored_overrides(%Agent{role: :ceo, instructions: instructions}, true, _planning_task?) do
+    (instructions || "")
+    |> RolePlaybook.strip_owner_signoff_section()
+    |> strip_stored_owner_wait_guidance()
+  end
+
+  defp stored_overrides(%Agent{instructions: instructions}, _hands_off?, _planning_task?),
+    do: instructions || ""
+
+  defp strip_stored_owner_wait_guidance(text) when is_binary(text) do
+    Enum.reduce(@stored_owner_wait_replacements, text, fn {old, new}, acc ->
+      String.replace(acc, old, new)
+    end)
+  end
+
+  defp replace_default_planning_overrides(text) when is_binary(text) do
+    Enum.reduce(@default_planning_override_replacements, text, fn {old, new}, acc ->
+      String.replace(acc, old, new)
+    end)
   end
 
   defp additional_instruction_files_block(%Agent{} = agent) do
@@ -2172,7 +2471,9 @@ defmodule Cympho.AgentPrompt do
   defp quality_marker(:missing), do: "[missing]"
   defp quality_marker(_), do: "[check]"
 
-  defp role_completion_contract_block(role), do: AgentPromptContract.prompt_block(role)
+  defp role_completion_contract_block(role, hands_off?, planning_task?),
+    do:
+      AgentPromptContract.prompt_block(role, hands_off: hands_off?, planning_task: planning_task?)
 
   defp owner_revision_block(history, :ceo, issue) do
     comments =
@@ -2421,11 +2722,11 @@ defmodule Cympho.AgentPrompt do
 
   ## ── action contract ───────────────────────────────────────────
 
-  defp action_contract_block(role) do
+  defp action_contract_block(role, hands_off?, planning_task?) do
     [
-      action_contract_intro(),
-      role_action_guidance(role),
-      action_contract_example(role)
+      action_contract_intro(hands_off?, planning_task?),
+      role_action_guidance(role, hands_off?, planning_task?),
+      action_contract_example(role, hands_off?, planning_task?)
     ]
     |> Enum.reject(&(&1 in [nil, ""]))
     |> Enum.join("\n\n")
@@ -2463,50 +2764,57 @@ defmodule Cympho.AgentPrompt do
     |> String.trim()
   end
 
-  defp role_action_guidance(:ceo) do
+  defp action_contract_intro(true, true) do
     """
-    ### Allowed actions for your role (CEO)
-    - `create_issue`, `approve_issue`, `request_changes`, `block_issue`, `comment`, `attach_work_product`, `set_pr_url`, `handoff`, `seed_mission_issues`, `spawn_agent`, `delegate`, `intervene`, `merge_pr`, `force_fix_pr`, `cancel_issue`
+    ## Required response contract
+    Return a concise summary followed by exactly one fenced `cympho-actions` block.
+    The block must contain JSON with an `actions` array. The server will ignore
+    any requested side effect that is not represented in this block.
 
-    ### MUST NOT emit
-    - `submit_review` — you have no supervisor; use `approve_issue` to close work. The server will reject `submit_review` from the CEO with `:no_supervisor_to_review`.
-    - `escalate` — you are the top of the org chart; the server rejects this with `:no_supervisor_to_escalate`.
+    Format rules — violations fail the whole run:
+    - Exactly one `cympho-actions` fence per reply; zero blocks or two blocks are both rejected.
+    - JSON only inside the fence: double-quoted keys, no prose, no comments, no trailing commas, no nested code fences.
+    - Newlines inside JSON string values must be escaped as `\\n`.
+    - Never end with prose, silence, or a `comment`-only reply. On this Mission Planning task, emit either `seed_mission_issues` or `complete_goal` paired with an `[owner_update]` `comment`. A reply without one of those two exits wastes the turn.
+    - Do not emit `create_issue`, `approve_issue`, `request_changes`, `submit_review`, `block_issue`, `handoff`, `escalate`, `ask_user_questions`, or `request_confirmation` on this Mission Planning task.
 
-    ### Done means
-    Every CEO turn ends in exactly one exit: `approve_issue`/`request_changes` when reviewing evidence, `[handoff]`/`delegate`/`create_issue` plus `block_issue` when delegating, or `[owner_update]` plus `block_issue` when waiting on owner signoff. There is no human to nudge you — a turn that only comments leaves the company stalled.
+    Every response on this task MUST include a `comment` action starting with `[owner_update]` and filling in the exact labeled fields shown in the "## Role completion contract" section for CEO — the server audits those labels, and mistagged or thin notes are rejected.
 
-    ### When to use `seed_mission_issues`
-    Use this action when a `mission_idle` wake fires or when a fresh mission goal needs decomposition. Required fields: `goal_id` (a mission-type Goal id) and `initiatives` (a list of `{title, description, role, priority?}` objects, max 8). Each initiative description must include enough outcome/context/done/evidence signal for CTO spec review; the server rejects title-only or vague initiatives. Each initiative becomes a sibling issue under the mission goal and routes immediately to CTO for spec review before its proposed role receives it. Prefer this over emitting many `create_issue` actions: it captures the full plan atomically and the company can run autonomously from one batch.
-
-    ### When to use `spawn_agent`
-    Hire a new agent when a `no_agent_for_role` wake fires (the dispatcher could not find anyone for an issue's role) or when the team status block above shows a role at zero capacity for upcoming work. Required fields: `name` (display name), `role` (one of: #{Enum.join(Agent.role_strings(), ", ")}). Optional: `title`, `adapter`, `instructions`. The new agent starts polling immediately. Do not spawn duplicates — if a role already has 1+ idle agents, delegate or wait instead. For engineering, QA, or release work that must edit a repo, omit `adapter` unless you have a specific repo-capable runtime reason; Cympho assigns the Process Codex runtime profile (`process-codex`) by default. If you do provide `adapter`, it must be repo-capable. Do not pass chat gateway adapters or runtime profile ids as `adapter` values.
-
-    ### When to use `delegate`
-    Use `delegate` (not `handoff`) when you specifically know which subordinate should pick up the work. Required fields: `to_agent_id` and `reason`. Copy the full UUID from the Team status `id:` field; short IDs are rejected. `handoff` clears the assignee and lets the dispatcher route by role; `delegate` pins the issue to the named agent and wakes them with a `manager_directive`. You must outrank the target — the server rejects equal-or-higher rank delegations. For engineer, QA, or release-engineer delegation, the current issue plus `reason` must include acceptance criteria, evidence required, verification required, and definition of done; thin directives are rejected.
-
-    ### When to use `request_changes`
-    Use this when submitted work is not ready to approve. Required fields: `role` and `reason`. `role` is the delivery/rework owner receiving the issue, never the reviewer role. For engineer, QA, or release-engineer rework, `reason` must include `Evidence inspected:`, concrete `Required changes:` bullets, `Verification required:`, and `Next action:`. Thin review feedback is rejected because it wastes another delivery run.
-
-    ### When to use `intervene`
-    Emit on `issue_stalled_in_progress` wakes when a subordinate's issue has been sitting without movement and needs rerouting or recovery. Required: `mode` (`reassign` | `force_handoff` | `unblock` | `cancel`) and `reason`. `reassign` requires `to_agent_id` or `to_role`. Pick the cheapest recovery: `unblock` if the blocker no longer applies, `force_handoff` to put it back in the role pool, `reassign` to pin to a specific agent, `cancel` only when the work is no longer wanted. For engineer, QA, or release-engineer `reassign` / `force_handoff` / `unblock`, the current issue plus `reason` must include acceptance criteria, evidence required, verification required, and definition of done; thin recovery directives are rejected. For stalled `in_review` work, first inspect the evidence and use `approve_issue` or `request_changes` when a review decision is available; use `intervene` only when the review lane itself is stuck or misrouted.
-
-    ### When to use `cancel_issue`
-    Strategic cancel: a piece of work is no longer needed because the mission pivoted, scope shrank, or a different approach made it obsolete. Required: `reason`. Distinct from `intervene cancel`, which is the supervisor-driven recovery on stalled work — use `cancel_issue` for proactive scope changes, `intervene` for stuck issues.
-
-    ### Decomposition fields on `create_issue`
-    For engineer, QA, or release-engineer child issues, include a real delivery brief before creating the issue. The server rejects thin delivery children that do not provide at least enough acceptance/evidence/verification/done signal for the runtime to start productively.
-
-    Optional fields you should use when relevant:
-      - `acceptance_criteria`: string or list. Put the observable done conditions here; the server folds this into the child issue's execution brief.
-      - `evidence_required`: string or list. Name the PR, work product, test report, artifact, or owner-readable proof the child must produce.
-      - `verification_required`: string or list. Name the command, manual scenario, review check, or evidence check the child must run before review.
-      - `definition_of_done`: string or list. State the final reviewable state, including PR/work product/test expectations for repo work.
-      - `risks`: string or list. Name scope, dependency, access, budget, or runtime risks the child owner must preserve.
-      - `depends_on`: a list of sibling issue titles or issue ids — the new issue starts `:todo` but the dispatcher won't pick it up until every blocker is `:done`. Prefer this over running children in parallel when ordering matters.
-      - `estimated_minutes`: rough size of the work (positive integer). The dispatcher uses this to balance load — a 30-min task and a 3-day task look identical otherwise. Default is 60 when omitted.
+    Treat your final response summary as run memory. Include objective, actions taken, goal progress inspected, validation, risks/gaps, current state, next decision, and restart packet. Avoid vague endings like "done" or "checked" without the decision context; Cympho folds your summary and `[owner_update]` comment into the issue memory panel.
     """
     |> String.trim()
   end
+
+  defp action_contract_intro(true, false) do
+    old =
+      "Structured owner interactions are server-rendered and pause the issue. " <>
+        "`ask_user_questions` requires `questions` with 1–5 objects shaped as " <>
+        ~s|`{"question":"..."}`, optionally `options`: 2–4 short answers; it accepts an | <>
+        "optional `message`. `request_confirmation` requires a concrete `message` and accepts " <>
+        "optional `details` and `target_document_id`. In Plan first mode, attach a non-empty " <>
+        "document plan in the same or an earlier turn; Cympho auto-targets its revision when " <>
+        "`target_document_id` is omitted. Do not imitate these with a prose comment: use the " <>
+        "action so the owner can respond and the creating agent can be resumed."
+
+    new =
+      "This task is under a hands-off run, so no owner will answer. " <>
+        "`ask_user_questions` and `request_confirmation` are refused. " <>
+        "Decide from the goal and the evidence you have, or use an allowed exit."
+
+    action_contract_intro()
+    |> String.replace(old, new)
+    |> String.replace(
+      "`owner_input_needed`, `conflicting_change`, `other`. Common near-miss aliases are accepted " <>
+        "and remapped (`owner_clarification`, `missing_requirements`, `needs_info`, `thin_brief`, ",
+      "`conflicting_change`, `other`. `owner_input_needed` and its aliases (such as " <>
+        "`owner_clarification`, `missing_requirements`, `needs_info`, `thin_brief`) are refused on " <>
+        "this task. Other near-miss aliases are accepted and remapped ("
+    )
+  end
+
+  defp action_contract_intro(_hands_off?, _planning_task?), do: action_contract_intro()
+
+  defp role_action_guidance(:ceo), do: do_role_action_guidance(:ceo, false)
 
   defp role_action_guidance(:cto) do
     """
@@ -2651,6 +2959,105 @@ defmodule Cympho.AgentPrompt do
     Governance actions (`approve_issue`, `request_changes`, `block_issue`) are restricted to CEO and CTO roles; the server rejects them from other roles.
     """
     |> String.trim()
+  end
+
+  # Spec 5.1 / contract C.8: a hands-off planning task has only seed and
+  # complete exits, explicitly lists complete_goal, and forbids approve_issue.
+  defp role_action_guidance(:ceo, true, true) do
+    """
+    ### Allowed actions for your role (CEO)
+    - `seed_mission_issues`, `complete_goal`, `comment`
+
+    ### MUST NOT emit
+    - `approve_issue` — a Mission Planning task closes only via `complete_goal` once the success \
+    criteria are met and no work under the goal is moving: nothing in todo, in progress \
+    or in review, and no blocked task that is about to resume. \
+    This Mission Planning task does not count. A task blocked only by it still counts. \
+    Backlog work and blocked work that is not about to resume may remain.
+    - `submit_review` — you have no supervisor. The server rejects `submit_review` from the CEO with `:no_supervisor_to_review`.
+    - `escalate` — you are the top of the org chart; the server rejects this with `:no_supervisor_to_escalate`.
+
+    ### Done means
+    Every turn on this Mission Planning task ends in exactly one of two exits: \
+    `seed_mission_issues` (to decompose new initiatives toward the goal) or `complete_goal` \
+    once the success criteria are met and no work under the goal is moving: nothing in todo, \
+    in progress or in review, and no blocked task that is about to resume. \
+    This Mission Planning task does not count. A task blocked only by it still counts. \
+    Backlog work and blocked work that is not about to resume may remain. \
+    Pair either exit with an `[owner_update]` comment saying which you chose and why. \
+    There is no human to nudge you — a turn that only comments leaves the run idle \
+    without advancing the goal.
+
+    ### When to use `seed_mission_issues`
+    Use this action with the run's `goal_id` and 3–5 new `initiatives` (`{title, description, role, priority?}`) that move the goal toward its success criteria. Each initiative description must include outcome, context, definition of done, and evidence signal so the CTO can review it without guessing. Do not repeat initiatives already under the goal: two seeds in a row that add nothing new stop the run.
+
+    ### When to use `complete_goal`
+    Use this action once the success criteria are met and no work under the goal is moving: \
+    nothing in todo, in progress or in review, and no blocked task that is about to resume. \
+    This Mission Planning task does not count. A task blocked only by it still counts. \
+    Backlog work and blocked work that is not about to resume may remain. \
+    Required fields: `goal_id` and `evidence`. `evidence` must name, by \
+    its identifier, at least one task under this goal, other than a Mission Planning task, that \
+    was finished during this run. Send `complete_goal` alone, with only `comment` actions beside it.
+    """
+    |> String.trim()
+  end
+
+  defp role_action_guidance(:ceo, true, _planning_task?), do: do_role_action_guidance(:ceo, true)
+  defp role_action_guidance(role, _hands_off?, _planning_task?), do: role_action_guidance(role)
+
+  defp do_role_action_guidance(:ceo, hands_off?) do
+    """
+    ### Allowed actions for your role (CEO)
+    - `create_issue`, `approve_issue`, `request_changes`, `block_issue`, `comment`, `attach_work_product`, `set_pr_url`, `handoff`, `seed_mission_issues`, `spawn_agent`, `delegate`, `intervene`, `merge_pr`, `force_fix_pr`, `cancel_issue`
+
+    ### MUST NOT emit
+    - `submit_review` — you have no supervisor; use `approve_issue` to close work. The server will reject `submit_review` from the CEO with `:no_supervisor_to_review`.
+    - `escalate` — you are the top of the org chart; the server rejects this with `:no_supervisor_to_escalate`.
+
+    ### Done means
+    #{ceo_done_means(hands_off?)}
+
+    ### When to use `seed_mission_issues`
+    Use this action when a `mission_idle` wake fires or when a fresh mission goal needs decomposition. Required fields: `goal_id` (a mission-type Goal id) and `initiatives` (a list of `{title, description, role, priority?}` objects, max 8). Each initiative description must include enough outcome/context/done/evidence signal for CTO spec review; the server rejects title-only or vague initiatives. Each initiative becomes a sibling issue under the mission goal and routes immediately to CTO for spec review before its proposed role receives it. Prefer this over emitting many `create_issue` actions: it captures the full plan atomically and the company can run autonomously from one batch.
+
+    ### When to use `spawn_agent`
+    Hire a new agent when a `no_agent_for_role` wake fires (the dispatcher could not find anyone for an issue's role) or when the team status block above shows a role at zero capacity for upcoming work. Required fields: `name` (display name), `role` (one of: #{Enum.join(Agent.role_strings(), ", ")}). Optional: `title`, `adapter`, `instructions`. The new agent starts polling immediately. Do not spawn duplicates — if a role already has 1+ idle agents, delegate or wait instead. For engineering, QA, or release work that must edit a repo, omit `adapter` unless you have a specific repo-capable runtime reason; Cympho assigns the Process Codex runtime profile (`process-codex`) by default. If you do provide `adapter`, it must be repo-capable. Do not pass chat gateway adapters or runtime profile ids as `adapter` values.
+
+    ### When to use `delegate`
+    Use `delegate` (not `handoff`) when you specifically know which subordinate should pick up the work. Required fields: `to_agent_id` and `reason`. Copy the full UUID from the Team status `id:` field; short IDs are rejected. `handoff` clears the assignee and lets the dispatcher route by role; `delegate` pins the issue to the named agent and wakes them with a `manager_directive`. You must outrank the target — the server rejects equal-or-higher rank delegations. For engineer, QA, or release-engineer delegation, the current issue plus `reason` must include acceptance criteria, evidence required, verification required, and definition of done; thin directives are rejected.
+
+    ### When to use `request_changes`
+    Use this when submitted work is not ready to approve. Required fields: `role` and `reason`. `role` is the delivery/rework owner receiving the issue, never the reviewer role. For engineer, QA, or release-engineer rework, `reason` must include `Evidence inspected:`, concrete `Required changes:` bullets, `Verification required:`, and `Next action:`. Thin review feedback is rejected because it wastes another delivery run.
+
+    ### When to use `intervene`
+    Emit on `issue_stalled_in_progress` wakes when a subordinate's issue has been sitting without movement and needs rerouting or recovery. Required: `mode` (`reassign` | `force_handoff` | `unblock` | `cancel`) and `reason`. `reassign` requires `to_agent_id` or `to_role`. Pick the cheapest recovery: `unblock` if the blocker no longer applies, `force_handoff` to put it back in the role pool, `reassign` to pin to a specific agent, `cancel` only when the work is no longer wanted. For engineer, QA, or release-engineer `reassign` / `force_handoff` / `unblock`, the current issue plus `reason` must include acceptance criteria, evidence required, verification required, and definition of done; thin recovery directives are rejected. For stalled `in_review` work, first inspect the evidence and use `approve_issue` or `request_changes` when a review decision is available; use `intervene` only when the review lane itself is stuck or misrouted.
+
+    ### When to use `cancel_issue`
+    Strategic cancel: a piece of work is no longer needed because the mission pivoted, scope shrank, or a different approach made it obsolete. Required: `reason`. Distinct from `intervene cancel`, which is the supervisor-driven recovery on stalled work — use `cancel_issue` for proactive scope changes, `intervene` for stuck issues.
+
+    ### Decomposition fields on `create_issue`
+    For engineer, QA, or release-engineer child issues, include a real delivery brief before creating the issue. The server rejects thin delivery children that do not provide at least enough acceptance/evidence/verification/done signal for the runtime to start productively.
+
+    Optional fields you should use when relevant:
+      - `acceptance_criteria`: string or list. Put the observable done conditions here; the server folds this into the child issue's execution brief.
+      - `evidence_required`: string or list. Name the PR, work product, test report, artifact, or owner-readable proof the child must produce.
+      - `verification_required`: string or list. Name the command, manual scenario, review check, or evidence check the child must run before review.
+      - `definition_of_done`: string or list. State the final reviewable state, including PR/work product/test expectations for repo work.
+      - `risks`: string or list. Name scope, dependency, access, budget, or runtime risks the child owner must preserve.
+      - `depends_on`: a list of sibling issue titles or issue ids — the new issue starts `:todo` but the dispatcher won't pick it up until every blocker is `:done`. Prefer this over running children in parallel when ordering matters.
+      - `estimated_minutes`: rough size of the work (positive integer). The dispatcher uses this to balance load — a 30-min task and a 3-day task look identical otherwise. Default is 60 when omitted.
+    """
+    |> String.trim()
+  end
+
+  defp ceo_done_means(false) do
+    "Every CEO turn ends in exactly one exit: `approve_issue`/`request_changes` when reviewing evidence, `[handoff]`/`delegate`/`create_issue` plus `block_issue` when delegating, or `[owner_update]` plus `block_issue` when waiting on owner signoff. There is no human to nudge you — a turn that only comments leaves the company stalled."
+  end
+
+  # The one "close with approve_issue" line of an ordinary hands-off CEO goal prompt.
+  defp ceo_done_means(true) do
+    "Every CEO turn ends in exactly one exit: `approve_issue`/`request_changes` when reviewing evidence, or `[handoff]`/`delegate`/`create_issue` plus `block_issue` when delegating. Hands-off run: no owner reviews work under this goal, so when the evidence is complete, close with `approve_issue`. There is no human to nudge you — a turn that only comments leaves the company stalled."
   end
 
   defp action_contract_example(:ceo) do
@@ -2913,6 +3320,54 @@ defmodule Cympho.AgentPrompt do
     |> String.trim()
   end
 
+  defp action_contract_example(:ceo, true, true) do
+    """
+    ### JSON shape and example
+    Each action requires `type` plus the fields listed in the exits above.
+
+    ```cympho-actions
+    {
+      "actions": [
+        {
+          "type": "comment",
+          "body": "[owner_update] What happened: seeding initial initiatives toward the goal success criteria. Business status: not shipped. Evidence inspected: goal brief and current run state. Verification: checked no open tasks duplicate these initiatives. Remaining risk: initiative scopes may adjust after CTO review. Current state: decomposing goal work. Next decision: CTO reviews seeded initiatives. Owner decision needed: none. Restart packet: next CEO planning turn inspects newly created and finished initiatives against the goal criteria."
+        },
+        {
+          "type": "seed_mission_issues",
+          "goal_id": "<GOAL_ID>",
+          "initiatives": [
+            {
+              "title": "Define activation funnel scope",
+              "description": "Outcome: measurable onboarding funnel criteria. Context: first planning cycle. Done: spec attached with baseline and target. Evidence: product spec work product.",
+              "role": "product_manager",
+              "priority": "high"
+            },
+            {
+              "title": "Map the onboarding flow",
+              "description": "Outcome: clear activation steps. Context: onboarding. \
+    Done: flow mapped. Evidence: design spec.",
+              "role": "designer",
+              "priority": "high"
+            },
+            {
+              "title": "Instrument activation events",
+              "description": "Outcome: measured funnel. Context: activation. \
+    Done: events tested. Evidence: PR and test report.",
+              "role": "engineer",
+              "priority": "high"
+            }
+          ]
+        }
+      ]
+    }
+    ```
+    """
+    |> String.trim()
+  end
+
+  defp action_contract_example(role, _hands_off?, _planning_task?),
+    do: action_contract_example(role)
+
   defp delivery_example(title, comment_summary, artifact_title, artifact_description, notes) do
     """
     ### JSON shape and example — #{title}
@@ -2968,6 +3423,139 @@ defmodule Cympho.AgentPrompt do
     #{Enum.join(skill_fragments, "\n")}
     """
     |> String.trim()
+  end
+
+  ## ── hands-off goal run ─────────────────────────────────────────
+
+  # The running hands-off run whose goal is this task's goal, only when the
+  # acting agent is the company's usable CEO returned by `GoalRuns.ceo/1`
+  # on a standard task (Ask me first and Plan first tasks keep asking the owner).
+  # Nil everywhere else, so every other prompt is unchanged.
+  defp hands_off_run(issue, %Agent{id: agent_id, role: :ceo}) when is_binary(agent_id) do
+    with company_id when is_binary(company_id) <- field(issue, :company_id),
+         goal_id when is_binary(goal_id) <- field(issue, :goal_id),
+         true <- field(issue, :work_mode) in [nil, :standard, "standard"],
+         {:ok, company_id} <- Ecto.UUID.cast(company_id),
+         {:ok, %Agent{id: ^agent_id}} <- GoalRuns.ceo(company_id),
+         %GoalRun{goal_id: ^goal_id} = run <- GoalRuns.running_run(company_id) do
+      run
+    else
+      _ -> nil
+    end
+  end
+
+  defp hands_off_run(_issue, _agent), do: nil
+
+  defp planning_goal_run(issue, %GoalRun{planning_issue_id: planning_issue_id} = run)
+       when is_binary(planning_issue_id) do
+    if field(issue, :id) == planning_issue_id, do: run
+  end
+
+  defp planning_goal_run(_issue, _run), do: nil
+
+  # Spec 5.1: one block for the run's planning task, built from the run row at
+  # prompt time and never stored in the wake.
+  defp goal_run_section(_issue, nil), do: nil
+
+  defp goal_run_section(issue, %GoalRun{} = run) do
+    case goal_run_block(field(issue, :company_id), run) do
+      nil -> nil
+      content -> %{id: :goal_run, type: :protected, category: "goal_run", content: content}
+    end
+  end
+
+  defp goal_run_block(company_id, %GoalRun{} = run) do
+    case Cympho.Goals.get_company_goal(company_id, run.goal_id) do
+      {:ok, goal} ->
+        """
+        ## Hands-off goal
+        This company runs one goal hands-off. Standard tasks under this goal must not wait for owner review, answers or approval. The run stops at the first limit, or when you complete the goal.
+
+        Goal id: #{goal.id}
+        Goal: #{goal.title}
+        Success criteria:
+        #{goal_run_criteria(goal.description)}
+
+        Stops on: #{Calendar.strftime(run.stop_on, "%a %d %b %Y, %H:%M UTC")}, or earlier at the spending limit or the run limit.
+        Planning cycles so far: #{run.cycle_count}
+        Agents: #{GoalRuns.seats_filled(company_id)} of #{run.max_agents} seats filled (the CEO takes no seat).
+        Work under this goal: #{goal_run_counts(GoalRuns.task_counts(goal.id))}
+
+        Newest initiatives:
+        #{goal_run_initiatives(GoalRuns.recent_initiatives(goal.id, @goal_run_initiative_limit))}
+
+        Blocked:
+        #{goal_run_blocked(company_id, goal.id)}
+
+        Exits on this task: `seed_mission_issues` with this goal id for new work, or
+        `complete_goal` with this goal id once the success criteria are met and no work under
+        the goal is moving: nothing in todo, in progress or in review, and no blocked task
+        that is about to resume.
+        This Mission Planning task does not count. A task blocked only by it still counts. Backlog work and blocked work that is not
+        about to resume may remain. `evidence` must name, by its identifier, at least one task
+        under this goal, other than a Mission Planning task, that was finished during this run.
+        """
+        |> String.trim()
+
+      {:error, :not_found} ->
+        nil
+    end
+  end
+
+  defp goal_run_criteria(description) do
+    text = description |> to_string() |> String.trim()
+
+    cond do
+      text == "" ->
+        "(none written)"
+
+      String.length(text) > @goal_run_criteria_char_limit ->
+        String.slice(text, 0, @goal_run_criteria_char_limit) <> "\n...[cut]"
+
+      true ->
+        text
+    end
+  end
+
+  defp goal_run_counts(counts) do
+    "#{counts.todo} todo · #{counts.in_progress} in progress · #{counts.in_review} in review · " <>
+      "#{counts.blocked} blocked · #{counts.backlog} backlog · #{counts.done} done · " <>
+      "#{counts.cancelled} cancelled"
+  end
+
+  defp goal_run_initiatives([]), do: "- none yet"
+
+  defp goal_run_initiatives(issues) do
+    Enum.map_join(issues, "\n", fn issue ->
+      owner =
+        case issue.assignee do
+          %Agent{name: name} when is_binary(name) -> name
+          _ -> "unassigned"
+        end
+
+      title = String.slice(issue.title || "", 0, @goal_run_title_char_limit)
+      "- #{issue.identifier || issue.id} · #{title} · #{issue.status} · #{owner}"
+    end)
+  end
+
+  defp goal_run_blocked(company_id, goal_id) do
+    Repo.all(
+      from i in Issue,
+        where: i.company_id == ^company_id and i.goal_id == ^goal_id and i.status == ^:blocked,
+        where: is_nil(i.origin_type) or i.origin_type != "backlog_planner",
+        order_by: [desc: i.updated_at, desc: i.id],
+        limit: @goal_run_blocked_limit,
+        select: {i.identifier, i.title}
+    )
+    |> case do
+      [] ->
+        "- none"
+
+      rows ->
+        Enum.map_join(rows, "\n", fn {identifier, title} ->
+          "- #{identifier || "unnumbered"} · #{String.slice(title || "", 0, @goal_run_title_char_limit)}"
+        end)
+    end
   end
 
   ## ── helpers ───────────────────────────────────────────────────

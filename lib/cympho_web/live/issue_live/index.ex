@@ -179,8 +179,18 @@ defmodule CymphoWeb.IssueLive.Index do
   def handle_event("delete_issue", %{"id" => id}, socket) do
     case get_issue(socket, id) do
       {:ok, issue} ->
-        :ok = Issues.delete_issue(issue)
-        {:noreply, reload(socket)}
+        case Issues.delete_issue(issue) do
+          :ok ->
+            {:noreply, reload(socket)}
+
+          {:error, :goal_run_planning_task} ->
+            {:noreply,
+             put_flash(
+               socket,
+               :error,
+               "This planning task belongs to a hands-off run and cannot be deleted."
+             )}
+        end
 
       {:error, :not_found} ->
         {:noreply, put_flash(socket, :error, "Issue not found")}

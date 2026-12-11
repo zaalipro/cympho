@@ -55,7 +55,10 @@ defmodule Cympho.Finances do
 
   def record_token_usage(attrs) do
     with :ok <- validate_heartbeat_run_scope(attrs) do
-      do_record_token_usage(attrs)
+      case existing_heartbeat_run_usage(attrs) do
+        %TokenUsage{} = usage -> settle_heartbeat_run_usage(usage, attrs)
+        nil -> do_record_token_usage(attrs)
+      end
     end
   end
 
@@ -1045,16 +1048,20 @@ defmodule Cympho.Finances do
     do: Map.update!(evaluation, :incidents, &[incident | &1])
 
   defp existing_heartbeat_run_usage(attrs, changeset) do
-    heartbeat_run_id = Map.get(attrs, :heartbeat_run_id) || Map.get(attrs, "heartbeat_run_id")
-    company_id = Map.get(attrs, :company_id) || Map.get(attrs, "company_id")
-
     duplicate_run? =
       Enum.any?(changeset.errors, fn
         {:heartbeat_run_id, {_message, opts}} -> opts[:constraint] == :unique
         _error -> false
       end)
 
-    if duplicate_run? and is_binary(heartbeat_run_id) and is_binary(company_id) do
+    if duplicate_run?, do: existing_heartbeat_run_usage(attrs)
+  end
+
+  defp existing_heartbeat_run_usage(attrs) do
+    heartbeat_run_id = Map.get(attrs, :heartbeat_run_id) || Map.get(attrs, "heartbeat_run_id")
+    company_id = Map.get(attrs, :company_id) || Map.get(attrs, "company_id")
+
+    if is_binary(heartbeat_run_id) and is_binary(company_id) do
       Repo.get_by(TokenUsage, heartbeat_run_id: heartbeat_run_id, company_id: company_id)
     end
   end

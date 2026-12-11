@@ -2,11 +2,14 @@ defmodule Cympho.Goals do
   import Ecto.Query, warn: false
   import Ecto.Changeset, only: [add_error: 3, get_field: 2, put_change: 3]
   alias Cympho.Repo
+  alias Cympho.Companies.Company
+  alias Cympho.GoalRuns.GoalRun
   alias Cympho.Goals.Goal
   alias Cympho.Issues.Issue
   alias Cympho.Projects.Project
 
   @open_issue_statuses [:backlog, :todo, :in_progress, :in_review, :blocked]
+  @open_goal_run_statuses [:running, :paused]
   @alignment_risk_limit 5
   @max_hierarchy_depth 100
 
@@ -276,10 +279,42 @@ defmodule Cympho.Goals do
     Repo.update(changeset)
   end
 
-  def delete_goal(%Goal{} = goal), do: Repo.delete(goal)
+  def delete_goal(%Goal{} = goal) do
+    Repo.transaction(fn ->
+      if is_binary(goal.company_id) do
+        # This company lock is a mutex: FOR UPDATE would also block every insert
+        # referencing the company and can deadlock with a transaction that holds an
+        # issue lock and then inserts such a row; FOR NO KEY UPDATE still excludes a
+        # second locker (measured on PostgreSQL 17.11).
+        Company
+        |> where([c], c.id == ^goal.company_id)
+        |> lock("FOR NO KEY UPDATE")
+        |> select([c], c.id)
+        |> Repo.one()
+      end
+
+      if open_goal_run?(goal.id) do
+        Repo.rollback(:open_goal_run)
+      else
+        case Repo.delete(goal) do
+          {:ok, deleted} -> deleted
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      end
+    end)
+  end
 
   def change_goal(%Goal{} = goal, attrs \\ %{}) do
     if goal.id, do: Goal.update_changeset(goal, attrs), else: Goal.changeset(goal, attrs)
+  end
+
+  defp open_goal_run?(goal_id) do
+    Repo.exists?(
+      from(r in GoalRun,
+        where: r.goal_id == ^goal_id and r.status in ^@open_goal_run_statuses,
+        lock: "FOR UPDATE"
+      )
+    )
   end
 
   defp validate_create_references(changeset) do

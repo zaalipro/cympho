@@ -917,6 +917,76 @@ defmodule Cympho.OwnerAttentionTest do
       assert items |> OwnerAttention.owner_order() |> Enum.map(& &1.id) ==
                ~w(stopped newer-problem older-problem q1 q2 review older-approval hire)
     end
+
+    test "ended run: met goal is a review, any other end a problem after stopped" do
+      assert OwnerAttention.owner_kind(%{kind: :goal_run_ended, stop_reason: :goal_met}) ==
+               :review
+
+      t = fn minutes -> DateTime.add(~U[2026-11-24 16:40:00Z], -minutes * 60) end
+
+      items = [
+        %{id: "review", kind: :review_queue, inserted_at: t.(129)},
+        %{id: "met", kind: :goal_run_ended, stop_reason: :goal_met, inserted_at: t.(300)},
+        %{id: "older-review", kind: :review_queue, inserted_at: t.(500)},
+        %{id: "newer-problem", kind: :failed_run, inserted_at: t.(1)},
+        %{
+          id: "stopped",
+          kind: :budget_incident,
+          event_type: "budget_exceeded",
+          inserted_at: t.(5)
+        }
+      ]
+
+      for stop_reason <- Cympho.GoalRuns.GoalRun.stop_reasons() -- [:goal_met] do
+        run = %{id: "run", kind: :goal_run_ended, stop_reason: stop_reason, inserted_at: t.(400)}
+
+        assert OwnerAttention.owner_kind(run) == :problem
+
+        assert ["stopped", "run", "newer-problem" | review_ids] =
+                 [run | items] |> OwnerAttention.owner_order() |> Enum.map(& &1.id)
+
+        assert review_ids == ~w(older-review met review)
+      end
+    end
+
+    test "list_items/3 with order: :owner applies owner order before limit", context do
+      %{company: company, user: user} = context
+      older = DateTime.utc_now() |> DateTime.add(-3600, :second) |> DateTime.truncate(:second)
+      policy = insert_budget_policy!(company)
+
+      incident =
+        policy
+        |> insert_budget_incident!("budget_exceeded", %{spend_usd: "100", threshold_pct: "100"})
+        |> Ecto.Changeset.change(inserted_at: older)
+        |> Repo.update!()
+
+      for n <- 1..3 do
+        {:ok, _} =
+          Issues.create_issue(%{
+            title: "Newer critical #{n}",
+            company_id: company.id,
+            status: :blocked,
+            priority: :critical
+          })
+      end
+
+      default_items = OwnerAttention.list_items(company.id, user, limit: 2)
+
+      [%{kind: :human_action, issue_id: first_issue_id} | _] =
+        Enum.filter(default_items, &(&1.kind == :human_action))
+
+      refute Enum.any?(default_items, &(&1.source_id == incident.id))
+
+      owner_items = OwnerAttention.list_items(company.id, user, limit: 2, order: :owner)
+
+      assert [
+               %{source_id: first_id},
+               %{kind: :human_action, issue_id: second_issue_id}
+             ] = owner_items
+
+      assert first_id == incident.id
+      assert second_issue_id == first_issue_id
+    end
   end
 
   describe "counts/2" do
@@ -1436,6 +1506,790 @@ defmodule Cympho.OwnerAttentionTest do
 
     %BudgetIncident{}
     |> BudgetIncident.changeset(Map.merge(defaults, attrs))
+    |> Repo.insert!()
+  end
+end
+
+defmodule Cympho.OwnerAttentionGoalRunTest do
+  @moduledoc """
+  Spec 1.13: the owner's queue during and after a hands-off run. While a run
+  is open its own problems are the run's business and leave the queue;
+  questions stay. The ended run is an owner item until it is acknowledged.
+  """
+  use Cympho.DataCase, async: false
+
+  import Mock
+  import Cympho.GoalRunsFixtures
+
+  alias Cympho.Agents
+  alias Cympho.Comments
+  alias Cympho.GoalRuns
+  alias Cympho.Goals
+  alias Cympho.Issues
+  alias Cympho.IssueThreadInteractions
+  alias Cympho.OwnerAttention
+  alias Cympho.Wakes
+  alias Cympho.Wakes.AgentWake
+
+  setup do
+    ctx = mission_company!()
+    Map.put(ctx, :engineer, Enum.find(ctx.agents, &(&1.role == :engineer)))
+  end
+
+  describe "bare rows carry the goal" do
+    test "the human-action and review rows a count reads carry the task's goal", ctx do
+      %{company: company, goal: goal, user: user, cto: cto, engineer: engineer} = ctx
+
+      blocked = goal_task!(company, goal, %{status: :blocked})
+      review = goal_task!(company, goal, %{assignee_id: engineer.id})
+      insert_wake!(cto, review, "final_review_required")
+
+      assert [%{goal_id: blocked_goal}] =
+               company.id
+               |> Issues.list_human_action_memberships(user.id)
+               |> Enum.filter(&(&1.id == blocked.id))
+
+      assert blocked_goal == goal.id
+
+      assert [%{issue: %{goal_id: review_goal}}] =
+               {:company, company.id}
+               |> Wakes.list_review_queue_memberships(company_id: company.id)
+               |> Enum.filter(&(&1.issue.id == review.id))
+
+      assert review_goal == goal.id
+    end
+  end
+
+  describe "the ended run" do
+    test "a company with no ended run has no run item", ctx do
+      _open = goal_run!(ctx.company, ctx.goal)
+
+      refute Enum.any?(
+               OwnerAttention.list_items(ctx.company.id, ctx.user),
+               &(&1.kind == :goal_run_ended)
+             )
+    end
+
+    test "counts include an ended run without list hydration", ctx do
+      %{company: company, goal: goal, user: user} = ctx
+      before_count = OwnerAttention.unresolved_count(company.id, user)
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      _ended =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          ended_at: now,
+          stop_on: now
+        })
+
+      with_mock GoalRuns, [:passthrough],
+        usage: fn _run -> flunk("owner counts must not read usage") end do
+        counts = OwnerAttention.counts(company.id, user)
+
+        assert counts.total == before_count + 1
+        assert counts.by_kind.problem >= 1
+        assert OwnerAttention.unresolved_count(company.id, user) == before_count + 1
+        assert_not_called(GoalRuns.usage(:_))
+        assert_not_called(GoalRuns.task_counts(:_))
+        assert_not_called(GoalRuns.latest_ceo_update(:_))
+      end
+    end
+
+    test "a stopped run is listed first, with what its Next step draws", ctx do
+      %{company: company, goal: goal, user: user, ceo: ceo} = ctx
+      run = goal_run!(company, goal)
+      blocked = goal_task!(company, goal, %{status: :blocked})
+      spend!(blocked, ceo, "412.60")
+
+      {:ok, _ended} = GoalRuns.finish(run, :spend_limit)
+
+      items = OwnerAttention.list_items(company.id, user, order: :owner)
+
+      assert [%{kind: :goal_run_ended} = item | _] = items
+      assert item.id == "goal-run-#{run.id}"
+      assert item.source_id == run.id
+      assert item.stop_reason == :spend_limit
+      assert item.title == "Stopped at the spending limit"
+      assert item.target_path == "/goals/#{goal.id}/run"
+      assert item.severity == :critical
+      assert item.run.goal.id == goal.id
+      assert item.issue == nil and item.agent_id == nil
+      assert Decimal.equal?(item.spent, Decimal.new("412.60"))
+      assert item.open_count == GoalRuns.task_counts(goal.id).open
+      assert item.quote == nil
+      assert OwnerAttention.owner_kind(item) == :problem
+
+      assert OwnerAttention.unresolved_count(company.id, user) ==
+               length(OwnerAttention.list_items(company.id, user))
+
+      assert OwnerAttention.counts(company.id, user).by_kind.problem >= 2
+    end
+
+    test "a met goal is a review, and quotes the CEO's summary", ctx do
+      %{company: company, goal: goal, user: user, ceo: ceo} = ctx
+
+      planning =
+        goal_task!(company, goal, %{
+          title: "Mission Planning",
+          origin_type: "backlog_planner",
+          origin_id: company.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      run = goal_run!(company, goal, %{planning_issue_id: planning.id})
+      [backlog, done | rest] = ctx.seed_issues
+      {:ok, _} = Issues.update_issue(backlog, %{status: :backlog})
+
+      for seed <- [done | rest] do
+        {:ok, finished} = Issues.update_issue(seed, %{status: :done})
+        assert DateTime.compare(finished.completed_at, run.started_at) == :gt
+      end
+
+      {:ok, outside} = Issues.create_issue(%{title: "Outside the goal", company_id: company.id})
+      {:ok, _} = Issues.update_issue(outside, %{status: :blocked})
+
+      {:ok, _} =
+        Comments.create_comment(%{
+          issue_id: planning.id,
+          author_type: "agent",
+          author_id: ceo.id,
+          body: "Pricing page v2 is live; the switch guide is next."
+        })
+
+      {:ok, _} = Goals.update_goal(goal, %{status: "completed"})
+      {:ok, _} = Issues.update_issue(planning, %{status: :done, assignee_id: nil})
+      assert is_binary(done.identifier)
+      summary = "#{done.identifier}: Win rate is 36% over the last 50 deals."
+      {:ok, _ended} = GoalRuns.finish(run, :goal_met, summary: summary, actor: {:agent, ceo.id})
+
+      items = OwnerAttention.list_items(company.id, user, order: :owner)
+      item = Enum.find(items, &(&1.source_id == run.id))
+      assert %{kind: :goal_run_ended} = item
+
+      assert item.severity == :medium
+      assert OwnerAttention.owner_kind(item) == :review
+      assert item.quote == summary
+      assert item.open_count == 1
+      assert item.title == "Goal met, 1 task left open"
+
+      ids = Enum.map(items, & &1.id)
+
+      assert Enum.find_index(ids, &(&1 == item.id)) >
+               Enum.find_index(items, &(&1.issue_id == outside.id))
+    end
+
+    test "a stopped run quotes the CEO's latest update on the planning task", ctx do
+      %{company: company, goal: goal, user: user, ceo: ceo} = ctx
+
+      planning =
+        goal_task!(company, goal, %{
+          title: "Mission Planning",
+          origin_type: "backlog_planner",
+          origin_id: company.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      stop_on = DateTime.utc_now(:second)
+      run = goal_run!(company, goal, %{planning_issue_id: planning.id, stop_on: stop_on})
+
+      {:ok, older} =
+        Comments.create_comment(%{
+          issue_id: planning.id,
+          author_type: "agent",
+          author_id: ceo.id,
+          body: "Pricing page v2 is still in review."
+        })
+
+      {:ok, newer} =
+        Comments.create_comment(%{
+          issue_id: planning.id,
+          author_type: "agent",
+          author_id: ceo.id,
+          body: "Pricing page v2 is live; the switch guide is next."
+        })
+
+      Repo.update!(change(older, inserted_at: DateTime.add(newer.inserted_at, -1, :microsecond)))
+      {:ok, _ended} = GoalRuns.finish(run, :deadline)
+
+      item =
+        company.id
+        |> OwnerAttention.list_items(user)
+        |> Enum.find(&(&1.kind == :goal_run_ended))
+
+      assert item.quote == "Pricing page v2 is live; the switch guide is next."
+    end
+
+    test "acknowledging the run clears its item", ctx do
+      %{company: company, goal: goal, user: user} = ctx
+      {:ok, goal_b} = Goals.create_goal(%{title: "Second mission", company_id: company.id})
+      {:ok, ended_a} = company |> goal_run!(goal) |> GoalRuns.finish(:run_limit)
+
+      run_b =
+        goal_run!(company, goal_b, %{
+          started_at: ended_a.ended_at,
+          stop_on: DateTime.utc_now(:second)
+        })
+
+      reports = fn ->
+        for %{kind: :goal_run_ended, source_id: id, dedup_key: key} <-
+              OwnerAttention.list_items(company.id, user),
+            do: {id, key}
+      end
+
+      a = {ended_a.id, "goal-run:#{ended_a.id}"}
+      b = {run_b.id, "goal-run:#{run_b.id}"}
+      assert reports.() == [a]
+
+      {:ok, _ended_b} = GoalRuns.finish(run_b, :deadline)
+      assert Enum.sort(reports.()) == Enum.sort([a, b])
+
+      {:ok, _acknowledged} = GoalRuns.acknowledge(ended_a, user)
+      assert reports.() == [b]
+    end
+
+    test "another company's ended run is never listed, nor in a list for one agent", ctx do
+      %{company: company, goal: goal, user: user, ceo: ceo} = ctx
+      kept = goal_task!(company, goal, %{status: :blocked, assignee_id: ceo.id})
+      other = mission_company!()
+
+      {:ok, _} =
+        other.company
+        |> goal_run!(other.goal, %{stop_on: DateTime.utc_now(:second)})
+        |> GoalRuns.finish(:deadline)
+
+      {:ok, _} =
+        company
+        |> goal_run!(goal, %{stop_on: DateTime.utc_now(:second)})
+        |> GoalRuns.finish(:deadline)
+
+      items = OwnerAttention.list_items(company.id, user)
+
+      assert [%{run: %{company_id: company_id}}] =
+               Enum.filter(items, &(&1.kind == :goal_run_ended))
+
+      assert company_id == company.id
+
+      agent_items = OwnerAttention.list_items(company.id, user, agent_id: ceo.id)
+      refute Enum.any?(agent_items, &(&1.kind == :goal_run_ended))
+      assert Enum.any?(agent_items, &(&1.issue_id == kept.id))
+    end
+
+    test "with over 200 newer critical items, order: :owner keeps the ended run first", ctx do
+      %{company: company, goal: goal, user: user} = ctx
+      older = DateTime.utc_now() |> DateTime.add(-3600, :second) |> DateTime.truncate(:second)
+      started = DateTime.add(older, -60, :second)
+
+      ended =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :owner_stopped,
+          started_at: started,
+          inserted_at: started,
+          idle_since: older,
+          last_ticked_at: older,
+          ended_at: older,
+          updated_at: older
+        })
+
+      critical_ids =
+        for n <- 1..205, into: MapSet.new() do
+          {:ok, issue} =
+            Issues.create_issue(%{
+              title: "Critical overload #{n}",
+              company_id: company.id,
+              status: :blocked,
+              priority: :critical
+            })
+
+          issue.id
+        end
+
+      default_items = OwnerAttention.list_items(company.id, user)
+      owner_items = OwnerAttention.list_items(company.id, user, order: :owner)
+      assert length(default_items) == 200
+      refute Enum.any?(default_items, &(&1.kind == :goal_run_ended))
+      assert length(owner_items) == 200
+
+      assert [%{kind: :goal_run_ended, source_id: run_id, inserted_at: ^older} | problems] =
+               owner_items
+
+      assert Enum.all?(problems, &(&1.kind == :human_action and &1.severity == :critical))
+      ids = MapSet.new(problems, & &1.issue_id)
+      assert MapSet.size(ids) == 199
+      assert MapSet.subset?(ids, critical_ids)
+      assert run_id == ended.id
+
+      {:ok, _acknowledged} = GoalRuns.acknowledge(ended, user)
+      _run = goal_run!(company, goal)
+      _held = goal_task!(company, goal, %{status: :blocked, priority: :low})
+      assert OwnerAttention.held_by_run_count(company.id, user) == 1
+    end
+  end
+
+  describe "the queue during a run" do
+    test "with a running run the run's own problems leave the queue and its questions stay",
+         ctx do
+      rows = goal_rows!(ctx)
+      _run = goal_run!(ctx.company, ctx.goal, %{planning_issue_id: rows.planning.id})
+
+      items = OwnerAttention.list_items(ctx.company.id, ctx.user)
+
+      for row <- [:planning, :blocked, :failed, :review, :stalled, :bea] do
+        refute listed?(items, rows[row]), "#{row} is listed during the run"
+      end
+
+      assert kind_of(items, rows.question) == :interaction
+      assert kind_of(items, rows.plan_question) == :interaction
+      assert kind_of(items, rows.outside) == :human_action
+      assert OwnerAttention.unresolved_count(ctx.company.id, ctx.user) == length(items)
+      assert OwnerAttention.counts(ctx.company.id, ctx.user).by_agent[ctx.engineer.id] == 1
+    end
+
+    test "goal A's parked task is held without hiding goal B's tasks or report", ctx do
+      %{company: company, goal: a, user: user, engineer: engineer} = ctx
+      {:ok, b} = Goals.create_goal(%{title: "Second mission", company_id: company.id})
+      run_b = goal_run!(company, b)
+      {:ok, ended_b} = GoalRuns.finish(run_b, :owner_stopped, actor: {:user, user.id})
+
+      parent =
+        goal_task!(company, a, %{
+          status: :blocked,
+          monitor_state: %{
+            "decomposition_parked" => true,
+            "decomposition_owner_id" => engineer.id
+          }
+        })
+
+      failed = goal_task!(company, b, %{assignee_id: engineer.id})
+
+      agent_run!(engineer, failed, %{
+        status: "failed",
+        started_at: failed.inserted_at,
+        completed_at: failed.inserted_at
+      })
+
+      {:ok, engineer} =
+        Agents.pause_agent(
+          engineer,
+          "Adapter circuit breaker paused this agent after 3 consecutive adapter resolution " <>
+            "failures. Fix the runtime/provider configuration, then resume the agent.",
+          rehome?: false
+        )
+
+      review = goal_task!(company, b, %{status: :in_review, assignee_id: engineer.id})
+      insert_wake!(ctx.cto, review, "final_review_required")
+      todo = goal_task!(company, a, %{parent_id: parent.id, assignee_user_id: user.id})
+      blocked = goal_task!(company, b, %{status: :blocked})
+      stalled = stale_review!(company, b)
+
+      assert kind_of(OwnerAttention.list_items(company.id, user), parent) == :human_action
+      _run = goal_run!(company, a, %{started_at: ended_b.ended_at})
+
+      # B's report has no agent, its review wake is the CTO's, and the run holds A's parent.
+      agent_items = OwnerAttention.list_items(company.id, user, agent_id: engineer.id)
+      assert kind_of(agent_items, failed) == :failed_run
+      refute listed?(agent_items, parent)
+      refute Enum.any?(agent_items, &(&1.kind == :goal_run_ended and &1.source_id == ended_b.id))
+      refute listed?(agent_items, review)
+
+      items = OwnerAttention.list_items(company.id, user)
+      assert Enum.any?(items, &(&1.kind == :goal_run_ended and &1.source_id == ended_b.id))
+      assert kind_of(items, blocked) == :human_action
+      assert kind_of(items, failed) == :failed_run
+      assert kind_of(items, stalled) == :stuck_issue
+      assert kind_of(items, review) == :review_queue
+      assert kind_of(items, todo) == :human_action
+      refute listed?(items, parent)
+      refute listed?(items, engineer)
+      assert OwnerAttention.held_by_run_count(company.id, user) == 1
+    end
+
+    test "a company with no run lists the same rows, as today", ctx do
+      rows = goal_rows!(ctx)
+
+      items = OwnerAttention.list_items(ctx.company.id, ctx.user)
+
+      assert kind_of(items, rows.planning) == :human_action
+      assert kind_of(items, rows.blocked) == :human_action
+      assert kind_of(items, rows.failed) == :failed_run
+      assert kind_of(items, rows.review) == :review_queue
+      assert kind_of(items, rows.stalled) == :stuck_issue
+      assert kind_of(items, rows.question) == :interaction
+      assert kind_of(items, rows.plan_question) == :interaction
+      assert kind_of(items, rows.outside) == :human_action
+      assert kind_of(items, rows.bea) == :agent_paused
+      assert OwnerAttention.counts(ctx.company.id, ctx.user).by_agent[ctx.engineer.id] == 5
+    end
+
+    test "a paused run filters the same way", ctx do
+      rows = goal_rows!(ctx)
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      started = DateTime.add(now, -30, :minute)
+
+      bea =
+        rows.bea
+        |> Ecto.Changeset.change(paused_at: DateTime.add(now, -35, :minute))
+        |> Repo.update!()
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          planning_issue_id: rows.planning.id,
+          started_at: started,
+          idle_since: started,
+          status: :paused,
+          paused_at: DateTime.add(now, -19, :minute)
+        })
+
+      assert %DateTime{} = due = GoalRuns.next_resume_at(run, bea, now)
+      assert DateTime.compare(due, now) == :lt
+      items = OwnerAttention.list_items(ctx.company.id, ctx.user)
+
+      refute listed?(items, bea)
+      refute listed?(items, rows.blocked)
+      assert kind_of(items, rows.question) == :interaction
+      assert kind_of(items, rows.plan_question) == :interaction
+    end
+
+    test "checks_late? keeps the run-scoped filter active and interactions visible", ctx do
+      rows = goal_rows!(ctx)
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      ticked = DateTime.add(now, -20, :minute)
+      started = DateTime.add(ticked, -1, :minute)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          planning_issue_id: rows.planning.id,
+          started_at: started,
+          idle_since: started,
+          last_ticked_at: ticked
+        })
+
+      assert GoalRuns.checks_late?(run, now)
+      items = OwnerAttention.list_items(ctx.company.id, ctx.user)
+
+      for row <- [:planning, :blocked, :bea] do
+        refute listed?(items, rows[row]), "#{row} is listed when checks are late"
+      end
+
+      assert kind_of(items, rows.question) == :interaction
+      assert kind_of(items, rows.plan_question) == :interaction
+    end
+
+    test "an agent past its resume bound is listed again during the run", ctx do
+      rows = goal_rows!(ctx)
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      agent_run!(rows.bea, rows.question, %{
+        status: "failed",
+        started_at: rows.question.inserted_at,
+        completed_at: rows.question.inserted_at
+      })
+
+      used =
+        for minutes <- [65, 45, 25],
+            do: now |> DateTime.add(-minutes * 60, :second) |> DateTime.to_iso8601()
+
+      _run =
+        goal_run!(ctx.company, ctx.goal, %{
+          planning_issue_id: rows.planning.id,
+          started_at: DateTime.add(now, -90, :minute),
+          auto_resumes: %{rows.bea.id => %{"breaker" => used}}
+        })
+
+      items = OwnerAttention.list_items(ctx.company.id, ctx.user)
+
+      assert kind_of(items, rows.bea) == :agent_paused
+      assert kind_of(items, rows.question) == :agent_paused
+      refute listed?(items, rows.blocked)
+    end
+
+    test "provider and adapter pauses are held but budget and company-marked pauses stay", ctx do
+      [provider, adapter, budget, marked] =
+        for name <- ~w(Provider Adapter Budget Marked) do
+          {:ok, agent} =
+            Agents.create_agent(%{company_id: ctx.company.id, name: name, role: :engineer})
+
+          agent
+        end
+
+      _run = goal_run!(ctx.company, ctx.goal)
+
+      provider_reason =
+        "Provider circuit breaker paused this agent after a provider outage. " <>
+          "The hands-off run resumes this agent automatically; check credentials, quota or fallback " <>
+          "profiles if it keeps happening."
+
+      adapter_reason =
+        "Adapter circuit breaker paused this agent after 3 consecutive adapter resolution " <>
+          "failures. Fix the runtime/provider configuration, then resume the agent."
+
+      budget_reason =
+        "Budget hard stop #{Ecto.UUID.generate()}: agent spend 101.00 USD reached 100.00 USD. " <>
+          "Raise or resolve the budget before resuming."
+
+      config =
+        Map.put(marked.runtime_config || %{}, "company_runtime_pause", %{
+          "source" => "global_runtime_control"
+        })
+
+      marked = Repo.update!(Ecto.Changeset.change(marked, runtime_config: config))
+      {:ok, provider} = Agents.pause_agent(provider, provider_reason, rehome?: false)
+      {:ok, adapter} = Agents.pause_agent(adapter, adapter_reason, rehome?: false)
+      {:ok, budget} = Agents.pause_agent(budget, budget_reason)
+      {:ok, marked} = Agents.pause_agent(marked, adapter_reason, rehome?: false)
+
+      items = OwnerAttention.list_items(ctx.company.id, ctx.user)
+      refute listed?(items, provider)
+      refute listed?(items, adapter)
+      assert kind_of(items, budget) == :agent_paused
+      assert kind_of(items, marked) == :agent_paused
+    end
+
+    test "after the run ends its unresolved problems return, after the run itself", ctx do
+      rows = goal_rows!(ctx)
+      stale_review = stale_review!(ctx.company, ctx.goal)
+      run = goal_run!(ctx.company, ctx.goal, %{planning_issue_id: rows.planning.id})
+      before = OwnerAttention.list_items(ctx.company.id, ctx.user)
+      refute listed?(before, stale_review)
+
+      for row <- [:planning, :blocked, :failed, :review, :stalled, :bea] do
+        refute listed?(before, rows[row]), "#{row} is listed before finish"
+      end
+
+      {:ok, ended} = GoalRuns.finish(run, :spend_limit)
+
+      items =
+        ctx.company.id
+        |> OwnerAttention.list_items(ctx.user)
+        |> OwnerAttention.owner_order()
+
+      assert [%{kind: :goal_run_ended} | _] = items
+      assert Issues.get_issue!(rows.planning.id).status == :cancelled
+      refute listed?(items, rows.planning)
+
+      stalled = Issues.get_issue!(rows.stalled.id)
+      assert stalled.status == :todo
+      assert is_nil(stalled.assignee_id)
+      assert is_nil(stalled.checkout_run_id)
+      assert is_nil(stalled.checked_out_at)
+      refute listed?(items, stalled)
+
+      assert kind_of(items, stale_review) == :stuck_issue
+      assert kind_of(items, rows.blocked) == :human_action
+      assert kind_of(items, rows.failed) == :failed_run
+      assert kind_of(items, rows.review) == :review_queue
+      assert kind_of(items, rows.bea) == :agent_paused
+
+      {:ok, _acknowledged} = GoalRuns.acknowledge(ended, ctx.user)
+      items = OwnerAttention.list_items(ctx.company.id, ctx.user)
+
+      refute Enum.any?(items, &(&1.kind == :goal_run_ended))
+      assert kind_of(items, rows.blocked) == :human_action
+    end
+  end
+
+  describe "held_by_run_count/2" do
+    test "is 0 with no open run and 0 for a non-binary company id", ctx do
+      _rows = goal_rows!(ctx)
+
+      assert OwnerAttention.held_by_run_count(ctx.company.id, ctx.user) == 0
+      assert OwnerAttention.held_by_run_count(nil, ctx.user) == 0
+    end
+
+    test "counts deduped suppressed items across running and paused runs", ctx do
+      rows = goal_rows!(ctx)
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      multi = goal_task!(ctx.company, ctx.goal, %{status: :blocked, assignee_id: ctx.engineer.id})
+
+      agent_run!(ctx.engineer, multi, %{
+        status: "failed",
+        started_at: multi.inserted_at,
+        completed_at: multi.inserted_at
+      })
+
+      agent_run!(ctx.engineer, rows.question, %{
+        status: "failed",
+        started_at: rows.question.inserted_at,
+        completed_at: rows.question.inserted_at
+      })
+
+      items = OwnerAttention.list_items(ctx.company.id, ctx.user)
+      assert kind_of(items, rows.question) == :failed_run
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          planning_issue_id: rows.planning.id,
+          started_at: DateTime.add(now, -90, :minute)
+        })
+
+      # 6 suppressed in goal_rows! (planning, blocked, failed, review, stalled, bea)
+      # + 1 for multi (blocked + failed_run deduplicate to one item). The failed question
+      # becomes an interaction; it still has a row, so it adds 0, as do plan_question and outside.
+      assert OwnerAttention.held_by_run_count(ctx.company.id, ctx.user) == 7
+      items = OwnerAttention.list_items(ctx.company.id, ctx.user)
+      assert kind_of(items, rows.question) == :interaction
+
+      {:ok, paused} = GoalRuns.pause(run, ctx.user)
+      assert OwnerAttention.held_by_run_count(ctx.company.id, ctx.user) == 7
+
+      used =
+        for minutes <- [65, 45, 25],
+            do: now |> DateTime.add(-minutes * 60, :second) |> DateTime.to_iso8601()
+
+      bounded =
+        paused
+        |> Ecto.Changeset.change(auto_resumes: %{rows.bea.id => %{"breaker" => used}})
+        |> Cympho.Repo.update!()
+
+      assert OwnerAttention.held_by_run_count(ctx.company.id, ctx.user) == 6
+
+      {:ok, _ended} = GoalRuns.finish(bounded, :spend_limit)
+      assert OwnerAttention.held_by_run_count(ctx.company.id, ctx.user) == 0
+    end
+  end
+
+  # One row of each kind the run filter decides on, each on its own task.
+  defp goal_rows!(%{company: company, goal: goal, ceo: ceo, cto: cto, engineer: engineer}) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    planning =
+      goal_task!(company, goal, %{
+        title: "Mission Planning",
+        origin_type: "backlog_planner",
+        origin_id: company.id,
+        assigned_role: "ceo",
+        status: :blocked,
+        assignee_id: nil,
+        checkout_run_id: nil,
+        checked_out_at: nil,
+        monitor_state: %{"decomposition_parked" => true, "decomposition_owner_id" => ceo.id}
+      })
+
+    blocked = goal_task!(company, goal, %{status: :blocked, assignee_id: engineer.id})
+
+    failed = goal_task!(company, goal, %{assignee_id: engineer.id})
+
+    agent_run!(engineer, failed, %{
+      status: "failed",
+      started_at: failed.inserted_at,
+      completed_at: failed.inserted_at
+    })
+
+    review = goal_task!(company, goal, %{assignee_id: engineer.id})
+    {:ok, review} = Issues.update_issue(review, %{status: :in_review})
+    insert_wake!(cto, review, "final_review_required")
+
+    stalled = goal_task!(company, goal, %{assignee_id: engineer.id})
+
+    {:ok, stalled} =
+      Issues.update_issue(stalled, %{
+        status: :in_progress,
+        checked_out_at: DateTime.add(now, -3 * 3600, :second)
+      })
+
+    question =
+      goal_task!(company, goal, %{status: :blocked, work_mode: :ask, assignee_id: engineer.id})
+
+    {:ok, _interaction} =
+      IssueThreadInteractions.create_interaction(%{
+        issue_id: question.id,
+        kind: :ask_user_questions,
+        payload: %{"questions" => [%{"question" => "Which market first?"}]},
+        created_by_agent_id: engineer.id
+      })
+
+    plan_question =
+      goal_task!(company, goal, %{
+        title: "Plan approval",
+        work_mode: :planning,
+        status: :blocked,
+        assignee_id: ceo.id
+      })
+
+    {:ok, _plan_interaction} =
+      IssueThreadInteractions.create_interaction(%{
+        issue_id: plan_question.id,
+        kind: :request_confirmation,
+        payload: %{"details" => "Approve the two-step rollout plan?"},
+        created_by_agent_id: ceo.id
+      })
+
+    {:ok, outside} =
+      Issues.create_issue(%{title: "Outside the goal", company_id: company.id, status: :blocked})
+
+    %{
+      planning: planning,
+      blocked: blocked,
+      failed: failed,
+      review: review,
+      stalled: stalled,
+      question: question,
+      plan_question: plan_question,
+      outside: outside,
+      bea: breaker_bea!(company)
+    }
+  end
+
+  defp stale_review!(company, goal) do
+    old = DateTime.utc_now() |> DateTime.add(-90, :minute) |> DateTime.truncate(:second)
+
+    company
+    |> goal_task!(goal, %{status: :in_review})
+    |> Ecto.Changeset.change(inserted_at: old, updated_at: old)
+    |> Repo.update!()
+  end
+
+  defp breaker_bea!(company) do
+    {:ok, bea} =
+      Agents.create_agent(%{name: "Breaker Bea", role: :engineer, company_id: company.id})
+
+    # She already existed at the time of the backdated pause and the oldest breaker lift.
+    earlier = DateTime.add(bea.inserted_at, -2, :hour)
+    bea = Repo.update!(Ecto.Changeset.change(bea, inserted_at: earlier))
+
+    {:ok, bea} =
+      Agents.pause_agent(
+        bea,
+        "No-progress circuit breaker paused this agent after 3 consecutive no-progress turns. " <>
+          "Fix its instructions, runtime profile, or model choice, then resume the agent."
+      )
+
+    bea
+  end
+
+  defp listed?(items, %Agents.Agent{id: id}),
+    do: Enum.any?(items, &(&1.kind == :agent_paused and &1.agent_id == id))
+
+  defp listed?(items, %Issues.Issue{id: id}), do: Enum.any?(items, &(&1.issue_id == id))
+
+  defp kind_of(items, %Agents.Agent{id: id}) do
+    Enum.find_value(items, fn
+      %{kind: :agent_paused, agent_id: ^id} -> :agent_paused
+      _ -> nil
+    end)
+  end
+
+  defp kind_of(items, %Issues.Issue{id: id}) do
+    Enum.find_value(items, fn
+      %{issue_id: ^id, kind: kind} -> kind
+      _ -> nil
+    end)
+  end
+
+  defp insert_wake!(agent, issue, reason) do
+    %AgentWake{}
+    |> AgentWake.changeset(%{
+      agent_id: agent.id,
+      issue_id: issue.id,
+      reason: reason,
+      status: "pending",
+      triggered_by_type: "system",
+      triggered_by_id: "test"
+    })
     |> Repo.insert!()
   end
 end

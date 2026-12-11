@@ -611,6 +611,30 @@ defmodule CymphoWeb.DashboardLiveTest do
       assert Issues.get_issue!(issue.id).status == :blocked
     end
 
+    test "a question on the sign-off task comes before the sign-off", %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      {:ok, issue, ceo} =
+        create_dashboard_owner_signoff(company, "Owner answers before signing off")
+
+      {:ok, question} =
+        Cympho.IssueThreadInteractions.create_interaction(%{
+          issue_id: issue.id,
+          kind: :ask_user_questions,
+          payload: %{"questions" => [%{"question" => "Ship it this week?"}]},
+          created_by_agent_id: ceo.id
+        })
+
+      {:ok, _view, html} = live(conn, "/dashboard")
+      doc = Floki.parse_document!(html)
+
+      assert [_] = Floki.find(doc, ".next form#ns-answer[phx-submit='respond_questions']")
+      assert Floki.attribute(doc, ".next #ns-answer input[name='_id']", "value") == [question.id]
+      assert text(doc, ".next #ns-q") == "Ship it this week?"
+      assert Floki.find(doc, ".next [phx-click='accept_owner_verification']") == []
+    end
+
     test "accepts CEO owner signoff from dashboard", %{conn: conn} do
       {conn, user, company} = ConnCase.register_and_log_in_user(conn)
       conn = live_session_conn(conn, user, company)
@@ -1490,5 +1514,1013 @@ defmodule CymphoWeb.DashboardLiveTest do
     Restart packet: open the CEO owner update, inspect evidence, then accept or request revision.
     """
     |> String.trim()
+  end
+end
+
+defmodule CymphoWeb.DashboardLiveGoalRunTest do
+  @moduledoc """
+  Home and Inbox with a hands-off run (spec 1.16, 8.5): the ended run as the
+  Next step, Simple and Advanced Inbox rendering, the Hands-off band while a
+  run is open, and the team block's Working words from running agent runs (N1).
+  """
+  use CymphoWeb.LiveCase, async: false
+
+  import Mock
+  import Ecto.Query, only: [from: 2]
+  import Cympho.GoalRunsFixtures
+  import CymphoWeb.R3PageHelpers
+
+  alias Cympho.Agents
+  alias Cympho.Companies
+  alias Cympho.Finances.BudgetIncident
+  alias Cympho.Finances.BudgetPolicy
+  alias Cympho.GoalRuns
+  alias Cympho.Issues
+  alias Cympho.OwnerAttention
+  alias Cympho.Repo
+
+  setup do
+    ctx = mission_company!()
+
+    ctx
+    |> Map.put(:engineer, Enum.find(ctx.agents, &(&1.role == :engineer)))
+    |> Map.put(:conn, live_session_conn(Phoenix.ConnTest.build_conn(), ctx.user, ctx.company))
+  end
+
+  describe "an ended run" do
+    test "is Home's Next step, with Open the report as the one primary", ctx do
+      %{company: company, goal: goal} = ctx
+      {:ok, _ended} = company |> goal_run!(goal) |> GoalRuns.finish(:spend_limit)
+
+      {:ok, view, _html} = live(ctx.conn, "/")
+      doc = main_doc(view)
+
+      assert_r3_page(doc, page: "home", h1: "Home", kind: :root, primaries: 1)
+      assert text(doc, ".next .paper .eyebrow") =~ "Run ended"
+      assert text(doc, ".next .paper .nt") == "Raise this goal's spending limit"
+      assert text(doc, ".next .paper .obj") == "Stopped at the spending limit."
+      assert "This hands-off run has ended." in texts(doc, ".next .ink .conseq li")
+      assert [primary] = Floki.find(doc, ".pw")
+      assert squish(Floki.text(primary)) == "Open the report"
+      assert Floki.attribute(primary, "href") == ["/goals/#{goal.id}/run?from=/"]
+    end
+
+    test "shows in Inbox Simple Next step and Advanced list without fallback", ctx do
+      %{company: company, goal: goal, ceo: ceo} = ctx
+      run = goal_run!(company, goal)
+      report = "/goals/#{goal.id}/run?from=/inbox"
+      {:ok, view, _html} = live(ctx.conn, "/inbox")
+      refute has_element?(view, "a", "Open the report")
+
+      {:ok, ended} = GoalRuns.finish(run, :spend_limit)
+
+      wait_until(fn ->
+        assert has_element?(view, ".next .ink .pw[href='#{report}']", "Open the report")
+      end)
+
+      simple = view |> main_doc() |> Floki.filter_out(".ui-advanced-only")
+      assert text(simple, ".next .paper .nt") == "Raise this goal's spending limit"
+      assert [primary] = Floki.find(simple, ".next .ink .pw")
+      assert squish(Floki.text(primary)) == "Open the report"
+      assert Floki.attribute(primary, "href") == [report]
+      assert [footer] = Floki.find(simple, ".next .paper .pf a.ul")
+      assert squish(Floki.text(footer)) == "Open the goal"
+      assert Floki.attribute(footer, "href") == ["/goals/#{goal.id}?from=/inbox"]
+
+      {:ok, met_goal} =
+        Cympho.Goals.create_goal(%{company_id: company.id, title: "Second mission"})
+
+      planning =
+        goal_task!(company, met_goal, %{
+          title: "Mission Planning",
+          origin_type: "backlog_planner",
+          origin_id: company.id,
+          assignee_id: ceo.id,
+          assigned_role: "ceo"
+        })
+
+      met =
+        goal_run!(company, met_goal, %{
+          started_at: ended.ended_at,
+          planning_issue_id: planning.id
+        })
+
+      {:ok, done} = company |> goal_task!(met_goal) |> Issues.update_issue(%{status: :done})
+      {:ok, _} = Cympho.Goals.update_goal(met_goal, %{status: "completed"})
+      {:ok, _} = Issues.update_issue(planning, %{status: :done, assignee_id: nil})
+
+      {:ok, _} =
+        GoalRuns.finish(met, :goal_met,
+          summary: "#{done.identifier} is live.",
+          actor: {:agent, ceo.id}
+        )
+
+      doc = view |> render_patch("/inbox?density=detailed") |> main_doc()
+      assert [advanced] = Floki.find(doc, "section.ui-advanced-only[aria-label='Inbox lanes']")
+      refute Floki.text(advanced) =~ "Issue removed"
+      focus = texts(advanced, "[data-testid='inbox-command'] span")
+      assert "Stopped at the spending limit" in focus
+
+      for {id, chip, title} <- [
+            {ended.id, "Run needs attention", goal.title},
+            {met.id, "Your review", met_goal.title}
+          ] do
+        row = "#inbox-list #inbox_items-goal-run-#{id}"
+        assert chip in texts(advanced, "#{row} span.ui-advanced-only")
+        assert text(advanced, "#{row} p.pn-wrap") == title
+      end
+
+      links = Floki.find(advanced, "#inbox-list a[href='#{report}']")
+      link_texts = Enum.map(links, &squish(Floki.text(&1)))
+      assert "Stopped at the spending limit" in link_texts
+      assert "Open the report" in link_texts
+    end
+
+    test "as a closed Inbox row behind a budget-exceeded Inbox item, reads Run ended and opens in place",
+         ctx do
+      %{company: company, goal: goal} = ctx
+
+      {:ok, ended} =
+        company
+        |> goal_run!(goal, %{stop_on: DateTime.utc_now(:second)})
+        |> GoalRuns.finish(:deadline)
+
+      {:ok, policy} =
+        %BudgetPolicy{}
+        |> BudgetPolicy.changeset(%{
+          company_id: company.id,
+          scope: "company",
+          period: "monthly",
+          budget_limit_usd: "100",
+          warning_threshold_pct: "80",
+          action_on_exceed: "warn"
+        })
+        |> Repo.insert()
+
+      {:ok, _incident} =
+        %BudgetIncident{}
+        |> BudgetIncident.changeset(%{
+          budget_policy_id: policy.id,
+          company_id: company.id,
+          event_type: "budget_exceeded",
+          spend_usd: "120",
+          budget_limit_usd: "100",
+          threshold_pct: "120"
+        })
+        |> Repo.insert()
+
+      {:ok, view, _html} = live(ctx.conn, "/inbox")
+      doc = main_doc(view)
+
+      assert text(doc, ".next .paper .nt") == "Raise the spending limit"
+      assert [row] = Floki.find(doc, "section[aria-labelledby='ny-t'] li.row")
+      assert text(row, ".rt") == "Stopped on the stop date"
+      assert text(row, ".rm") =~ "Run ended"
+      assert text(row, ".rm .pn-wrap") == goal.title
+      assert [go] = Floki.find(row, "a.go")
+      assert squish(Floki.text(go)) == "Open"
+
+      view |> element("section[aria-labelledby='ny-t'] a.go") |> render_click()
+      assert_patch(view, "/inbox?item=goal-run-#{ended.id}")
+      assert text(main_doc(view), ".next .paper .nt") == "Set a new stop date"
+    end
+
+    test "with over 200 newer critical items, still shows the ended run on Home and Inbox",
+         ctx do
+      %{company: company, goal: goal} = ctx
+      older = DateTime.utc_now() |> DateTime.add(-3600, :second) |> DateTime.truncate(:second)
+      started = DateTime.add(older, -60, :second)
+
+      _ended =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :owner_stopped,
+          started_at: started,
+          inserted_at: started,
+          idle_since: older,
+          last_ticked_at: older,
+          ended_at: older,
+          updated_at: older
+        })
+
+      for n <- 1..205 do
+        {:ok, _} =
+          Issues.create_issue(%{
+            title: "Home Inbox overload #{n}",
+            company_id: company.id,
+            status: :blocked,
+            priority: :critical
+          })
+      end
+
+      {:ok, home_view, _html} = live(ctx.conn, "/")
+      home = main_doc(home_view)
+      assert text(home, ".next .paper .nt") == "Choose what happens next"
+      assert Floki.attribute(home, ".next .ink .pw", "href") == ["/goals/#{goal.id}/run?from=/"]
+
+      {:ok, inbox_view, _html} = live(ctx.conn, "/inbox")
+      inbox = main_doc(inbox_view)
+      assert text(inbox, ".next .paper .nt") == "Choose what happens next"
+
+      assert Floki.attribute(inbox, ".next .ink .pw", "href") == [
+               "/goals/#{goal.id}/run?from=/inbox"
+             ]
+    end
+  end
+
+  describe "the team block" do
+    test "an idle agent with a running agent run shows Working and its task", ctx do
+      %{company: company, goal: goal, engineer: engineer} = ctx
+      task = goal_task!(company, goal, %{assignee_id: engineer.id})
+      started_at = DateTime.utc_now() |> DateTime.add(-120, :second) |> DateTime.truncate(:second)
+      agent_run!(engineer, task, %{status: "running", started_at: started_at, completed_at: nil})
+      later_task = goal_task!(company, goal, %{assignee_id: engineer.id})
+      later_now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      agent_run!(engineer, later_task, %{
+        status: "completed",
+        started_at: later_now,
+        completed_at: later_now
+      })
+
+      with_mock Cympho.HeartbeatEngine, [:passthrough],
+        get_active_run_for_agent: fn _agent_id -> {:error, :not_found} end do
+        before_mount = DateTime.utc_now()
+        {:ok, view, _html} = live(ctx.conn, "/")
+        [team] = Floki.find(main_doc(view), "section.team-m")
+        after_render = DateTime.utc_now()
+
+        row =
+          team
+          |> Floki.find(".roster li")
+          |> Enum.find(&(text(&1, ".m-name") == engineer.name))
+
+        [word | detail] = String.split(text(row, ".m-word"), " · ")
+        assert word == "Working"
+        assert ["on " <> identifier, minutes] = detail
+        assert identifier == task.identifier
+
+        assert minutes in for(
+                 min <- elapsed_minutes(started_at, before_mount, after_render),
+                 do: "#{min} min"
+               )
+      end
+    end
+  end
+
+  describe "the Hands-off band" do
+    test "a company with no open run has no band", ctx do
+      ended_at = DateTime.utc_now() |> DateTime.truncate(:second)
+      started_at = DateTime.add(ended_at, -60, :second)
+
+      goal_run!(ctx.company, ctx.goal, %{
+        status: :ended,
+        stop_reason: :owner_stopped,
+        started_at: started_at,
+        inserted_at: started_at,
+        idle_since: started_at,
+        last_ticked_at: started_at,
+        ended_at: ended_at,
+        updated_at: ended_at
+      })
+
+      other = mission_company!()
+      goal_run!(other.company, other.goal)
+      {:ok, view, _html} = live(ctx.conn, "/")
+
+      assert Floki.find(main_doc(view), "#hands-off") == []
+    end
+
+    test "a run whose goal is another company's draws no band", ctx do
+      other = mission_company!()
+      goal_run!(ctx.company, other.goal)
+      {:ok, view, _html} = live(ctx.conn, "/")
+
+      assert Floki.find(main_doc(view), "#hands-off") == []
+    end
+
+    test "a running run: the goal, the day, seats, who works, the spend and the stop line", ctx do
+      %{company: company, goal: goal, ceo: ceo, engineer: engineer} = ctx
+
+      started_at =
+        DateTime.utc_now()
+        |> DateTime.add(-2 * 86_400, :second)
+        |> DateTime.truncate(:second)
+
+      stop_on = DateTime.add(started_at, 14 * 86_400, :second)
+
+      goal_run!(company, goal, %{
+        max_agents: 4,
+        max_runs: 400,
+        spend_limit_usd: Decimal.new("1500"),
+        started_at: started_at,
+        inserted_at: started_at,
+        stop_on: stop_on
+      })
+
+      # The owner's own hire counts even when it takes the roster above the run's cap (D68).
+      {:ok, _hire} =
+        Agents.create_agent(%{
+          company_id: company.id,
+          name: "Owner hire",
+          role: :engineer,
+          status: :idle
+        })
+
+      task = goal_task!(company, goal, %{assignee_id: engineer.id})
+      outside = goal_task!(company, goal, %{goal_id: nil})
+      spend!(task, ceo, "412.60")
+      spend!(outside, ceo, "87.40")
+      agent_run!(engineer, task, %{status: "running", completed_at: nil})
+
+      before_mount = DateTime.utc_now()
+      {:ok, view, _html} = live(ctx.conn, "/")
+      doc = main_doc(view)
+      after_render = DateTime.utc_now()
+
+      assert_r3_page(doc, page: "home", h1: "Home", kind: :root, primaries: 1)
+      assert [band] = Floki.find(doc, "section#hands-off")
+      assert text(band, "#hof-t") == "Hands-off"
+
+      assert Floki.attribute(Floki.find(band, ".card-h a.lnk"), "href") == [
+               "/goals/#{goal.id}/run?from=/"
+             ]
+
+      assert text(band, ".card-h a.lnk") == "Open the control room"
+      assert text(band, "a.hof-t") == goal.title
+      assert Floki.attribute(Floki.find(band, "a.hof-t"), "href") == ["/goals/#{goal.id}?from=/"]
+
+      # Normally Day 3 of 14; the page can be drawn on either side of UTC midnight.
+      assert [day_and_seats, "1 working"] = texts(band, ".hof-m > span")
+
+      assert Enum.any?([before_mount, after_render], fn at ->
+               day = Date.diff(DateTime.to_date(at), DateTime.to_date(started_at)) + 1
+               day_and_seats == "Day #{day} of 14 · 5 of 4 seats ·"
+             end)
+
+      assert [_] = Floki.find(band, ".hof-m > .wk svg.spin use[href='#g-work']")
+      assert text(band, ".lim .lim-line") == "$412.60 of $1,500 spent on this goal"
+      assert ["width:27.51%;" <> _] = Floki.attribute(band, ".lim .tk-fill", "style")
+
+      assert text(band, ".hof-f .lim-line") ==
+               "Stops at $1,500, after 400 runs or on #{Calendar.strftime(stop_on, "%a %-d %b")}."
+
+      assert texts(band, ".hof-acts .pl") == ["Pause run", "Stop run"]
+      assert [stop] = Floki.find(band, ".hof-acts button.pl.warn")
+
+      assert Floki.attribute(stop, "data-confirm") == [
+               "Stop this run? Work under this goal is asked to stop."
+             ]
+
+      assert Floki.find(band, ".hof-st") == []
+      assert Floki.find(band, ".strip") == []
+      assert Floki.find(band, ".pw") == []
+    end
+
+    test "spend over a tiny limit fills the Home meter", ctx do
+      goal_run!(ctx.company, ctx.goal, %{spend_limit_usd: Decimal.new("1e-309")})
+      spend!(goal_task!(ctx.company, ctx.goal), ctx.ceo, "1")
+
+      {:ok, view, _html} = live(ctx.conn, "/")
+
+      assert ["width:100%;" <> _] =
+               Floki.attribute(main_doc(view), "#hands-off .lim .tk-fill", "style")
+    end
+
+    test "working includes the CEO and excludes temporary workers and paused agents", ctx do
+      %{company: company, goal: goal, ceo: ceo, engineer: engineer} = ctx
+      started_at = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      goal_run!(company, goal, %{
+        max_agents: 8,
+        started_at: started_at,
+        stop_on: DateTime.add(started_at, 14 * 86_400, :second)
+      })
+
+      task = goal_task!(company, goal, %{assignee_id: ceo.id})
+      outside = goal_task!(company, goal, %{goal_id: nil, assignee_id: ceo.id})
+
+      variants = [
+        %{config: %{"temporary" => true}},
+        %{runtime_config: %{"temporary" => true}},
+        %{runtime_config: %{"one_time" => true}}
+      ]
+
+      temps =
+        for {flags, index} <- Enum.with_index(variants, 1) do
+          {:ok, temp} =
+            Agents.create_agent(
+              Map.merge(flags, %{
+                name: "Temp Worker #{index}",
+                role: :engineer,
+                status: :idle,
+                company_id: company.id
+              })
+            )
+
+          temp
+        end
+
+      running = %{
+        status: "running",
+        started_at: DateTime.utc_now() |> DateTime.truncate(:second),
+        completed_at: nil
+      }
+
+      {:ok, paused_eng} = Agents.pause_agent(engineer, "Paused before handoff")
+      for agent <- [paused_eng | temps], do: agent_run!(agent, task, running)
+
+      seats = GoalRuns.seats_filled(company.id)
+      assert seats == 4
+
+      mount_band = fn expected_work ->
+        before_mount = DateTime.utc_now()
+        {:ok, view, _html} = live(ctx.conn, "/")
+        doc = main_doc(view)
+        after_render = DateTime.utc_now()
+        assert [band] = Floki.find(doc, "section#hands-off")
+        assert [day_and_seats, ^expected_work] = texts(band, ".hof-m > span")
+
+        assert Enum.any?([before_mount, after_render], fn at ->
+                 day = Date.diff(DateTime.to_date(at), DateTime.to_date(started_at)) + 1
+                 day_and_seats == "Day #{day} of 14 · #{seats} of 8 seats ·"
+               end)
+
+        {view, band}
+      end
+
+      {_view, idle_band} = mount_band.("0 working")
+      assert Floki.find(idle_band, ".hof-m svg") == []
+
+      agent_run!(ceo, outside, running)
+      {view, band} = mount_band.("1 working")
+      assert [_] = Floki.find(band, ".hof-m > .wk svg.spin use[href='#g-work']")
+
+      for temp <- temps do
+        refute has_element?(view, ~s(a[href="/agents/#{temp.id}"]))
+      end
+    end
+
+    test "with Needs you empty the band takes its place beside Last 24 hours", ctx do
+      _run = goal_run!(ctx.company, ctx.goal)
+      assert length(OwnerAttention.list_items(ctx.company.id, ctx.user)) <= 1
+
+      {:ok, view, _html} = live(ctx.conn, "/")
+      doc = main_doc(view)
+
+      # These selectors prove DOM order and the adjacent Last 24 hours card,
+      # not rendered width or grid geometry.
+      assert Floki.find(doc, "section[aria-labelledby='ny-t']") == []
+
+      assert [_] =
+               Floki.find(
+                 doc,
+                 ".next + .lower > #hands-off:first-child + section[aria-labelledby='day-t']"
+               )
+
+      assert [{"section", _, _}] = Floki.find(doc, "#hands-off")
+    end
+
+    test "with Needs you present the band sits full width above it", ctx do
+      _run = goal_run!(ctx.company, ctx.goal)
+
+      for title <- ["Outside one", "Outside two"] do
+        {:ok, _} =
+          Issues.create_issue(%{title: title, company_id: ctx.company.id, status: :blocked})
+      end
+
+      {:ok, view, _html} = live(ctx.conn, "/")
+      doc = main_doc(view)
+
+      assert [_] =
+               Floki.find(
+                 doc,
+                 ".next + #hands-off + .lower > section[aria-labelledby='ny-t']:first-child" <>
+                   " + section[aria-labelledby='day-t']"
+               )
+
+      assert [{"section", _, _}] = Floki.find(doc, "#hands-off")
+      assert Floki.find(doc, ".lower section#hands-off") == []
+    end
+
+    test "the band follows its run live", ctx do
+      run = goal_run!(ctx.company, ctx.goal)
+      held = goal_task!(ctx.company, ctx.goal, %{status: :blocked})
+      {:ok, view, _html} = live(ctx.conn, "/")
+      assert texts(main_doc(view), "#hands-off .hof-acts .pl") == ["Pause run", "Stop run"]
+      refute render(view) =~ "Unblock #{held.identifier}"
+
+      {:ok, paused} = GoalRuns.pause(run, ctx.user)
+
+      wait_until(fn ->
+        assert texts(main_doc(view), "#hands-off .hof-acts .pl") == ["Resume run", "Stop run"]
+      end)
+
+      # The run ends outside this page: the report leads, the task the run held
+      # back returns under Needs you, and the band goes (D96).
+      {:ok, _ended} = GoalRuns.finish(paused, :spend_limit)
+
+      wait_until(fn ->
+        doc = main_doc(view)
+
+        assert Floki.attribute(doc, ".next .ink .pw", "href") == [
+                 "/goals/#{ctx.goal.id}/run?from=/"
+               ]
+
+        assert text(doc, "section[aria-labelledby='ny-t']") =~ "Unblock #{held.identifier}"
+        assert Floki.find(doc, "#hands-off") == []
+      end)
+    end
+
+    test "a limit of one reads in the singular", ctx do
+      goal_run!(ctx.company, ctx.goal, %{max_agents: 1, max_runs: 1})
+      {:ok, view, _html} = live(ctx.conn, "/")
+      [band] = Floki.find(main_doc(view), "section#hands-off")
+
+      assert [day_and_seats, _working] = texts(band, ".hof-m > span")
+      assert String.ends_with?(day_and_seats, " of 1 seat ·")
+      assert text(band, ".hof-f .lim-line") =~ ", after 1 run or on "
+    end
+
+    test "Home redraws the team on company pause and resume", ctx do
+      %{company: company, engineer: engineer} = ctx
+      word = ".team-m a[href='/agents/#{engineer.id}'] .m-word"
+      {:ok, view, _html} = live(ctx.conn, "/")
+      assert text(main_doc(view), word) == "Idle"
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      reason = "Paused from global runtime controls"
+      paused_company = %{company | status: "paused", paused_at: now, paused_reason: reason}
+
+      paused =
+        engineer
+        |> Ecto.Changeset.change(
+          status: :paused,
+          governance_status: "paused",
+          paused_at: now,
+          pause_reason: reason
+        )
+        |> Repo.update!()
+
+      Cympho.PubSubGuard.company_broadcast(
+        company.id,
+        "company",
+        {:company_paused, paused_company}
+      )
+
+      wait_until(fn -> assert text(main_doc(view), word) == "Paused" end)
+
+      resumed = %{status: :idle, governance_status: "active", paused_at: nil, pause_reason: nil}
+      Repo.update!(Ecto.Changeset.change(paused, resumed))
+      Cympho.PubSubGuard.company_broadcast(company.id, "company", {:company_resumed, company})
+      wait_until(fn -> assert text(main_doc(view), word) == "Idle" end)
+    end
+  end
+
+  @provider_pause_reason "Provider circuit breaker paused this agent after a provider outage. " <>
+                           "The hands-off run resumes this agent automatically; check credentials, " <>
+                           "quota or fallback profiles if it keeps happening."
+
+  describe "the Hands-off band's states" do
+    test "paused: shows the pause time and Resume run instead of Pause run", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      started_at = DateTime.add(now, -10, :minute)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          status: :paused,
+          started_at: started_at,
+          inserted_at: started_at,
+          idle_since: started_at,
+          last_ticked_at: DateTime.add(now, -6, :minute),
+          paused_at: DateTime.add(now, -5, :minute)
+        })
+
+      {:ok, view, _html} = live(ctx.conn, "/")
+      [band] = Floki.find(main_doc(view), "section#hands-off")
+
+      assert texts(band, ".hof-st") == ["Paused at #{Calendar.strftime(run.paused_at, "%H:%M")}"]
+      assert [_] = Floki.find(band, ".hof-st svg.g.c-stop")
+      assert texts(band, ".hof-acts .pl") == ["Resume run", "Stop run"]
+    end
+
+    test "waiting for the model provider: the next try", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      started_at = DateTime.add(now, -10, :minute)
+
+      goal_run!(ctx.company, ctx.goal, %{
+        started_at: started_at,
+        inserted_at: started_at,
+        idle_since: started_at,
+        last_ticked_at: DateTime.add(started_at, 1, :minute),
+        auto_resumes: %{}
+      })
+
+      {:ok, worker} =
+        Agents.create_agent(%{
+          name: "Temp Worker",
+          role: :engineer,
+          status: :idle,
+          company_id: ctx.company.id,
+          config: %{"temporary" => true}
+        })
+
+      queued = goal_task!(ctx.company, ctx.goal, %{assignee_id: worker.id})
+      {:ok, paused} = Agents.pause_agent(worker, @provider_pause_reason, rehome?: false)
+      assert Issues.get_issue!(queued.id).assignee_id == worker.id
+
+      paused_at = DateTime.add(now, -5, :minute)
+
+      paused =
+        paused
+        |> Ecto.Changeset.change(inserted_at: started_at, paused_at: paused_at)
+        |> Repo.update!()
+
+      next_try = paused.paused_at |> DateTime.add(15, :minute) |> Calendar.strftime("%H:%M")
+
+      snapshot =
+        Map.merge(Cympho.RuntimeAdmission.snapshot(), %{
+          last_denial_reason: :host_memory_low,
+          last_denial_age_ms: 0
+        })
+
+      with_mock Cympho.RuntimeAdmission, [:passthrough], snapshot: fn -> snapshot end do
+        {:ok, view, _html} = live(ctx.conn, "/")
+        [band] = Floki.find(main_doc(view), "section#hands-off")
+
+        assert texts(band, ".hof-st") == [
+                 "Waiting for the model provider. Next try #{next_try}."
+               ]
+
+        assert [_] = Floki.find(band, ".hof-st svg.g.c-wait")
+      end
+    end
+
+    test "waiting for memory", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      started_at = DateTime.add(now, -30, :minute)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: started_at,
+          inserted_at: started_at,
+          idle_since: started_at,
+          last_ticked_at: DateTime.add(now, -5, :minute)
+        })
+
+      {:ok, paused} = Agents.pause_agent(ctx.engineer, @provider_pause_reason, rehome?: false)
+
+      paused_at = DateTime.add(now, -16, :minute)
+
+      paused =
+        paused
+        |> Ecto.Changeset.change(inserted_at: started_at, paused_at: paused_at)
+        |> Repo.update!()
+
+      due = DateTime.add(paused.paused_at, 15, :minute)
+      assert GoalRuns.provider_wait_until(run, now) == due
+      assert DateTime.compare(due, now) == :lt
+
+      snapshot =
+        Map.put(Cympho.RuntimeAdmission.snapshot(), :last_denial_reason, :host_memory_low)
+
+      for {age, expected} <- [{600_001, []}, {0, ["New runs are waiting for memory."]}] do
+        with_mock Cympho.RuntimeAdmission, [:passthrough],
+          snapshot: fn -> %{snapshot | last_denial_age_ms: age} end do
+          {:ok, view, _html} = live(ctx.conn, "/")
+          [band] = Floki.find(main_doc(view), "section#hands-off")
+          assert texts(band, ".hof-st") == expected
+          assert length(Floki.find(band, ".hof-st svg.g.c-wait")) == length(expected)
+        end
+      end
+    end
+
+    test "a provider estimate due at the page clock falls through to memory", ctx do
+      goal_run!(ctx.company, ctx.goal)
+
+      snapshot =
+        Map.merge(Cympho.RuntimeAdmission.snapshot(), %{
+          last_denial_reason: :host_memory_low,
+          last_denial_age_ms: 0
+        })
+
+      # The page captures its own now; return that very instant at the estimate boundary.
+      with_mocks([
+        {GoalRuns, [:passthrough], [provider_wait_until: fn _run, now -> now end]},
+        {Cympho.RuntimeAdmission, [:passthrough], [snapshot: fn -> snapshot end]}
+      ]) do
+        {:ok, view, _html} = live(ctx.conn, "/")
+        assert texts(main_doc(view), "#hands-off .hof-st") == ["New runs are waiting for memory."]
+      end
+    end
+
+    test "the company pause takes precedence until the company resumes", ctx do
+      goal_run!(ctx.company, ctx.goal)
+      {:ok, paused} = Agents.pause_agent(ctx.cto, @provider_pause_reason, rehome?: false)
+      next_try = paused.paused_at |> DateTime.add(15, :minute) |> Calendar.strftime("%H:%M")
+      provider_line = "Waiting for the model provider. Next try #{next_try}."
+      company_line = "#{ctx.company.name} is paused."
+      engineer_word = ".team-m a[href='/agents/#{ctx.engineer.id}'] .m-word"
+      {:ok, view, _html} = live(ctx.conn, "/")
+
+      assert_home = fn state, word ->
+        wait_until(fn ->
+          doc = main_doc(view)
+          assert texts(doc, "#hands-off .hof-st") == [state]
+          assert texts(doc, engineer_word) == [word]
+        end)
+      end
+
+      assert_home.(provider_line, "Idle")
+
+      company_id = ctx.company.id
+
+      # Render the early update before the agent writes. Only then let Pause/Resume
+      # finish and publish the completion message that must redraw the team.
+      with_mock Cympho.PubSubGuard, [:passthrough],
+        company_broadcast: fn
+          ^company_id, "company", {:company_updated, changed} = message ->
+            result = :meck.passthrough([company_id, "company", message])
+
+            case changed.status do
+              "paused" -> assert_home.(company_line, "Idle")
+              "active" -> assert_home.(provider_line, "Paused")
+            end
+
+            result
+
+          id, topic, message ->
+            :meck.passthrough([id, topic, message])
+        end do
+        {:ok, paused_company} = Companies.pause_company(ctx.company, "Paused from the test")
+        assert_home.(company_line, "Paused")
+        assert [_] = Floki.find(main_doc(view), "#hands-off .hof-st svg.g.c-stop")
+
+        {:ok, _active} = Companies.resume_company(paused_company)
+        assert_home.(provider_line, "Idle")
+      end
+
+      {:ok, _archived} = Companies.execute_company_update(ctx.company, %{status: "archived"})
+      {:ok, archived_view, _html} = live(ctx.conn, "/")
+      assert texts(main_doc(archived_view), "#hands-off .hof-st") == [provider_line]
+    end
+
+    test "checks late: a Stopped line says limit checks have not run", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      ticked = DateTime.add(now, -20, :minute)
+      started_at = DateTime.add(ticked, -1, :minute)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          started_at: started_at,
+          inserted_at: started_at,
+          idle_since: started_at,
+          last_ticked_at: ticked
+        })
+
+      assert GoalRuns.checks_late?(run, now)
+
+      snapshot = %{
+        Cympho.RuntimeAdmission.snapshot()
+        | last_denial_reason: nil,
+          last_denial_age_ms: nil
+      }
+
+      with_mock Cympho.RuntimeAdmission, [:passthrough], snapshot: fn -> snapshot end do
+        before_mount = DateTime.utc_now()
+        {:ok, view, _html} = live(ctx.conn, "/")
+        [band] = Floki.find(main_doc(view), "section#hands-off")
+        after_render = DateTime.utc_now()
+
+        assert [late] = texts(band, ".hof-st")
+        assert late in late_lines(ticked, before_mount, after_render)
+        assert [_] = Floki.find(band, ".hof-st svg.g.c-stop")
+      end
+    end
+
+    test "checks late while paused: shows both lines and keeps Resume run and Stop run", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      started_at = DateTime.add(now, -30, :minute)
+      ticked = DateTime.add(now, -20, :minute)
+      paused_at = DateTime.add(ticked, 1, :minute)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          status: :paused,
+          started_at: started_at,
+          inserted_at: started_at,
+          idle_since: started_at,
+          last_ticked_at: ticked,
+          paused_at: paused_at
+        })
+
+      assert GoalRuns.checks_late?(run, now)
+      {:ok, _paused_company} = Companies.pause_company(ctx.company, "Paused from the test")
+      before_mount = DateTime.utc_now()
+      {:ok, view, _html} = live(ctx.conn, "/")
+      [band] = Floki.find(main_doc(view), "section#hands-off")
+      after_render = DateTime.utc_now()
+
+      assert [paused_line, late] = texts(band, ".hof-st")
+      assert paused_line == "Paused at #{Calendar.strftime(run.paused_at, "%H:%M")}"
+      assert late in late_lines(ticked, before_mount, after_render)
+
+      assert texts(band, ".hof-acts .pl") == ["Resume run", "Stop run"]
+      assert [_] = Floki.find(band, ".hof-acts button[phx-click='resume_run']:not([disabled])")
+      assert [_] = Floki.find(band, ".hof-acts button[phx-click='stop_run']:not([disabled])")
+    end
+
+    test "before the first watchdog tick the late line counts from Start", ctx do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      started_at = DateTime.add(now, -37, :minute)
+
+      run =
+        goal_run!(ctx.company, ctx.goal, %{
+          status: :paused,
+          started_at: started_at,
+          inserted_at: started_at,
+          idle_since: started_at,
+          last_ticked_at: nil,
+          paused_at: DateTime.add(now, -3, :minute)
+        })
+
+      assert GoalRuns.checks_late?(run, now)
+      before_mount = DateTime.utc_now()
+      {:ok, view, _html} = live(ctx.conn, "/")
+      doc = main_doc(view)
+      after_render = DateTime.utc_now()
+
+      assert [paused_line, late] = texts(doc, "#hands-off .hof-st")
+      assert paused_line == "Paused at #{Calendar.strftime(run.paused_at, "%H:%M")}"
+      assert late in late_lines(started_at, before_mount, after_render)
+    end
+  end
+
+  describe "Pause run and Stop run" do
+    test "Pause run pauses the run and Resume run resumes it", ctx do
+      _run = goal_run!(ctx.company, ctx.goal)
+      {:ok, view, _html} = live(ctx.conn, "/")
+
+      view |> element("#hands-off .hof-acts .pl", "Pause run") |> render_click()
+
+      assert GoalRuns.latest_run(ctx.goal.id).status == :paused
+
+      assert_push_event(view, "toast", %{
+        message: "Run paused. Work in flight finishes; nothing new starts under this goal.",
+        type: "success"
+      })
+
+      view |> element("#hands-off .hof-acts .pl", "Resume run") |> render_click()
+
+      assert GoalRuns.latest_run(ctx.goal.id).status == :running
+      assert_push_event(view, "toast", %{message: "Run resumed.", type: "success"})
+    end
+
+    test "Stop run ends the run; the band goes and the run is the Next step", ctx do
+      goal_run!(ctx.company, ctx.goal)
+      other = mission_company!()
+      run = goal_run!(other.company, other.goal)
+      assert {:ok, %{status: :paused}} = GoalRuns.pause(run, other.user)
+      paused_conn = live_session_conn(Phoenix.ConnTest.build_conn(), other.user, other.company)
+
+      for {conn, goal} <- [{ctx.conn, ctx.goal}, {paused_conn, other.goal}] do
+        {:ok, view, _html} = live(conn, "/")
+        html = view |> element("#hands-off button.pl.warn", "Stop run") |> render_click()
+        assert_push_event(view, "toast", %{message: "Run stopped.", type: "success"})
+
+        ended = GoalRuns.latest_run(goal.id)
+        assert ended.status == :ended
+        assert ended.stop_reason == :owner_stopped
+
+        doc = main_doc(html)
+        assert Floki.find(doc, "section#hands-off") == []
+        assert text(doc, ".next .paper .nt") == "Choose what happens next"
+        assert [primary] = Floki.find(doc, ".pw")
+        assert squish(Floki.text(primary)) == "Open the report"
+        assert Floki.attribute(primary, "href") == ["/goals/#{goal.id}/run?from=/"]
+      end
+    end
+
+    test "a stale or unknown run id changes nothing", ctx do
+      run = goal_run!(ctx.company, ctx.goal)
+      other = mission_company!()
+      foreign = goal_run!(other.company, other.goal)
+
+      {:ok, _} =
+        Companies.create_membership(%{
+          user_id: ctx.user.id,
+          company_id: other.company.id,
+          role: "admin",
+          is_board_member: false
+        })
+
+      {:ok, view, _html} = live(ctx.conn, "/")
+
+      for id <- [Ecto.UUID.generate(), foreign.id] do
+        render_click(view, "stop_run", %{"id" => id})
+        assert_push_event(view, "toast", %{message: "Could not change the run.", type: "error"})
+        assert GoalRuns.latest_run(ctx.goal.id).status == :running
+        assert GoalRuns.latest_run(other.goal.id).status == :running
+      end
+
+      stop = "#hands-off button.pl.warn[phx-value-id='#{run.id}']"
+      assert has_element?(view, stop, "Stop run")
+
+      # End the displayed row without broadcasting; the click must refresh the band itself.
+      now = DateTime.utc_now(:second)
+      open = from(r in Cympho.GoalRuns.GoalRun, where: r.id == ^run.id and r.status == ^:running)
+
+      {1, _} =
+        Repo.update_all(open,
+          set: [status: :ended, stop_reason: :owner_stopped, ended_at: now, updated_at: now]
+        )
+
+      doc = view |> element(stop, "Stop run") |> render_click() |> main_doc()
+      assert_push_event(view, "toast", %{message: "Could not change the run.", type: "error"})
+      assert Floki.find(doc, "section#hands-off") == []
+    end
+
+    test "a member sees the band without its controls and cannot forge one", ctx do
+      for {mission, event, status} <- [
+            {ctx, "stop_run", :running},
+            {mission_company!(), "pause_run", :running},
+            {mission_company!(), "resume_run", :paused}
+          ] do
+        run = goal_run!(mission.company, mission.goal)
+
+        if status == :paused do
+          assert {:ok, %{status: :paused}} = GoalRuns.pause(run, mission.user)
+        end
+
+        {:ok, view, _html} = live(member_conn(mission.company), "/")
+        assert has_element?(view, "section#hands-off")
+        refute has_element?(view, "#hands-off .hof-acts")
+
+        render_click(view, event, %{"id" => run.id})
+
+        assert_push_event(view, "toast", %{
+          message: "Only owners, admins, or board members can control runtime.",
+          type: "error"
+        })
+
+        assert GoalRuns.latest_run(mission.goal.id).status == status
+      end
+    end
+
+    test "an admin without a board seat and a writable board member can stop a run", ctx do
+      for {mission, attrs} <- [
+            {ctx, %{role: "admin", is_board_member: false}},
+            {mission_company!(), %{role: "member", is_board_member: true}}
+          ] do
+        goal_run!(mission.company, mission.goal)
+        {:ok, view, _html} = live(member_conn(mission.company, attrs), "/")
+
+        view |> element("#hands-off button.pl.warn", "Stop run") |> render_click()
+        assert_push_event(view, "toast", %{message: "Run stopped.", type: "success"})
+
+        assert %{status: :ended, stop_reason: :owner_stopped} =
+                 GoalRuns.latest_run(mission.goal.id)
+      end
+    end
+  end
+
+  defp squish(text), do: text |> String.split() |> Enum.join(" ")
+
+  # Home counts elapsed minutes on its own clock: every minute it could have
+  # read between the two instants around the render.
+  defp elapsed_minutes(from, before_mount, after_render),
+    do: DateTime.diff(before_mount, from, :minute)..DateTime.diff(after_render, from, :minute)
+
+  defp late_lines(from, before_mount, after_render) do
+    for min <- elapsed_minutes(from, before_mount, after_render),
+        do: "Limit checks have not run for #{min} min. Nothing new starts past a limit."
+  end
+
+  defp member_conn(company, attrs \\ %{}) do
+    unique = System.unique_integer([:positive])
+
+    {:ok, user} =
+      Cympho.Users.create_user(%{
+        email: "hands-off-member-#{unique}@example.com",
+        name: "Hands-off Member",
+        password: "password1234"
+      })
+
+    {:ok, _} =
+      Companies.create_membership(%{
+        user_id: user.id,
+        company_id: company.id,
+        role: Map.get(attrs, :role, "member"),
+        is_board_member: Map.get(attrs, :is_board_member, false)
+      })
+
+    live_session_conn(Phoenix.ConnTest.build_conn(), user, company)
+  end
+
+  defp live_session_conn(conn, user, company) do
+    conn
+    |> Plug.Test.init_test_session(%{})
+    |> Plug.Conn.put_session("user_id", user.id)
+    |> Plug.Conn.put_session("company_id", company.id)
   end
 end
