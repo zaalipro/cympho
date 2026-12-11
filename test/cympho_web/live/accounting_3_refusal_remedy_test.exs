@@ -8,7 +8,7 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
 
   alias Cympho.{Agents, Comments, Companies, Finances, Issues, Orchestrator, Runtime}
   alias Cympho.RuntimeProfiles
-  alias Cympho.Adapters.{CodexAdapter, ProcessAdapter}
+  alias Cympho.Adapters.{Bubblewrap, CodexAdapter, ProcessAdapter}
 
   @moduletag :capture_log
   @moduletag membership_role: "admin"
@@ -249,15 +249,19 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
     Application.put_env(:cympho, :orchestrator, Keyword.put(original, :enabled, true))
     on_exit(fn -> Application.put_env(:cympho, :orchestrator, original) end)
 
-    # An agent hired before the built-in profile carried pricing, with a
-    # command that exists so the refusal is the only blocker.
-    agent =
-      codex_agent(
-        "process-codex"
-        |> RuntimeProfiles.config()
-        |> Map.delete("pricing")
-        |> Map.put("command", fake_cli!("codex"))
-      )
+    # A named profile saves the bare command, so both renders must find our fake codex.
+    bin_dir = Path.dirname(fake_cli!("codex"))
+    allow_in_local_sandbox(bin_dir)
+    original_path = System.get_env("PATH")
+
+    on_exit(fn ->
+      if original_path, do: System.put_env("PATH", original_path), else: System.delete_env("PATH")
+    end)
+
+    System.put_env("PATH", Enum.join([bin_dir | List.wrap(original_path)], ":"))
+
+    # An agent hired before the built-in profile carried pricing.
+    agent = codex_agent(Map.delete(RuntimeProfiles.config("process-codex"), "pricing"))
 
     ready = "is set up and ready to run."
     refused = "A spending limit stops"
@@ -396,6 +400,23 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
       Agents.update_agent(agent, %{config: Map.put(agent.config, "command", fake_cli!("codex"))})
 
     agent
+  end
+
+  defp allow_in_local_sandbox(dir) do
+    dir =
+      if :os.type() == {:unix, :linux},
+        do: Bubblewrap.direct_real_directory!(dir, "Test tool directory"),
+        else: dir
+
+    previous = Application.fetch_env(:cympho, :local_sandbox_tool_roots)
+    Application.put_env(:cympho, :local_sandbox_tool_roots, [dir])
+
+    on_exit(fn ->
+      case previous do
+        {:ok, roots} -> Application.put_env(:cympho, :local_sandbox_tool_roots, roots)
+        :error -> Application.delete_env(:cympho, :local_sandbox_tool_roots)
+      end
+    end)
   end
 
   defp fake_cli!(name) do

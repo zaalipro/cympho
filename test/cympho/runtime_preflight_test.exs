@@ -1,6 +1,9 @@
 defmodule Cympho.RuntimePreflightTest do
   use Cympho.DataCase, async: false
 
+  import Mock
+
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.Agents
   alias Cympho.Companies
   alias Cympho.Issues
@@ -71,7 +74,7 @@ defmodule Cympho.RuntimePreflightTest do
   test "the shell probe for an off-PATH command is cached and bounded" do
     # for_agent/for_issue is mapped over every card the kanban board and issues
     # index render. When the configured command is not on the BEAM's PATH —
-    # which is the documented ~/.cld wrapper setup — this falls back to a
+    # which is the documented ~/.cld wrapper setup — off Linux this falls back to a
     # `bash -lc` login shell. Uncached, that forked one login shell per card,
     # serially, inside the LiveView process.
     # Unique per run, so no prior entry exists whether or not the table does.
@@ -83,18 +86,43 @@ defmodule Cympho.RuntimePreflightTest do
       runtime_config: %{"env" => %{"ANTHROPIC_API_KEY" => "test-key"}}
     }
 
-    assert %{} = RuntimePreflight.for_agent(agent, autonomy_enabled?: false)
+    if LocalSandbox.required?() do
+      table = :cympho_shell_command_probe
 
-    assert [{^command, available?, expires_at}] =
-             :ets.lookup(:cympho_shell_command_probe, command)
+      for _ <- 1..2 do
+        preflight = RuntimePreflight.for_agent(agent, autonomy_enabled?: false)
+        item = Enum.find(preflight.items, &(&1.label == "Runtime command"))
+        assert item.status == :blocked
+        assert item.detail == "#{command} was not found in /usr or a listed tool directory."
+        assert :ets.whereis(table) == :undefined or :ets.lookup(table, command) == []
+      end
+    else
+      home = Path.join(System.tmp_dir!(), command)
+      File.mkdir!(home)
+      original_home = System.get_env("HOME")
+      System.put_env("HOME", home)
 
-    refute available?
+      on_exit(fn ->
+        if original_home,
+          do: System.put_env("HOME", original_home),
+          else: System.delete_env("HOME")
 
-    # A second render inside the TTL must reuse the answer rather than fork again.
-    assert %{} = RuntimePreflight.for_agent(agent, autonomy_enabled?: false)
+        File.rm_rf!(home)
+      end)
 
-    assert [{^command, ^available?, ^expires_at}] =
-             :ets.lookup(:cympho_shell_command_probe, command)
+      assert %{} = RuntimePreflight.for_agent(agent, autonomy_enabled?: false)
+
+      assert [{^command, available?, expires_at}] =
+               :ets.lookup(:cympho_shell_command_probe, command)
+
+      refute available?
+
+      # A second render inside the TTL must reuse the answer rather than fork again.
+      assert %{} = RuntimePreflight.for_agent(agent, autonomy_enabled?: false)
+
+      assert [{^command, ^available?, ^expires_at}] =
+               :ets.lookup(:cympho_shell_command_probe, command)
+    end
   end
 
   test "treats a found Claude wrapper command as review-mode ready without exposing secrets" do
@@ -769,7 +797,10 @@ defmodule Cympho.RuntimePreflightTest do
              "/agents/#{agent.id}?tab=configuration#agent-runtime-profile"
   end
 
-  test "for_issue warns when local repo delivery would use a shared project workspace" do
+  @configured_workspace_detail "This agent has a working directory set. Local agents on this server run only in the issue's own checkout. Remove the working directory from the agent's settings, or assign a remote agent."
+  @inherited_workspace_detail "This issue inherits a workspace from its project. Local agents on this server run only in the issue's own checkout. Archive that workspace, or assign a remote agent."
+
+  defp shared_workspace_issue do
     {:ok, company} =
       Companies.create_company(%{name: "Preflight Shared Workspace Co", slug: unique_slug()})
 
@@ -811,17 +842,243 @@ defmodule Cympho.RuntimePreflightTest do
         project_id: project.id
       })
 
-    preflight = RuntimePreflight.for_issue(issue, autonomy_enabled?: true)
-    item = Enum.find(preflight.items, &(&1.label == "Workspace isolation"))
+    {issue, agent, project_workspace}
+  end
 
-    assert preflight.status == :attention
+  test "for_issue reports inherited project workspace readiness on the current server" do
+    {issue, agent, project_workspace} = shared_workspace_issue()
+    preflight = RuntimePreflight.for_issue(issue, autonomy_enabled?: true)
+    item = workspace_isolation(preflight)
+
+    if LocalSandbox.required?() do
+      assert preflight.status == :blocked
+      assert item.status == :blocked
+      assert item.detail == @inherited_workspace_detail
+
+      assert preflight.summary ==
+               "#{agent.name} is assigned. Process cannot use this issue's workspace settings on this server."
+
+      refute item.detail =~ project_workspace.name
+      refute item.detail =~ project_workspace.cwd
+    else
+      assert preflight.status == :attention
+      assert item.status == :attention
+      assert item.detail =~ "shared project workspace"
+      assert item.detail =~ "Primary shared checkout"
+      assert item.detail =~ "execution workspace or worktree"
+    end
+
     assert preflight.first_action.label == "Workspace isolation"
-    assert item.status == :attention
-    assert item.detail =~ "shared project workspace"
-    assert item.detail =~ "Primary shared checkout"
-    assert item.detail =~ "execution workspace or worktree"
     assert item.target_path == "/workspaces/#{project_workspace.id}"
     assert item.target_label == "Open workspace"
+  end
+
+  describe "workspace isolation readiness" do
+    setup do
+      {issue, agent, project_workspace} = shared_workspace_issue()
+      %{issue: issue, agent: agent, project_workspace: project_workspace}
+    end
+
+    test "a configured working directory takes precedence over workspace selections", %{
+      issue: issue,
+      agent: agent,
+      project_workspace: project_workspace
+    } do
+      {:ok, _agent} =
+        Agents.update_agent(agent, %{runtime_config: %{"workspace_path" => project_workspace.cwd}})
+
+      issue = %{issue | project_workspace_id: project_workspace.id}
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        assert %{status: :blocked, detail: @configured_workspace_detail} =
+                 issue
+                 |> RuntimePreflight.for_issue(autonomy_enabled?: true)
+                 |> workspace_isolation()
+      end
+    end
+
+    test "an execution workspace selection takes precedence over project sources", %{
+      issue: issue,
+      project_workspace: project_workspace
+    } do
+      {:ok, execution_workspace} =
+        Workspaces.create_execution_workspace(%{
+          name: "Selected execution workspace",
+          cwd: project_workspace.cwd,
+          project_workspace_id: project_workspace.id,
+          project_id: issue.project_id,
+          company_id: issue.company_id
+        })
+
+      issue = %{
+        issue
+        | execution_workspace_id: execution_workspace.id,
+          project_workspace_id: project_workspace.id
+      }
+
+      detail =
+        "An execution workspace is selected on this issue. Local agents on this server run only in the issue's own checkout. Clear the selection on the issue, or assign a remote agent."
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        assert %{status: :blocked, detail: ^detail} =
+                 issue
+                 |> RuntimePreflight.for_issue(autonomy_enabled?: true)
+                 |> workspace_isolation()
+      end
+    end
+
+    test "an explicit project workspace selection is blocked even when archived", %{
+      issue: issue,
+      project_workspace: project_workspace
+    } do
+      {:ok, _archived} =
+        Workspaces.update_project_workspace(project_workspace, %{visibility: "archived"})
+
+      issue = %{issue | project_workspace_id: project_workspace.id}
+
+      detail =
+        "A project workspace is selected on this issue. Local agents on this server run only in the issue's own checkout. Clear the selection on the issue, or assign a remote agent."
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        assert %{status: :blocked, detail: ^detail} =
+                 issue
+                 |> RuntimePreflight.for_issue(autonomy_enabled?: true)
+                 |> workspace_isolation()
+      end
+    end
+
+    test "an inherited workspace blocks when the merged working directory is blank", %{
+      issue: issue,
+      agent: agent,
+      project_workspace: project_workspace
+    } do
+      {:ok, _agent} =
+        Agents.update_agent(agent, %{
+          config: Map.put(agent.config, "cwd", project_workspace.cwd),
+          runtime_config: %{"cwd" => "  "}
+        })
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        preflight = RuntimePreflight.for_issue(issue, autonomy_enabled?: true)
+
+        assert %{status: :blocked, detail: @inherited_workspace_detail} =
+                 workspace_isolation(preflight)
+
+        assert preflight.first_action == workspace_isolation(preflight)
+
+        assert preflight.summary ==
+                 "#{agent.name} is assigned. Process cannot use this issue's workspace settings on this server."
+      end
+    end
+
+    test "an archived inherited workspace is skipped without looking for a later record", %{
+      issue: issue,
+      project_workspace: project_workspace
+    } do
+      {:ok, _archived} =
+        Workspaces.update_project_workspace(project_workspace, %{visibility: "archived"})
+
+      {:ok, _later_workspace} =
+        Workspaces.create_project_workspace(%{
+          name: "Active secondary checkout",
+          cwd: "/tmp/cympho/secondary-checkout-#{System.unique_integer([:positive])}",
+          project_id: issue.project_id,
+          company_id: issue.company_id
+        })
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        refute issue
+               |> RuntimePreflight.for_issue(autonomy_enabled?: true)
+               |> workspace_isolation()
+      end
+    end
+
+    test "a CEO agent with no explicit adapter is subject to the local checkout rule", %{
+      issue: issue
+    } do
+      {:ok, agent} =
+        Agents.create_agent(%{
+          name: "Workspace-aware CEO",
+          role: :ceo,
+          status: :idle,
+          company_id: issue.company_id
+        })
+
+      assert is_nil(agent.adapter)
+      issue = %{issue | assignee_id: agent.id, assigned_role: "ceo"}
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        preflight = RuntimePreflight.for_issue(issue, autonomy_enabled?: true)
+
+        assert %{status: :blocked, detail: @inherited_workspace_detail} =
+                 workspace_isolation(preflight)
+
+        assert preflight.summary =~
+                 "Claude Code cannot use this issue's workspace settings on this server."
+      end
+    end
+
+    test "an earlier blocked command still determines the summary", %{issue: issue, agent: agent} do
+      {:ok, _agent} =
+        Agents.update_agent(agent, %{
+          config: Map.put(agent.config, "command", "not-a-cympho-command")
+        })
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        preflight = RuntimePreflight.for_issue(issue, autonomy_enabled?: true)
+        assert %{status: :blocked} = workspace_isolation(preflight)
+        assert %{status: :blocked, label: "Command"} = preflight.first_action
+
+        assert preflight.summary ==
+                 "#{agent.name} is assigned. Process points at a command Cympho cannot find on this machine."
+      end
+    end
+
+    test "HTTP and OpenClaw keep their legacy workspace readiness", %{
+      issue: issue,
+      agent: agent,
+      project_workspace: project_workspace
+    } do
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        {:ok, agent} = Agents.update_agent(agent, %{adapter: :http})
+
+        refute issue
+               |> RuntimePreflight.for_issue(autonomy_enabled?: true)
+               |> workspace_isolation()
+
+        {:ok, _agent} = Agents.update_agent(agent, %{adapter: :openclaw})
+
+        assert issue
+               |> RuntimePreflight.for_issue(autonomy_enabled?: true)
+               |> workspace_isolation() ==
+                 legacy_workspace_item(project_workspace)
+      end
+    end
+
+    test "local Process keeps its legacy workspace readiness off Linux", %{
+      issue: issue,
+      project_workspace: project_workspace
+    } do
+      with_mock LocalSandbox, [:passthrough], required?: fn -> false end do
+        preflight = RuntimePreflight.for_issue(issue, autonomy_enabled?: true)
+        assert preflight.status == :attention
+        assert workspace_isolation(preflight) == legacy_workspace_item(project_workspace)
+      end
+    end
+  end
+
+  defp workspace_isolation(preflight),
+    do: Enum.find(preflight.items, &(&1.label == "Workspace isolation"))
+
+  defp legacy_workspace_item(project_workspace) do
+    %{
+      status: :attention,
+      label: "Workspace isolation",
+      detail:
+        "Repo-delivery work would run from shared project workspace `#{project_workspace.name}`. Attach an execution workspace or worktree before parallel file edits so temporary agents do not write into the same checkout.",
+      target_path: "/workspaces/#{project_workspace.id}",
+      target_label: "Open workspace"
+    }
   end
 
   test "for_issue accepts preloaded non-secret credential metadata" do

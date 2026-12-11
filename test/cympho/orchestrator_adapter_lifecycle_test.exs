@@ -18,10 +18,12 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
     HeartbeatEngine,
     Issues,
     Orchestrator,
-    RuntimeAdmission
+    RuntimeAdmission,
+    Workspace
   }
 
   @moduletag :capture_log
+  @linux? :os.type() == {:unix, :linux}
 
   setup do
     unless Process.whereis(Cympho.OrchestratorRegistry) do
@@ -56,17 +58,9 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
   describe "VAL-EXEC-008: Existing managed runtime lifecycle remains usable" do
     test "a real Cympho-managed synthetic local process completes with expected action result and no residual sessions or admission claims",
          %{agent: agent, issue: issue} do
-      tmp_dir =
-        Path.join(
-          System.tmp_dir!(),
-          "cympho-managed-complete-#{System.unique_integer([:positive])}"
-        )
-
-      File.mkdir_p!(tmp_dir)
+      tmp_dir = process_workspace!(issue)
       script_path = Path.join(tmp_dir, "complete_agent.sh")
       pid_file = Path.join(tmp_dir, "child.pid")
-
-      on_exit(fn -> File.rm_rf(tmp_dir) end)
 
       File.write!(script_path, """
       #!/bin/sh
@@ -103,8 +97,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
           adapter: :process,
           adapter_config: %{
             "command" => script_path,
-            "prompt_stdin" => false,
-            "cwd" => tmp_dir
+            "prompt_stdin" => false
           }
         )
 
@@ -131,7 +124,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
       # 4. OS process has exited
       assert File.exists?(pid_file)
       child_os_pid = pid_file |> File.read!() |> String.trim()
-      refute os_process_alive?(child_os_pid)
+      refute test_cli_alive?(tmp_dir, child_os_pid)
 
       # 5. No residual sessions in AdapterSessions
       assert {:ok, []} = AdapterSessions.owners_for_issue(issue.id)
@@ -144,19 +137,11 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
 
     test "bounded cancellation terminates owned OS processes and releases issue/session/admission resources",
          %{agent: agent, issue: issue} do
-      tmp_dir =
-        Path.join(
-          System.tmp_dir!(),
-          "cympho-managed-cancel-#{System.unique_integer([:positive])}"
-        )
-
-      File.mkdir_p!(tmp_dir)
+      tmp_dir = process_workspace!(issue)
       script_path = Path.join(tmp_dir, "cancel_agent.sh")
       pid_file = Path.join(tmp_dir, "child.pid")
 
-      on_exit(fn -> File.rm_rf(tmp_dir) end)
-
-      sleep = System.find_executable("sleep") || "/bin/sleep"
+      sleep = if @linux?, do: "sleep", else: System.find_executable("sleep") || "/bin/sleep"
 
       File.write!(script_path, """
       #!/bin/sh
@@ -185,7 +170,6 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
           adapter_config: %{
             "command" => script_path,
             "prompt_stdin" => false,
-            "cwd" => tmp_dir,
             "timeout" => 30_000
           }
         )
@@ -200,7 +184,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
       )
 
       child_os_pid = pid_file |> File.read!() |> String.trim()
-      assert os_process_alive?(child_os_pid)
+      assert test_cli_alive?(tmp_dir, child_os_pid)
 
       assert {:ok, [_worker]} = AdapterSessions.owners_for_issue(issue.id)
       assert RuntimeAdmission.snapshot().local_running == 1
@@ -213,7 +197,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
       # 1. OS process is terminated
       wait_until(
         fn ->
-          refute os_process_alive?(child_os_pid)
+          refute test_cli_alive?(tmp_dir, child_os_pid)
         end,
         3_000
       )
@@ -249,19 +233,11 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
 
     test "bounded timeout terminates owned OS processes and releases issue/session/admission resources",
          %{agent: agent, issue: issue} do
-      tmp_dir =
-        Path.join(
-          System.tmp_dir!(),
-          "cympho-managed-timeout-#{System.unique_integer([:positive])}"
-        )
-
-      File.mkdir_p!(tmp_dir)
+      tmp_dir = process_workspace!(issue)
       script_path = Path.join(tmp_dir, "timeout_agent.sh")
       pid_file = Path.join(tmp_dir, "child.pid")
 
-      on_exit(fn -> File.rm_rf(tmp_dir) end)
-
-      sleep = System.find_executable("sleep") || "/bin/sleep"
+      sleep = if @linux?, do: "sleep", else: System.find_executable("sleep") || "/bin/sleep"
 
       File.write!(script_path, """
       #!/bin/sh
@@ -290,7 +266,6 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
           adapter_config: %{
             "command" => script_path,
             "prompt_stdin" => false,
-            "cwd" => tmp_dir,
             "timeout" => 1_500
           }
         )
@@ -303,7 +278,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
       assert_receive {:DOWN, ^orch_ref, :process, ^orch_pid, _reason}, 6_000
 
       # 1. OS process terminated
-      wait_until(fn -> refute os_process_alive?(child_os_pid) end, 3_000)
+      wait_until(fn -> refute test_cli_alive?(tmp_dir, child_os_pid) end, 3_000)
 
       # 2. Session unregistered
       wait_until(fn -> assert {:ok, []} = AdapterSessions.owners_for_issue(issue.id) end, 2_000)
@@ -326,17 +301,9 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
 
     test "bounded error path (non-zero exit status) terminates owned OS processes and releases resources",
          %{agent: agent, issue: issue} do
-      tmp_dir =
-        Path.join(
-          System.tmp_dir!(),
-          "cympho-managed-error-#{System.unique_integer([:positive])}"
-        )
-
-      File.mkdir_p!(tmp_dir)
+      tmp_dir = process_workspace!(issue)
       script_path = Path.join(tmp_dir, "error_agent.sh")
       pid_file = Path.join(tmp_dir, "child.pid")
-
-      on_exit(fn -> File.rm_rf(tmp_dir) end)
 
       File.write!(script_path, """
       #!/bin/sh
@@ -362,8 +329,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
           adapter: :process,
           adapter_config: %{
             "command" => script_path,
-            "prompt_stdin" => false,
-            "cwd" => tmp_dir
+            "prompt_stdin" => false
           }
         )
 
@@ -372,7 +338,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
 
       assert File.exists?(pid_file)
       child_os_pid = pid_file |> File.read!() |> String.trim()
-      refute os_process_alive?(child_os_pid)
+      refute test_cli_alive?(tmp_dir, child_os_pid)
 
       assert {:ok, []} = AdapterSessions.owners_for_issue(issue.id)
 
@@ -387,17 +353,9 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
 
     test "output cap exceeded terminates owned OS processes, unregisters session, and releases admission",
          %{agent: agent, issue: issue} do
-      tmp_dir =
-        Path.join(
-          System.tmp_dir!(),
-          "cympho-managed-output-cap-#{System.unique_integer([:positive])}"
-        )
-
-      File.mkdir_p!(tmp_dir)
+      tmp_dir = process_workspace!(issue)
       script_path = Path.join(tmp_dir, "flood_agent.sh")
       pid_file = Path.join(tmp_dir, "child.pid")
-
-      on_exit(fn -> File.rm_rf(tmp_dir) end)
 
       File.write!(script_path, """
       #!/bin/sh
@@ -425,7 +383,6 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
           adapter_config: %{
             "command" => script_path,
             "prompt_stdin" => false,
-            "cwd" => tmp_dir,
             "max_output_bytes" => 16_384
           }
         )
@@ -435,7 +392,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
 
       wait_until(fn -> assert File.exists?(pid_file) end, 2_000)
       child_os_pid = pid_file |> File.read!() |> String.trim()
-      refute os_process_alive?(child_os_pid)
+      refute test_cli_alive?(tmp_dir, child_os_pid)
 
       assert {:ok, []} = AdapterSessions.owners_for_issue(issue.id)
 
@@ -450,12 +407,8 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
 
     test "a capped run logs and stores no fragment of a secret the output relay cut",
          %{company: company, agent: agent, issue: issue} do
-      tmp_dir =
-        Path.join(System.tmp_dir!(), "cympho-managed-cut-#{System.unique_integer([:positive])}")
-
-      File.mkdir_p!(tmp_dir)
+      tmp_dir = process_workspace!(issue)
       script_path = Path.join(tmp_dir, "cut_agent.sh")
-      on_exit(fn -> File.rm_rf(tmp_dir) end)
       secret = "plain-deploy-sentinel-" <> String.duplicate("Q", 60)
 
       {:ok, _secret} =
@@ -493,7 +446,6 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
               adapter_config: %{
                 "command" => script_path,
                 "prompt_stdin" => false,
-                "cwd" => tmp_dir,
                 "max_output_bytes" => 1_000
               }
             )
@@ -515,7 +467,7 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
 
     test "a capped run logs and stores no short line of a multi-line secret",
          %{company: company, agent: agent, issue: issue} do
-      tmp_dir = managed_tmp_dir("short-line")
+      tmp_dir = process_workspace!(issue)
       script_path = Path.join(tmp_dir, "cut_agent.sh")
       secret = "QzX7\nlong-sentinel-value-" <> String.duplicate("Q", 2_000)
       put_company_secret(company, "DEPLOY_VALUE", secret)
@@ -534,7 +486,6 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
         run_managed_failure(agent, issue, :process, %{
           "command" => script_path,
           "prompt_stdin" => false,
-          "cwd" => tmp_dir,
           "max_output_bytes" => 1_000
         })
 
@@ -550,12 +501,17 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
     test "a Claude secret split after an unfinished Thinking line is never logged or stored",
          %{company: company, agent: agent, issue: issue} do
       tmp_dir = managed_tmp_dir("thinking")
+      allow_in_local_sandbox(tmp_dir)
       script_path = Path.join(tmp_dir, "claude")
       put_company_secret(company, "DEPLOY_VALUE", "plain-chunk-sentinel-value-0123")
 
       # The gate holds the rest back until the Thinking line's first write has
-      # been reported as its own chunk, ending partway through the secret.
-      gate = Path.join(tmp_dir, "go")
+      # been reported as its own chunk, ending partway through the secret. It
+      # sits in the issue's checkout, the directory the run is bound to, not in
+      # the read-only tool directory.
+      workspace = process_workspace!(issue)
+      gate = Path.join(workspace, "go")
+      completed = Path.join(workspace, "finished")
       :ok = Orchestrator.subscribe(issue.id)
 
       File.write!(script_path, """
@@ -564,31 +520,45 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
       printf '%s' 'Thinking about plain-chunk-'
       while [ ! -e '#{gate}' ]; do sleep 0.01; done
       printf '%s\\n' 'sentinel-value-0123 done'
+      echo done > '#{completed}'
       exit 0
       """)
 
       File.chmod!(script_path, 0o755)
 
       {log, stored, comments} =
-        run_managed_failure(
-          agent,
-          issue,
-          :claude_code,
-          %{"command" => script_path},
-          fn ->
-            assert_receive {:run_progress, _progress}, 5_000
-            File.touch!(gate)
-          end
-        )
+        try do
+          run_managed_failure(
+            agent,
+            issue,
+            :claude_code,
+            %{"command" => script_path},
+            fn ->
+              assert_receive {:run_progress, _progress}, 5_000
+              File.touch!(gate)
+            end
+          )
+        after
+          Orchestrator.stop(issue.id, :shutdown)
+
+          wait_until(
+            fn -> assert {:ok, []} = AdapterSessions.owners_for_issue(issue.id) end,
+            2_000
+          )
+        end
+
+      assert File.exists?(completed)
 
       for text <- [stored, log | comments] do
         refute text =~ "sentinel-value"
+        refute text =~ "plain-chunk-"
       end
     end
 
     test "a Cursor failure logs and stores no JSON-escaped secret",
          %{company: company, agent: agent, issue: issue} do
       tmp_dir = managed_tmp_dir("cursor-escaped")
+      allow_in_local_sandbox(tmp_dir)
       agent_path = Path.join(tmp_dir, "agent")
       error_path = Path.join(tmp_dir, "error.json")
       secret = ~s(pa"ss\\word-sentinel-0123)
@@ -656,6 +626,21 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
     tmp_dir
   end
 
+  # On Linux a local CLI runs in a sandbox that mounts only /usr, the listed
+  # tool directories and the issue's checkout, so the stand-in's directory is
+  # listed as a tool directory.
+  defp allow_in_local_sandbox(dir) do
+    previous = Application.fetch_env(:cympho, :local_sandbox_tool_roots)
+    Application.put_env(:cympho, :local_sandbox_tool_roots, [dir])
+
+    on_exit(fn ->
+      case previous do
+        {:ok, roots} -> Application.put_env(:cympho, :local_sandbox_tool_roots, roots)
+        :error -> Application.delete_env(:cympho, :local_sandbox_tool_roots)
+      end
+    end)
+  end
+
   defp put_company_secret(company, key, value) do
     {:ok, _secret} =
       Cympho.Secrets.create_secret(%{
@@ -696,6 +681,24 @@ defmodule Cympho.OrchestratorAdapterLifecycleTest do
     assert Enum.all?(runs, &(&1.status == "failed"))
     stored = Enum.map_join(runs, " ", &"#{&1.log_excerpt} #{inspect(&1.run_metadata)}")
     {log, stored, Enum.map(Comments.list_comments(issue.id), & &1.body)}
+  end
+
+  defp process_workspace!(issue) do
+    dir = Workspace.workspace_path(issue.id)
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf(dir) end)
+    dir
+  end
+
+  defp test_cli_alive?(cwd, os_pid) do
+    if @linux? do
+      # Match the host cwd, not the PID written inside the sandbox.
+      Enum.any?(Path.wildcard("/proc/[0-9]*/cwd", match_dot: false), fn path ->
+        File.read_link(path) == {:ok, cwd}
+      end)
+    else
+      os_process_alive?(os_pid)
+    end
   end
 
   defp os_process_alive?(pid) when is_binary(pid) do

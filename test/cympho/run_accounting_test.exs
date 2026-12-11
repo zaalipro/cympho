@@ -18,13 +18,14 @@ defmodule Cympho.RunAccountingTest do
     WorkProducts
   }
 
-  alias Cympho.Adapters.MockAdapter
+  alias Cympho.Adapters.{Bubblewrap, MockAdapter}
   alias Cympho.Finances.{BudgetIncident, FinanceEvent, Pricing, TokenUsage}
   alias Cympho.HeartbeatEngine.Run
 
   import Ecto.Query
 
   @moduletag :capture_log
+  @linux? :os.type() == {:unix, :linux}
 
   @mini_rates %{
     "input_usd_per_mtok" => "0.25",
@@ -1072,14 +1073,17 @@ defmodule Cympho.RunAccountingTest do
   end
 
   defp process_codex_ceo_fixture(mode) do
-    codex = fake_codex!(mode)
-
     {:ok, %{company: company, agents: [ceo | _], seed_issues: [issue | _]}} =
       Companies.create_autonomous_company(%{
         name: "Process Codex Co #{System.unique_integer([:positive])}",
         issue_prefix: "PCX",
         engineer_count: 1
       })
+
+    checkout = Cympho.Workspace.workspace_path(issue.id)
+    on_exit(fn -> File.rm_rf(checkout) end)
+    codex = if mode == :gated, do: fake_codex!(mode, checkout), else: fake_codex!(mode)
+    if @linux? and mode != :gated, do: allow_in_local_sandbox(Path.dirname(codex))
 
     config =
       "process-codex"
@@ -1089,7 +1093,6 @@ defmodule Cympho.RunAccountingTest do
 
     {:ok, ceo} = Agents.update_agent(ceo, %{adapter: :process, config: config})
     {:ok, issue} = Issues.checkout_issue(issue, ceo, :ceo)
-    on_exit(fn -> File.rm_rf(Cympho.Workspace.workspace_path(issue.id)) end)
     %{company: company, ceo: ceo, issue: issue, codex: codex}
   end
 
@@ -1100,6 +1103,7 @@ defmodule Cympho.RunAccountingTest do
     dir = Path.join(System.tmp_dir!(), "cympho-fake-claude-#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
     on_exit(fn -> File.rm_rf(dir) end)
+    allow_in_local_sandbox(dir)
     path = Path.join(dir, "claude")
 
     text =
@@ -1137,6 +1141,21 @@ defmodule Cympho.RunAccountingTest do
     {:ok, issue} = Issues.checkout_issue(issue, ceo, :ceo)
     on_exit(fn -> File.rm_rf(Cympho.Workspace.workspace_path(issue.id)) end)
     %{company: company, ceo: ceo, issue: issue}
+  end
+
+  # On Linux a local CLI runs in a sandbox that mounts only /usr, the listed
+  # tool directories and the issue's checkout, so the stand-in's directory is
+  # listed as a tool directory.
+  defp allow_in_local_sandbox(dir) do
+    previous = Application.fetch_env(:cympho, :local_sandbox_tool_roots)
+    Application.put_env(:cympho, :local_sandbox_tool_roots, [dir])
+
+    on_exit(fn ->
+      case previous do
+        {:ok, roots} -> Application.put_env(:cympho, :local_sandbox_tool_roots, roots)
+        :error -> Application.delete_env(:cympho, :local_sandbox_tool_roots)
+      end
+    end)
   end
 
   defp closing_issue_fixture do
@@ -1329,8 +1348,13 @@ defmodule Cympho.RunAccountingTest do
   # running; `:over_limit` prints a usage event followed by more output.
   defp fake_codex!(mode) do
     dir = Path.join(System.tmp_dir!(), "cympho-fake-codex-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(dir)
     on_exit(fn -> File.rm_rf(dir) end)
+    fake_codex!(mode, dir)
+  end
+
+  defp fake_codex!(mode, dir) do
+    File.mkdir_p!(dir)
+    dir = if @linux?, do: Bubblewrap.direct_real_directory!(dir, "Test fixture"), else: dir
     path = Path.join(dir, "codex")
 
     actions =

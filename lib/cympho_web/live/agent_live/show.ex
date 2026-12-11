@@ -6,6 +6,7 @@ defmodule CymphoWeb.AgentLive.Show do
   alias Cympho.Agents.InstructionFiles
   alias Cympho.Agents.RuntimeEnv
   alias Cympho.Adapters.Error, as: AdapterError
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.Adapters.Registry, as: AdapterRegistry
   alias Cympho.Adapters.RuntimeOptions
   alias Cympho.AgentInstructionStudio
@@ -1531,6 +1532,7 @@ defmodule CymphoWeb.AgentLive.Show do
 
   defp do_build_adapter_config(config, "process", runtime) do
     preset_defaults = RuntimeOptions.process_defaults(runtime.process_preset)
+    config = if runtime[:clear_cwd?], do: Map.delete(config, "cwd"), else: config
 
     config
     |> Map.merge(preset_defaults)
@@ -1708,13 +1710,16 @@ defmodule CymphoWeb.AgentLive.Show do
         |> param_string("runtime_command", fallback.command)
         |> default_process_value(selected_adapter, fallback.command, preset_defaults["command"])
 
+      cwd = param_string(params, "runtime_cwd", fallback.cwd)
+
       %{
         model: param_string(params, "model", fallback.model),
         provider: provider,
         command: command,
         process_preset: process_preset,
         process_args: param_string(params, "process_args", fallback.process_args),
-        cwd: param_string(params, "runtime_cwd", fallback.cwd),
+        cwd: cwd,
+        clear_cwd?: is_binary(params["runtime_cwd"]) and cwd == "",
         openai_chat_endpoint:
           param_string(params, "openai_chat_endpoint", fallback.openai_chat_endpoint),
         openclaw_endpoint: param_string(params, "openclaw_endpoint", fallback.openclaw_endpoint),
@@ -2723,6 +2728,7 @@ defmodule CymphoWeb.AgentLive.Show do
     [
       command_item("Runtime command", command,
         shell?: true,
+        sandbox: {"claude_code", command_source(runtime)},
         target_id: "agent-runtime-profile",
         target_label: "Change profile"
       ),
@@ -2820,6 +2826,7 @@ defmodule CymphoWeb.AgentLive.Show do
   defp readiness_items("process", runtime) do
     [
       command_item("Command", runtime.command,
+        sandbox: {"process", :agent},
         target_id: "agent-process-command",
         target_label: "Edit command"
       ),
@@ -2940,15 +2947,28 @@ defmodule CymphoWeb.AgentLive.Show do
   end
 
   defp command_item(label, command, opts) do
-    if command_available?(command, opts) do
-      readiness_item(:ok, label, "#{command} was found on this machine.")
+    sandbox = if opts[:sandbox] && LocalSandbox.required?(), do: opts[:sandbox]
+    process? = match?({"process", _}, sandbox)
+
+    if command_available?(command, sandbox || opts) do
+      detail =
+        if process? and not String.starts_with?(command, "/") and String.contains?(command, "/") do
+          "#{command} is looked up in the checkout when a run starts."
+        else
+          "#{command} was found on this machine."
+        end
+
+      readiness_item(:ok, label, detail)
     else
-      readiness_item(
-        :blocked,
-        label,
-        "#{command} was not found in PATH or configured shell env.",
-        opts
-      )
+      detail =
+        if sandbox do
+          (process? && LocalSandbox.missing_prerequisite()) ||
+            "#{command} was not found in /usr or a listed tool directory."
+        else
+          "#{command} was not found in PATH or configured shell env."
+        end
+
+      readiness_item(:blocked, label, detail, opts)
     end
   end
 
@@ -3005,6 +3025,9 @@ defmodule CymphoWeb.AgentLive.Show do
     Map.merge(%{status: status, label: label, detail: detail}, target)
   end
 
+  defp command_available?(command, {adapter, source}),
+    do: RuntimePreflight.sandbox_command_found?(adapter, command, source)
+
   defp command_available?(command, opts) do
     System.find_executable(command) != nil or
       (Keyword.get(opts, :shell?, false) and shell_command_available?(command))
@@ -3027,6 +3050,15 @@ defmodule CymphoWeb.AgentLive.Show do
 
   defp shell_quote(value) do
     "'" <> String.replace(to_string(value), "'", "'\"'\"'") <> "'"
+  end
+
+  defp command_source(runtime) do
+    configured? =
+      Enum.any?([runtime.agent.runtime_config, runtime.agent.config], fn config ->
+        (config["command"] || config[:command]) not in [nil, ""]
+      end)
+
+    if runtime.command not in [nil, ""] or configured?, do: :agent, else: :server
   end
 
   defp first_present(values) do

@@ -163,6 +163,14 @@ defmodule CymphoWeb.WorkspaceLive.Show do
          |> assign(:workspace_exists, true)
          |> put_flash(:info, "Workspace created successfully")}
 
+      {:error, :local_repo_source_not_allowed} ->
+        {:noreply,
+         put_flash(
+           socket,
+           :error,
+           "Failed to create workspace: " <> Workspace.local_repo_source_not_allowed_message()
+         )}
+
       {:error, reason} ->
         {:noreply, put_flash(socket, :error, "Failed to create workspace: #{inspect(reason)}")}
     end
@@ -170,12 +178,20 @@ defmodule CymphoWeb.WorkspaceLive.Show do
 
   @impl true
   def handle_event("delete_workspace", _params, socket) do
-    case Workspace.remove_issue_workspaces(socket.assigns.issue) do
+    result = Workspace.remove_issue_workspaces(socket.assigns.issue)
+    socket = assign(socket, :workspace_exists, File.dir?(socket.assigns.workspace_path))
+
+    case result do
       :ok ->
+        {:noreply, put_flash(socket, :info, "Workspace deleted successfully")}
+
+      {:error, :workspace_in_use} ->
         {:noreply,
-         socket
-         |> assign(:workspace_exists, false)
-         |> put_flash(:info, "Workspace deleted successfully")}
+         put_flash(
+           socket,
+           :error,
+           "This workspace may still be in use by a run, so it was not deleted."
+         )}
 
       {:error, reason} ->
         {:noreply, put_flash(socket, :error, "Failed to delete workspace: #{inspect(reason)}")}
@@ -185,7 +201,7 @@ defmodule CymphoWeb.WorkspaceLive.Show do
   @impl true
   def handle_event("write_prompt", %{"prompt" => prompt}, socket) do
     if socket.assigns.workspace_exists do
-      case Workspace.write_prompt_file(socket.assigns.workspace_path, prompt) do
+      case Workspace.write_prompt_file(socket.assigns.issue, prompt) do
         :ok ->
           {:noreply, put_flash(socket, :info, "Prompt file written successfully")}
 
@@ -204,7 +220,7 @@ defmodule CymphoWeb.WorkspaceLive.Show do
           Enum.reduce(files, 0, fn file, acc ->
             full_path = Path.join(path, file)
 
-            case File.stat(full_path) do
+            case File.lstat(full_path) do
               {:ok, stat} -> acc + stat.size
               _ -> acc
             end

@@ -38,8 +38,9 @@ RUN printf '%s' "$CYMPHO_BUILD_REVISION" | grep -Eq '^[0-9a-fA-F]{7,64}$' \
  && printf '{"schema_version":1,"service":"cympho","release":{"version":"%s","revision":"%s"}}\n' \
       "$app_version" "$CYMPHO_BUILD_REVISION" > "$release_root/release-info.json"
 
-# Final image
-FROM alpine:3.21
+# Final image. Keep this Alpine release equal to the build image's: the
+# release's crypto NIF links against the builder's OpenSSL.
+FROM alpine:3.23
 RUN apk add --no-cache bash ca-certificates curl libgcc libstdc++ ncurses-libs openssl python3 tini
 WORKDIR /app
 COPY --from=0 /app/_build/prod/rel/cympho .

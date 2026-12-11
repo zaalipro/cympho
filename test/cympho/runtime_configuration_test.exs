@@ -11,7 +11,19 @@ defmodule Cympho.RuntimeConfigurationTest do
     "CYMPHO_IMPORT_SPOOL_DIR" => "/var/lib/cympho/import-transfers"
   }
 
-  @profile_env ~w(CYMPHO_RESOURCE_PROFILE CYMPHO_MAX_CONCURRENT_AGENTS CYMPHO_MAX_LOCAL_AGENT_RUNS CYMPHO_LOCAL_AGENT_MEMORY_RESERVE_MB CYMPHO_FINCH_POOL_SIZE POOL_SIZE CYMPHO_UPLOADS_DIR)
+  @profile_env ~w(CYMPHO_RESOURCE_PROFILE CYMPHO_MAX_CONCURRENT_AGENTS CYMPHO_MAX_LOCAL_AGENT_RUNS CYMPHO_LOCAL_AGENT_MEMORY_RESERVE_MB CYMPHO_FINCH_POOL_SIZE POOL_SIZE CYMPHO_UPLOADS_DIR CYMPHO_LOCAL_SANDBOX_TOOL_ROOTS)
+
+  test "local sandbox tool roots accept only absolute entries and retain their order" do
+    config =
+      read_runtime_config(%{"CYMPHO_LOCAL_SANDBOX_TOOL_ROOTS" => ":/opt/node::/opt/tools:"})
+
+    assert config[:cympho][:local_sandbox_tool_roots] == ["/opt/node", "/opt/tools"]
+    refute Keyword.has_key?(read_runtime_config(%{})[:cympho], :local_sandbox_tool_roots)
+
+    assert_raise RuntimeError, ~r/CYMPHO_LOCAL_SANDBOX_TOOL_ROOTS.*absolute/, fn ->
+      read_runtime_config(%{"CYMPHO_LOCAL_SANDBOX_TOOL_ROOTS" => "/opt/node:relative"})
+    end
+  end
 
   test "low resource profile bounds DB, HTTP, and agent concurrency together" do
     config = read_runtime_config(%{"CYMPHO_RESOURCE_PROFILE" => "low"})

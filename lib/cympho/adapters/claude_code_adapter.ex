@@ -10,6 +10,7 @@ defmodule Cympho.Adapters.ClaudeCodeAdapter do
   @impl true
   def execution_class, do: :local_process
 
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.AgentRunner
 
   @impl true
@@ -19,6 +20,13 @@ defmodule Cympho.Adapters.ClaudeCodeAdapter do
 
   @impl true
   def health_check(config) do
+    case LocalSandbox.missing_prerequisite() do
+      nil -> command_health(config)
+      message -> %{status: :degraded, message: message, checked_at: DateTime.utc_now()}
+    end
+  end
+
+  defp command_health(config) do
     api_key = get_api_key(config)
     command = get_command(config)
     has_claude = command_available?(command)
@@ -105,6 +113,10 @@ defmodule Cympho.Adapters.ClaudeCodeAdapter do
 
   @impl true
   def available?(config) do
+    is_nil(LocalSandbox.missing_prerequisite()) and available_without_sandbox?(config)
+  end
+
+  defp available_without_sandbox?(config) do
     api_key = get_api_key(config)
     command = get_command(config)
     has_key = not is_nil(api_key) and api_key != ""
@@ -120,7 +132,8 @@ defmodule Cympho.Adapters.ClaudeCodeAdapter do
 
   @impl true
   def unavailable_reason(_config) do
-    "api_key is required unless a Claude-compatible wrapper command is configured and installed"
+    LocalSandbox.missing_prerequisite() ||
+      "api_key is required unless a Claude-compatible wrapper command is configured and installed"
   end
 
   @impl true
