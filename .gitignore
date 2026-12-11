@@ -51,3 +51,6 @@ erl_crash.dump
 # Browser test artifacts
 .playwright-mcp/
 issues-snapshot.md
+
+# Local planning workspaces (never committed)
+/.superpowers/
