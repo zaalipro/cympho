@@ -64,6 +64,8 @@ DEPLOY_LOCK_PID="${DEPLOY_LOCK_PID:-}"
 DEPLOY_LOCK_MONITOR_PID=""
 DEPLOY_MAIN_PID="$$"
 DEPLOY_ACTIVE_OP_PID=""
+DEPLOY_ACTIVE_OP_STARTING=0
+DEPLOY_PENDING_SIGNAL=""
 DEPLOY_LOCK_OUTPUT="${DEPLOY_LOCK_OUTPUT:-}"
 STARTED_DEPLOY_LOCK_PID=""
 DEPLOY_SESSION_LOCK="/var/lock/cympho-deploy.lock"
@@ -299,6 +301,12 @@ reap_active_operation() {
 
 handle_deploy_signal() {
   local sig="${1:-TERM}"
+  # run_owned_op is starting a step and has not yet recorded its pid. Let
+  # it record the pid; it calls this handler again straight after.
+  if [[ "${DEPLOY_ACTIVE_OP_STARTING:-0}" == "1" ]]; then
+    DEPLOY_PENDING_SIGNAL="${sig}"
+    return 0
+  fi
   trap '' HUP INT TERM
   reap_active_operation
   exit 1
@@ -310,12 +318,17 @@ run_owned_op() {
     return $?
   fi
   set -m
+  DEPLOY_ACTIVE_OP_STARTING=1
   "$@" 0<&0 &
   DEPLOY_ACTIVE_OP_PID=$!
   DEPLOY_ACTIVE_OP_PGID=$!
+  DEPLOY_ACTIVE_OP_STARTING=0
   set +m
   local status=0
   set +e
+  if [[ -n "${DEPLOY_PENDING_SIGNAL}" ]]; then
+    handle_deploy_signal "${DEPLOY_PENDING_SIGNAL}"
+  fi
   wait "${DEPLOY_ACTIVE_OP_PID}"
   status=$?
   set -e
@@ -373,6 +386,16 @@ flock --unlock 9"
 cleanup_local() {
   local exit_code=$?
   trap '' HUP INT TERM
+  # A step started in the background is briefly a forked copy of this script,
+  # and a stop signal in that moment can make the copy run this EXIT trap.
+  # Only the main script may restore, release the lock or remove the context.
+  # BASHPID is used only on bash 4 and later, where bash itself sets it.
+  if [[ "${BASH_SUBSHELL}" != "0" ]] ||
+     { [[ "${BASH_VERSINFO[0]}" -ge 4 ]] && [[ "${BASHPID:-$$}" != "$$" ]]; }; then
+    return 0
+  fi
+  # This exit already answers any stop signal that run_owned_op held back.
+  DEPLOY_PENDING_SIGNAL=""
   set +e
 
   local unit_restore_failed=0

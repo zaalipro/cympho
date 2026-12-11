@@ -1099,6 +1099,241 @@ fi
             finally:
                 reap_processes_and_groups([], [holder], case_sids, case_pgids)
 
+    # 2e. A forked copy of the script that runs the inherited EXIT cleanup (a
+    # background step stopped before it replaced itself with its command) must
+    # leave restore, lock release and the deploy context to the main script.
+    # The step calls cleanup_local itself so the case is deterministic.
+    with tempfile.TemporaryDirectory(dir=tmp_dir) as td:
+        case_sids = set()
+        case_pgids = set()
+        caller_script = os.path.join(td, "caller.sh")
+        caller_context = os.path.join(td, "context")
+        order_log = os.path.join(td, "order.log")
+        copy_done = os.path.join(td, "copy.done")
+        fifo = os.path.join(td, "lock.fifo")
+        os.mkfifo(fifo)
+        os.makedirs(caller_context, exist_ok=True)
+
+        holder = subprocess.Popen(["bash", "-c", f"exec cat >/dev/null <'{fifo}'"], start_new_session=True)
+        local_holders.append(holder)
+        local_sids.add(holder.pid)
+        local_pgids.add(holder.pid)
+        case_sids.add(holder.pid)
+        case_pgids.add(holder.pid)
+        caller = None
+
+        try:
+            with open(caller_script, "w") as f:
+                f.write(f"""#!/usr/bin/env bash
+set -euo pipefail
+export CYMPHO_DEPLOY_SOURCE_ONLY=1
+export DEPLOY_CONTEXT='{caller_context}'
+export DEPLOY_LOCK_OUTPUT='{caller_context}/deploy-lock.out'
+export DEPLOY_LOCK_PID={holder.pid}
+
+source '{deploy_sh}'
+
+ENV_SNAPSHOT_ACTIVE=1
+UNIT_SNAPSHOT_ACTIVE=1
+
+exec 8<>'{fifo}'
+close_deploy_lock_fifo() {{
+  if {{ true >&8; }} 2>/dev/null; then exec 8>&-; fi
+}}
+
+settle_remote_operation() {{
+  return 0
+}}
+
+restore_runtime_env() {{
+  echo "RESTORE_ENV $BASH_SUBSHELL" >> '{order_log}'
+  return 0
+}}
+
+restore_systemd_units() {{
+  echo "RESTORE_UNITS $BASH_SUBSHELL" >> '{order_log}'
+  return 0
+}}
+
+restore_transaction_after_lock_loss() {{
+  echo "RECOVERY $BASH_SUBSHELL" >> '{order_log}'
+  return 0
+}}
+
+step_runs_exit_cleanup() {{
+  cleanup_local
+  # A copy can also be caught before its subshell counter moves; bash 4 and
+  # later still tell it from the main script by its process id.
+  if [[ "${{BASH_VERSINFO[0]}}" -ge 4 ]]; then
+    BASH_SUBSHELL=0
+    cleanup_local
+  fi
+  # cleanup_local ignores stop signals; give the step its defaults back.
+  trap - HUP INT TERM
+  : > '{copy_done}'
+  command sleep 30
+}}
+
+init_deploy_traps
+
+printf 'READY:%s\\n' "$$"
+run_owned_op step_runs_exit_cleanup
+""")
+            os.chmod(caller_script, 0o755)
+
+            caller = subprocess.Popen([caller_script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+            local_callers.append(caller)
+            local_sids.add(caller.pid)
+            local_pgids.add(caller.pid)
+            case_sids.add(caller.pid)
+            case_pgids.add(caller.pid)
+            ready_line = read_line_bounded(caller.stdout, timeout=5.0)
+            assert ready_line.startswith("READY:")
+            caller_pid = int(ready_line.split(":")[1])
+
+            t_start = time.monotonic()
+            while not os.path.exists(copy_done):
+                if time.monotonic() - t_start > 5.0:
+                    raise AssertionError("The background step did not return from cleanup_local within deadline")
+                time.sleep(0.02)
+            assert os.path.isdir(caller_context), "A forked copy of the script removed the deploy context"
+            assert holder.poll() is None, "A forked copy of the script released the deploy lock holder"
+
+            os.kill(caller_pid, signal.SIGTERM)
+            caller.wait(timeout=3.0)
+            assert caller.returncode != 0
+
+            order = []
+            if os.path.exists(order_log):
+                with open(order_log) as f:
+                    order = f.read().splitlines()
+            assert order == ["RESTORE_ENV 0", "RESTORE_UNITS 0"], f"Unexpected restores: {order}"
+        finally:
+            reap_processes_and_groups([caller] if caller else [], [holder], case_sids, case_pgids)
+
+    # 2f. A stop signal handled after run_owned_op started its step but before
+    # it recorded the step's pid must still stop the step before cleanup, and
+    # cleanup must then finish. A DEBUG trap runs the signal handler at the
+    # first command after the step starts, so the case is deterministic.
+    with tempfile.TemporaryDirectory(dir=tmp_dir) as td:
+        case_sids = set()
+        case_pgids = set()
+        caller_script = os.path.join(td, "caller.sh")
+        caller_context = os.path.join(td, "context")
+        order_log = os.path.join(td, "order.log")
+        step_file = os.path.join(td, "step.txt")
+        fifo = os.path.join(td, "lock.fifo")
+        os.mkfifo(fifo)
+        os.makedirs(caller_context, exist_ok=True)
+
+        holder = subprocess.Popen(["bash", "-c", f"exec cat >/dev/null <'{fifo}'"], start_new_session=True)
+        local_holders.append(holder)
+        local_sids.add(holder.pid)
+        local_pgids.add(holder.pid)
+        case_sids.add(holder.pid)
+        case_pgids.add(holder.pid)
+        caller = None
+
+        try:
+            with open(caller_script, "w") as f:
+                f.write(f"""#!/usr/bin/env bash
+set -euo pipefail
+export CYMPHO_DEPLOY_SOURCE_ONLY=1
+export DEPLOY_CONTEXT='{caller_context}'
+export DEPLOY_LOCK_OUTPUT='{caller_context}/deploy-lock.out'
+export DEPLOY_LOCK_PID={holder.pid}
+
+source '{deploy_sh}'
+
+ENV_SNAPSHOT_ACTIVE=1
+UNIT_SNAPSHOT_ACTIVE=1
+
+exec 8<>'{fifo}'
+close_deploy_lock_fifo() {{
+  if {{ true >&8; }} 2>/dev/null; then exec 8>&-; fi
+}}
+
+restore_runtime_env() {{
+  echo "RESTORE_ENV" >> '{order_log}'
+  return 0
+}}
+
+restore_systemd_units() {{
+  echo "RESTORE_UNITS" >> '{order_log}'
+  return 0
+}}
+
+restore_transaction_after_lock_loss() {{
+  echo "RECOVERY" >> '{order_log}'
+  return 0
+}}
+
+# Cleanup settles before it restores: record whether the step is still
+# running at that point, then start one owned step as real settlement does.
+step_pid=""
+settle_remote_operation() {{
+  if kill -0 "${{step_pid}}" 2>/dev/null || kill -0 -"${{step_pid}}" 2>/dev/null; then
+    echo "SETTLE step running" >> '{order_log}'
+  else
+    echo "SETTLE step stopped" >> '{order_log}'
+  fi
+  run_owned_op command true
+}}
+
+init_deploy_traps
+
+# Finish one background job first so $! is set (bash 3.2 rejects an unset $!
+# under set -u) and the step shows up as a change of $!.
+command true &
+wait "$!"
+pid_before_step="$!"
+
+handled=0
+handle_stop_once_step_started() {{
+  if [[ "${{handled}}" == "0" && "${{BASH_SUBSHELL}}" == "0" && "$!" != "${{pid_before_step}}" ]]; then
+    handled=1
+    step_pid="$!"
+    printf '%s|%s|%s\\n' "$!" "${{DEPLOY_ACTIVE_OP_PID:-}}" "${{DEPLOY_ACTIVE_OP_PGID:-}}" > '{step_file}'
+    handle_deploy_signal TERM
+  fi
+}}
+set -T
+trap handle_stop_once_step_started DEBUG
+
+printf 'READY:%s\\n' "$$"
+run_owned_op command sleep 30
+""")
+            os.chmod(caller_script, 0o755)
+
+            caller = subprocess.Popen([caller_script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+            local_callers.append(caller)
+            local_sids.add(caller.pid)
+            local_pgids.add(caller.pid)
+            case_sids.add(caller.pid)
+            case_pgids.add(caller.pid)
+            ready_line = read_line_bounded(caller.stdout, timeout=5.0)
+            assert ready_line.startswith("READY:")
+
+            caller.wait(timeout=3.0)
+            assert caller.returncode != 0
+            assert os.path.exists(step_file), "The stop signal handler did not run after the step started"
+            with open(step_file) as f:
+                step_pid_text, seen_pid, seen_pgid = f.read().strip().split("|")
+            step_pid = int(step_pid_text)
+            case_pgids.add(step_pid)
+            local_pgids.add(step_pid)
+            assert seen_pid == "" and seen_pgid == "", f"The handler ran after the step pid was recorded: {seen_pid!r} {seen_pgid!r}"
+
+            order = []
+            if os.path.exists(order_log):
+                with open(order_log) as f:
+                    order = f.read().splitlines()
+            assert "SETTLE step running" not in order, f"A step started before its pid was recorded was still running when cleanup began: {order}"
+            assert order == ["SETTLE step stopped", "RESTORE_ENV", "RESTORE_UNITS"], f"Cleanup did not finish after a held-back stop signal: {order}"
+            assert not os.path.isdir(caller_context), "Cleanup did not remove the deploy context after a held-back stop signal"
+        finally:
+            reap_processes_and_groups([caller] if caller else [], [holder], case_sids, case_pgids)
+
     # 3. Test transport loss (holder process termination triggers monitor signal to caller)
     with tempfile.TemporaryDirectory(dir=tmp_dir) as td:
         case_sids = set()
