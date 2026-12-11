@@ -9,6 +9,7 @@ defmodule Cympho.CymphoctlScriptTest do
         "deploy_source_attestation_test.sh",
         "deploy_env_transaction_behavior_test.sh",
         "deploy_env_transaction_test.sh",
+        "deploy_local_isolation_gate_test.sh",
         "deploy_lock_fencing_test.sh",
         "deploy_safe_diagnostics_test.sh",
         "deploy_unit_rollback_test.sh"

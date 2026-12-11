@@ -2264,6 +2264,47 @@ _sudo chown root:${APP_USER} ${RELEASE_DIR}/releases/COOKIE
 _sudo chmod 0440 ${RELEASE_DIR}/releases/COOKIE
 EOF
 
+step "Checking local agent isolation in the new release"
+run_remote_script <<EOF || rollback_release "Local agent isolation check failed"
+# Check the placed release's local agent sandbox before any migration or
+# activation, as the service user with the unit's environment files, explicit
+# environment and hardening (deploy/cympho.service). Only the check's own
+# status lines are shown: other release output, such as a configuration error,
+# can quote environment values, so it is dropped. Standard input is /dev/null
+# so the check cannot read the rest of this script. A pass needs a zero exit
+# and every status line of a passing check.
+check_status=0
+check_report=\$(_sudo systemd-run --wait --pipe --collect --quiet \
+  --unit=cympho-isolation-check-${DEPLOY_NONCE} \
+  --uid=${APP_USER} --gid=${APP_USER} \
+  --working-directory=${RELEASE_DIR} \
+  --property=RuntimeMaxSec=60s \
+  --setenv=MIX_ENV=prod \
+  --setenv=PORT=4000 \
+  --setenv=RELEASE_TMP=/tmp \
+  --setenv=HOME=/opt/cympho/claude-home \
+  --setenv=CYMPHO_CLAUDE_COMMAND=/opt/cympho/bin/claude \
+  --setenv=CYMPHO_CODEX_SSH_AUTH_SOCK=/run/cympho-git-agent/agent.sock \
+  --setenv=CYMPHO_CODEX_KNOWN_HOSTS=/opt/cympho/claude-home/.ssh/known_hosts \
+  --property=EnvironmentFile=${ENV_FILE} \
+  --property=EnvironmentFile=-/etc/cympho-git.env \
+  --property=LimitNOFILE=65536 \
+  --property=NoNewPrivileges=true \
+  --property=PrivateTmp=true \
+  --property=ProtectSystem=strict \
+  --property=ProtectHome=true \
+  '--property=ReadWritePaths=/opt/cympho/data/uploads /opt/cympho/data/import-transfers /opt/cympho/claude-home' \
+  ${RELEASE_DIR}/bin/${APP_NAME} eval 'Cympho.Release.check_local_cli_isolation!()' </dev/null 2>/dev/null |
+  grep -a -x -E 'local isolation launcher: (ok|failed|bubblewrap not found)|local isolation (descriptors|process view): (ok|failed)|local isolation claude command: (ok|failed|not installed)') || check_status=\$?
+[ -z "\$check_report" ] || printf '%s\n' "\$check_report"
+check_passed='local isolation launcher: ok
+local isolation descriptors: ok
+local isolation process view: ok
+local isolation claude command:'
+[ "\$check_status" = 0 ]
+[ "\$check_report" = "\$check_passed ok" ] || [ "\$check_report" = "\$check_passed not installed" ]
+EOF
+
 step "Running database migrations"
 run_remote_script <<EOF || rollback_release "Migrations failed"
 # EnvironmentFile is parsed by systemd's non-shell grammar, matching the
