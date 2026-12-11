@@ -121,6 +121,20 @@ Limits: it proves the sandbox starts on this host under the checked-in unit for 
 
 The installer (`install.sh`) generates its own unit and does not install bubblewrap; it has no such check. On Linux, local agent CLI launches there are refused (fail closed) until bubblewrap is installed; nothing falls back to an unsandboxed launch.
 
+### 2.5 Container Image
+
+The image built from the repository's `Dockerfile` (Alpine) does not include bubblewrap, the sandbox launcher that local agent CLIs need on Linux. In that image:
+
+- Local agent commands do not run. Claude Code, OpenAI Codex, Cursor IDE and Local Process runs are refused, and nothing falls back to an unsandboxed run.
+- When an adapter's other prerequisites are supplied (its settings and the command it runs), it reports unavailable with `bubblewrap binary not found; local agent runs require OS-level containment` (OpenAI Codex: `bubblewrap binary not found; Codex runs require OS-level containment`). A missing setting or command can produce an earlier or an additional message instead: settings are validated before availability is checked, so a configuration error such as a missing Local Process command or OpenAI Codex API key comes first, and OpenAI Codex lists every missing prerequisite, such as a missing `codex` binary, alongside the launcher. A launch that reaches the sandbox launcher is refused with "Local agent isolation is unavailable."
+- Remote adapters (HTTP Webhook, OpenAI Chat, OpenClaw and Agrenting) do not use the sandbox launcher and are not affected. Use them in the container.
+- Boot, database migrations and the readiness endpoint work without the launcher; readiness does not check adapters.
+- `bin/cympho eval 'Cympho.Release.check_local_cli_isolation!()'` reports `local isolation launcher: bubblewrap not found` and exits with an error. That is the expected result in this image.
+
+The repository's container check (`scripts/docker-build-test.sh`, run in CI) confirms this on the built image after it is ready: the isolation check fails with that line; each of the four local adapters, given synthetic settings and a stand-in command, reports the missing-launcher reason, and the same settings are reported available once a launcher path is configured (a file lookup only; nothing is started); a direct Claude Code run in the running application is refused for missing isolation before any process starts; and the stand-in command, which would leave a marker file if anything ran it, left none.
+
+This is not evidence that local agent runs can be sandboxed inside a container, and it is not evidence of Docker sandbox support. The repository does not build or test an image that includes bubblewrap.
+
 ---
 
 ## 3. Production Environment & Secrets

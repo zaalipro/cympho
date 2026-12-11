@@ -15,6 +15,21 @@ defmodule Cympho.ContainerInitReapingTest do
     |> List.last()
   end
 
+  defp apk_package_names(final_stage_text) do
+    final_stage_text
+    |> String.replace("\\\n", " ")
+    |> String.split("\n")
+    |> Enum.filter(&String.match?(&1, ~r/^RUN .*\bapk add\s/))
+    |> Enum.flat_map(&String.split/1)
+    |> Enum.map(
+      &(&1
+        |> String.trim("'")
+        |> String.trim("\"")
+        |> String.split(["=", "<", ">", "~", "@"])
+        |> hd())
+    )
+  end
+
   test "the final Alpine image installs tini" do
     install_lines =
       @dockerfile
@@ -130,5 +145,64 @@ defmodule Cympho.ContainerInitReapingTest do
              ]),
              exclusions
            )
+  end
+
+  test "the final image does not install the local sandbox launcher" do
+    packages = apk_package_names(final_stage(@dockerfile))
+
+    refute "bubblewrap" in packages
+
+    quoted_packages =
+      apk_package_names(final_stage("FROM alpine\nRUN apk add --no-cache 'bubblewrap>=0.10'\n"))
+
+    assert "bubblewrap" in quoted_packages
+  end
+
+  test "the container check expects the refusals the code reports" do
+    assert @build_test =~ "bin/cympho eval 'Cympho.Release.check_local_cli_isolation!()'"
+    assert @build_test =~ "grep -Fqx 'local isolation launcher: bubblewrap not found'"
+    assert @build_test =~ Cympho.Adapters.LocalSandbox.missing_prerequisite(true, nil)
+    assert @build_test =~ "bubblewrap binary not found; Codex runs require OS-level containment"
+    assert @build_test =~ "for adapter in claude_code cursor process codex; do"
+    assert @build_test =~ ~s(grep -Fqx "local adapter $adapter: unavailable only for bubblewrap")
+    assert @build_test =~ ~s(bin/cympho rpc "$direct_run")
+    assert @build_test =~ "{:session_started, ^session} ->"
+    assert @build_test =~ "{:turn_ended_with_error, ^session, :local_isolation_unavailable}"
+
+    assert @build_test =~
+             "if [ -e /tmp/cympho-image-check/ran ]; then echo present; else echo absent; fi"
+  end
+
+  test "the container's Elixir checks parse and call existing functions" do
+    for name <- ["adapter_check", "direct_run"] do
+      assert [_, source] = Regex.run(~r/^#{name}='\n(.*?)^'$/ms, @build_test)
+      refute source =~ "'"
+
+      {_ast, references} =
+        source
+        |> Code.string_to_quoted!()
+        |> Macro.prewalk([], fn
+          {:__aliases__, _, [:Cympho | _] = parts} = node, acc ->
+            {node, [{Module.concat(parts), nil, nil} | acc]}
+
+          {{:., _, [{:__aliases__, _, [:Cympho | _] = parts}, fun]}, _, args} = node, acc ->
+            {node, [{Module.concat(parts), fun, length(args)} | acc]}
+
+          node, acc ->
+            {node, acc}
+        end)
+
+      assert references != []
+
+      for {module, fun, arity} <- references do
+        assert Code.ensure_loaded?(module),
+               "#{name} names #{inspect(module)}, which does not exist"
+
+        if fun do
+          assert function_exported?(module, fun, arity),
+                 "#{name} calls #{inspect(module)}.#{fun}/#{arity}, which does not exist"
+        end
+      end
+    end
   end
 end
