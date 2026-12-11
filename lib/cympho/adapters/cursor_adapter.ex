@@ -12,6 +12,7 @@ defmodule Cympho.Adapters.CursorAdapter do
   @impl true
   def execution_class, do: :local_process
 
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.Adapters.RunDeadline
   alias Cympho.Adapters.RuntimeTimeout
   alias Cympho.Adapters.OutputLimit
@@ -55,23 +56,25 @@ defmodule Cympho.Adapters.CursorAdapter do
   def adapter_additions_bytes(_config \\ %{}), do: 1
 
   defp do_run(session_id, issue, agent_id, recipient_pid, config, opts) do
-    case build_prompt(issue, agent_id, opts, config) do
-      {:ok, prompt} ->
-        Cympho.PromptTelemetry.attach_to_run(opts, prompt, %{"adapter" => "cursor"})
+    with :ok <-
+           Cympho.Workspace.verify_launch_checkout(
+             issue,
+             opts[:runtime_context],
+             cursor_cwd_opt(config)[:cd]
+           ),
+         {:ok, prompt} <- build_prompt(issue, agent_id, opts, config) do
+      Cympho.PromptTelemetry.attach_to_run(opts, prompt, %{"adapter" => "cursor"})
 
-        case run_cursor(session_id, prompt, config, opts, recipient_pid) do
-          {:ok, output} ->
-            send(recipient_pid, {:turn_completed, session_id, output})
+      case run_cursor(session_id, prompt, config, opts, recipient_pid, issue) do
+        {:ok, output} ->
+          send(recipient_pid, {:turn_completed, session_id, output})
 
-          {:error, reason} ->
-            send(recipient_pid, {:turn_ended_with_error, session_id, reason})
-        end
-
-      {:error, {:prompt_input_budget_exceeded, details}} ->
-        send(
-          recipient_pid,
-          {:turn_ended_with_error, session_id, {:prompt_input_budget_exceeded, details}}
-        )
+        {:error, reason} ->
+          send(recipient_pid, {:turn_ended_with_error, session_id, reason})
+      end
+    else
+      {:error, reason} ->
+        send(recipient_pid, {:turn_ended_with_error, session_id, reason})
     end
   end
 
@@ -98,46 +101,76 @@ defmodule Cympho.Adapters.CursorAdapter do
     end
   end
 
-  defp run_cursor(session_id, prompt, config, opts, recipient_pid) do
+  defp run_cursor(session_id, prompt, config, opts, recipient_pid, issue) do
     try do
       cursor_bin = find_cursor_binary(config)
       timeout = RuntimeTimeout.resolve(config, default_ms: @default_timeout)
       {args, stdin} = build_cursor_invocation(prompt, cursor_bin, config)
       limit = OutputLimit.effective(opts, config)
-      {shell, shell_args} = OutputLimit.wrapped_command(cursor_bin, args, limit)
+      sandboxed? = LocalSandbox.required?()
 
-      env = config |> build_env() |> Cympho.Adapters.CodexAdapter.clean_port_env()
+      collect = fn port ->
+        send(recipient_pid, {:session_started, session_id})
 
-      port_opts =
-        [:binary, :exit_status, :use_stdio, :stderr_to_stdout, {:args, shell_args}, {:env, env}] ++
-          cursor_cwd_opt(config)
+        if stdin do
+          write_stdin(port, stdin)
+        end
 
-      with_port(
-        {:spawn_executable, String.to_charlist(shell)},
-        port_opts,
-        session_id,
-        opts,
-        fn port ->
-          send(recipient_pid, {:session_started, session_id})
+        case collect_output(port, "", timeout, session_id, recipient_pid, limit, sandboxed?) do
+          {:ok, raw} ->
+            secrets = Cympho.Secrets.Redaction.runtime_secrets(opts[:runtime_context])
 
-          if stdin do
-            write_stdin(port, stdin)
-          end
+            case Cympho.Adapters.ProviderFailure.detect(raw, secrets) do
+              :ok -> parse_cursor_output(raw)
+              {:error, _} = err -> err
+            end
 
-          case collect_output(port, "", timeout, session_id, recipient_pid, limit) do
-            {:ok, raw} ->
-              secrets = Cympho.Secrets.Redaction.runtime_secrets(opts[:runtime_context])
+          {:error, _} = err ->
+            err
+        end
+      end
 
-              case Cympho.Adapters.ProviderFailure.detect(raw, secrets) do
-                :ok -> parse_cursor_output(raw)
-                {:error, _} = err -> err
-              end
+      if sandboxed? do
+        with {:ok, launch} <- prepare_sandbox(cursor_bin, args, config, issue, limit) do
+          try do
+            port_opts = [
+              :binary,
+              :exit_status,
+              :use_stdio,
+              :stderr_to_stdout,
+              args: launch.args,
+              env: launch.env,
+              cd: launch.cd
+            ]
 
-            {:error, _} = err ->
-              err
+            with_port(
+              {:spawn_executable, launch.executable},
+              port_opts,
+              session_id,
+              opts,
+              collect
+            )
+          after
+            LocalSandbox.cleanup(launch)
           end
         end
-      )
+      else
+        {shell, shell_args} = OutputLimit.wrapped_command(cursor_bin, args, limit)
+
+        env = config |> build_env() |> Cympho.Adapters.CodexAdapter.clean_port_env()
+
+        port_opts =
+          [:binary, :exit_status, :use_stdio, :stderr_to_stdout, {:args, shell_args}, {:env, env}] ++
+            cursor_cwd_opt(config)
+
+        with_port(
+          {:spawn_executable, String.to_charlist(shell)},
+          port_opts,
+          session_id,
+          opts,
+          collect
+        )
+      end
     rescue
       _exception ->
         {:error, :cursor_process_failed}
@@ -146,6 +179,43 @@ defmodule Cympho.Adapters.CursorAdapter do
         {:error, :cursor_process_failed}
     end
   end
+
+  defp prepare_sandbox(command, args, config, issue, limit) do
+    case cursor_cwd_opt(config) do
+      [cd: workspace] ->
+        env =
+          config
+          |> build_env()
+          |> Map.new()
+          |> Map.drop(~w(HOME PATH USER LOGNAME))
+          |> Map.reject(fn {_name, value} -> value == "" end)
+
+        LocalSandbox.prepare(%{
+          command: command,
+          operator_command?: false,
+          args: args,
+          workspace: workspace,
+          read_only?: read_only_work_mode?(issue),
+          env: env,
+          stdin: :port,
+          provider_file?: false,
+          home: :disposable,
+          output_limit: limit
+        })
+
+      [] ->
+        {:error, :local_workspace_unavailable}
+    end
+  end
+
+  defp read_only_work_mode?(%{work_mode: mode}) when mode in [:planning, :ask, "planning", "ask"],
+    do: true
+
+  defp read_only_work_mode?(%{"work_mode" => mode})
+       when mode in [:planning, :ask, "planning", "ask"],
+       do: true
+
+  defp read_only_work_mode?(_issue), do: false
 
   defp with_port(open_spec, port_opts, session_id, runtime_opts, fun) do
     port = Port.open(open_spec, port_opts)
@@ -239,16 +309,38 @@ defmodule Cympho.Adapters.CursorAdapter do
     end
   end
 
-  defp collect_output(port, acc, timeout, session_id, recipient_pid, limit)
+  defp collect_output(port, acc, timeout, session_id, recipient_pid, limit, sandboxed?)
        when is_integer(timeout) do
-    collect_output(port, acc, RunDeadline.new(timeout), session_id, recipient_pid, limit)
+    collect_output(
+      port,
+      acc,
+      RunDeadline.new(timeout),
+      session_id,
+      recipient_pid,
+      limit,
+      sandboxed?
+    )
   end
 
-  defp collect_output(port, acc, %RunDeadline{} = deadline, session_id, recipient_pid, limit) do
+  defp collect_output(
+         port,
+         acc,
+         %RunDeadline{} = deadline,
+         session_id,
+         recipient_pid,
+         limit,
+         sandboxed?
+       ) do
     receive do
       {^port, {:data, data}} when byte_size(acc) + byte_size(data) > limit ->
         close_port(port)
-        {:error, {:output_limit_exceeded, limit, OutputLimit.tail(acc, data)}}
+
+        tail =
+          if sandboxed? and LocalSandbox.setup_prefix_pending?(acc <> data),
+            do: "",
+            else: OutputLimit.tail(acc, data)
+
+        {:error, {:output_limit_exceeded, limit, tail}}
 
       {^port, {:data, data}} ->
         collect_output(
@@ -257,14 +349,17 @@ defmodule Cympho.Adapters.CursorAdapter do
           RunDeadline.observe(deadline, data, session_id, recipient_pid),
           session_id,
           recipient_pid,
-          limit
+          limit,
+          sandboxed?
         )
 
       {^port, {:exit_status, 0}} ->
         {:ok, acc}
 
       {^port, {:exit_status, code}} ->
-        {:error, {:exit_code, code}}
+        if sandboxed? and LocalSandbox.setup_failure?(acc, code),
+          do: {:error, :local_isolation_unavailable},
+          else: {:error, {:exit_code, code}}
 
       {:cancel_session, ^session_id, reason} ->
         close_port(port)
@@ -280,7 +375,7 @@ defmodule Cympho.Adapters.CursorAdapter do
         # end a CLI that keeps talking.
         case RunDeadline.expired(deadline) do
           nil ->
-            collect_output(port, acc, deadline, session_id, recipient_pid, limit)
+            collect_output(port, acc, deadline, session_id, recipient_pid, limit, sandboxed?)
 
           :max_run ->
             close_port(port)
@@ -370,6 +465,13 @@ defmodule Cympho.Adapters.CursorAdapter do
 
   @impl true
   def health_check(config) do
+    case LocalSandbox.missing_prerequisite() do
+      nil -> command_health(config)
+      message -> %{status: :degraded, message: message, checked_at: DateTime.utc_now()}
+    end
+  end
+
+  defp command_health(config) do
     cursor_bin = resolve_cursor_path(config)
 
     cond do
@@ -469,6 +571,10 @@ defmodule Cympho.Adapters.CursorAdapter do
 
   @impl true
   def available?(config) do
+    is_nil(LocalSandbox.missing_prerequisite()) and command_available?(config)
+  end
+
+  defp command_available?(config) do
     cursor_bin = resolve_cursor_path(config)
     not is_nil(cursor_bin) and File.exists?(cursor_bin)
   end
@@ -478,9 +584,13 @@ defmodule Cympho.Adapters.CursorAdapter do
     available?(%{})
   end
 
-  # Mirrors resolve_cursor_path/1, so the reason matches why available?/1 failed.
   @impl true
   def unavailable_reason(config) do
+    LocalSandbox.missing_prerequisite() || command_unavailable_reason(config)
+  end
+
+  # Mirrors resolve_cursor_path/1, so the reason matches why command resolution failed.
+  defp command_unavailable_reason(config) do
     case configured_cursor_command(config) do
       :disabled ->
         "Cursor is disabled (cursor_command is set to :disabled)"

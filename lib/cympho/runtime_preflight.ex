@@ -10,7 +10,9 @@ defmodule Cympho.RuntimePreflight do
   alias Cympho.Agents
   alias Cympho.Agents.Agent
   alias Cympho.Agents.RuntimeEnv
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.Adapters.ModelCompatibility
+  alias Cympho.Adapters.ProcessAdapter
   alias Cympho.Adapters.RuntimeOptions
   alias Cympho.Companies
   alias Cympho.Companies.Company
@@ -129,7 +131,17 @@ defmodule Cympho.RuntimePreflight do
         items = preflight.items ++ issue_items
         status = status_for_items(items, preflight.status != :review_mode)
         attention_count = Enum.count(items, &(&1.status == :attention))
-        summary = summary(preflight.adapter, status, attention_count)
+        first_action = first_action(items)
+
+        summary =
+          case first_action do
+            %{status: :blocked, label: "Workspace isolation"} ->
+              "#{adapter_label(agent.adapter || :claude_code)} cannot use this issue's workspace settings on this server."
+
+            _ ->
+              summary(preflight.adapter, status, attention_count)
+          end
+
         routed? = is_nil(map_value(issue, :assignee_id))
 
         %{
@@ -138,7 +150,7 @@ defmodule Cympho.RuntimePreflight do
             label: status_label(status, attention_count),
             summary: issue_summary(issue, agent, %{preflight | status: status, summary: summary}),
             items: items,
-            first_action: first_action(items)
+            first_action: first_action
         }
         |> Map.merge(%{
           agent_id: agent.id,
@@ -318,7 +330,63 @@ defmodule Cympho.RuntimePreflight do
 
   defp repo_delivery_runtime_item(_issue, _agent, _adapter, _secret_keys), do: nil
 
-  defp workspace_isolation_item(
+  defp workspace_isolation_item(issue, agent, adapter, secret_keys) do
+    if Runtime.managed_checkout_required?(agent.adapter) do
+      managed_workspace_isolation_item(issue, agent)
+    else
+      shared_workspace_isolation_item(issue, agent, adapter, secret_keys)
+    end
+  end
+
+  defp managed_workspace_isolation_item(issue, agent) do
+    config = Map.merge(agent.config || %{}, agent.runtime_config || %{})
+
+    cond do
+      Runtime.configured_working_directory?(config) ->
+        blocked_workspace_item(
+          "This agent has a working directory set.",
+          "Remove the working directory from the agent's settings"
+        )
+
+      issue.execution_workspace_id ->
+        blocked_workspace_item(
+          "An execution workspace is selected on this issue.",
+          "Clear the selection on the issue"
+        )
+
+      issue.project_workspace_id ->
+        blocked_workspace_item(
+          "A project workspace is selected on this issue.",
+          "Clear the selection on the issue"
+        )
+
+      true ->
+        case shared_project_workspace(issue) do
+          %ProjectWorkspace{visibility: visibility} = project_workspace
+          when visibility != "archived" ->
+            blocked_workspace_item(
+              "This issue inherits a workspace from its project.",
+              "Archive that workspace",
+              target_path: project_workspace_path(project_workspace),
+              target_label: "Open workspace"
+            )
+
+          _ ->
+            nil
+        end
+    end
+  end
+
+  defp blocked_workspace_item(source, action, opts \\ []) do
+    item(
+      :blocked,
+      "Workspace isolation",
+      "#{source} Local agents on this server run only in the issue's own checkout. #{action}, or assign a remote agent.",
+      opts
+    )
+  end
+
+  defp shared_workspace_isolation_item(
          %Issue{} = issue,
          %Agent{role: role} = agent,
          adapter,
@@ -343,7 +411,7 @@ defmodule Cympho.RuntimePreflight do
     end
   end
 
-  defp workspace_isolation_item(_issue, _agent, _adapter, _secret_keys), do: nil
+  defp shared_workspace_isolation_item(_issue, _agent, _adapter, _secret_keys), do: nil
 
   defp adapter_uses_local_workspace?(adapter),
     do: normalize_adapter(adapter) in ~w(claude_code codex cursor openclaw process)
@@ -401,6 +469,7 @@ defmodule Cympho.RuntimePreflight do
     [
       command_item("Runtime command", command,
         shell?: true,
+        sandbox: {"claude_code", command_source(runtime.agent)},
         target_path: agent_config_path(runtime, "agent-runtime-profile"),
         target_label: "Change profile"
       ),
@@ -442,6 +511,7 @@ defmodule Cympho.RuntimePreflight do
   defp readiness_items("process", runtime) do
     [
       command_item("Command", runtime.command,
+        sandbox: {"process", :agent},
         target_path: agent_config_path(runtime, "agent-process-command"),
         target_label: "Edit command"
       ),
@@ -611,10 +681,28 @@ defmodule Cympho.RuntimePreflight do
   end
 
   defp command_item(label, command, opts) do
-    if command_available?(command, opts) do
-      item(:ok, label, "#{command} was found on this machine.")
+    sandbox = if opts[:sandbox] && LocalSandbox.required?(), do: opts[:sandbox]
+    process? = match?({"process", _}, sandbox)
+
+    if command_available?(command, sandbox || opts) do
+      detail =
+        if process? and not String.starts_with?(command, "/") and String.contains?(command, "/") do
+          "#{command} is looked up in the checkout when a run starts."
+        else
+          "#{command} was found on this machine."
+        end
+
+      item(:ok, label, detail)
     else
-      item(:blocked, label, "#{command} was not found in PATH or configured shell env.", opts)
+      detail =
+        if sandbox do
+          (process? && LocalSandbox.missing_prerequisite()) ||
+            "#{command} was not found in /usr or a listed tool directory."
+        else
+          "#{command} was not found in PATH or configured shell env."
+        end
+
+      item(:blocked, label, detail, opts)
     end
   end
 
@@ -809,10 +897,48 @@ defmodule Cympho.RuntimePreflight do
     end
   end
 
+  defp command_available?(command, {adapter, source}),
+    do: sandbox_command_found?(adapter, command, source)
+
   defp command_available?(command, opts) do
     executable_available?(command) or
       (Keyword.get(opts, :shell?, false) and shell_command_available?(command))
   end
+
+  @doc false
+  def sandbox_command_found?(adapter, command, source)
+      when is_binary(command) and command != "" do
+    String.valid?(command) and not String.contains?(command, <<0>>) and
+      sandbox_executable?(adapter, command, source)
+  end
+
+  def sandbox_command_found?(_adapter, _command, _source), do: false
+
+  defp sandbox_executable?("process", command, _source),
+    do: LocalSandbox.required?() and ProcessAdapter.available?(%{"command" => command})
+
+  defp sandbox_executable?("claude_code", "/" <> _ = command, :server),
+    do: File.regular?(command)
+
+  defp sandbox_executable?("claude_code", "/" <> _ = command, :agent) do
+    # Compare path text here; the launcher validates the resolved file. A path
+    # with "." or ".." components or a trailing slash is not found.
+    roots = Application.get_env(:cympho, :local_sandbox_tool_roots, [])
+
+    Path.expand(command) == command and
+      Enum.any?(["/usr" | roots], fn root ->
+        Path.type(root) == :absolute and
+          String.starts_with?(command, String.trim_trailing(Path.expand(root), "/") <> "/")
+      end) and File.regular?(command)
+  end
+
+  defp sandbox_executable?("claude_code", command, source) when source in [:agent, :server] do
+    not String.contains?(command, "/") and
+      ((source == :server and System.find_executable(command) != nil) or
+         LocalSandbox.find_executable(command) != nil)
+  end
+
+  defp sandbox_executable?(_adapter, _command, _source), do: false
 
   defp executable_available?(command) do
     cond do
@@ -904,6 +1030,13 @@ defmodule Cympho.RuntimePreflight do
   rescue
     # Race: another process created the table between whereis and new.
     ArgumentError -> :ok
+  end
+
+  defp command_source(agent) do
+    if present?(config_value(agent, "command")) or
+         present?(runtime_config_value(agent, "command")),
+       do: :agent,
+       else: :server
   end
 
   defp command_for_agent(agent, "claude_code") do

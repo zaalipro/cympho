@@ -14,6 +14,9 @@ defmodule Cympho.AgentRunner do
       occurs after a billed result (usage, total_cost_usd) was already decoded
   """
 
+  alias Cympho.Adapters.LocalSandbox
+  alias Cympho.Workspace
+
   @stall_timeout Application.compile_env(:cympho, :agent_runner_stall_timeout, 300_000)
   # Absolute wall-clock cap independent of output drip. Stall timeout alone
   # resets on any stdout, so a slow drip can burn spend forever without this.
@@ -38,7 +41,12 @@ defmodule Cympho.AgentRunner do
   def run(issue, agent_id, recipient_pid, opts \\ []) when is_pid(recipient_pid) do
     session_id = make_ref()
     config = option_value(opts, :config) || %{}
-    cwd = option_value(opts, :cwd) || option_value(config, :cwd) || issue_workspace_path(issue)
+
+    cwd =
+      option_value(opts, :cwd) ||
+        unless(LocalSandbox.required?(), do: option_value(config, :cwd)) ||
+        issue_workspace_path(issue)
+
     resume_decision = resume_decision(issue, cwd, resume_requested?(opts, config), opts)
     stall_timeout = resolve_positive_integer(opts, config, :stall_timeout, @stall_timeout)
     max_run_ms = resolve_positive_integer(opts, config, :max_run_ms, @max_run_ms)
@@ -47,7 +55,10 @@ defmodule Cympho.AgentRunner do
 
     env = opts[:env] || runtime_context_env(opts[:runtime_context])
 
-    cmd = build_claude_command(issue, agent_id, resume_decision, opts)
+    launch_command =
+      with :ok <- Workspace.verify_launch_checkout(issue, opts[:runtime_context], cwd) do
+        {:ok, build_claude_command(issue, agent_id, resume_decision, opts)}
+      end
 
     _worker =
       Cympho.AdapterSessions.spawn_registered(session_id, opts, fn ->
@@ -61,21 +72,27 @@ defmodule Cympho.AgentRunner do
         Process.monitor(recipient_pid)
 
         try do
-          do_run(
-            session_id,
-            cmd,
-            cwd,
-            recipient_pid,
-            stall_timeout,
-            max_run_ms,
-            max_output_bytes,
-            env,
-            opts
-          )
+          with {:ok, cmd} <- launch_command do
+            do_run(
+              session_id,
+              cmd,
+              cwd,
+              recipient_pid,
+              stall_timeout,
+              max_run_ms,
+              max_output_bytes,
+              env,
+              issue,
+              agent_id,
+              opts
+            )
+          else
+            {:error, reason} -> send(recipient_pid, {:turn_ended_with_error, session_id, reason})
+          end
         rescue
           exception ->
             # Every other adapter reports a crashing worker; this one did not.
-            # `do_run/8` writes a prompt file and opens a port before it sends
+            # The worker writes a prompt file and opens a port before it sends
             # anything, so an ENOSPC or EACCES there killed the worker silently.
             # The orchestrator keeps stamping run heartbeats, which hides the run
             # from the watchdog's stale scan, and its own dead-worker detector
@@ -173,11 +190,16 @@ defmodule Cympho.AgentRunner do
   defp cli_command(opts) do
     config = option_value(opts, :config) || %{}
 
-    option_value(opts, :command) ||
-      option_value(config, :command) ||
-      Application.get_env(:cympho, :claude_code_command) ||
-      System.get_env("CYMPHO_CLAUDE_COMMAND") ||
-      "claude"
+    if command = option_value(opts, :command) || option_value(config, :command) do
+      {command, false}
+    else
+      command =
+        Application.get_env(:cympho, :claude_code_command) ||
+          System.get_env("CYMPHO_CLAUDE_COMMAND") ||
+          "claude"
+
+      {command, true}
+    end
   end
 
   defp option_value(opts, key) when is_list(opts) do
@@ -284,6 +306,154 @@ defmodule Cympho.AgentRunner do
 
   defp do_run(
          session_id,
+         {{command, operator_command?}, args, prompt},
+         cwd,
+         recipient_pid,
+         stall_timeout,
+         max_run_ms,
+         max_output_bytes,
+         runtime_env,
+         issue,
+         agent_id,
+         opts
+       ) do
+    if LocalSandbox.required?() do
+      anthropic_api_key =
+        runtime_env["ANTHROPIC_API_KEY"] || runtime_env[:ANTHROPIC_API_KEY] || api_key()
+
+      env =
+        runtime_env(runtime_env)
+        |> Map.new()
+        |> Map.put("ANTHROPIC_API_KEY", to_string(anthropic_api_key))
+        |> Map.reject(fn {_name, value} -> value == "" end)
+
+      request = %{
+        command: sandbox_command(command, operator_command?),
+        operator_command?: operator_command?,
+        args: args,
+        workspace: cwd,
+        read_only?: read_only_work_mode?(issue),
+        env: env,
+        stdin: {:prompt, prompt <> "\n"},
+        provider_file?: true,
+        home: sandbox_home(opts[:runtime_context], option_value(issue, :id), agent_id),
+        output_limit: max_output_bytes
+      }
+
+      case LocalSandbox.prepare(request) do
+        {:ok, launch} ->
+          run_sandboxed(
+            launch,
+            session_id,
+            recipient_pid,
+            stall_timeout,
+            max_run_ms,
+            max_output_bytes,
+            opts
+          )
+
+        {:error, reason} ->
+          send(recipient_pid, {:turn_ended_with_error, session_id, reason})
+      end
+    else
+      run_unsandboxed(
+        session_id,
+        {command, args, prompt},
+        cwd,
+        recipient_pid,
+        stall_timeout,
+        max_run_ms,
+        max_output_bytes,
+        runtime_env,
+        opts
+      )
+    end
+  end
+
+  defp sandbox_command(command, true) when is_binary(command) do
+    if command != "" and not String.contains?(command, ["/", <<0>>]) do
+      case System.find_executable(command) do
+        nil -> command
+        path -> Path.absname(path)
+      end
+    else
+      command
+    end
+  end
+
+  defp sandbox_command(command, _operator_command?), do: command
+
+  defp sandbox_home(
+         %Cympho.RuntimeContext{company_id: company, issue_id: issue, agent_id: agent},
+         issue,
+         agent
+       ) do
+    if Enum.all?([company, agent, issue], fn id ->
+         is_binary(id) and byte_size(id) == 36 and match?({:ok, _}, Ecto.UUID.cast(id))
+       end) do
+      {:scoped, company, agent, issue}
+    else
+      :disposable
+    end
+  end
+
+  defp sandbox_home(_context, _issue, _agent), do: :disposable
+
+  defp run_sandboxed(
+         launch,
+         session_id,
+         recipient_pid,
+         stall_timeout,
+         max_run_ms,
+         max_output_bytes,
+         opts
+       ) do
+    outcome =
+      try do
+        with {:ok, port} <- open_sandbox_port(launch) do
+          try do
+            with :ok <- mark_local_process_started(session_id, opts) do
+              port_outcome(
+                port,
+                session_id,
+                recipient_pid,
+                stall_timeout,
+                max_run_ms,
+                max_output_bytes,
+                Cympho.Secrets.Redaction.runtime_secrets(opts[:runtime_context]),
+                true
+              )
+            end
+          after
+            close_port(port)
+          end
+        end
+      after
+        LocalSandbox.cleanup(launch)
+      end
+
+    send_terminal_outcome(recipient_pid, session_id, outcome)
+  end
+
+  defp open_sandbox_port(launch) do
+    port =
+      Port.open({:spawn_executable, launch.executable}, [
+        :binary,
+        :exit_status,
+        :use_stdio,
+        :stderr_to_stdout,
+        args: launch.args,
+        env: launch.env,
+        cd: launch.cd
+      ])
+
+    {:ok, port}
+  rescue
+    exception -> {:error, {:spawn_failed, Exception.message(exception)}}
+  end
+
+  defp run_unsandboxed(
+         session_id,
          {command, args, prompt},
          cwd,
          recipient_pid,
@@ -368,6 +538,31 @@ defmodule Cympho.AgentRunner do
          max_output_bytes,
          secrets
        ) do
+    outcome =
+      port_outcome(
+        port,
+        session_id,
+        recipient_pid,
+        stall_timeout,
+        max_run_ms,
+        max_output_bytes,
+        secrets,
+        false
+      )
+
+    send_terminal_outcome(recipient_pid, session_id, outcome)
+  end
+
+  defp port_outcome(
+         port,
+         session_id,
+         recipient_pid,
+         stall_timeout,
+         max_run_ms,
+         max_output_bytes,
+         secrets,
+         sandboxed?
+       ) do
     send(recipient_pid, {:session_started, session_id})
 
     started_at = System.system_time(:millisecond)
@@ -377,29 +572,27 @@ defmodule Cympho.AgentRunner do
     # flood of port output cannot starve the timer message. max_run_ms is
     # absolute from started_at and is NOT reset by drip output; stall only
     # tracks silence since last_output_time.
-    outcome =
-      try do
-        loop(port, session_id, recipient_pid, stall_timeout, max_run_ms, %{
-          started_at: started_at,
-          last_output_time: started_at,
-          max_output_bytes: max_output_bytes,
-          bytes: 0,
-          chunks: 0,
-          last_report_at: nil,
-          result: nil,
-          buffer: "",
-          diagnostic_tail: "",
-          secrets: secrets
-        })
-      after
-        # A terminal adapter message must never race the local OS child. On
-        # natural exit the port is already closed; on every other outcome
-        # this synchronously closes/reaps the owned process tree first.
-        close_port(port)
-        Process.demonitor(port_monitor, [:flush])
-      end
-
-    send_terminal_outcome(recipient_pid, session_id, outcome)
+    try do
+      loop(port, session_id, recipient_pid, stall_timeout, max_run_ms, %{
+        started_at: started_at,
+        sandboxed?: sandboxed?,
+        last_output_time: started_at,
+        max_output_bytes: max_output_bytes,
+        bytes: 0,
+        chunks: 0,
+        last_report_at: nil,
+        result: nil,
+        buffer: "",
+        diagnostic_tail: "",
+        secrets: secrets
+      })
+    after
+      # A terminal adapter message must never race the local OS child. On
+      # natural exit the port is already closed; on every other outcome
+      # this synchronously closes/reaps the owned process tree first.
+      close_port(port)
+      Process.demonitor(port_monitor, [:flush])
+    end
   end
 
   defp loop(port, session_id, recipient_pid, stall_timeout, max_run_ms, state) do
@@ -408,16 +601,22 @@ defmodule Cympho.AgentRunner do
     receive do
       {^port, {:data, output}}
       when state.bytes + byte_size(output) > state.max_output_bytes ->
-        # diagnostic_tail holds the last 8 KiB, so this is the same tail the
-        # other adapters report, cut to whole lines.
-        diagnostic_tail = Cympho.Adapters.OutputLimit.tail(state.diagnostic_tail, output)
+        combined = state.buffer <> output
 
-        # The crossing chunk can complete the billed result; it is decoded for
-        # its usage only, so the run still fails and no actions run.
-        billed_error(
-          {:output_limit_exceeded, state.max_output_bytes, diagnostic_tail},
-          state.result || decoded_result(state.buffer <> output, state.secrets)
-        )
+        if pending_setup?(state, combined) do
+          {:error, {:output_limit_exceeded, state.max_output_bytes, ""}}
+        else
+          # diagnostic_tail holds the last 8 KiB, so this is the same tail the
+          # other adapters report, cut to whole lines.
+          diagnostic_tail = Cympho.Adapters.OutputLimit.tail(state.diagnostic_tail, output)
+
+          # The crossing chunk can complete the billed result; it is decoded for
+          # its usage only, so the run still fails and no actions run.
+          billed_error(
+            {:output_limit_exceeded, state.max_output_bytes, diagnostic_tail},
+            state.result || decoded_result(combined, state.secrets)
+          )
+        end
 
       {^port, {:data, output}} ->
         buffer = state.buffer <> output
@@ -433,7 +632,15 @@ defmodule Cympho.AgentRunner do
           }
           |> maybe_report_progress(session_id, recipient_pid)
 
-        case {state.result, parse_json_output(buffer, state.secrets)} do
+        parsed =
+          if pending_setup?(state, buffer),
+            do: :setup_pending,
+            else: parse_json_output(buffer, state.secrets)
+
+        case {state.result, parsed} do
+          {nil, :setup_pending} ->
+            loop(port, session_id, recipient_pid, stall_timeout, max_run_ms, state)
+
           {result, _parsed} when not is_nil(result) ->
             loop(port, session_id, recipient_pid, stall_timeout, max_run_ms, %{
               state
@@ -483,11 +690,15 @@ defmodule Cympho.AgentRunner do
         # that never produced a parseable turn is still a failed run — the
         # orchestrator would otherwise wait on a turn_completed that never
         # comes.
-        case parse_json_output(state.buffer, state.secrets, true) do
-          {:error, reason} -> {:error, reason}
-          :incomplete when code == 0 -> {:error, {:parse_error, state.buffer}}
-          _no_text when code == 0 -> {:error, :no_output}
-          _no_text -> {:error, {:exit_code, code}}
+        if state.sandboxed? and LocalSandbox.setup_failure?(state.buffer, code) do
+          {:error, :local_isolation_unavailable}
+        else
+          case parse_json_output(state.buffer, state.secrets, true) do
+            {:error, reason} -> {:error, reason}
+            :incomplete when code == 0 -> {:error, {:parse_error, state.buffer}}
+            _no_text when code == 0 -> {:error, :no_output}
+            _no_text -> {:error, {:exit_code, code}}
+          end
         end
 
       {^port, {:exit_status, _code}} ->
@@ -562,7 +773,12 @@ defmodule Cympho.AgentRunner do
   defp queued_result(port, state) do
     close_port(port)
     output = state.buffer <> Cympho.Adapters.CodexAdapter.drain_port_data(port)
-    decoded_result(output, state.secrets)
+    unless pending_setup?(state, output), do: decoded_result(output, state.secrets)
+  end
+
+  defp pending_setup?(state, output) do
+    state.sandboxed? and is_nil(state.result) and output != "" and
+      LocalSandbox.setup_prefix_pending?(output)
   end
 
   defp decoded_result(output, secrets) do

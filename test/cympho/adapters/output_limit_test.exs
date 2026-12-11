@@ -17,6 +17,11 @@ defmodule Cympho.Adapters.OutputLimitTest do
 
     System.put_env("PATH", dir)
 
+    relay = Path.join(dir, "python3")
+
+    assert [^relay, "-I", "-u", "-c", _program, "4000001"] =
+             OutputLimit.relay_argv(4_000_001)
+
     # This runs the actual wrapper with no Perl in PATH. A one-byte dd relay
     # cannot process the flood within this generous block-I/O deadline.
     {bash, args} =

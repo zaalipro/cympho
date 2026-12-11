@@ -2379,7 +2379,14 @@ defmodule CymphoWeb.IssueLiveTest do
       assert html =~ "No safe place to work"
       assert html =~ "Workspace isolation"
       assert html =~ "Give it its own copy of the code."
-      assert html =~ "Shared UI checkout"
+
+      if Cympho.Adapters.LocalSandbox.required?() do
+        assert html =~ "This issue inherits a workspace from its project."
+        assert html =~ "Archive that workspace, or assign a remote agent."
+      else
+        assert html =~ "Shared UI checkout"
+      end
+
       assert html =~ "/workspaces/#{project_workspace.id}"
       assert html =~ "Open workspace"
     end

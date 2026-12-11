@@ -97,11 +97,27 @@ defmodule Cympho.T1Review.Accounting2DeletedIssueUsageTest do
     assert run_id == run.id
   end
 
+  # On Linux a local CLI runs in a sandbox that mounts only /usr, the listed
+  # tool directories and the issue's checkout, so the stand-in's directory is
+  # listed as a tool directory.
+  defp allow_in_local_sandbox(dir) do
+    previous = Application.fetch_env(:cympho, :local_sandbox_tool_roots)
+    Application.put_env(:cympho, :local_sandbox_tool_roots, [dir])
+
+    on_exit(fn ->
+      case previous do
+        {:ok, roots} -> Application.put_env(:cympho, :local_sandbox_tool_roots, roots)
+        :error -> Application.delete_env(:cympho, :local_sandbox_tool_roots)
+      end
+    end)
+  end
+
   defp claude_ceo_hang_fixture do
     unique = System.unique_integer([:positive])
     dir = Path.join(System.tmp_dir!(), "t1-review-fake-claude-#{unique}")
     File.mkdir_p!(dir)
     on_exit(fn -> File.rm_rf(dir) end)
+    allow_in_local_sandbox(dir)
     path = Path.join(dir, "claude")
 
     result =

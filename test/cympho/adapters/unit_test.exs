@@ -1,12 +1,15 @@
 defmodule Cympho.Adapters.UnitTest do
   use ExUnit.Case, async: false
 
+  import Mock
+
   # Unit tests that don't require database connection
 
   alias Cympho.Adapters.ClaudeCodeAdapter
   alias Cympho.Adapters.CodexAdapter
   alias Cympho.Adapters.CursorAdapter
   alias Cympho.Adapters.HttpAdapter
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.Adapters.ProcessAdapter
 
   describe "ClaudeCodeAdapter" do
@@ -60,6 +63,17 @@ defmodule Cympho.Adapters.UnitTest do
     test "validate_config/1 with invalid cwd" do
       assert {:error, _} = ClaudeCodeAdapter.validate_config(%{cwd: 123})
       assert {:error, _} = ClaudeCodeAdapter.validate_config(%{cwd: "/nonexistent/dir"})
+    end
+
+    test "reports a missing local sandbox prerequisite" do
+      with_mock LocalSandbox,
+        missing_prerequisite: fn -> "bubblewrap is required" end do
+        assert %{status: :degraded, message: "bubblewrap is required", checked_at: %DateTime{}} =
+                 ClaudeCodeAdapter.health_check(%{})
+
+        refute ClaudeCodeAdapter.available?(%{api_key: "sk-test-key"})
+        assert ClaudeCodeAdapter.unavailable_reason(%{}) == "bubblewrap is required"
+      end
     end
 
     test "health_check/1 returns well-formed result" do
@@ -347,7 +361,13 @@ defmodule Cympho.Adapters.UnitTest do
 
         assert_receive {:turn_ended_with_error, ^ref, reason}, 2_000
         assert is_reference(ref)
-        assert is_binary(reason)
+
+        if System.find_executable("codex") do
+          assert reason == :local_isolation_unavailable
+        else
+          assert is_binary(reason)
+        end
+
         refute_receive {:session_started, ^ref}, 0
       end
     end
@@ -471,6 +491,38 @@ defmodule Cympho.Adapters.UnitTest do
 
     test "validate_config/1 rejects nonexistent workspace_path" do
       assert {:error, _} = CursorAdapter.validate_config(%{workspace_path: "/nonexistent/dir"})
+    end
+
+    test "reports a missing local sandbox prerequisite" do
+      message = "bubblewrap is required"
+      config = %{command: "/bin/sh"}
+
+      with_mock LocalSandbox, [:passthrough], missing_prerequisite: fn -> message end do
+        assert %{status: :degraded, message: ^message, checked_at: %DateTime{}} =
+                 CursorAdapter.health_check(config)
+
+        refute CursorAdapter.available?(config)
+        assert CursorAdapter.unavailable_reason(config) == message
+      end
+    end
+
+    test "uses command health and availability when the sandbox prerequisite is present" do
+      with_mock LocalSandbox, [:passthrough], missing_prerequisite: fn -> nil end do
+        config = %{command: "/bin/sh"}
+
+        assert %{status: :healthy, message: "Cursor adapter ready", checked_at: %DateTime{}} =
+                 CursorAdapter.health_check(config)
+
+        assert CursorAdapter.available?(config)
+
+        path = "/nonexistent/path/to/cursor"
+        missing = %{command: path}
+        assert %{status: :unhealthy} = CursorAdapter.health_check(missing)
+        refute CursorAdapter.available?(missing)
+
+        assert CursorAdapter.unavailable_reason(missing) ==
+                 "Cursor executable #{inspect(path)} does not exist"
+      end
     end
 
     test "health_check/1 returns well-formed result" do
@@ -923,6 +975,7 @@ defmodule Cympho.Adapters.UnitTest do
     end
 
     test "run/4 spawns process and sends session_started" do
+      workspace = process_workspace!()
       issue = %{id: "ISSUE-1", title: "Test Issue", description: "Test"}
       agent_id = "agent-1"
 
@@ -932,7 +985,7 @@ defmodule Cympho.Adapters.UnitTest do
       }
 
       parent = self()
-      ref = ProcessAdapter.run(issue, agent_id, parent, config: config)
+      ref = ProcessAdapter.run(issue, agent_id, parent, config: config, cwd: workspace)
 
       assert is_reference(ref)
 
@@ -941,7 +994,24 @@ defmodule Cympho.Adapters.UnitTest do
       assert result.output =~ "hello"
     end
 
+    test "run/4 starts a direct process without a working directory" do
+      issue = %{id: "ISSUE-1", title: "Test Issue", description: "Test"}
+      config = %{command: "echo", args: ["hello"]}
+
+      # Cover direct launch without a working directory.
+      with_mock LocalSandbox, [:passthrough], required?: fn -> false end do
+        ref = ProcessAdapter.run(issue, "agent-1", self(), config: config)
+
+        assert is_reference(ref)
+        assert_receive {:session_started, ^ref}, 3_000
+        assert_receive {:turn_completed, ^ref, result}, 3_000
+        assert result.output =~ "hello"
+      end
+    end
+
     test "run/4 passes issue payload as environment variable" do
+      workspace = process_workspace!()
+
       issue = %{
         id: "ISSUE-123",
         title: "Test Issue",
@@ -960,11 +1030,11 @@ defmodule Cympho.Adapters.UnitTest do
         args: ["test"]
       }
 
-      ref = ProcessAdapter.run(issue, agent_id, parent, config: config)
+      ref = ProcessAdapter.run(issue, agent_id, parent, config: config, cwd: workspace)
 
       assert is_reference(ref)
 
-      assert_receive {:session_started, ^ref}, 1_000
+      assert_receive {:session_started, ^ref}, 3_000
       assert_receive {:turn_completed, ^ref, result}, 1_000
 
       # Verify basic output works
@@ -978,9 +1048,9 @@ defmodule Cympho.Adapters.UnitTest do
         args: ["-c", "echo ${ISSUE_PAYLOAD}"]
       }
 
-      ref = ProcessAdapter.run(issue, agent_id, parent, config: config)
+      ref = ProcessAdapter.run(issue, agent_id, parent, config: config, cwd: workspace)
 
-      assert_receive {:session_started, ^ref}, 1_000
+      assert_receive {:session_started, ^ref}, 3_000
       assert_receive {:turn_completed, ^ref, result}, 1_000
 
       # Verify that issue payload was passed in JSON format
@@ -991,6 +1061,7 @@ defmodule Cympho.Adapters.UnitTest do
     end
 
     test "run/4 handles JSON output" do
+      workspace = process_workspace!()
       issue = %{id: "ISSUE-1", title: "Test", description: "Test"}
       agent_id = "agent-1"
 
@@ -1004,9 +1075,9 @@ defmodule Cympho.Adapters.UnitTest do
         args: [json_output]
       }
 
-      ref = ProcessAdapter.run(issue, agent_id, parent, config: config)
+      ref = ProcessAdapter.run(issue, agent_id, parent, config: config, cwd: workspace)
 
-      assert_receive {:session_started, ^ref}, 1_000
+      assert_receive {:session_started, ^ref}, 3_000
       assert_receive {:turn_completed, ^ref, result}, 1_000
 
       # JSON should be parsed into a map
@@ -1016,6 +1087,7 @@ defmodule Cympho.Adapters.UnitTest do
     end
 
     test "run/4 handles non-JSON output" do
+      workspace = process_workspace!()
       issue = %{id: "ISSUE-1", title: "Test", description: "Test"}
       agent_id = "agent-1"
 
@@ -1026,9 +1098,9 @@ defmodule Cympho.Adapters.UnitTest do
         args: ["plain text output"]
       }
 
-      ref = ProcessAdapter.run(issue, agent_id, parent, config: config)
+      ref = ProcessAdapter.run(issue, agent_id, parent, config: config, cwd: workspace)
 
-      assert_receive {:session_started, ^ref}, 1_000
+      assert_receive {:session_started, ^ref}, 3_000
       assert_receive {:turn_completed, ^ref, result}, 1_000
 
       # Non-JSON output should be returned as-is
@@ -1037,6 +1109,7 @@ defmodule Cympho.Adapters.UnitTest do
     end
 
     test "run/4 passes the assembled agent prompt to stdin" do
+      workspace = process_workspace!()
       issue = %{id: "ISSUE-1", title: "Prompted work", description: "Do the prompted task."}
       agent_id = "agent-1"
 
@@ -1050,9 +1123,9 @@ defmodule Cympho.Adapters.UnitTest do
         ]
       }
 
-      ref = ProcessAdapter.run(issue, agent_id, parent, config: config)
+      ref = ProcessAdapter.run(issue, agent_id, parent, config: config, cwd: workspace)
 
-      assert_receive {:session_started, ^ref}, 1_000
+      assert_receive {:session_started, ^ref}, 3_000
       assert_receive {:turn_completed, ^ref, result}, 1_000
 
       assert result.output =~ "## Current task - do this now"
@@ -1061,6 +1134,7 @@ defmodule Cympho.Adapters.UnitTest do
     end
 
     test "run/4 handles command errors" do
+      workspace = process_workspace!()
       issue = %{id: "ISSUE-1", title: "Test", description: "Test"}
       agent_id = "agent-1"
 
@@ -1071,13 +1145,14 @@ defmodule Cympho.Adapters.UnitTest do
         args: ["-c", "exit 2"]
       }
 
-      ref = ProcessAdapter.run(issue, agent_id, parent, config: config)
+      ref = ProcessAdapter.run(issue, agent_id, parent, config: config, cwd: workspace)
 
-      assert_receive {:session_started, ^ref}, 1_000
+      assert_receive {:session_started, ^ref}, 3_000
       assert_receive {:turn_ended_with_error, ^ref, {:exit_code, _code, _output}}, 1_000
     end
 
     test "run/4 handles timeout" do
+      workspace = process_workspace!()
       issue = %{id: "ISSUE-1", title: "Test", description: "Test"}
       agent_id = "agent-1"
 
@@ -1089,13 +1164,14 @@ defmodule Cympho.Adapters.UnitTest do
         timeout: 100
       }
 
-      ref = ProcessAdapter.run(issue, agent_id, parent, config: config)
+      ref = ProcessAdapter.run(issue, agent_id, parent, config: config, cwd: workspace)
 
-      assert_receive {:session_started, ^ref}, 1_000
+      assert_receive {:session_started, ^ref}, 3_000
       assert_receive {:turn_ended_with_error, ^ref, :timeout}, 10_000
     end
 
     test "run/4 accepts timeout_sec to avoid millisecond and second confusion" do
+      workspace = process_workspace!()
       issue = %{id: "ISSUE-1", title: "Test", description: "Test"}
       agent_id = "agent-1"
 
@@ -1107,9 +1183,9 @@ defmodule Cympho.Adapters.UnitTest do
         timeout_sec: 1
       }
 
-      ref = ProcessAdapter.run(issue, agent_id, parent, config: config)
+      ref = ProcessAdapter.run(issue, agent_id, parent, config: config, cwd: workspace)
 
-      assert_receive {:session_started, ^ref}, 1_000
+      assert_receive {:session_started, ^ref}, 3_000
       assert_receive {:turn_ended_with_error, ^ref, :timeout}, 10_000
     end
 
@@ -1124,6 +1200,16 @@ defmodule Cympho.Adapters.UnitTest do
 
       assert_receive {:turn_ended_with_error, ^ref, :no_command}
     end
+  end
+
+  defp process_workspace! do
+    dir =
+      Path.join(System.tmp_dir!(), "cympho-process-unit-#{System.unique_integer([:positive])}")
+
+    File.mkdir!(dir)
+    on_exit(fn -> File.rm_rf!(dir) end)
+    assert {:ok, real_path} = Cympho.Adapters.Bubblewrap.realpath(dir)
+    real_path
   end
 
   defp with_isolated_cursor_fixture(fixture_type, fun) do
@@ -1232,7 +1318,10 @@ defmodule Cympho.Adapters.UnitTest do
     end
 
     try do
-      fun.(%{root: root, agent_path: agent_path, pid_file: pid_file})
+      # These fixtures cover direct launch; cursor_adapter_test.exs covers sandboxed launch.
+      with_mock LocalSandbox, [:passthrough], required?: fn -> false end do
+        fun.(%{root: root, agent_path: agent_path, pid_file: pid_file})
+      end
     after
       # Failure-safe exact-owned teardown:
       # Step 1: Monitor and reap fixture workers

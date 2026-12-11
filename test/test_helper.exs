@@ -1,4 +1,9 @@
 ExUnit.start()
+
+ExUnit.after_suite(fn _result ->
+  if root = Cympho.Adapters.LocalSandbox.remembered_root(), do: File.rm_rf!(root)
+end)
+
 Ecto.Adapters.SQL.Sandbox.mode(Cympho.Repo, :manual)
 
 # Suppress Ecto sandbox disconnect noise during test cleanup.

@@ -24,6 +24,7 @@ defmodule Cympho.Runtime do
     Workspaces
   }
 
+  alias Cympho.Adapters.{Adapter, LocalSandbox}
   alias Cympho.Agents.Agent
   alias Cympho.Companies.Company
   alias Cympho.Issues.Issue
@@ -65,6 +66,7 @@ defmodule Cympho.Runtime do
             secret_keys: secret_keys,
             adapter: adapter,
             adapter_config: adapter_config,
+            managed_checkout?: managed_checkout?,
             budget: budget
           }} <- verify_eligibility(issue, agent, opts),
          # Also checked before checkout (dispatchable?/3, pricing_refusal/3).
@@ -78,7 +80,7 @@ defmodule Cympho.Runtime do
              adapter_config,
              fallback_pricing_opts(agent, opts)
            ),
-         {:ok, workspace} <- resolve_workspace(issue, opts),
+         {:ok, workspace} <- resolve_workspace(issue, opts, managed_checkout?),
          {:ok, workspace} <- ensure_provider_environment(workspace) do
       runtime_env = Map.merge(env, runtime_identity_env(issue, agent, workspace, opts))
 
@@ -91,7 +93,8 @@ defmodule Cympho.Runtime do
          issue_id: issue.id,
          agent_id: agent.id,
          adapter: adapter,
-         adapter_config: put_runtime_config(adapter_config, workspace.cwd, runtime_env),
+         adapter_config:
+           put_runtime_config(adapter_config, workspace.cwd, runtime_env, managed_checkout?),
          project_workspace: workspace.project_workspace,
          execution_workspace: workspace.execution_workspace,
          cwd: workspace.cwd,
@@ -113,7 +116,7 @@ defmodule Cympho.Runtime do
   @doc """
   Lightweight eligibility check used by the dispatcher before checkout.
 
-  This deliberately stops short of `resolve_workspace/2` and
+  This deliberately stops short of `resolve_workspace/3` and
   `ensure_provider_environment/1`. Those are the expensive parts — a blocking
   `git clone` and a remote environment acquisition — and they run inside the
   single global Dispatcher GenServer, where one large repository or one hung
@@ -167,6 +170,23 @@ defmodule Cympho.Runtime do
     end
   end
 
+  @doc false
+  def local_workspace_refusal do
+    {:error,
+     {:workspace_unavailable,
+      "local agents on this server run only in the issue's own checkout; remove the agent's working directory setting and any workspace selected on the issue or inherited from its project, or assign a remote agent"}}
+  end
+
+  @doc false
+  def managed_checkout_required?(adapter) do
+    adapter = adapter || :claude_code
+
+    # Resolution can fall back to a local adapter when the requested name is not registered.
+    LocalSandbox.required?() and
+      (Adapters.Registry.lookup(adapter) == :error or
+         Adapter.execution_class(adapter) == :local_process)
+  end
+
   # The checks that decide whether an issue *may* run, with no side effects on
   # the filesystem or a remote provider.
   defp verify_eligibility(%Issue{} = issue, %Agent{} = agent, opts) do
@@ -175,6 +195,8 @@ defmodule Cympho.Runtime do
          :ok <- verify_repo_delivery_runtime(issue, agent),
          :ok <- verify_stage_gate(issue, agent),
          {:ok, env, secret_keys} <- resolve_env(agent, opts),
+         managed_checkout? = managed_checkout_required?(effective_adapter(agent, opts)),
+         :ok <- verify_workspace_config(agent, opts, managed_checkout?),
          {:ok, adapter, adapter_config} <- resolve_adapter(agent, env, opts),
          {:ok, budget} <- verify_budget(issue, agent) do
       {:ok,
@@ -183,6 +205,7 @@ defmodule Cympho.Runtime do
          secret_keys: secret_keys,
          adapter: adapter,
          adapter_config: adapter_config,
+         managed_checkout?: managed_checkout?,
          budget: budget
        }}
     end
@@ -330,13 +353,39 @@ defmodule Cympho.Runtime do
       %{}
   end
 
-  defp resolve_adapter(%Agent{} = agent, env, opts) do
-    adapter = Keyword.get(opts, :adapter, agent.adapter) || :claude_code
+  defp verify_workspace_config(_agent, _opts, false), do: :ok
 
-    config =
-      agent
-      |> agent_config()
-      |> Map.merge(Keyword.get(opts, :adapter_config, %{}) || %{})
+  defp verify_workspace_config(agent, opts, true) do
+    if configured_working_directory?(merged_adapter_config(agent, opts)) do
+      local_workspace_refusal()
+    else
+      :ok
+    end
+  end
+
+  @doc false
+  def configured_working_directory?(config) do
+    Enum.any?(["cwd", :cwd, "workspace_path", :workspace_path], fn key ->
+      case config[key] do
+        nil -> false
+        value when is_binary(value) -> String.trim(value) != ""
+        _value -> true
+      end
+    end)
+  end
+
+  defp effective_adapter(agent, opts),
+    do: Keyword.get(opts, :adapter, agent.adapter) || :claude_code
+
+  defp merged_adapter_config(agent, opts) do
+    agent
+    |> agent_config()
+    |> Map.merge(Keyword.get(opts, :adapter_config, %{}) || %{})
+  end
+
+  defp resolve_adapter(%Agent{} = agent, env, opts) do
+    adapter = effective_adapter(agent, opts)
+    config = merged_adapter_config(agent, opts)
 
     case with_secret_backed_api_key(config, adapter, env) do
       {:error, :missing_api_key} = error ->
@@ -541,7 +590,41 @@ defmodule Cympho.Runtime do
     Finances.check_runtime_budget(issue, agent)
   end
 
-  defp resolve_workspace(%Issue{} = issue, opts) do
+  defp resolve_workspace(%Issue{} = issue, opts, true) do
+    allowed? =
+      cond do
+        Keyword.has_key?(opts, :cwd) ->
+          is_binary(issue.id) and Keyword.fetch!(opts, :cwd) == Workspace.workspace_path(issue.id)
+
+        issue.execution_workspace_id || issue.project_workspace_id ->
+          false
+
+        true ->
+          case Workspaces.primary_project_workspace(issue.project_id) do
+            nil -> true
+            %ProjectWorkspace{visibility: "archived"} -> true
+            %ProjectWorkspace{} -> false
+          end
+      end
+
+    if allowed? do
+      with {:ok, _path} <- Workspace.check_managed_checkout(issue.id, :provision),
+           {:ok, workspace} <- fallback_workspace(issue),
+           {:ok, path} <- Workspace.check_managed_checkout(issue.id, :strict) do
+        {:ok, %{workspace | cwd: path}}
+      else
+        {:error, :managed_checkout_unavailable} ->
+          {:error, {:workspace_error, :managed_checkout_unavailable}}
+
+        {:error, _reason} = error ->
+          error
+      end
+    else
+      local_workspace_refusal()
+    end
+  end
+
+  defp resolve_workspace(%Issue{} = issue, opts, false) do
     cond do
       Keyword.get(opts, :cwd) ->
         ensure_configured_cwd(Keyword.fetch!(opts, :cwd), nil, nil, "override")
@@ -719,10 +802,19 @@ defmodule Cympho.Runtime do
 
   defp project_repository_url(_project), do: nil
 
-  defp put_runtime_config(config, cwd, env) do
-    config
-    |> Map.put_new("cwd", cwd)
-    |> Map.put_new("workspace_path", cwd)
-    |> Map.update("env", env, fn existing -> Map.merge(existing || %{}, env) end)
+  defp put_runtime_config(config, cwd, env, managed_checkout?) do
+    config =
+      if managed_checkout? do
+        config
+        |> Map.drop([:cwd, :workspace_path])
+        |> Map.put("cwd", cwd)
+        |> Map.put("workspace_path", cwd)
+      else
+        config
+        |> Map.put_new("cwd", cwd)
+        |> Map.put_new("workspace_path", cwd)
+      end
+
+    Map.update(config, "env", env, fn existing -> Map.merge(existing || %{}, env) end)
   end
 end

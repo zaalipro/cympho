@@ -3,6 +3,7 @@ defmodule CymphoWeb.AgentLiveTest do
 
   import Phoenix.LiveViewTest
   import Mock
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.Agents
   alias Cympho.Agents.Agent
   alias Cympho.AgentHeartbeat
@@ -1774,7 +1775,7 @@ defmodule CymphoWeb.AgentLiveTest do
         File.rm_rf!(home)
       end)
 
-      # Off PATH, so readiness falls through to the `bash -lc` shell probe.
+      # Off PATH, so readiness falls through to the `bash -lc` shell probe off Linux.
       command = "agent-live-wrapper-#{System.unique_integer([:positive])}"
 
       {:ok, agent} =
@@ -1787,17 +1788,78 @@ defmodule CymphoWeb.AgentLiveTest do
         })
 
       {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
-      assert html =~ "#{command} was not found in PATH or configured shell env."
-      assert File.exists?(leak)
 
-      # Only sentinel lines are compared, so a failure does not print the host env.
-      leaked =
-        leak
-        |> File.read!()
-        |> String.split("\n")
-        |> Enum.filter(&String.starts_with?(&1, sentinel_var <> "="))
+      if LocalSandbox.required?() do
+        assert html =~ "#{command} was not found in /usr or a listed tool directory."
+        refute File.exists?(leak)
+      else
+        assert html =~ "#{command} was not found in PATH or configured shell env."
+        assert File.exists?(leak)
 
-      assert leaked == []
+        # Only sentinel lines are compared, so a failure does not print the host env.
+        leaked =
+          leak
+          |> File.read!()
+          |> String.split("\n")
+          |> Enum.filter(&String.starts_with?(&1, sentinel_var <> "="))
+
+        assert leaked == []
+      end
+    end
+
+    test "Claude readiness treats saved overrides and unsaved commands as agent commands", %{
+      conn: conn
+    } do
+      dir = Path.join(System.tmp_dir!(), "agent-live-bin-#{System.unique_integer([:positive])}")
+      File.mkdir!(dir)
+      command = Path.basename(dir)
+      bin = Path.join(dir, command)
+      File.write!(bin, "#!/bin/sh\nexit 0\n")
+      File.chmod!(bin, 0o700)
+      original_path = System.fetch_env!("PATH")
+      original_command = Application.fetch_env(:cympho, :claude_code_command)
+      System.put_env("PATH", "#{dir}:/usr/bin:/bin")
+      Application.put_env(:cympho, :claude_code_command, command)
+
+      on_exit(fn ->
+        System.put_env("PATH", original_path)
+
+        case original_command do
+          {:ok, value} -> Application.put_env(:cympho, :claude_code_command, value)
+          :error -> Application.delete_env(:cympho, :claude_code_command)
+        end
+
+        File.rm_rf!(dir)
+      end)
+
+      missing = "#{command} was not found in /usr or a listed tool directory."
+
+      with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+        {:ok, server_default} =
+          create_agent(%{name: "Server Default", role: :engineer, adapter: :claude_code})
+
+        {:ok, view, html} = live(conn, "/agents/#{server_default.id}?tab=configuration")
+        assert html =~ "#{command} was found on this machine."
+
+        assert render_change(view, "config_validate", %{
+                 "agent" => %{"runtime_command" => command}
+               }) =~
+                 missing
+
+        {:ok, configured} =
+          create_agent(%{
+            name: "Configured Command",
+            role: :engineer,
+            adapter: :claude_code,
+            runtime_config: %{"command" => command}
+          })
+
+        {:ok, view, html} = live(conn, "/agents/#{configured.id}?tab=configuration")
+        assert html =~ missing
+
+        assert render_change(view, "config_validate", %{"agent" => %{"runtime_command" => ""}}) =~
+                 missing
+      end
     end
 
     test "shows Codex model selector and hides runtime command", %{conn: conn} do
@@ -2274,6 +2336,44 @@ defmodule CymphoWeb.AgentLiveTest do
       assert updated.config["model"] == "gpt-5.5"
       assert updated.config["model_arg_template"] == ["--model", "{{model}}"]
       assert updated.config["args"] == ["--force", "--output-format json"]
+      assert updated.config["cwd"] == "/tmp"
+    end
+
+    test "saving an empty Process working directory removes it", %{conn: conn} do
+      {:ok, agent} =
+        create_agent(%{
+          name: "Process Agent",
+          role: :engineer,
+          status: :idle,
+          adapter: :process,
+          config: %{"command" => "echo", "cwd" => "/tmp"}
+        })
+
+      {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+
+      view
+      |> form("form[phx-submit='config_save']", %{"agent" => %{"runtime_cwd" => ""}})
+      |> render_submit()
+
+      refute Map.has_key?(Agents.get_agent!(agent.id).config, "cwd")
+    end
+
+    test "saving Process configuration without the directory field keeps it", %{conn: conn} do
+      {:ok, agent} =
+        create_agent(%{
+          name: "Process Agent",
+          role: :engineer,
+          status: :idle,
+          adapter: :process,
+          config: %{"command" => "echo", "cwd" => "/tmp"}
+        })
+
+      {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+
+      render_submit(view, "config_save", %{"agent" => %{"title" => "Updated Process title"}})
+
+      updated = Agents.get_agent!(agent.id)
+      assert updated.title == "Updated Process title"
       assert updated.config["cwd"] == "/tmp"
     end
   end

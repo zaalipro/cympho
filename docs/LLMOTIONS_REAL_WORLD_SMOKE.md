@@ -85,8 +85,9 @@ LLMotions model, creates a primary project
 workspace pointing at the current repo, creates the Team Pulse CEO mission issue,
 pins it for focused dispatch, and prints the exact runtime command to run next.
 
-By default repo-capable agents run against the current directory. Override or
-disable that behavior when needed:
+By default the setup records your current checkout as the project's workspace,
+which local agents on Linux refuse. On Linux, use `--no-workspace` and configure
+the project's repository so each issue gets its own managed checkout.
 
 ```bash
 mise exec -- mix cympho.llmotions_smoke --repo-cwd /path/to/repo --billing flat_rate --yes
@@ -289,7 +290,8 @@ Engineer runtime layer:
 
 - Confirm repo-delivery issues have either an execution workspace/worktree or a
   deliberate shared project workspace. Shared workspaces are acceptable for a
-  single focused run, but they are not safe for parallel file edits.
+  single focused run, but they are not safe for parallel file edits. On a Linux
+  server, local agents use only the issue's own managed checkout.
 - Seed isolated worktrees with dependencies/build artifacts before expecting
   fast verification. A brand-new worktree may fail before app code compiles if
   dependencies need generated assets that already exist only in the main build.

@@ -10,6 +10,7 @@ defmodule Cympho.RunProgressTest do
 
   use Cympho.DataCase, async: false
 
+  alias Cympho.Adapters.Bubblewrap
   alias Cympho.Adapters.ProcessAdapter
   alias Cympho.Adapters.RunDeadline
   alias Cympho.Companies
@@ -82,7 +83,8 @@ defmodule Cympho.RunProgressTest do
       File.ln_s!(System.find_executable("python3"), Path.join(dir, "python3"))
       on_exit(fn -> File.rm_rf!(dir) end)
 
-      command = Path.join(dir, "drip-agent")
+      assert {:ok, workspace} = Bubblewrap.realpath(dir)
+      command = Path.join(workspace, "drip-agent")
 
       File.write!(command, """
       #!/bin/sh
@@ -103,7 +105,8 @@ defmodule Cympho.RunProgressTest do
 
       session_id =
         ProcessAdapter.run(@issue, "agent-1", self(),
-          config: %{"command" => "drip-agent", "timeout" => 10_000, "prompt_stdin" => false}
+          config: %{"command" => command, "timeout" => 10_000, "prompt_stdin" => false},
+          cwd: workspace
         )
 
       assert_receive {:session_started, ^session_id}, 5_000

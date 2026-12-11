@@ -4,6 +4,7 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
   import Mock
 
   alias Cympho.Adapters
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.Agents
   alias Cympho.Comments
   alias Cympho.Companies
@@ -12,8 +13,12 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
   alias Cympho.Issues
   alias Cympho.Orchestrator
   alias Cympho.Repo
+  alias Cympho.Runtime
   alias Cympho.RuntimeAdmission
   alias Cympho.Wakes.AgentWake
+  alias Cympho.Workspace
+
+  @linux? :os.type() == {:unix, :linux}
 
   defmodule LocalAdapter do
     def execution_class, do: :local_process
@@ -311,22 +316,132 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
     assert :ok = RuntimeAdmission.release(held_token, admission)
   end
 
+  test "a legacy local run is refused before adapter resolution", %{agent: agent, issue: issue} do
+    {:ok, checked_out} = Issues.checkout_issue(issue, agent)
+    agent_id = agent.id
+    parent = self()
+
+    with_mocks [
+      {LocalSandbox, [:passthrough], required?: fn -> true end},
+      {Agents, [:passthrough],
+       get_agent: fn
+         ^agent_id ->
+           # Let the pending run bind its checkout before simulating the failed reload.
+           if Repo.get!(Issues.Issue, issue.id).checkout_run_id do
+             {:error, :not_found}
+           else
+             :meck.passthrough([agent_id])
+           end
+
+         id ->
+           :meck.passthrough([id])
+       end},
+      {Adapters, [:passthrough],
+       resolve: fn _agent_map ->
+         send(parent, :legacy_adapter_resolved)
+         {:error, {:workspace_unavailable, "unexpected legacy resolution"}}
+       end}
+    ] do
+      assert {:ok, pid} = Orchestrator.start_and_run(checked_out, agent_id)
+      monitor = Process.monitor(pid)
+      assert_receive {:DOWN, ^monitor, :process, ^pid, reason}, 2_000
+      assert reason in [:normal, :noproc]
+      refute_received :legacy_adapter_resolved
+    end
+
+    {:error, {:workspace_unavailable, reason}} = Runtime.local_workspace_refusal()
+    body = "Runtime preflight failed: workspace cwd is unavailable: #{reason}"
+    assert {:ok, %{status: :blocked}} = Issues.get_issue(issue.id)
+    assert [%{body: ^body}] = Comments.list_comments(issue.id)
+  end
+
+  @tag :tmp_dir
+  test "a project repository naming a local folder is refused at preflight with an owner comment",
+       %{admission: admission, agent: agent, issue: issue, tmp_dir: tmp_dir} do
+    repo_dir = Path.join(tmp_dir, "local-repo-source")
+
+    {:ok, project} =
+      Cympho.Projects.create_project(%{
+        company_id: issue.company_id,
+        name: "Local Repo Source Project",
+        prefix: "LRP",
+        settings: %{"repo_url" => repo_dir}
+      })
+
+    {:ok, issue} = Issues.update_issue(issue, %{project_id: project.id})
+    {:ok, checked_out} = Issues.checkout_issue(issue, agent)
+    agent_id = agent.id
+    parent = self()
+    leaf = Workspace.workspace_path(issue.id)
+
+    with_mocks [
+      {LocalSandbox, [:passthrough], required?: fn -> true end},
+      {Adapters, [:passthrough],
+       resolve: fn _ -> {:ok, LocalAdapter, %{test_pid: parent, mode: :silent}} end}
+    ] do
+      assert {:ok, pid} =
+               Orchestrator.start_and_run(checked_out, agent_id,
+                 runtime_admission_server: admission
+               )
+
+      on_exit(fn ->
+        try do
+          if Process.alive?(pid) do
+            try do
+              Orchestrator.stop(issue.id, :operator_stop)
+            rescue
+              _ -> :ok
+            catch
+              :exit, _ -> :ok
+            end
+
+            monitor = Process.monitor(pid)
+
+            receive do
+              {:DOWN, ^monitor, :process, ^pid, _reason} -> :ok
+            after
+              1_000 ->
+                if Process.alive?(pid), do: Process.exit(pid, :kill)
+            end
+          end
+        after
+          File.rm_rf!(leaf)
+
+          leaf
+          |> Path.dirname()
+          |> Path.join(".staging-#{Path.basename(leaf)}-*")
+          |> Path.wildcard(match_dot: true)
+          |> Enum.each(&File.rm_rf!/1)
+        end
+      end)
+
+      monitor = Process.monitor(pid)
+      assert_receive {:DOWN, ^monitor, :process, ^pid, reason}, 2_000
+      assert reason in [:normal, :noproc]
+      refute_received {:adapter_called, :local, _session_id}
+    end
+
+    body =
+      "Runtime preflight failed: workspace setup failed: " <>
+        Workspace.local_repo_source_not_allowed_message()
+
+    assert {:ok, %{status: :blocked}} = Issues.get_issue(issue.id)
+    assert [%{body: ^body}] = Comments.list_comments(issue.id)
+  end
+
   test "a second local claim waits until the prior adapter child has exited", %{
     admission: admission,
     agent: agent,
     issue: issue
   } do
-    root =
-      Path.join(
-        System.tmp_dir!(),
-        "cympho-admission-exit-order-#{System.unique_integer([:positive])}"
-      )
+    root = Workspace.workspace_path(issue.id)
+
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
 
     gate = Path.join(root, "exit-gate")
     pid_path = Path.join(root, "child.pid")
     command = Path.join(root, "local-agent")
-    File.mkdir_p!(root)
-    on_exit(fn -> File.rm_rf!(root) end)
     {"", 0} = System.cmd("mkfifo", [gate], stderr_to_stdout: true)
 
     File.write!(command, """
@@ -355,7 +470,7 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
 
       assert eventually(fn -> File.exists?(pid_path) end)
       os_pid = pid_path |> File.read!() |> String.trim()
-      assert os_process_alive?(os_pid)
+      assert test_cli_alive?(root, os_pid)
       assert RuntimeAdmission.snapshot(admission).local_running == 1
 
       assert {:error, :local_slots_exhausted} =
@@ -363,7 +478,7 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
 
       File.write!(gate, "exit\n")
       assert_stopped(pid)
-      refute os_process_alive?(os_pid)
+      refute test_cli_alive?(root, os_pid)
 
       assert {:ok, next_token} = RuntimeAdmission.checkout(LocalAdapter, admission)
       assert :ok = RuntimeAdmission.release(next_token, admission)
@@ -709,6 +824,17 @@ defmodule Cympho.Orchestrator.RuntimeAdmissionTest do
     else
       Process.sleep(5)
       eventually(fun, attempts - 1)
+    end
+  end
+
+  defp test_cli_alive?(cwd, os_pid) do
+    if @linux? do
+      # Match the host cwd, not the PID written inside the sandbox.
+      Enum.any?(Path.wildcard("/proc/[0-9]*/cwd", match_dot: false), fn path ->
+        File.read_link(path) == {:ok, cwd}
+      end)
+    else
+      os_process_alive?(os_pid)
     end
   end
 

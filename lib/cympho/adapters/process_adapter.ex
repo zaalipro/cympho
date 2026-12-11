@@ -10,6 +10,7 @@ defmodule Cympho.Adapters.ProcessAdapter do
   @impl true
   def execution_class, do: :local_process
 
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.Adapters.RunDeadline
   alias Cympho.Adapters.RuntimeTimeout
   alias Cympho.Adapters.OutputLimit
@@ -57,32 +58,106 @@ defmodule Cympho.Adapters.ProcessAdapter do
   defp do_run(session_id, issue, agent_id, recipient_pid, opts) do
     config = runtime_config(opts[:config] || %{}, opts)
 
-    case command(config) do
+    with :ok <-
+           Cympho.Workspace.verify_launch_checkout(
+             issue,
+             opts[:runtime_context],
+             configured_cwd(config)
+           ),
+         command when command not in [nil, ""] <- command(config),
+         {:ok, prompt} <- build_prompt(issue, agent_id, opts, config) do
+      Cympho.PromptTelemetry.attach_to_run(opts, prompt, %{"adapter" => "process"})
+
+      start = if LocalSandbox.required?(), do: &start_sandboxed_process/7, else: &start_process/7
+
+      case start.(issue, agent_id, config, recipient_pid, session_id, prompt, opts) do
+        {:ok, _pid} ->
+          # Process started successfully
+          :ok
+
+        {:error, reason} ->
+          send(recipient_pid, {:turn_ended_with_error, session_id, reason})
+      end
+    else
       command when command in [nil, ""] ->
         send(recipient_pid, {:turn_ended_with_error, session_id, :no_command})
 
-      _command ->
-        case build_prompt(issue, agent_id, opts, config) do
-          {:ok, prompt} ->
-            Cympho.PromptTelemetry.attach_to_run(opts, prompt, %{"adapter" => "process"})
-
-            case start_process(issue, agent_id, config, recipient_pid, session_id, prompt, opts) do
-              {:ok, _pid} ->
-                # Process started successfully
-                :ok
-
-              {:error, reason} ->
-                send(recipient_pid, {:turn_ended_with_error, session_id, reason})
-            end
-
-          {:error, {:prompt_input_budget_exceeded, details}} ->
-            send(
-              recipient_pid,
-              {:turn_ended_with_error, session_id, {:prompt_input_budget_exceeded, details}}
-            )
-        end
+      {:error, reason} ->
+        send(recipient_pid, {:turn_ended_with_error, session_id, reason})
     end
   end
+
+  defp start_sandboxed_process(
+         issue,
+         agent_id,
+         config,
+         recipient_pid,
+         session_id,
+         prompt,
+         runtime_opts
+       ) do
+    if workspace = configured_cwd(config) do
+      stdin = if write_prompt_stdin?(config), do: {:prompt, prompt <> "\n"}, else: :port
+
+      request = %{
+        command: command(config),
+        operator_command?: false,
+        args: build_args(issue, agent_id, config, prompt),
+        workspace: workspace,
+        read_only?: read_only_work_mode?(issue),
+        env: sandbox_env(issue, agent_id, config),
+        stdin: stdin,
+        provider_file?: false,
+        home: :disposable,
+        output_limit: OutputLimit.effective(runtime_opts, config)
+      }
+
+      with {:ok, launch} <- LocalSandbox.prepare(request) do
+        try do
+          port =
+            Port.open({:spawn_executable, launch.executable}, [
+              :binary,
+              :exit_status,
+              :use_stdio,
+              :stderr_to_stdout,
+              args: launch.args,
+              env: launch.env,
+              cd: launch.cd
+            ])
+
+          result =
+            run_marked_port(port, session_id, runtime_opts, fn port_monitor ->
+              collect_process(port_monitor, session_id, recipient_pid, config, runtime_opts)
+            end)
+
+          case result do
+            {:error, :runtime_admission_start_failed} = error -> error
+            _ -> {:ok, self()}
+          end
+        after
+          LocalSandbox.cleanup(launch)
+        end
+      end
+    else
+      {:error, :local_workspace_unavailable}
+    end
+  end
+
+  defp sandbox_env(issue, agent_id, config) do
+    issue_and_run_env(issue, agent_id, config)
+    |> Map.new()
+    |> Map.drop(~w(HOME PATH USER LOGNAME CYMPHO_PROMPT_FILE))
+    |> Map.reject(fn {_key, value} -> value == "" end)
+  end
+
+  defp read_only_work_mode?(%{work_mode: mode}) when mode in [:planning, :ask, "planning", "ask"],
+    do: true
+
+  defp read_only_work_mode?(%{"work_mode" => mode})
+       when mode in [:planning, :ask, "planning", "ask"],
+       do: true
+
+  defp read_only_work_mode?(_issue), do: false
 
   defp start_process(issue, agent_id, config, recipient_pid, session_id, prompt, runtime_opts) do
     command = command(config)
@@ -92,7 +167,7 @@ defmodule Cympho.Adapters.ProcessAdapter do
     else
       args = build_args(issue, agent_id, config, prompt)
       env = build_env(issue, agent_id, config)
-      cwd = config[:cwd] || config["cwd"]
+      cwd = configured_cwd(config)
 
       port_opts = [:binary, :exit_status, :use_stdio, :stderr_to_stdout]
 
@@ -126,6 +201,8 @@ defmodule Cympho.Adapters.ProcessAdapter do
   end
 
   defp command(config), do: config[:command] || config["command"]
+
+  defp configured_cwd(config), do: config[:cwd] || config["cwd"]
 
   defp build_prompt(issue, agent_id, opts, config) do
     case Keyword.get(opts, :budgeted_prompt) do
@@ -190,6 +267,19 @@ defmodule Cympho.Adapters.ProcessAdapter do
   end
 
   defp build_env(issue, agent_id, config) do
+    run_env = issue_and_run_env(issue, agent_id, config)
+
+    host_whitelist =
+      ["HOME", "PATH", "USER", "LOGNAME"]
+      |> Enum.map(fn key -> {key, System.get_env(key)} end)
+      |> Enum.reject(fn {_, val} -> is_nil(val) end)
+
+    # Convert to charlist format for Port.open
+    (host_whitelist ++ run_env)
+    |> Enum.map(fn {k, v} -> {String.to_charlist(k), String.to_charlist(v)} end)
+  end
+
+  defp issue_and_run_env(issue, agent_id, config) do
     # Encode issue payload as JSON for the subprocess
     issue_json =
       Jason.encode!(%{
@@ -216,14 +306,7 @@ defmodule Cympho.Adapters.ProcessAdapter do
         {to_string(k), to_string(v)}
       end)
 
-    host_whitelist =
-      ["HOME", "PATH", "USER", "LOGNAME"]
-      |> Enum.map(fn key -> {key, System.get_env(key)} end)
-      |> Enum.reject(fn {_, val} -> is_nil(val) end)
-
-    # Convert to charlist format for Port.open
-    (host_whitelist ++ base_env ++ custom_env_list)
-    |> Enum.map(fn {k, v} -> {String.to_charlist(k), String.to_charlist(v)} end)
+    base_env ++ custom_env_list
   end
 
   defp runtime_config(config, opts) do
@@ -283,22 +366,8 @@ defmodule Cympho.Adapters.ProcessAdapter do
                  config,
                  session_id,
                  runtime_opts,
-                 fn {port, monitor} ->
-                   send(recipient_pid, {:session_started, session_id})
-                   timeout = RuntimeTimeout.resolve(config, default_ms: @default_timeout)
-                   limit = OutputLimit.effective(runtime_opts, config)
-
-                   wait_for_process(
-                     port,
-                     monitor,
-                     session_id,
-                     recipient_pid,
-                     timeout,
-                     <<>>,
-                     limit,
-                     config,
-                     Cympho.Secrets.Redaction.runtime_secrets(runtime_opts[:runtime_context])
-                   )
+                 fn port_monitor ->
+                   collect_process(port_monitor, session_id, recipient_pid, config, runtime_opts)
                  end
                ) do
             {:error, :runtime_admission_start_failed} ->
@@ -315,6 +384,24 @@ defmodule Cympho.Adapters.ProcessAdapter do
             send(recipient_pid, {:turn_ended_with_error, session_id, inspect(e)})
         end
     end
+  end
+
+  defp collect_process({port, monitor}, session_id, recipient_pid, config, runtime_opts) do
+    send(recipient_pid, {:session_started, session_id})
+    timeout = RuntimeTimeout.resolve(config, default_ms: @default_timeout)
+    limit = OutputLimit.effective(runtime_opts, config)
+
+    wait_for_process(
+      port,
+      monitor,
+      session_id,
+      recipient_pid,
+      timeout,
+      <<>>,
+      limit,
+      config,
+      Cympho.Secrets.Redaction.runtime_secrets(runtime_opts[:runtime_context])
+    )
   end
 
   defp with_command_port(
@@ -439,14 +526,16 @@ defmodule Cympho.Adapters.ProcessAdapter do
 
         # The relay stops at limit + 1 bytes, so acc <> data stays bounded; this
         # chunk may complete the usage event.
+        output = acc <> data
+
+        tail =
+          if LocalSandbox.required?() and LocalSandbox.setup_prefix_pending?(output),
+            do: "",
+            else: OutputLimit.tail(acc, data)
+
         send(
           recipient_pid,
-          turn_error(
-            session_id,
-            {:output_limit_exceeded, limit, OutputLimit.tail(acc, data)},
-            acc <> data,
-            config
-          )
+          turn_error(session_id, {:output_limit_exceeded, limit, tail}, output, config)
         )
 
       {^port, {:data, data}} ->
@@ -495,8 +584,13 @@ defmodule Cympho.Adapters.ProcessAdapter do
 
       {^port, {:exit_status, code}} ->
         Process.demonitor(monitor, [:flush])
-        output = normalize_output_utf8(acc)
-        send(recipient_pid, turn_error(session_id, {:exit_code, code, output}, output, config))
+
+        if LocalSandbox.required?() and LocalSandbox.setup_failure?(acc, code) do
+          send(recipient_pid, {:turn_ended_with_error, session_id, :local_isolation_unavailable})
+        else
+          output = normalize_output_utf8(acc)
+          send(recipient_pid, turn_error(session_id, {:exit_code, code, output}, output, config))
+        end
 
       {:cancel_session, ^session_id, reason} ->
         close_port(port, monitor)
@@ -724,6 +818,9 @@ defmodule Cympho.Adapters.ProcessAdapter do
       is_nil(command) or command == "" ->
         %{status: :unhealthy, message: "No command configured", checked_at: DateTime.utc_now()}
 
+      LocalSandbox.required?() ->
+        sandbox_command_health(command)
+
       true ->
         # First check if command exists in PATH
         case System.cmd("which", [command], stderr_to_stdout: true) do
@@ -738,6 +835,37 @@ defmodule Cympho.Adapters.ProcessAdapter do
               checked_at: DateTime.utc_now()
             }
         end
+    end
+  end
+
+  defp sandbox_command_health(command) do
+    {status, message} =
+      case LocalSandbox.missing_prerequisite() do
+        nil ->
+          case sandbox_command_status(command) do
+            :workspace_relative -> {:healthy, "Command unverified until workspace launch"}
+            :available -> {:healthy, "Command available (no health check)"}
+            :missing -> {:degraded, "Command not found in /usr or a listed tool directory"}
+          end
+
+        message ->
+          {:degraded, message}
+      end
+
+    %{status: status, message: message, checked_at: DateTime.utc_now()}
+  end
+
+  defp sandbox_command_status(command) when not is_binary(command), do: :missing
+
+  defp sandbox_command_status("/" <> _ = command) do
+    if File.regular?(command), do: :available, else: :missing
+  end
+
+  defp sandbox_command_status(command) do
+    cond do
+      String.contains?(command, "/") -> :workspace_relative
+      LocalSandbox.find_executable(command) -> :available
+      true -> :missing
     end
   end
 
@@ -897,30 +1025,43 @@ defmodule Cympho.Adapters.ProcessAdapter do
 
   @impl true
   def available? do
-    # Process adapter is always available on Unix-like systems
-    true
+    not LocalSandbox.required?() or is_nil(LocalSandbox.missing_prerequisite())
   end
 
   @impl true
   def available?(config) do
     command = config[:command] || config["command"]
 
-    if is_nil(command) or command == "" do
-      false
-    else
-      # Check if command exists in PATH
-      case System.cmd("which", [command], stderr_to_stdout: true) do
-        {_, 0} -> true
-        _ -> false
-      end
+    cond do
+      is_nil(command) or command == "" ->
+        false
+
+      LocalSandbox.required?() ->
+        is_nil(LocalSandbox.missing_prerequisite()) and
+          sandbox_command_status(command) != :missing
+
+      true ->
+        # Check if command exists in PATH
+        case System.cmd("which", [command], stderr_to_stdout: true) do
+          {_, 0} -> true
+          _ -> false
+        end
     end
   end
 
   @impl true
   def unavailable_reason(config) do
     case config[:command] || config["command"] do
-      command when command in [nil, ""] -> "command is required"
-      command -> "command #{inspect(command)} not found in PATH"
+      command when command in [nil, ""] ->
+        "command is required"
+
+      command ->
+        if LocalSandbox.required?() do
+          LocalSandbox.missing_prerequisite() ||
+            "command not found in /usr or a listed tool directory: #{inspect(command)}"
+        else
+          "command #{inspect(command)} not found in PATH"
+        end
     end
   end
 
