@@ -1134,9 +1134,13 @@ defmodule Cympho.Orchestrator do
   defp prepare_legacy_runtime(%__MODULE__{} = session) do
     agent_map = build_agent_map(session)
 
-    case Adapters.resolve(agent_map) do
-      {:ok, module, config} -> {:ok, module, config, nil}
-      {:error, reason} -> {:error, reason}
+    if Runtime.managed_checkout_required?(agent_map.adapter) do
+      Runtime.local_workspace_refusal()
+    else
+      case Adapters.resolve(agent_map) do
+        {:ok, module, config} -> {:ok, module, config, nil}
+        {:error, reason} -> {:error, reason}
+      end
     end
   end
 
@@ -1808,6 +1812,9 @@ defmodule Cympho.Orchestrator do
 
   defp format_preflight_error({:workspace_unavailable, cwd}),
     do: "workspace cwd is unavailable: #{cwd}"
+
+  defp format_preflight_error({:workspace_error, :local_repo_source_not_allowed}),
+    do: "workspace setup failed: " <> Cympho.Workspace.local_repo_source_not_allowed_message()
 
   defp format_preflight_error({:workspace_error, reason}),
     do: "workspace setup failed: #{inspect(reason)}"

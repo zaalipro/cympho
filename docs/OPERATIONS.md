@@ -62,7 +62,7 @@ This layout applies only to `deploy.sh`:
 /etc/systemd/system/cympho.service
 ```
 
-Use [`deploy/cympho.service`](../deploy/cympho.service) as the source of truth for this workflow, not as a replacement for the installer-generated unit. It runs as `cympho:cympho` from `/opt/cympho/current`, reads `/etc/cympho.env` (and optional `/etc/cympho-git.env`), and starts `bin/cympho start`. It uses `Restart=on-failure`, `ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, and `PrivateTmp=true`; its explicit writable paths are the upload directory, import spool, and CLI home.
+Use [`deploy/cympho.service`](../deploy/cympho.service) as the source of truth for this workflow, not as a replacement for the installer-generated unit. It runs as `cympho:cympho` from `/opt/cympho/current`, reads `/etc/cympho.env` (and optional `/etc/cympho-git.env`), and starts `bin/cympho start`. It uses `Restart=on-failure`, `ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, and `PrivateTmp=true`; its explicit writable paths are the upload directory, import spool, and CLI home. The local agent isolation check in section 2.4 mirrors this unit's identity, its `Environment=` values, its two environment files, and the hardening settings listed in section 2.4 (`LimitNOFILE`, `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem`, `ProtectHome` and `ReadWritePaths`); the repository's shell test fails until a change to any of those settings is mirrored in `deploy.sh`. A hardening directive newly added to the unit is not caught by that test and needs a review of the check and its test.
 
 The installer instead generates a unit pointing directly at its sealed source snapshot's `_build/prod/rel/cympho/bin/cympho` and the original checkout's `.env`. Inspect the installed unit before choosing paths for maintenance.
 
@@ -82,6 +82,58 @@ sudo systemctl status cympho
 # Stream service logs
 sudo journalctl -u cympho -f
 ```
+
+### 2.4 Local Agent Isolation Check
+
+`deploy.sh` runs this check after placing the new release and **before** database migrations, the `current` switch and the service start or restart.
+
+It runs `bin/cympho eval 'Cympho.Release.check_local_cli_isolation!()'` from the new release in a transient systemd unit, as `cympho:cympho`, with the new release as working directory, the unit's seven `Environment=` values, `/etc/cympho.env` and then the optional `/etc/cympho-git.env` (same order and precedence as the service), and the unit's `LimitNOFILE`, `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`, `ProtectHome` and `ReadWritePaths`; it is limited to 60 seconds.
+
+What it checks:
+
+- the launcher's own self-test, that the sandbox launcher can start;
+- that a sandboxed command receives the run options and the provider values (from a synthetic provider file the check writes itself, never the service home's provider file) and holds no other open descriptors;
+- that the command runs in its own PID namespace, whose mounted `/proc` shows the launcher as process 1;
+- that the launcher accepts the configured Claude command's path.
+
+The Claude command is **looked up, never run**: `ok` means the launcher's path rules accept it, not that it is installed correctly or works. If the command is absent the line says `not installed` and the check still passes. A bare command name that the executable lookup does not find is reported `not installed`, which passes, while a configured absolute path that exists but is refused, such as a directory or a path that cannot be resolved, is reported `failed`. A relative path with a directory part or an empty string also fails; `ok` does not verify that the file can be read or executed.
+
+It does no database, provider or network work. `eval` applies runtime configuration without starting the application, as the migration step does; like that step it trusts the environment files not to change how the release boots.
+
+Its output is only the four `local isolation ...` lines, one per check:
+
+```text
+local isolation launcher: ok
+local isolation descriptors: ok
+local isolation process view: ok
+local isolation claude command: ok
+```
+
+Allowed statuses are `ok` and `failed` for `launcher`, `descriptors` and `process view`, plus `bubblewrap not found` for `launcher`; `claude command` allows `ok`, `not installed` and `failed`. Passing is `ok` for every check, and `not installed` for `claude command` only. The deploy shows nothing else from this step: other release output, such as a configuration error, can quote environment values and is dropped. When no status line appears, no check result was reported (for example an environment file was missing or invalid, the check started but timed out before reporting, or the time limit was hit).
+
+The deploy continues only when the step exits successfully **and** printed all four lines with passing statuses.
+
+On failure the deploy stops with "Local agent isolation check failed". No migration runs, `current` is not switched and the new release is never started; the placed release directory is left in place, as after a failed migration. The deploy's normal recovery then attempts to restore the environment file and unit snapshots: a service that was running before the deploy is restarted on the previous release, which empties its private temporary directory (unsaved checkout work and the private CLI homes are lost); a stopped service stays stopped. On a first install the deploy also reports that an unexpected current release exists; that message is expected from the missing `current` link, because the absent link resolves to its own path. Cleanup then attempts to restore the environment and unit snapshots. Read the recovery messages that follow it: if any of them reports a restoration failure, resolve that before redeploying.
+
+Deploys now need bubblewrap on the host: without it the check reports `bubblewrap not found` and the deploy stops.
+
+Limits: it proves the sandbox starts on this host under the checked-in unit for this release at deploy time. It does not run the Claude CLI or reach a provider (verify a real run after deploying); it does not apply local drop-ins or overrides of the installed unit (`cympho.service.d/`); later host changes are not re-checked by it (each launch still refuses to run unsandboxed).
+
+The installer (`install.sh`) generates its own unit and does not install bubblewrap; it has no such check. On Linux, local agent CLI launches there are refused (fail closed) until bubblewrap is installed; nothing falls back to an unsandboxed launch.
+
+### 2.5 Container Image
+
+The image built from the repository's `Dockerfile` (Alpine) does not include bubblewrap, the sandbox launcher that local agent CLIs need on Linux. In that image:
+
+- Local agent commands do not run. Claude Code, OpenAI Codex, Cursor IDE and Local Process runs are refused, and nothing falls back to an unsandboxed run.
+- When an adapter's other prerequisites are supplied (its settings and the command it runs), it reports unavailable with `bubblewrap binary not found; local agent runs require OS-level containment` (OpenAI Codex: `bubblewrap binary not found; Codex runs require OS-level containment`). A missing setting or command can produce an earlier or an additional message instead: settings are validated before availability is checked, so a configuration error such as a missing Local Process command or OpenAI Codex API key comes first, and OpenAI Codex lists every missing prerequisite, such as a missing `codex` binary, alongside the launcher. A launch that reaches the sandbox launcher is refused with "Local agent isolation is unavailable."
+- Remote adapters (HTTP Webhook, OpenAI Chat, OpenClaw and Agrenting) do not use the sandbox launcher and are not affected. Use them in the container.
+- Boot, database migrations and the readiness endpoint work without the launcher; readiness does not check adapters.
+- `bin/cympho eval 'Cympho.Release.check_local_cli_isolation!()'` reports `local isolation launcher: bubblewrap not found` and exits with an error. That is the expected result in this image.
+
+The repository's container check (`scripts/docker-build-test.sh`, run in CI) confirms this on the built image after it is ready: the isolation check fails with that line; each of the four local adapters, given synthetic settings and a stand-in command, reports the missing-launcher reason, and the same settings are reported available once a launcher path is configured (a file lookup only; nothing is started); a direct Claude Code run in the running application is refused for missing isolation before any process starts; and the stand-in command, which would leave a marker file if anything ran it, left none.
+
+This is not evidence that local agent runs can be sandboxed inside a container, and it is not evidence of Docker sandbox support. The repository does not build or test an image that includes bubblewrap.
 
 ---
 
@@ -105,6 +157,7 @@ Never commit real credentials to repository configuration or environment files. 
 | `POOL_SIZE` | Optional positive-integer override. Defaults by profile: `5`, `10`, or `25`, respectively, when configuring `DATABASE_URL`. |
 | `CYMPHO_IMPORT_SPOOL_DIR` | Required absolute persistent directory. Production rejects temporary paths and release payload paths. Use the workflow's durable `data/import-transfers` directory. |
 | `CYMPHO_UPLOADS_DIR` | Set a durable directory when using local attachment storage. Not mandatory at boot: the fallback is `priv/static/uploads`, which is unsuitable for immutable releases. Both supplied workflows set a durable path. |
+| `CYMPHO_LOCAL_SANDBOX_TOOL_ROOTS` | Optional colon-separated absolute directories for the Linux local CLI sandbox. Mounted read-only; use only trusted tool trees, never writable directories or workspace parents. Defaults to none. |
 | `S3_BUCKET` | Optional alternative attachment backend. When set, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are fetched as required environment variables. The import spool is still required. |
 | `CYMPHO_DASHBOARD_USER` / `CYMPHO_DASHBOARD_PASSWORD` | Optional separate instance-operator credentials for `/beam`. The route returns 404 unless both are nonblank. |
 | `SENTRY_DSN` | Optional Sentry exception reporting endpoint. |
@@ -144,7 +197,7 @@ sudo systemd-run --wait --pipe --collect --quiet \
   /opt/cympho/current/bin/cympho eval 'Cympho.Release.migrate'
 ```
 
-For an installer deployment, use the release path and `.env` path in its installed unit instead; the `/opt` and `/etc/cympho.env` paths above do not apply. `deploy.sh` already runs migrations against its new release before activating it.
+For an installer deployment, use the release path and `.env` path in its installed unit instead; the `/opt` and `/etc/cympho.env` paths above do not apply. `deploy.sh` already runs migrations against its new release before activating it, but only after the local agent isolation check (section 2.4) passes.
 
 `Cympho.Release.rollback/2` is also available through release `eval`, using the same identity/environment pattern and a deliberately chosen repository/version. Review the migration's reversibility and application compatibility before using it. The deploy script's release rollback **does not reverse database migrations**.
 
@@ -304,6 +357,19 @@ For each row, either run a one-off `UPDATE agents SET company_id = '<company uui
 
 ### 11.2 A metered Claude run killed before its cost envelope arrives records cost as unknown
 Claude Code reports a run's USD cost in a single result envelope, printed when the turn finishes. If Cympho kills a metered run before that envelope arrives (an operator stop, 5 minutes of silence by default, or the max run time), the run settles as `cost_source = unknown` at 0 USD, so a hard stop does not count it. An envelope that already arrived is kept: the run settles at the cost it reported, even if the process is killed or the turn fails afterwards. `claude_code` is therefore outside the supported Overnight v1 configuration; do not rely on a USD hard stop to bound Claude Code spend yet.
+
+### 11.3 Check the service home and upload directory before the first start
+
+Before the first start of this release, let active work finish or pause it, and save any checkout changes you need outside the service's private temporary directory, because stopping the service empties that directory. Then, with the service stopped (`sudo systemctl stop cympho`) so nothing running as the service user can change them, review in the service home (`/opt/cympho/claude-home` for the maintainer layout) the provider file `.cld`, Git configuration (`.gitconfig`, `.config/git`) and the `.ssh` directory including `config` and `known_hosts`; earlier releases let local agent CLIs write there and the host still uses them. Restore anything unexpected from a trusted copy; do not print their contents into shared logs.
+
+Then confirm the upload directory holds only directories and singly linked regular files.
+
+```bash
+sudo test -d /opt/cympho/data/uploads && sudo find /opt/cympho/data/uploads ! -type d ! \( -type f -links 1 \) -print
+echo $?
+```
+
+Check the exit status right after (for example `echo $?`). It passes only when the upload root exists and is a directory, the command exits 0, and the scan of its contents prints nothing. Any error message, a nonzero exit (for example a missing upload root, an upload path that is not a directory, or an unreadable subdirectory) or any listed entry holds the upgrade until it is resolved and the scan passes. Keep the output private. The paths shown above are the maintainer layout's defaults (`/opt/cympho/claude-home` for the service home and `/opt/cympho/data/uploads` for the upload directory). An installation that sets a different service `HOME` or upload directory (`CYMPHO_UPLOADS_DIR`), for example an installer deployment, must inspect those configured paths instead. Confirm only those two values from the installed unit and its environment file; do not print the whole environment or environment file, which contain secrets.
 
 ---
 

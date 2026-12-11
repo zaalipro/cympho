@@ -3,7 +3,16 @@ defmodule Cympho.Adapters.Error do
   Normalises adapter/runtime failures into stable categories for storage and UI.
   """
 
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.Secrets.Redaction
+
+  @local_refusal_hints %{
+    local_isolation_unavailable: "Check that bubblewrap is installed and allowed to run.",
+    local_workspace_unavailable: "Check that the issue's checkout exists and can be mounted.",
+    local_command_unavailable:
+      "Check that the command is in /usr, a listed tool root, or the checkout.",
+    invalid_environment: "Check the run's environment variable names."
+  }
 
   @categories ~w(
     missing_binary
@@ -64,8 +73,11 @@ defmodule Cympho.Adapters.Error do
 
   def normalize(reason, opts) do
     adapter = opts |> Keyword.get(:adapter) |> normalise_adapter()
-    raw = reason_to_string(reason)
-    override_detail = opts[:detail]
+
+    {raw, override_detail} =
+      if is_map_key(@local_refusal_hints, reason),
+        do: {nil, nil},
+        else: {reason_to_string(reason), opts[:detail]}
 
     {category, title, message, detail, hint} =
       reason
@@ -223,6 +235,11 @@ defmodule Cympho.Adapters.Error do
   defp classify({:provider_failure, category, detail}, _raw, _adapter)
        when category in [:quota_exceeded, :rate_limited, :provider_unavailable] do
     category_tuple(category, category_message(category, nil), detail)
+  end
+
+  defp classify(reason, _raw, _adapter) when is_map_key(@local_refusal_hints, reason) do
+    {:runtime_blocked, category_title(:runtime_blocked), LocalSandbox.refusal_message(reason),
+     nil, Map.fetch!(@local_refusal_hints, reason)}
   end
 
   defp classify({:runtime_failure, :permission_blocked, detail}, _raw, _adapter) do

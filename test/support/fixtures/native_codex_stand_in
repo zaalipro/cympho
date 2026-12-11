@@ -1,0 +1,13 @@
+#!/bin/sh
+# Test stand-in for `codex`; never a real Codex. CI installs it at
+# /usr/local/libexec/cympho-test/codex (inside native Codex's read-only /usr bind, on no
+# default PATH). It runs the scenario a test wrote into the working directory (the bound
+# checkout, /workspace inside the sandbox) as a child, so this script's own command line
+# stays visible to the host. With no scenario it answers nothing and fails, so a probe that
+# finds it never reports a working Codex.
+if [ -f ./.cympho-iso-scenario ]; then
+  /bin/sh ./.cympho-iso-scenario "$@"
+  exit $?
+fi
+printf '%s\n' 'cympho test codex: no ./.cympho-iso-scenario in the working directory' >&2
+exit 97

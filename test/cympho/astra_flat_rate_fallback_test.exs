@@ -7,7 +7,7 @@ defmodule Cympho.T1Review.AstraFlatRateFallbackTest do
 
   alias Cympho.{Agents, Companies, Finances, HeartbeatEngine, Issues, Orchestrator}
   alias Cympho.{Runtime, RuntimeProfiles}
-  alias Cympho.Adapters.MockAdapter
+  alias Cympho.Adapters.{Bubblewrap, MockAdapter}
   alias Cympho.HeartbeatEngine.Run
 
   @moduletag :capture_log
@@ -58,11 +58,12 @@ defmodule Cympho.T1Review.AstraFlatRateFallbackTest do
     # The fallback preflight Orchestrator.prepare_runtime/2 runs for the
     # metered, token-only process-codex profile.
     fallback = RuntimeProfiles.get("process-codex")
+    command = fake_codex!()
 
     assert {:ok, context} =
              Runtime.preflight(issue, agent,
                adapter: :process,
-               adapter_config: Map.put(fallback.config, "command", fake_codex!()),
+               adapter_config: Map.put(fallback.config, "command", command),
                runtime_profile_id: fallback.id,
                runtime_env: %{}
              )
@@ -88,7 +89,7 @@ defmodule Cympho.T1Review.AstraFlatRateFallbackTest do
     assert {:ok, context} =
              Runtime.preflight(issue, agent,
                adapter: :process,
-               adapter_config: Map.put(fallback.config, "command", fake_codex!()),
+               adapter_config: Map.put(fallback.config, "command", command),
                runtime_profile_id: fallback.id,
                runtime_env: %{}
              )
@@ -308,12 +309,32 @@ defmodule Cympho.T1Review.AstraFlatRateFallbackTest do
   end
 
   defp fake_codex! do
-    dir = Path.join(System.tmp_dir!(), "t1-review-codex-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(dir)
+    dir = Path.join(System.tmp_dir!(), "t1-review-codex-#{Ecto.UUID.generate()}")
+    File.mkdir!(dir)
     on_exit(fn -> File.rm_rf(dir) end)
+    allow_in_local_sandbox(dir)
     path = Path.join(dir, "codex")
     File.write!(path, "#!/bin/sh\ncat > /dev/null\necho done\n")
     File.chmod!(path, 0o755)
     path
+  end
+
+  # On Linux a local CLI may run only from /usr, its checkout or a listed tool
+  # directory, so the fake codex's directory is listed as the one tool root.
+  defp allow_in_local_sandbox(dir) do
+    dir =
+      if :os.type() == {:unix, :linux},
+        do: Bubblewrap.direct_real_directory!(dir, "Test tool directory"),
+        else: dir
+
+    previous = Application.fetch_env(:cympho, :local_sandbox_tool_roots)
+    Application.put_env(:cympho, :local_sandbox_tool_roots, [dir])
+
+    on_exit(fn ->
+      case previous do
+        {:ok, roots} -> Application.put_env(:cympho, :local_sandbox_tool_roots, roots)
+        :error -> Application.delete_env(:cympho, :local_sandbox_tool_roots)
+      end
+    end)
   end
 end

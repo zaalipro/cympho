@@ -10,10 +10,12 @@ defmodule CymphoWeb.ReviewReworkProcessTest do
     HeartbeatEngine,
     Issues,
     Orchestrator,
-    RuntimeAdmission
+    RuntimeAdmission,
+    Workspace
   }
 
   @moduletag :capture_log
+  @linux? :os.type() == {:unix, :linux}
 
   test "human review form delivers the newest complete attributed reason to a budgeted managed process",
        %{conn: conn} do
@@ -106,16 +108,17 @@ defmodule CymphoWeb.ReviewReworkProcessTest do
       |> AgentPromptBudget.assemble_prompt(nil)
 
     budget = byte_size(protected) + 1_024
-    root = Path.join(System.tmp_dir!(), "cympho-review-rework-#{Ecto.UUID.generate()}")
-    File.mkdir!(root)
-    script = Path.join(root, "capture.sh")
-    capture = Path.join(root, "prompt.txt")
-    child_pid = Path.join(root, "child.pid")
+    root = Workspace.workspace_path(issue.id)
+    File.mkdir_p!(root)
 
     on_exit(fn ->
       :ok = Orchestrator.stop(issue.id, :test_cleanup)
       File.rm_rf!(root)
     end)
+
+    script = Path.join(root, "capture.sh")
+    capture = Path.join(root, "prompt.txt")
+    child_pid = Path.join(root, "child.pid")
 
     File.write!(script, """
     #!/bin/sh
@@ -136,7 +139,7 @@ defmodule CymphoWeb.ReviewReworkProcessTest do
     {:ok, pid} =
       Orchestrator.start_and_run(checked_out, engineer.id,
         adapter: :process,
-        adapter_config: %{"command" => script, "cwd" => root, "max_run_ms" => 5_000},
+        adapter_config: %{"command" => script, "max_run_ms" => 5_000},
         input_budget_bytes: budget
       )
 
@@ -167,9 +170,17 @@ defmodule CymphoWeb.ReviewReworkProcessTest do
     wait_until(fn -> assert {:ok, []} = AdapterSessions.owners_for_issue(issue.id) end)
     assert RuntimeAdmission.snapshot().total_running == 0
     assert RuntimeAdmission.snapshot().local_running == 0
-    os_pid = child_pid |> File.read!() |> String.trim()
-    {output, status} = System.cmd("/bin/kill", ["-0", os_pid], stderr_to_stdout: true)
-    assert status != 0
-    assert String.downcase(output) =~ "no such process"
+    pid_marker = child_pid |> File.read!() |> String.trim()
+
+    if @linux? do
+      # The PID written by the script belongs to the sandbox, not the host.
+      refute Enum.any?(Path.wildcard("/proc/[0-9]*/cwd", match_dot: false), fn path ->
+               File.read_link(path) == {:ok, root}
+             end)
+    else
+      {output, status} = System.cmd("/bin/kill", ["-0", pid_marker], stderr_to_stdout: true)
+      assert status != 0
+      assert String.downcase(output) =~ "no such process"
+    end
   end
 end

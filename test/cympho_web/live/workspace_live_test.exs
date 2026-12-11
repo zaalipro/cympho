@@ -529,3 +529,165 @@ defmodule CymphoWeb.WorkspaceLiveTest do
     "W" <> suffix
   end
 end
+
+defmodule CymphoWeb.WorkspaceCreateLiveTest do
+  use CymphoWeb.LiveCase, async: false
+
+  import CymphoWeb.R3PageHelpers
+  import Mock
+
+  alias Cympho.Adapters.LocalSandbox
+  alias Cympho.{Issues, Projects, Workspace}
+
+  @tag :tmp_dir
+  test "Create explains why a project-local source is refused", %{
+    conn: conn,
+    current_company: company,
+    tmp_dir: tmp
+  } do
+    on_exit(fn -> File.rm_rf!(tmp) end)
+    source = Path.join(tmp, "source")
+    File.mkdir!(source)
+
+    {:ok, project} =
+      Projects.create_project(%{
+        name: "Folder Project",
+        prefix: "FP",
+        company_id: company.id,
+        settings: %{"repo_url" => source}
+      })
+
+    {:ok, issue} =
+      Issues.create_issue(%{
+        title: "Write the onboarding email",
+        company_id: company.id,
+        project_id: project.id
+      })
+
+    path = Workspace.workspace_path(issue)
+
+    on_exit(fn ->
+      stages =
+        Path.wildcard(Path.join(Path.dirname(path), ".staging-#{Path.basename(path)}-*"),
+          match_dot: true
+        )
+
+      for entry <- [path | stages], do: File.rm_rf!(entry)
+    end)
+
+    with_mock LocalSandbox, [:passthrough], required?: fn -> true end do
+      {:ok, view, _html} = live(conn, "/workspace/#{issue.id}")
+      html = view |> element("button[phx-click='create_workspace']") |> render_click()
+      doc = main_doc(html)
+
+      assert text(doc, ".flash-msg") ==
+               "Failed to create workspace: this project's repository setting names a folder on this server; set the project's repository URL to an http(s) address, or clear the project's repository settings to use the server's default repository"
+
+      assert text(doc, ".gl-big") == "No work folder yet"
+      assert has_element?(view, "button[phx-click='create_workspace']:not([disabled])")
+      refute has_element?(view, "[phx-click='delete_workspace']")
+      refute has_element?(view, "form[phx-submit='write_prompt']")
+      assert File.lstat(path) == {:error, :enoent}
+    end
+  end
+
+  @tag :tmp_dir
+  test "Size includes the link itself, not the linked file", %{
+    conn: conn,
+    current_company: company,
+    tmp_dir: tmp
+  } do
+    on_exit(fn -> File.rm_rf!(tmp) end)
+    {issue, path} = workspace_fixture(company)
+    outside = Path.join(tmp, "size-fixture.txt")
+    link = Path.join(path, "link")
+    File.write!(Path.join(path, "small.txt"), "hello")
+    File.write!(outside, "original")
+    File.ln_s!(outside, link)
+    size = "#{5 + File.lstat!(link).size} B"
+
+    {:ok, _view, html} = live(conn, "/workspace/#{issue.id}")
+    assert text(main_doc(html), "[aria-labelledby='iw-t'] dd:nth-of-type(3)") == size
+
+    File.write!(outside, :binary.copy("x", 2_048))
+    {:ok, _view, html} = live(conn, "/workspace/#{issue.id}")
+    assert text(main_doc(html), "[aria-labelledby='iw-t'] dd:nth-of-type(3)") == size
+  end
+
+  @tag membership_role: "admin"
+  test "Delete leaves the work folder visible when a run already owns it", %{
+    conn: conn,
+    current_company: company
+  } do
+    {issue, path} = workspace_fixture(company)
+    {:ok, _} = Registry.register(Cympho.OrchestratorRegistry, issue.id, nil)
+
+    {:ok, view, _html} = live(conn, "/workspace/#{issue.id}")
+    html = view |> element("#iw-delete button") |> render_click()
+
+    assert text(main_doc(html), ".flash-msg") ==
+             "This workspace may still be in use by a run, so it was not deleted."
+
+    assert has_element?(view, "#iw-delete button")
+    assert has_element?(view, "#iw-prompt")
+    assert File.dir?(path)
+  end
+
+  @tag membership_role: "admin"
+  test "Delete shows the work folder as absent when ownership is found after moving it", %{
+    conn: conn,
+    current_company: company
+  } do
+    {%{id: id}, path} = workspace_fixture(company)
+    {:ok, view, _html} = live(conn, "/workspace/#{id}")
+
+    with_mock Cympho.AdapterSessions, [:passthrough],
+      owners_for_issue: fn
+        ^id ->
+          case Registry.register(Cympho.OrchestratorRegistry, id, nil) do
+            {:ok, _} -> {:ok, []}
+            {:error, {:already_registered, _}} -> :meck.passthrough([id])
+          end
+
+        other ->
+          :meck.passthrough([other])
+      end do
+      html = view |> element("#iw-delete button") |> render_click()
+      doc = main_doc(html)
+
+      assert text(doc, ".flash-msg") ==
+               "This workspace may still be in use by a run, so it was not deleted."
+
+      assert text(doc, ".gl-big") == "No work folder yet"
+      refute has_element?(view, "#iw-delete button")
+      refute has_element?(view, "#iw-prompt")
+      assert File.lstat(path) == {:error, :enoent}
+    end
+  end
+
+  defp workspace_fixture(company) do
+    {:ok, project} =
+      Projects.create_project(%{name: "Folder Project", prefix: "FP", company_id: company.id})
+
+    {:ok, issue} =
+      Issues.create_issue(%{
+        title: "Prepare brief",
+        company_id: company.id,
+        project_id: project.id
+      })
+
+    path = Workspace.workspace_path(issue)
+
+    on_exit(fn ->
+      renamed =
+        Path.wildcard(Path.join(Path.dirname(path), ".removing-#{Path.basename(path)}-*"),
+          match_dot: true
+        )
+
+      for entry <- [path | renamed], do: File.rm_rf!(entry)
+    end)
+
+    File.mkdir_p!(path)
+    {issue, path}
+  end
+end

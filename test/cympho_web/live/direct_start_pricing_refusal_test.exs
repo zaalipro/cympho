@@ -8,6 +8,7 @@ defmodule CymphoWeb.DirectStartPricingRefusalTest do
 
   alias Cympho.{AgentHeartbeat, Agents, Comments, Finances, HeartbeatEngine, Issues}
   alias Cympho.{Orchestrator, Runtime, RuntimeProfiles}
+  alias Cympho.Adapters.Bubblewrap
 
   @moduletag :capture_log
   @moduletag membership_role: "admin"
@@ -156,12 +157,35 @@ defmodule CymphoWeb.DirectStartPricingRefusalTest do
   end
 
   defp fake_codex! do
-    dir = Path.join(System.tmp_dir!(), "t1-gate-codex-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(dir)
+    dir =
+      Path.join(System.tmp_dir!(), "t1-gate-codex-#{Ecto.UUID.generate()}")
+
+    File.mkdir!(dir)
     on_exit(fn -> File.rm_rf(dir) end)
+    allow_in_local_sandbox(dir)
     path = Path.join(dir, "codex")
     File.write!(path, "#!/bin/sh\ncat > /dev/null\necho done\n")
     File.chmod!(path, 0o755)
     path
+  end
+
+  # On Linux a local CLI may run only from /usr, its checkout or a listed tool
+  # directory, so this test's fake codex directory is the one listed tool
+  # directory for the test.
+  defp allow_in_local_sandbox(dir) do
+    dir =
+      if :os.type() == {:unix, :linux},
+        do: Bubblewrap.direct_real_directory!(dir, "Test tool directory"),
+        else: dir
+
+    previous = Application.fetch_env(:cympho, :local_sandbox_tool_roots)
+    Application.put_env(:cympho, :local_sandbox_tool_roots, [dir])
+
+    on_exit(fn ->
+      case previous do
+        {:ok, roots} -> Application.put_env(:cympho, :local_sandbox_tool_roots, roots)
+        :error -> Application.delete_env(:cympho, :local_sandbox_tool_roots)
+      end
+    end)
   end
 end

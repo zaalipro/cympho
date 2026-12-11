@@ -19,8 +19,10 @@ defmodule Mix.Tasks.Cympho.LlmotionsSmoke do
       (default: LLMOTIONS_API_KEY)
     * `--api-key` - Direct API key value. Prefer `--api-key-env` to avoid shell
       history exposure.
-    * `--repo-cwd` - Repo path for repo-capable agents (default: current dir)
-    * `--no-workspace` - Do not create a primary project workspace
+    * `--repo-cwd` - Record this checkout as the primary project workspace
+      (default: current directory). Local agents on Linux refuse this workspace.
+    * `--no-workspace` - Do not create a primary project workspace. On Linux,
+      use this option and configure a project repository for managed issue checkouts.
     * `--no-secret` - Do not store the API key in Cympho Secrets
     * `--keep-seed-issues` - Leave blueprint seed issues active instead of
       cancelling them for a focused smoke run

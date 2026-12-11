@@ -3,6 +3,7 @@ defmodule Cympho.T1Review.Security2ShellProbeEnvTest do
   # ~/.cld with the full BEAM environment.
   use ExUnit.Case, async: false
 
+  alias Cympho.Adapters.LocalSandbox
   alias Cympho.RuntimePreflight
 
   @sentinel_var "CYMPHO_T1_REVIEW_SERVER_SECRET"
@@ -27,7 +28,7 @@ defmodule Cympho.T1Review.Security2ShellProbeEnvTest do
     end)
 
     # A wrapper command not on the BEAM's PATH (the documented cz/cm setup)
-    # makes readiness fall through to the `bash -lc` shell probe.
+    # makes readiness fall through to the `bash -lc` shell probe off Linux.
     command = "t1-review-wrapper-#{System.unique_integer([:positive])}"
 
     agent = %{
@@ -38,17 +39,21 @@ defmodule Cympho.T1Review.Security2ShellProbeEnvTest do
 
     assert %{} = RuntimePreflight.for_agent(agent, autonomy_enabled?: false)
 
-    # The probe is synchronous (bounded by its own 2s yield), so ~/.cld ran.
-    assert File.exists?(leak)
+    if LocalSandbox.required?() do
+      refute File.exists?(leak)
+    else
+      # The probe is synchronous (bounded by its own 2s yield), so ~/.cld ran.
+      assert File.exists?(leak)
 
-    # Only the sentinel line is compared, so a failure does not print the
-    # rest of the host environment.
-    leaked =
-      leak
-      |> File.read!()
-      |> String.split("\n")
-      |> Enum.filter(&String.starts_with?(&1, @sentinel_var <> "="))
+      # Only the sentinel line is compared, so a failure does not print the
+      # rest of the host environment.
+      leaked =
+        leak
+        |> File.read!()
+        |> String.split("\n")
+        |> Enum.filter(&String.starts_with?(&1, @sentinel_var <> "="))
 
-    assert leaked == []
+      assert leaked == []
+    end
   end
 end

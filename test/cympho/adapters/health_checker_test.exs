@@ -4,9 +4,19 @@ defmodule Cympho.Adapters.HealthCheckerTest do
   import Mock
 
   alias Cympho.Agents
-  alias Cympho.Adapters.HealthChecker
+
+  alias Cympho.Adapters.{
+    ClaudeCodeAdapter,
+    CursorAdapter,
+    HealthChecker,
+    HttpAdapter,
+    LocalSandbox,
+    ProcessAdapter
+  }
+
   alias Cympho.Companies
   alias Cympho.Repo
+  alias Cympho.Runtime
   alias Cympho.Secrets
 
   setup do
@@ -99,6 +109,151 @@ defmodule Cympho.Adapters.HealthCheckerTest do
 
       assert Process.alive?(pid)
     end
+  end
+
+  test "a workspace-relative Process command stays healthy across three checks" do
+    {:ok, company} =
+      Companies.create_company(%{
+        name: "Workspace Health Corp",
+        slug: "workspace-health-#{System.unique_integer([:positive])}"
+      })
+
+    {:ok, agent} =
+      Agents.create_agent(%{
+        name: "Workspace Health Agent",
+        role: :engineer,
+        adapter: :process,
+        status: :idle,
+        company_id: company.id,
+        config: %{"command" => "./workspace-health-tool"}
+      })
+
+    with_mock LocalSandbox, [:passthrough],
+      required?: fn -> true end,
+      missing_prerequisite: fn -> nil end,
+      self_test: fn _timeout -> :ok end do
+      for _ <- 1..3, do: assert(:ok = HealthChecker.check_agent_now(agent.id))
+
+      assert {:ok, :healthy} = HealthChecker.get_health_status(agent.id)
+      assert {:ok, %{status: :idle}} = Agents.get_agent(agent.id)
+    end
+  end
+
+  @tag skip: if(:os.type() == {:unix, :linux}, do: false, else: "needs Linux adapter isolation")
+  test "manual and scheduled checks report unavailable when local isolation fails" do
+    dir = Path.join(System.tmp_dir!(), "cympho-health-#{System.unique_integer([:positive])}")
+    File.mkdir!(dir)
+    bwrap = Path.join(dir, "bwrap")
+    record = Path.join(dir, "starts")
+    File.write!(record, "")
+
+    File.write!(bwrap, ~S"""
+    #!/bin/sh
+    printf 'started\n' >> "${0%/*}/starts"
+    printf 'bwrap: synthetic failure\n' >&2
+    exit 1
+    """)
+
+    File.chmod!(bwrap, 0o700)
+    starts = fn -> record |> File.read!() |> String.split("\n", trim: true) |> length() end
+    previous = Application.fetch_env(:cympho, :codex_bwrap_path)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:cympho, :codex_bwrap_path, value)
+        :error -> Application.delete_env(:cympho, :codex_bwrap_path)
+      end
+
+      File.rm_rf!(dir)
+    end)
+
+    Application.put_env(:cympho, :codex_bwrap_path, bwrap)
+
+    {:ok, company} =
+      Companies.create_company(%{
+        name: "Isolation Health Corp",
+        slug: "isolation-health-#{System.unique_integer([:positive])}"
+      })
+
+    command = Path.join(dir, "local-tool")
+    File.write!(command, "#!/bin/sh\nexit 0\n")
+    File.chmod!(command, 0o700)
+
+    create_agent = fn adapter, config ->
+      {:ok, agent} =
+        Agents.create_agent(%{
+          name: "Isolation Health #{adapter}",
+          role: :engineer,
+          adapter: adapter,
+          status: :idle,
+          company_id: company.id,
+          config: config
+        })
+
+      agent
+    end
+
+    pid = Process.whereis(HealthChecker)
+    message = "Local agent isolation is unavailable."
+    http = create_agent.(:http, %{"url" => "http://127.0.0.1:1/"})
+
+    assert {:ok, HttpAdapter, config} =
+             Runtime.resolve_adapter_config(http, validate_config?: false)
+
+    assert %{status: :unhealthy, message: http_message} = HttpAdapter.health_check(config)
+    before_http = starts.()
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :ok = HealthChecker.check_agent_now(http.id)
+        assert {:ok, :unavailable} = HealthChecker.get_health_status(http.id)
+      end)
+
+    assert starts.() == before_http
+    assert log =~ http_message
+    refute log =~ message
+
+    local_agents =
+      for {adapter, module} <- [
+            {:process, ProcessAdapter},
+            {:claude_code, ClaudeCodeAdapter},
+            {:cursor, CursorAdapter}
+          ] do
+        agent = create_agent.(adapter, %{"command" => command, "cwd" => dir})
+
+        assert {:ok, ^module, config} =
+                 Runtime.resolve_adapter_config(agent, validate_config?: false)
+
+        assert %{status: :healthy} = module.health_check(config)
+        before_local = starts.()
+
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            assert :ok = HealthChecker.check_agent_now(agent.id)
+            assert :sys.get_state(pid).consecutive_failures[agent.id] == 1
+            assert {:ok, :unavailable} = HealthChecker.get_health_status(agent.id)
+          end)
+
+        assert starts.() == before_local + 1
+        assert log =~ message
+        refute log =~ "synthetic failure"
+        agent
+      end
+
+    before_scheduled = starts.()
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :ok = HealthChecker.check_all_now()
+        failures = :sys.get_state(pid).consecutive_failures
+        assert Enum.all?(local_agents, &(failures[&1.id] == 2))
+        assert failures[http.id] == 2
+      end)
+
+    assert starts.() == before_scheduled + 3
+    assert length(:binary.matches(log, message)) == length(local_agents)
+    assert log =~ http_message
+    refute log =~ "synthetic failure"
   end
 
   test "deleted agent keeps map state and get_health_status still works" do

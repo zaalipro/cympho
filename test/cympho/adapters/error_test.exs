@@ -97,6 +97,29 @@ defmodule Cympho.Adapters.ErrorTest do
     assert error.hint =~ "permission policy"
   end
 
+  test "classifies sandbox refusals with fixed operator guidance and no detail" do
+    for {reason, message, hint} <- [
+          {:local_isolation_unavailable, "Local agent isolation is unavailable.",
+           "Check that bubblewrap is installed and allowed to run."},
+          {:local_workspace_unavailable, "The local agent workspace is unavailable.",
+           "Check that the issue's checkout exists and can be mounted."},
+          {:local_command_unavailable, "The local agent command is unavailable.",
+           "Check that the command is in /usr, a listed tool root, or the checkout."},
+          {:invalid_environment, "The local agent environment is invalid.",
+           "Check the run's environment variable names."}
+        ] do
+      error = Error.normalize(reason, adapter: :claude_code, detail: "synthetic setup text")
+
+      assert error.category == :runtime_blocked
+      assert error.title == "Runtime blocked"
+      assert error.message == message
+      assert error.detail == nil
+      assert error.raw == nil
+      assert error.hint == hint
+      refute Error.comment(error) =~ "synthetic setup text"
+    end
+  end
+
   test "classifies malformed JSON output" do
     error = Error.normalize({:parse_error, "hello from wrapper"}, adapter: "cursor")
 
