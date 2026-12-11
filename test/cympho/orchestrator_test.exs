@@ -6718,7 +6718,9 @@ defmodule Cympho.OrchestratorTest do
   end
 
   defp goal_run_start_and_wait!(issue, agent_id, drive \\ fn _pid -> :ok end) do
-    assert {:ok, pid} = Orchestrator.start_and_run(issue, agent_id)
+    # Naming the issue's own checkout keeps a task whose project has a workspace runnable on Linux.
+    opts = if Cympho.Adapters.LocalSandbox.required?(), do: [cwd: run_cwd(issue, nil)], else: []
+    assert {:ok, pid} = Orchestrator.start_and_run(issue, agent_id, opts)
 
     cleanup = fn ->
       owners = Cympho.AdapterSessions.owners_for_controller(pid)
@@ -7012,7 +7014,8 @@ defmodule Cympho.OrchestratorTest do
 
   defp with_shutdown_controller(checked_out, agent_id, cwd, session_id, check) do
     try do
-      {:ok, pid} = Orchestrator.start_and_run(checked_out, agent_id, cwd: cwd)
+      {:ok, pid} =
+        Orchestrator.start_and_run(checked_out, agent_id, cwd: run_cwd(checked_out, cwd))
 
       try do
         assert wait_for_session_id(pid, session_id)
@@ -7023,6 +7026,19 @@ defmodule Cympho.OrchestratorTest do
       end
     after
       :ok = Cympho.AdapterSessions.cancel_and_wait(session_id, :shutdown, 5_000)
+    end
+  end
+
+  # On Linux a local agent runs only in the issue's own checkout, so a run
+  # there starts in that checkout instead of the given directory.
+  defp run_cwd(issue, cwd) do
+    if Cympho.Adapters.LocalSandbox.required?() do
+      checkout = Cympho.Workspace.workspace_path(issue.id)
+      File.mkdir_p!(checkout)
+      on_exit(fn -> File.rm_rf(checkout) end)
+      checkout
+    else
+      cwd
     end
   end
 
