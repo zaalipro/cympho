@@ -22,6 +22,7 @@ defmodule CymphoWeb.GoalRunLiveTest do
                  "the run ended."
 
   setup do
+    enable_goal_run_activation!()
     ctx = mission_company!()
     Map.put(ctx, :conn, conn_for(ctx.user, ctx.company))
   end
@@ -3559,6 +3560,131 @@ defmodule CymphoWeb.GoalRunLiveTest do
       assert to == "/goals/#{goal.id}"
       assert %GoalRun{acknowledged_at: %DateTime{}} = Repo.reload!(run)
       assert Repo.reload!(goal).status == "completed"
+    end
+  end
+
+  describe "hands-off runs switched off on the server" do
+    @off_note "Hands-off runs are turned off on this server."
+
+    @tag :goal_activation_gate
+    test "a direct launch: the note, Cancel stays, no Start", %{conn: conn, goal: goal} do
+      stand_in_stops!()
+      Application.put_env(:cympho, :goal_run_activation_enabled?, false)
+
+      for query <- ["", "?start=1"] do
+        {:ok, view, _html} = live(conn, page_path(goal) <> query)
+        doc = main_doc(view)
+
+        assert texts(doc, ".ink .ink-note") == [@off_note]
+        assert has_element?(view, ~s(.ink a.pd[href="/goals/#{goal.id}"]), "Cancel")
+        refute has_element?(view, ".pw, .ink .conseq li")
+      end
+    end
+
+    @tag :goal_activation_gate
+    test "a sheet opened before the switch went off: Start writes nothing", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      old =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :owner_stopped,
+          started_at: DateTime.add(now(), -60, :second),
+          ended_at: DateTime.add(now(), -30, :second),
+          spend_limit_usd: Decimal.new("50")
+        })
+
+      stand_in_stops!()
+      {:ok, view, _html} = live(conn, page_path(goal) <> "?start=1")
+      assert has_element?(view, @enabled_start, "Start run")
+
+      Application.put_env(:cympho, :goal_run_activation_enabled?, false)
+      view |> form("#goal-run-form", run: %{"max_runs" => "60"}) |> render_submit()
+
+      assert is_nil(GoalRuns.active_run(company.id))
+      assert texts(main_doc(view), ".ink .ink-note") == [@off_note]
+      refute has_element?(view, @enabled_start)
+      assert %GoalRun{acknowledged_at: nil} = Repo.reload!(old)
+      assert GoalRuns.latest_run(goal.id).id == old.id
+      refute_receive {:plan_company, _}
+    end
+
+    @tag :goal_activation_gate
+    test "the room: no Resume run, a stale Resume does nothing, Stop run still works", %{
+      conn: conn,
+      company: company,
+      goal: goal
+    } do
+      run = goal_run!(company, goal, %{status: :paused, paused_at: now()})
+      stand_in_stops!()
+      {:ok, stale, _html} = live(conn, page_path(goal))
+      assert has_element?(stale, ~s([phx-click="resume_run"]))
+
+      Application.put_env(:cympho, :goal_run_activation_enabled?, false)
+      render_click(stale, "resume_run", %{"id" => run.id})
+      assert %GoalRun{status: :paused} = Repo.reload!(run)
+      refute has_element?(stale, ~s([phx-click="resume_run"]))
+      assert has_element?(stale, ".flash-msg.err", "turned off")
+      refute_receive {:plan_company, _}
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+      refute has_element?(view, ~s([phx-click="resume_run"]))
+      view |> element(~s(button[phx-click="stop_run"])) |> render_click()
+      assert %GoalRun{status: :ended, stop_reason: :owner_stopped} = Repo.reload!(run)
+    end
+
+    @tag :goal_activation_gate
+    test "a stopped report: no new run, ?start=1 keeps the report, End hands-off is the primary",
+         %{conn: conn, company: company, goal: goal} do
+      run =
+        goal_run!(company, goal, %{status: :ended, stop_reason: :spend_limit, ended_at: now()})
+
+      Application.put_env(:cympho, :goal_run_activation_enabled?, false)
+
+      for query <- ["", "?start=1"] do
+        {:ok, view, _html} = live(conn, page_path(goal) <> query)
+        doc = main_doc(view)
+
+        assert has_element?(view, ~s([data-run-state="report"]))
+        refute has_element?(view, ~s(a[href="/goals/#{goal.id}/run?start=1"]))
+        assert text(doc, ".next .paper .nt") == "Review the stopped run"
+        assert texts(doc, ".pw") == ["End hands-off"]
+        assert has_element?(view, ~s(.next .ink .pw[phx-click="end_hands_off"][data-confirm]))
+      end
+
+      {:ok, view, _html} = live(conn, page_path(goal) <> "?start=1")
+      result = view |> element(~s([phx-click="end_hands_off"])) |> render_click()
+      assert {:error, {:live_redirect, %{to: to}}} = result
+      assert to == "/goals/#{goal.id}"
+      assert %GoalRun{acknowledged_at: %DateTime{}} = Repo.reload!(run)
+    end
+
+    @tag :goal_activation_gate
+    test "a goal-met report: no Reopen, a stale Reopen leaves the goal, Close and Start next stay",
+         %{conn: conn, company: company, goal: goal} do
+      {:ok, goal} = Goals.update_goal(goal, %{status: "completed"})
+      run = goal_run!(company, goal, %{status: :ended, stop_reason: :goal_met, ended_at: now()})
+      {:ok, stale, _html} = live(conn, page_path(goal))
+      assert has_element?(stale, ~s([phx-click="reopen_goal"]))
+
+      Application.put_env(:cympho, :goal_run_activation_enabled?, false)
+      stale |> element(~s([phx-click="reopen_goal"])) |> render_click()
+      assert Repo.reload!(goal).status == "completed"
+      assert %GoalRun{acknowledged_at: nil} = Repo.reload!(run)
+      assert has_element?(stale, ~s([data-run-state="report"]))
+      refute has_element?(stale, ~s([phx-click="reopen_goal"]))
+
+      {:ok, view, _html} = live(conn, page_path(goal))
+
+      refute has_element?(view, ~s([phx-click="reopen_goal"]))
+      refute has_element?(view, ~s(a[href="/goals/#{goal.id}/run?start=1"]))
+      assert has_element?(view, ~s(.next .pf a[phx-click="close_report"]), "Close report")
+
+      result = view |> element(~s(button[phx-click="start_next_goal"])) |> render_click()
+      assert {:error, {:live_redirect, %{to: "/goals/new"}}} = result
+      assert %GoalRun{acknowledged_at: %DateTime{}} = Repo.reload!(run)
     end
   end
 

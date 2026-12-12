@@ -11,7 +11,26 @@ defmodule Cympho.RuntimeConfigurationTest do
     "CYMPHO_IMPORT_SPOOL_DIR" => "/var/lib/cympho/import-transfers"
   }
 
-  @profile_env ~w(CYMPHO_RESOURCE_PROFILE CYMPHO_MAX_CONCURRENT_AGENTS CYMPHO_MAX_LOCAL_AGENT_RUNS CYMPHO_LOCAL_AGENT_MEMORY_RESERVE_MB CYMPHO_FINCH_POOL_SIZE POOL_SIZE CYMPHO_UPLOADS_DIR CYMPHO_LOCAL_SANDBOX_TOOL_ROOTS)
+  @profile_env ~w(CYMPHO_RESOURCE_PROFILE CYMPHO_MAX_CONCURRENT_AGENTS CYMPHO_MAX_LOCAL_AGENT_RUNS CYMPHO_LOCAL_AGENT_MEMORY_RESERVE_MB CYMPHO_FINCH_POOL_SIZE POOL_SIZE CYMPHO_UPLOADS_DIR CYMPHO_LOCAL_SANDBOX_TOOL_ROOTS CYMPHO_GOAL_RUN_ACTIVATION_ENABLED)
+
+  @tag :goal_activation_gate
+  test "goal run activation defaults off and accepts only explicit opt-ins in every environment" do
+    key = "CYMPHO_GOAL_RUN_ACTIVATION_ENABLED"
+
+    for env <- [:prod, :dev, :test] do
+      assert read_runtime_config(%{}, env)[:cympho][:goal_run_activation_enabled?] == false
+
+      for value <- ["", "false", "0", "on", "True", "YES", "true "] do
+        config = read_runtime_config(%{key => value}, env)
+        assert config[:cympho][:goal_run_activation_enabled?] == false
+      end
+
+      for value <- ["1", "true", "TRUE", "yes"] do
+        config = read_runtime_config(%{key => value}, env)
+        assert config[:cympho][:goal_run_activation_enabled?] == true
+      end
+    end
+  end
 
   test "local sandbox tool roots accept only absolute entries and retain their order" do
     config =

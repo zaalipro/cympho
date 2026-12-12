@@ -592,6 +592,7 @@ APP_HOST=cympho.example.test
 PREVIEW_HOST=preview.cympho.example.test
 POOL_SIZE=5
 CYMPHO_RESOURCE_PROFILE=throughput
+CYMPHO_GOAL_RUN_ACTIVATION_ENABLED=false
 SECRET_KEY_BASE=secret-key
 LIVE_VIEW_SALT=live-salt
 CYMPHO_ENCRYPTION_KEY=encryption-key
@@ -622,6 +623,8 @@ fi
     fail "installer recovery failed to preserve POOL_SIZE=5"
 [ "$(grep -c '^CYMPHO_RESOURCE_PROFILE=throughput$' "$RECOVERED_LEGACY_ENV")" -eq 1 ] || \
     fail "installer recovery failed to preserve CYMPHO_RESOURCE_PROFILE"
+[ "$(grep -c '^CYMPHO_GOAL_RUN_ACTIVATION_ENABLED=false$' "$RECOVERED_LEGACY_ENV")" -eq 1 ] || \
+    fail "installer recovery failed to preserve CYMPHO_GOAL_RUN_ACTIVATION_ENABLED=false"
 [ "$(grep -c '^DATABASE_URL=' "$RECOVERED_LEGACY_ENV")" -eq 1 ] || \
     fail "installer recovery changed DATABASE_URL"
 

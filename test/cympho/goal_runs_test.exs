@@ -26,6 +26,7 @@ defmodule Cympho.GoalRunsTest do
   alias Cympho.Workspaces.Drivers.Fake
 
   setup do
+    enable_goal_run_activation!()
     mission_company!()
   end
 
@@ -33,6 +34,57 @@ defmodule Cympho.GoalRunsTest do
     setup do
       stand_in_stops!()
       :ok
+    end
+
+    @tag :goal_activation_gate
+    test "disabled activation refuses Start without acknowledging, lifting the CEO or planning",
+         %{company: company, goal: goal, user: user, ceo: ceo} do
+      old =
+        goal_run!(company, goal, %{
+          status: :ended,
+          stop_reason: :deadline,
+          ended_at: DateTime.add(now(), -30, :second)
+        })
+
+      pause!(ceo, "Provider circuit breaker paused this agent after rate limits.")
+      member = member!(company)
+      assert GoalRuns.start_blocker(goal, user) == nil
+      Application.put_env(:cympho, :goal_run_activation_enabled?, false)
+
+      assert GoalRuns.start_blocker(goal, member) == :forbidden
+      assert {:error, :forbidden} = GoalRuns.start(goal, member, valid_attrs())
+      assert {:error, :goal_runs_off} = GoalRuns.start(goal, user, valid_attrs())
+      assert GoalRuns.start_blocker(goal, user) == :goal_runs_off
+      assert [persisted] = Repo.all(from(r in GoalRun, where: r.company_id == ^company.id))
+      assert persisted.id == old.id
+      assert persisted.acknowledged_at == nil
+      assert Repo.reload!(ceo).status == :paused
+      refute_received {:plan_company, _}
+
+      for event <- ["goal_run_started", "goal_run_acknowledged"] do
+        assert {[], 0} = AuditTrail.list_company_events(company.id, event_type: event)
+      end
+    end
+
+    @tag :goal_activation_gate
+    test "Start fails closed when activation config is absent", %{goal: goal, user: user} do
+      Application.delete_env(:cympho, :goal_run_activation_enabled?)
+      assert GoalRuns.start_blocker(goal, user) == :goal_runs_off
+      assert {:error, :goal_runs_off} = GoalRuns.start(goal, user, valid_attrs())
+    end
+
+    @tag :goal_activation_gate
+    test "Start rechecks activation after acquiring the company lock", %{goal: goal, user: user} do
+      capture_repo_queries(
+        fn ->
+          assert {:error, :goal_runs_off} = GoalRuns.start(goal, user, valid_attrs())
+        end,
+        fn sql ->
+          if sql =~ ~s(FROM "companies") and sql =~ "FOR NO KEY UPDATE" do
+            Application.put_env(:cympho, :goal_run_activation_enabled?, false)
+          end
+        end
+      )
     end
 
     test "inserts a running run, acknowledges the goal's ended run, audits, broadcasts and kicks the planner",
@@ -1233,6 +1285,24 @@ defmodule Cympho.GoalRunsTest do
   end
 
   describe "pause, resume, stop" do
+    @tag :goal_activation_gate
+    test "disabled activation blocks Resume but permits Pause, Stop and acknowledgement",
+         %{company: company, goal: goal, user: user} do
+      Process.register(self(), Cympho.Orchestrator.BacklogPlanner)
+      run = goal_run!(company, goal)
+      Application.put_env(:cympho, :goal_run_activation_enabled?, false)
+
+      assert {:ok, paused} = GoalRuns.pause(run, user)
+      assert {:error, :forbidden} = GoalRuns.resume(paused, member!(company))
+      assert {:error, :goal_runs_off} = GoalRuns.resume(paused, user)
+      assert Repo.reload!(paused) == paused
+      assert {[], 0} = AuditTrail.list_company_events(company.id, event_type: "goal_run_resumed")
+      refute_received {:plan_company, _}
+
+      assert {:ok, %GoalRun{status: :ended} = ended} = GoalRuns.stop(paused, user)
+      assert {:ok, %GoalRun{acknowledged_at: %DateTime{}}} = GoalRuns.acknowledge(ended, user)
+    end
+
     test "pause/2 pauses a running run once and audits it",
          %{company: company, goal: goal, user: user} do
       run = goal_run!(company, goal)
@@ -8408,6 +8478,7 @@ defmodule Cympho.GoalRunsStartDeletionLockTest do
       end)
     end)
 
+    enable_goal_run_activation!()
     stand_in_stops!()
 
     Sandbox.unboxed_run(Repo, fn ->

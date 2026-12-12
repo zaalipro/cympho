@@ -1540,6 +1540,7 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
   alias Cympho.Repo
 
   setup do
+    enable_goal_run_activation!()
     ctx = mission_company!()
 
     ctx
@@ -2374,6 +2375,29 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
 
       assert GoalRuns.latest_run(ctx.goal.id).status == :running
       assert_push_event(view, "toast", %{message: "Run resumed.", type: "success"})
+    end
+
+    @tag :goal_activation_gate
+    test "switched off: no Resume run, a stale Resume changes nothing, Stop run works", ctx do
+      paused_at = DateTime.utc_now() |> DateTime.truncate(:second)
+      run = goal_run!(ctx.company, ctx.goal, %{status: :paused, paused_at: paused_at})
+      {:ok, stale, _html} = live(ctx.conn, "/")
+      assert texts(main_doc(stale), "#hands-off .hof-acts .pl") == ["Resume run", "Stop run"]
+
+      Application.put_env(:cympho, :goal_run_activation_enabled?, false)
+      render_click(stale, "resume_run", %{"id" => run.id})
+      assert Repo.reload!(run).status == :paused
+      assert texts(main_doc(stale), "#hands-off .hof-acts .pl") == ["Stop run"]
+
+      assert_push_event(stale, "toast", %{
+        message: "Hands-off runs are turned off on this server.",
+        type: "error"
+      })
+
+      {:ok, view, _html} = live(ctx.conn, "/")
+      assert texts(main_doc(view), "#hands-off .hof-acts .pl") == ["Stop run"]
+      view |> element("#hands-off button.pl.warn", "Stop run") |> render_click()
+      assert %{status: :ended, stop_reason: :owner_stopped} = Repo.reload!(run)
     end
 
     test "Stop run ends the run; the band goes and the run is the Next step", ctx do

@@ -15,6 +15,20 @@ defmodule Cympho.GoalRunsFixtures do
   alias Cympho.Repo
   alias Cympho.Users
 
+  def enable_goal_run_activation! do
+    key = :goal_run_activation_enabled?
+    previous = Application.fetch_env(:cympho, key)
+
+    ExUnit.Callbacks.on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:cympho, key, value)
+        :error -> Application.delete_env(:cympho, key)
+      end
+    end)
+
+    Application.put_env(:cympho, key, true)
+  end
+
   @doc """
   An owner (board member) and an autonomous software company with an active
   mission goal. Seats = `engineer_count` + 3 (CTO, Product Lead, Design Lead).

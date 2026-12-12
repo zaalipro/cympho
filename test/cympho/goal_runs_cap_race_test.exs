@@ -157,6 +157,7 @@ defmodule Cympho.GoalRunsCapRaceTest do
 
   test "hire holds the company lock on an uncapped company while concurrent Start waits and sees the new seat count",
        %{company: company, ceo: ceo, goal: goal, user: user} do
+    enable_goal_run_activation!()
     stand_in_stops!()
     parent = self()
 
@@ -220,6 +221,7 @@ defmodule Cympho.GoalRunsCapRaceTest do
 
   test "Start holds the company lock on an uncapped company while concurrent hire waits and is refused at the new cap",
        %{company: company, ceo: ceo, goal: goal, user: user} do
+    enable_goal_run_activation!()
     stand_in_stops!()
     parent = self()
 

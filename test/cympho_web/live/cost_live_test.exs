@@ -441,6 +441,40 @@ defmodule CymphoWeb.CostLiveTest do
       assert length(Floki.find(main, ".pw")) == 1
     end
 
+    test "Resume agents works only for the company that rendered it", %{nw: nw} do
+      [a, b] = for _ <- 1..2, do: spend_company!(nw.user, "300.00", "paused")
+      conn = session_conn(nw.user, a)
+      {:ok, view, _html} = live(conn, "/costs")
+
+      fields =
+        for input <- Floki.find(main_doc(view), "form#limit-resume input[type=hidden]"),
+            into: %{},
+            do: {hd(Floki.attribute(input, "name")), hd(Floki.attribute(input, "value"))}
+
+      state = fn ->
+        Enum.map([a, b], fn company ->
+          company = Repo.reload!(company)
+          {_, audits} = Cympho.AuditTrail.list_company_events(company.id)
+          {company.status, Cympho.Companies.runtime_mode(company), audits}
+        end)
+      end
+
+      switched = get(conn, "/switch-company/#{b.id}")
+      assert Plug.Conn.get_session(switched, :company_id) == b.id
+      assert [{"paused", :standard, _}, {"paused", :standard, _} = b_before] = before = state.()
+
+      refused = post(switched, "/runtime-control/resume", fields)
+      assert state.() == before
+      assert redirected_to(refused) == "/companies"
+
+      accepted = post(conn, "/runtime-control/resume", fields)
+      assert redirected_to(accepted) == "/costs"
+      assert [{"active", :standard, _}, ^b_before] = state.()
+
+      assert {[_], 1} =
+               Cympho.AuditTrail.list_company_events(a.id, event_type: "company_runtime_resumed")
+    end
+
     test "without a limit the Next step opens Spending limit", %{conn: conn, nw: nw} do
       Repo.update_all(BudgetPolicy, set: [is_active: false])
       {:ok, view, _html} = live(conn, "/costs")
