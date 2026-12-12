@@ -359,6 +359,66 @@ defmodule CymphoWeb.GoalLiveTest do
   end
 
   describe "Goals show: hands-off" do
+    setup do
+      enable_goal_run_activation!()
+      :ok
+    end
+
+    @tag :goal_activation_gate
+    test "switched off: no Run hands-off, existing runs keep their control room link", %{
+      conn: conn,
+      current_company: company
+    } do
+      Application.put_env(:cympho, :goal_run_activation_enabled?, false)
+      {:ok, goal} = Goals.create_goal(%{title: "Off mission", company_id: company.id})
+      run_link = ".head .chips a.pl[href='/goals/#{goal.id}/run']"
+
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+      assert texts(main_doc(view), run_link) == []
+
+      run = goal_run!(company, goal)
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+      assert texts(main_doc(view), run_link) == ["Open the control room"]
+
+      ended_at = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      run
+      |> Ecto.Changeset.change(status: :ended, stop_reason: :owner_stopped, ended_at: ended_at)
+      |> Repo.update!()
+
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+      assert texts(main_doc(view), run_link) == ["Open the control room"]
+    end
+
+    @tag :goal_activation_gate
+    test "switched off: a newer acknowledged foreign run cannot hide the local unread report", %{
+      conn: conn,
+      current_company: company
+    } do
+      Application.put_env(:cympho, :goal_run_activation_enabled?, false)
+      {:ok, goal} = Goals.create_goal(%{title: "Local report", company_id: company.id})
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      goal_run!(company, goal, %{
+        status: :ended,
+        stop_reason: :owner_stopped,
+        started_at: DateTime.add(now, -300, :second),
+        ended_at: DateTime.add(now, -240, :second)
+      })
+
+      goal_run!(create_foreign_company(), goal, %{
+        status: :ended,
+        stop_reason: :owner_stopped,
+        started_at: DateTime.add(now, -60, :second),
+        ended_at: now,
+        acknowledged_at: now
+      })
+
+      {:ok, view, _html} = live(conn, "/goals/#{goal.id}")
+      run_link = ".head .chips a.pl[href='/goals/#{goal.id}/run']"
+      assert texts(main_doc(view), run_link) == ["Open the control room"]
+    end
+
     test "an active mission with no open run offers Run hands-off", %{
       conn: conn,
       current_company: company
@@ -380,8 +440,8 @@ defmodule CymphoWeb.GoalLiveTest do
 
       # Start this goal's run after the goal read, before the company read on a single patch.
       with_mock Cympho.GoalRuns, [:passthrough],
-        latest_run: fn id ->
-          latest = :meck.passthrough([id])
+        latest_run: fn id, opts ->
+          latest = :meck.passthrough([id, opts])
           if id == goal.id and is_nil(latest), do: goal_run!(company, goal)
           latest
         end do

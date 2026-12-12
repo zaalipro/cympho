@@ -349,7 +349,14 @@ defmodule CymphoWeb.NextStep do
   ## ── An ended hands-off run (spec 8.4, 8.5) ────────────────────
 
   @doc "The verb-first Next step title for a run's stop reason (spec 8.4)."
-  def run_title(reason), do: Map.fetch!(@run_titles, reason)
+  def run_title(reason) do
+    if reason in [:spend_limit, :run_limit, :deadline] and
+         not Cympho.GoalRuns.activation_enabled?() do
+      "Review the stopped run"
+    else
+      Map.fetch!(@run_titles, reason)
+    end
+  end
 
   attr :run, :map, required: true, doc: "ended %GoalRun{} with its same-company goal preloaded"
   attr :spent, :any, required: true, doc: "Decimal: the goal's spend since the run started"

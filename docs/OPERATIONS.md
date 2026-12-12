@@ -17,6 +17,8 @@ The company menu controls runtime work for the **selected company**, not every t
 
 **Production is not review mode by default.** The dispatcher defaults to enabled, and production starts background services unless application configuration explicitly disables them. `CYMPHO_ORCHESTRATOR_ENABLED` and the development background-service opt-ins are read by `config/dev.exs`, not by production runtime configuration. Setting the development flag to `0` in a production environment file does not establish a dispatch-disabled review environment. Starting or restarting the production service can resume work immediately.
 
+**Keep goal activation off for now.** Retries and task deletion can undermine run and spend limits. `CYMPHO_GOAL_RUN_ACTIVATION_ENABLED` is read at boot and defaults to off in every environment. Only `1`, `true`, `TRUE`, or `yes` enable it. Off blocks only goal Start and Resume. It does not stop active runs, hold queues, or prevent ordinary dispatch when a report is acknowledged.
+
 ### 1.1 Issue-Level Pause
 Operators can freeze an individual runaway issue without pausing the whole agent or company:
 - Choose **Pause agents** on the issue detail page (`/issues/:id`); **Resume agents** clears the pause.

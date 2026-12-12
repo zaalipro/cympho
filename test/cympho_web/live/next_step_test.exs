@@ -1,5 +1,5 @@
 defmodule CymphoWeb.NextStepTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   import Phoenix.Component, only: [sigil_H: 2]
   import Phoenix.LiveViewTest
@@ -104,6 +104,25 @@ defmodule CymphoWeb.NextStepTest do
   end
 
   describe "an ended hands-off run" do
+    setup do
+      Cympho.GoalRunsFixtures.enable_goal_run_activation!()
+      :ok
+    end
+
+    @tag :goal_activation_gate
+    test "when activation is off, limit pairs and rows ask for review instead of changing limits" do
+      Application.put_env(:cympho, :goal_run_activation_enabled?, false)
+
+      for reason <- [:spend_limit, :run_limit, :deadline] do
+        item = run_item(reason)
+        pair = doc(render_component(&NextStep.pair/1, %{item: item}))
+        row = doc(render_component(&NextStep.row/1, %{item: item, n: 1, from: "/"}))
+
+        assert text(pair, ".paper .nt") == "Review the stopped run"
+        assert text(row, ".rt") == "Review the stopped run"
+      end
+    end
+
     test "run_title/1 names a verb-first next step for each of the ten stop reasons" do
       assert Map.new(GoalRun.stop_reasons(), &{&1, NextStep.run_title(&1)}) == %{
                goal_met: "Review the finished goal",

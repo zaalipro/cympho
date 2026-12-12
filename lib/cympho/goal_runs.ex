@@ -61,9 +61,15 @@ defmodule Cympho.GoalRuns do
 
   # ── Lifecycle ──
 
+  @doc "Whether starting or resuming goal runs is enabled. Defaults to false."
+  @spec activation_enabled?() :: boolean()
+  def activation_enabled? do
+    Application.get_env(:cympho, :goal_run_activation_enabled?, false) === true
+  end
+
   @doc """
   The first reason a run of `goal` cannot be started by `user`, or nil, in
-  spec 5.1 order: `:not_active_mission`, `:forbidden`, `:company_paused`,
+  order: `:not_active_mission`, `:forbidden`, `:goal_runs_off`, `:company_paused`,
   `{:run_open, run}` (any open run of the company, goal preloaded),
   `:agents_off` (Watchdog or planner not running, Dispatcher disabled, or
   heartbeats not delegating to it), `:no_ceo` (via `ceo/1`),
@@ -97,6 +103,7 @@ defmodule Cympho.GoalRuns do
   `"spend_limit_usd"`, `"stop_on"` (a `DateTime`, a `Date` or `"YYYY-MM-DD"`,
   which means that day at the start's UTC time of day) and `"max_runs"`.
 
+  Returns `{:error, :goal_runs_off}` for an authorized active mission when activation is off.
   Checks pre-CEO blockers, then limit fields and headroom (`action: :insert`)
   using a preflight clock, then CEO eligibility (`ceo/1`). Under the `Company`
   `FOR NO KEY UPDATE` lock (`Company -> GoalRun -> Agent` order), rechecks mutable
@@ -141,11 +148,15 @@ defmodule Cympho.GoalRuns do
     end
   end
 
-  @doc "Resumes a paused run, restarts the stall clock and asks the planner to plan."
+  @doc """
+  Resumes a paused run, restarts the stall clock and asks the planner to plan.
+  Returns `{:error, :goal_runs_off}` after authorization if activation is off.
+  """
   def resume(%GoalRun{} = run, user) do
     now = utc_now()
 
     with :ok <- authorize(user, run.company_id),
+         true <- activation_enabled?() || {:error, :goal_runs_off},
          {:ok, resumed} <-
            write_status(
              run.id,
@@ -1434,6 +1445,7 @@ defmodule Cympho.GoalRuns do
     [
       fn -> if active_mission?(goal), do: nil, else: :not_active_mission end,
       fn -> if manager?(user, goal.company_id), do: nil, else: :forbidden end,
+      fn -> if activation_enabled?(), do: nil, else: :goal_runs_off end,
       fn ->
         case company_active?(goal.company_id) do
           nil -> :not_active_mission
@@ -1576,6 +1588,7 @@ defmodule Cympho.GoalRuns do
     cond do
       not active_mission?(goal) -> Repo.rollback(:not_active_mission)
       not manager?(user, company.id) -> Repo.rollback(:forbidden)
+      not activation_enabled?() -> Repo.rollback(:goal_runs_off)
       not Companies.active?(company) -> Repo.rollback(:company_paused)
       open = open_run_blocker(company.id) -> Repo.rollback(open)
       not stops_running?() -> Repo.rollback(:agents_off)

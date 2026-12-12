@@ -145,6 +145,10 @@ bind_ip =
 
 config :cympho, env: config_env()
 
+config :cympho,
+       :goal_run_activation_enabled?,
+       System.get_env("CYMPHO_GOAL_RUN_ACTIVATION_ENABLED") in ["1", "true", "TRUE", "yes"]
+
 if config_env() == :prod do
   bootstrap_secret =
     case System.get_env("CYMPHO_BOOTSTRAP_SECRET") do

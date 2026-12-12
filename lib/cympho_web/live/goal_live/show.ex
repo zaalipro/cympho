@@ -139,16 +139,16 @@ defmodule CymphoWeb.GoalLive.Show do
 
   # Spec 8.1: "Open the control room" while this goal's newest run is open or
   # its report is unread; "Run hands-off" on an active mission when the
-  # company has no open run; else no pill. Both open /goals/:id/run, which
-  # picks its own state.
+  # company has no open run and activation is on; else no pill. Both open
+  # /goals/:id/run, which picks its own state.
   defp run_pill(goal) do
-    case GoalRuns.latest_run(goal.id) do
+    case GoalRuns.latest_run(goal.id, company_id: goal.company_id) do
       %{acknowledged_at: nil} ->
         "Open the control room"
 
       _ when goal.goal_type == :mission and goal.status == "active" ->
         case GoalRuns.active_run(goal.company_id) do
-          nil -> "Run hands-off"
+          nil -> if GoalRuns.activation_enabled?(), do: "Run hands-off"
           %{goal_id: goal_id} when goal_id == goal.id -> "Open the control room"
           _ -> nil
         end

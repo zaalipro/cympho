@@ -479,7 +479,8 @@ defmodule CymphoWeb.DashboardLive.Index do
         spent: usage.spent,
         percent: percent,
         state: hands_off_state(run, socket.assigns.company, now),
-        late: hands_off_late(run, now)
+        late: hands_off_late(run, now),
+        activation?: GoalRuns.activation_enabled?()
       }
     else
       _ -> nil
@@ -573,6 +574,15 @@ defmodule CymphoWeb.DashboardLive.Index do
     else
       {:error, :forbidden} ->
         deny_runtime_control(socket)
+
+      {:error, :goal_runs_off} ->
+        {:noreply,
+         socket
+         |> assign_home()
+         |> push_event("toast", %{
+           message: "Hands-off runs are turned off on this server.",
+           type: "error"
+         })}
 
       _ ->
         {:noreply,
@@ -1038,7 +1048,11 @@ defmodule CymphoWeb.DashboardLive.Index do
           <.pill :if={@ho.run.status == :running} phx-click="pause_run" phx-value-id={@ho.run.id}>
             <.r3_icon name="i-pause" />Pause run
           </.pill>
-          <.pill :if={@ho.run.status == :paused} phx-click="resume_run" phx-value-id={@ho.run.id}>
+          <.pill
+            :if={@ho.run.status == :paused and @ho.activation?}
+            phx-click="resume_run"
+            phx-value-id={@ho.run.id}
+          >
             Resume run
           </.pill>
           <button

@@ -9,9 +9,11 @@ defmodule CymphoWeb.GoalLive.Run do
   room consumes `?start=1` and keeps the return origin.
 
   On `?start=1`, an unacknowledged end prefills the sheet; it cannot be closed
-  there. Task 8.5 checks the shown, unacknowledged report and its id: Close
-  report and Start next goal are for goal met, End hands-off for a stop. A
-  mismatch reloads without writing.
+  there. With hands-off runs turned off, `?start=1` does not move an
+  unread report into the sheet, and the report offers no Start a new run or
+  Reopen (Start next goal stays). Task 8.5 checks the shown, unacknowledged
+  report and its id: Close report and Start next goal are for goal met, End
+  hands-off for a stop. A mismatch reloads without writing.
   """
   use CymphoWeb, :live_view
 
@@ -29,6 +31,7 @@ defmodule CymphoWeb.GoalLive.Run do
   # Seat marks drawn at most; a bigger number is still accepted.
   @max_seat_marks 50
   @forbidden "Only owners, admins, or board members can control runtime."
+  @goal_runs_off "Hands-off runs are turned off on this server."
   @list_rows 10
   # Left open (contract A.1): goal work not blocked and not closed.
   @left_open_statuses [:backlog, :todo, :in_progress, :in_review]
@@ -182,6 +185,7 @@ defmodule CymphoWeb.GoalLive.Run do
            GoalRuns.latest_run(goal.id, company_id: goal.company_id),
          true <- Cympho.CompanyRBAC.manager?(user.id, company.id),
          :mission <- goal.goal_type,
+         true <- GoalRuns.activation_enabled?() || :goal_runs_off,
          {:ok, goal} <- Goals.update_goal(goal, %{status: "active"}) do
       {:noreply, push_patch(socket, to: run_path(goal, socket.assigns.from, true))}
     else
@@ -194,6 +198,9 @@ defmodule CymphoWeb.GoalLive.Run do
 
       {:error, %Ecto.Changeset{}} ->
         {:noreply, put_flash(socket, :error, "The goal could not be reopened.")}
+
+      :goal_runs_off ->
+        {:noreply, socket |> put_flash(:error, @goal_runs_off) |> load()}
 
       _stale ->
         {:noreply, load(socket)}
@@ -239,7 +246,7 @@ defmodule CymphoWeb.GoalLive.Run do
             preload: [:goal, :started_by_user]
           )
 
-        state = page_state(run, socket.assigns.start?)
+        state = page_state(run, socket.assigns.start? and GoalRuns.activation_enabled?())
 
         # A refusal belongs to the state it was given in: it does not follow the page into another.
         socket =
@@ -346,7 +353,8 @@ defmodule CymphoWeb.GoalLive.Run do
           |> Enum.sort_by(&(&1.status != :blocked)),
         work_meta: work_meta(run, GoalRuns.task_counts(goal.id)),
         held_count:
-          Cympho.OwnerAttention.held_by_run_count(goal.company_id, socket.assigns.current_user)
+          Cympho.OwnerAttention.held_by_run_count(goal.company_id, socket.assigns.current_user),
+        activation?: GoalRuns.activation_enabled?()
       }
     )
   end
@@ -374,7 +382,8 @@ defmodule CymphoWeb.GoalLive.Run do
         left_open: if(goal_met?, do: [], else: goal_work(goal, @left_open_statuses)),
         left_open_count: counts.backlog + counts.todo + counts.in_progress + counts.in_review,
         dropped: goal_work(goal, [:blocked]),
-        dropped_count: counts.blocked
+        dropped_count: counts.blocked,
+        activation?: GoalRuns.activation_enabled?()
       }
     )
   end
@@ -635,6 +644,7 @@ defmodule CymphoWeb.GoalLive.Run do
 
     case action.(run, socket.assigns.current_user) do
       {:error, :forbidden} -> socket |> put_flash(:error, @forbidden) |> load()
+      {:error, :goal_runs_off} -> socket |> put_flash(:error, @goal_runs_off) |> load()
       _result -> load(socket)
     end
   end
@@ -978,8 +988,13 @@ defmodule CymphoWeb.GoalLive.Run do
     end
   end
 
-  defp stopped_rows(open) do
-    [{:done, "A new run starts from these numbers and counts from zero."}] ++
+  defp stopped_rows(open, activation?) do
+    restart =
+      if activation?,
+        do: [{:done, "A new run starts from these numbers and counts from zero."}],
+        else: []
+
+    restart ++
       open_row(open) ++
       [
         {:idle,
@@ -1053,7 +1068,11 @@ defmodule CymphoWeb.GoalLive.Run do
           <.pill :if={@run.status == :running} phx-click="pause_run" phx-value-id={@run.id}>
             <.r3_icon name="i-pause" />Pause run
           </.pill>
-          <.pill :if={@run.status == :paused} phx-click="resume_run" phx-value-id={@run.id}>
+          <.pill
+            :if={@run.status == :paused and @view.activation?}
+            phx-click="resume_run"
+            phx-value-id={@run.id}
+          >
             Resume run
           </.pill>
           <button
@@ -1240,6 +1259,8 @@ defmodule CymphoWeb.GoalLive.Run do
       <% {:ceo_paused, ceo} -> %>
         <.ink_note>{ceo.name} is paused. Resume the CEO first.</.ink_note>
         <.text_link navigate={~p"/agents/#{ceo.id}"}>Open {ceo.name}</.text_link>
+      <% :goal_runs_off -> %>
+        <.ink_note>Hands-off runs are turned off on this server.</.ink_note>
       <% :no_ceo -> %>
         <.ink_note>This company has no active CEO. Hire or approve one first.</.ink_note>
       <% :forbidden -> %>
@@ -1504,7 +1525,7 @@ defmodule CymphoWeb.GoalLive.Run do
       <.consequences rows={goal_met_rows(@view)} />
       <.report_note />
       <.ink_foot verb="start">
-        <:secondary>
+        <:secondary :if={@view.activation?}>
           <.ghost_pill :if={@view.reopen?} phx-click="reopen_goal" phx-value-id={@run.id}>
             Reopen goal
           </.ghost_pill>
@@ -1523,15 +1544,29 @@ defmodule CymphoWeb.GoalLive.Run do
   defp report_resolution(assigns) do
     ~H"""
     <.ink_card heading="What happens next" heading_id="ns-i">
-      <.consequences rows={stopped_rows(@view.counts.open)} />
+      <.consequences rows={stopped_rows(@view.counts.open, @view.activation?)} />
       <.report_note />
-      <.ink_foot verb="start">
-        <:secondary>
+      <.ink_foot verb={if @view.activation?, do: "start"}>
+        <:secondary :if={@view.activation?}>
           <.ghost_pill phx-click="end_hands_off" phx-value-id={@run.id}>End hands-off</.ghost_pill>
         </:secondary>
         <:primary>
-          <.primary_pill :if={!@view.reopen?} patch={@view.start_path}>Start a new run</.primary_pill>
-          <.primary_pill :if={@view.reopen?} phx-click="reopen_goal" phx-value-id={@run.id}>
+          <.primary_pill
+            :if={!@view.activation?}
+            phx-click="end_hands_off"
+            phx-value-id={@run.id}
+            data-confirm="End hands-off? Ordinary task dispatch may resume for this goal's open tasks."
+          >
+            End hands-off
+          </.primary_pill>
+          <.primary_pill :if={@view.activation? and !@view.reopen?} patch={@view.start_path}>
+            Start a new run
+          </.primary_pill>
+          <.primary_pill
+            :if={@view.activation? and @view.reopen?}
+            phx-click="reopen_goal"
+            phx-value-id={@run.id}
+          >
             Reopen goal and start a new run
           </.primary_pill>
         </:primary>
