@@ -490,6 +490,7 @@ defmodule CymphoWeb.CostLive.Index do
   attr :can_change, :boolean, required: true
   attr :paused, :boolean, required: true
   attr :runtime_controls, :boolean, required: true
+  attr :company_id, :string, required: true
   attr :input, :string, default: nil
   attr :error, :string, default: nil, doc: "the amount's error, tied to the field"
 
@@ -634,6 +635,7 @@ defmodule CymphoWeb.CostLive.Index do
     <%!-- The existing runtime control (CSRF, role check, audit): "Resume agents" submits it. --%>
     <form :if={@resume?} id="limit-resume" method="post" action="/runtime-control/resume" hidden>
       <input type="hidden" name="_csrf_token" value={Plug.CSRFProtection.get_csrf_token()} />
+      <input type="hidden" name="company_id" value={@company_id} />
       <input type="hidden" name="return_to" value="/costs" />
     </form>
     """

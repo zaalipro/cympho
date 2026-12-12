@@ -65,6 +65,7 @@ defmodule CymphoWeb.Components.CompanyRail do
         label="Low power"
         detail="Only High and Critical tasks run."
         current_path={@current_path}
+        company_id={@company.id}
         confirm="Switch to low power? Only urgent work keeps running."
       />
       <.runtime_button
@@ -72,6 +73,7 @@ defmodule CymphoWeb.Components.CompanyRail do
         action={~p"/runtime-control/resume"}
         label="Full power"
         current_path={@current_path}
+        company_id={@company.id}
       />
       <.runtime_button
         :if={!company_paused?(@company)}
@@ -79,6 +81,7 @@ defmodule CymphoWeb.Components.CompanyRail do
         label="Pause company"
         detail="Queued work is saved for later."
         current_path={@current_path}
+        company_id={@company.id}
         confirm="Pause your agents? Queued work is saved for later."
       />
       <.runtime_button
@@ -87,12 +90,14 @@ defmodule CymphoWeb.Components.CompanyRail do
         label="Resume agents"
         detail="Agents start picking up work again."
         current_path={@current_path}
+        company_id={@company.id}
       />
       <.runtime_button
         action={~p"/runtime-control/stop"}
         label="Stop company"
         detail="Agents stop and the queue is cleared."
         current_path={@current_path}
+        company_id={@company.id}
         confirm="Stop your agents and clear the queue? An open hands-off run ends too."
       />
     </div>
@@ -100,6 +105,7 @@ defmodule CymphoWeb.Components.CompanyRail do
   end
 
   attr :action, :string, required: true
+  attr :company_id, :string, required: true
   attr :label, :string, required: true
   attr :detail, :string, default: nil
   attr :current_path, :string, required: true
@@ -109,6 +115,7 @@ defmodule CymphoWeb.Components.CompanyRail do
     ~H"""
     <form method="post" action={@action}>
       <input type="hidden" name="_csrf_token" value={Plug.CSRFProtection.get_csrf_token()} />
+      <input type="hidden" name="company_id" value={@company_id} />
       <input type="hidden" name="return_to" value={@current_path} />
       <button type="submit" data-confirm={@confirm}>
         {@label}<small :if={@detail}>{@detail}</small>

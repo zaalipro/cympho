@@ -52,8 +52,8 @@ defmodule CymphoWeb.RuntimeControlController do
 
       {:error, :no_company} ->
         conn
-        |> put_flash(:error, "Choose a company before controlling runtime.")
-        |> redirect(to: return_to(params))
+        |> put_flash(:error, "Nothing changed. Reload and check the selected company.")
+        |> redirect(to: ~p"/companies")
 
       {:error, _reason} ->
         conn
@@ -63,23 +63,21 @@ defmodule CymphoWeb.RuntimeControlController do
   end
 
   defp current_company(conn) do
-    user = conn.assigns[:current_user]
+    user = conn.assigns.current_user
+    assigned_id = conn.assigns.current_company.id
 
     company_id =
-      case conn.assigns[:current_company] do
-        %{id: id} when is_binary(id) -> id
-        _ -> get_session(conn, :company_id)
+      cond do
+        get_session(conn, :company_id) == assigned_id -> assigned_id
+        Enum.any?(conn.assigns.user_companies, &(&1.id == user.company_id)) -> user.company_id
+        true -> assigned_id
       end
 
-    cond do
-      is_nil(user) or not is_binary(company_id) ->
-        {:error, :no_company}
-
-      not Companies.has_access?(user.id, company_id) ->
-        {:error, :no_company}
-
-      true ->
-        {:ok, Companies.get_company!(company_id)}
+    with %{"company_id" => ^company_id} <- conn.body_params,
+         true <- Companies.has_access?(user.id, company_id) do
+      {:ok, Companies.get_company!(company_id)}
+    else
+      _ -> {:error, :no_company}
     end
   end
 

@@ -8,6 +8,8 @@ This guide covers production deployment, systemd service management, database mi
 
 The company menu controls runtime work for the **selected company**, not every tenant on the server. These browser POST actions require a signed-in company owner or admin, or a board member with a writable company role; viewers remain read-only. They require CSRF protection and are not agent REST endpoints.
 
+Include the selected company's `company_id` in the POST body. A missing or mismatched ID changes nothing and sends you to Companies with a reload notice. If you have no memberships left, you go to `/onboarding` instead. Reload older forms and any form opened before switching companies.
+
 | Company menu control | Trigger | Behavior |
 |---|---|---|
 | **Full power** / **Resume agents** | `POST /runtime-control/resume` | Makes the company active and clears Low power. Eligible work at all priorities can dispatch, subject to runtime, budget, and capacity checks. |
@@ -289,7 +291,7 @@ For portable, database-independent tenant backups, export individual company pac
 ## 9. Incident Response Playbook
 
 When an operational anomaly or runaway agent is detected:
-1. **Stop the company runtime**: In the selected company's menu choose **Stop company** (or issue the authenticated `POST /runtime-control/stop`). This cancels queued wakes as well as active work; use **Pause company** when queued wakes should remain.
+1. **Stop the company runtime**: In the selected company's menu choose **Stop company** (or issue the authenticated `POST /runtime-control/stop` with the selected company's `company_id` in the body; a stale or missing ID stops nothing, so reload and check the company). This cancels queued wakes as well as active work; use **Pause company** when queued wakes should remain.
 2. **Inspect run state**: Review the issue's runtime ledger and the **Step log** at `/tool-call-traces`. The trace page is not a universal event recorder: it displays persisted MCP tool calls and tool-use messages that the runner successfully extracts from a provider response; ordinary adapter output, prompts, and provider events without those shapes do not automatically become traces.
 3. **Inspect BEAM metrics**: Open `/beam` with the separately configured instance-operator Basic Auth credentials. The route is 404 when `CYMPHO_DASHBOARD_USER` and `CYMPHO_DASHBOARD_PASSWORD` are not both configured; it is not a company-role screen. Use it for process mailboxes, ETS, memory, sockets, request logging, and configured telemetry metrics.
 4. **Revoke credentials**: Revoke or rotate leaked provider credentials at their issuer, then update the stored values in **Settings → Keys and secrets** (`/settings/secrets`). Changing a stored secret is not provider-side revocation.
