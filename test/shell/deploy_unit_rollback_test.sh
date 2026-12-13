@@ -427,23 +427,37 @@ _sudo() {
       case "$2" in
         stop)
           printf 'stop identity %s\n' "$(cat "$ACT/current/identity")" >>"$ACT_LOG"
-          [ -n "${ACT_STOP_STAYS:-}" ] || : >"$ACT/stopped"
+          [ -n "${ACT_STOP_STAYS:-}" ] || printf '%s\n' "${ACT_STOP_STATE-inactive}" >"$ACT/stopped"
           [ -z "${ACT_STOP_SWAP:-}" ] || ln -sfn "$ACT/other" "$ACT/current" ;;
         start|restart)
           printf '%s identity %s\n' "$2" "$(cat "$ACT/current/identity")" >>"$ACT_LOG"
           rm -f "$ACT/stopped" ;;
-        is-active) if [ -e "$ACT/stopped" ]; then echo inactive; return 3; else echo active; fi ;;
+        is-active) if [ -e "$ACT/stopped" ]; then cat "$ACT/stopped"; return 3; else echo active; fi ;;
+        show) [ "$3 $4 $6" = "cympho -p --value" ] || return 97
+          [ "${ACT_SHOW_FAIL:-}" != "$5" ] || return 1
+          eval "printf '%s\n' \"\${ACT_SHOW_$5-\$(_act_show_default $5)}\""
+          [ "${ACT_SHOW_RC:-}" != "$5" ] ;;
+        list-jobs) [ "$3 $4" = "--no-legend cympho.service" ] || return 97
+          printf '%s' "${ACT_JOBS:-}"; return "${ACT_JOBS_RC:-0}" ;;
         *) return 98 ;;
       esac ;;
+    test) set -- "${@//\/sys\/fs\/cgroup/$ACT/cgroup}"; "$@" ;;
+    grep) set -- "${@//\/sys\/fs\/cgroup/$ACT/cgroup}"; "$@" || return; return "${ACT_GREP_RC:-0}" ;;
+    find) set -- "${@//\/sys\/fs\/cgroup/$ACT/cgroup}"; local out; out="$("$@")" || return
+      case "$2" in "$ACT/cgroup/"*) [ -z "${ACT_FIND_OUT+x}" ] || out="$ACT_FIND_OUT"
+        [ -z "$out" ] || printf '%s\n' "${out//"$ACT"\/cgroup//sys/fs/cgroup}"; return "${ACT_FIND_RC:-0}" ;; esac
+      [ -z "$out" ] || printf '%s\n' "$out" ;;
     mv) shift 2; [ "$1" = -- ] && shift
       if mv --version >/dev/null 2>&1; then command mv -fT -- "$@"; else command mv -fh -- "$@"; fi ;;
     sync) [ -z "${ACT_SYNC_SWAP:-}" ] || ln -sfn "$ACT/other" "$ACT/current" ;;
     *) "$@" ;;
   esac
 }
+_act_show_default() { case "$1" in ActiveState|SubState) echo failed ;; Result) echo exit-code ;; *) echo 0 ;; esac; }
 FAKE
 act_setup() {
-  rm -rf -- "$ACT" && mkdir -p "$ACT"/{old,new,other,snapshot,uploads/sub,claude-home/.ssh,claude-home/.config/git}
+  rm -rf -- "$ACT" && mkdir -p "$ACT"/{old,new,other,snapshot,uploads/sub,claude-home/.ssh,claude-home/.config/git,cgroup/system.slice}
+  : >"$ACT/cgroup/system.slice/cgroup.controllers"
   echo previous >"$ACT/old/identity"; echo new >"$ACT/new/identity"; echo other >"$ACT/other/identity"
   ln -s "$ACT/old" "$ACT/current"
   echo enabled >"$ACT/snapshot/main-unit.enabled"; echo active >"$ACT/snapshot/main-unit.active"
@@ -477,6 +491,46 @@ sync_line="$(grep -nx "sync -d $ACT/snapshot" "$ACT_LOG" | head -1 | cut -d: -f1
 stop_line="$(grep -nx 'systemctl stop cympho' "$ACT_LOG" | head -1 | cut -d: -f1)"
 [ -n "$sync_line" ] && [ -n "$stop_line" ] && [ "$sync_line" -lt "$stop_line" ] ||
   { echo "not ok - the reconcile marker must be synced before the stop" >&2; exit 1; }
+
+# A successful stop whose old ExecStop exited nonzero leaves the unit failed;
+# the switch proceeds only when systemd shows it fully quiescent.
+act_stop_case() {
+  local expect="$1" label="$2" prep="$3"; shift 3
+  act_setup; eval "$prep"
+  if (export ACT_STOP_STATE=failed "$@"; act_run) >"$TMP_DIR/act.out" 2>&1; then
+    [ "$expect" = ok ] || { echo "not ok - $label must be refused" >&2; exit 1; }
+    grep -qx 'start identity new' "$ACT_LOG" || { echo "not ok - $label must start the new release" >&2; exit 1; }
+  else
+    [ "$expect" = refused ] || { cat "$TMP_DIR/act.out" >&2; echo "not ok - $label must be accepted" >&2; exit 1; }
+    act_fail "$ACT/old" "$label"
+  fi
+  ! grep -q 'reset-failed' "$ACT_LOG" || { echo "not ok - $label must not reset the failed state" >&2; exit 1; }
+}
+cg="$ACT/cgroup/system.slice/cympho.service"
+act_stop_case ok "quiescent failed stop, cgroup removed" :
+act_stop_case ok "quiescent failed stop, empty cgroup" 'mkdir "$cg" && printf "populated 0\nfrozen 0\n" >"$cg/cgroup.events"'
+act_stop_case refused "failed stop with live cgroup" 'mkdir "$cg" && printf "populated 1\nfrozen 0\n" >"$cg/cgroup.events"'
+act_stop_case refused "failed stop with unreadable cgroup events" 'mkdir "$cg"'
+act_stop_case refused "failed stop without cgroup v2" 'rm "$ACT/cgroup/system.slice/cgroup.controllers"'
+act_stop_case refused "failed stop with main pid" : ACT_SHOW_MainPID=42
+act_stop_case refused "failed stop with control pid" : ACT_SHOW_ControlPID=43
+act_stop_case refused "failed stop with wrong result" : ACT_SHOW_Result=signal
+act_stop_case refused "failed stop with wrong substate" : ACT_SHOW_SubState=dead
+act_stop_case refused "failed stop with empty result" : ACT_SHOW_Result=
+act_stop_case refused "failed stop with show error" : ACT_SHOW_FAIL=ControlPID
+act_stop_case refused "failed stop with pending job" : ACT_JOBS='9 cympho.service start waiting'
+act_stop_case refused "failed stop with list-jobs error" : ACT_JOBS_RC=1
+act_stop_case refused "failed stop with wrong active state" : ACT_SHOW_ActiveState=inactive
+act_stop_case refused "failed stop with show error and right output" : ACT_SHOW_RC=Result
+act_stop_case refused "failed stop with active state show error" : ACT_SHOW_RC=ActiveState
+act_stop_case refused "failed stop with events read error and right output" 'mkdir "$cg" && printf "populated 0\n" >"$cg/cgroup.events"' ACT_GREP_RC=2
+act_stop_case refused "failed stop with cgroup lookup error, empty output" : ACT_FIND_RC=1
+act_stop_case refused "failed stop with cgroup lookup error, right output" 'mkdir "$cg" && printf "populated 0\n" >"$cg/cgroup.events"' ACT_FIND_RC=1
+act_stop_case refused "failed stop with unexpected cgroup lookup output" : ACT_FIND_OUT=/sys/fs/cgroup/system.slice/other.service
+act_stop_case refused "sentinel state after stop" : ACT_STOP_STATE=ACT_SECRET_VALUE
+! grep -q ACT_SECRET_VALUE "$TMP_DIR/act.out" || { echo "not ok - refusal must not echo the unit state" >&2; exit 1; }
+act_stop_case refused "unknown state after stop" : ACT_STOP_STATE=deactivating
+act_stop_case refused "empty state after stop" : ACT_STOP_STATE=
 
 act_setup; ACT_STOP_STAYS=1 act_run >/dev/null 2>&1 && { echo "not ok - a service still active after stop must fail" >&2; exit 1; }
 act_fail "$ACT/old" "still-active service"

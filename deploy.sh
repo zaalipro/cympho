@@ -2662,10 +2662,26 @@ if [ '${WEB_ONLY}' = 1 ]; then
     exit 1
   }
   _sudo systemctl stop ${SERVICE_NAME}
-  [ "\$(_sudo systemctl is-active ${SERVICE_NAME} 2>/dev/null || true)" = inactive ] || {
-    echo "${SERVICE_NAME} did not stop; refusing the switch." >&2
-    exit 1
-  }
+  # An old ExecStop that exits nonzero leaves the stopped unit failed; accept
+  # that only when systemd shows no process, job or populated cgroup.
+  stop_state=\$(_sudo systemctl is-active ${SERVICE_NAME} 2>/dev/null || true)
+  if [ "\$stop_state" != inactive ]; then
+    cgroup=/sys/fs/cgroup/system.slice/${SERVICE_NAME}.service
+    # Each probe must succeed and print exactly the expected value.
+    show_is() { value=\$(_sudo systemctl show ${SERVICE_NAME} -p "\$1" --value) && [ "\$value" = "\$2" ]; }
+    [ "\$stop_state" = failed ] &&
+      show_is ActiveState failed && show_is SubState failed && show_is Result exit-code &&
+      show_is MainPID 0 && show_is ControlPID 0 &&
+      pending=\$(_sudo systemctl list-jobs --no-legend ${SERVICE_NAME}.service) && [ -z "\$pending" ] &&
+      _sudo test -f /sys/fs/cgroup/system.slice/cgroup.controllers &&
+      found=\$(_sudo find /sys/fs/cgroup/system.slice -maxdepth 1 -name ${SERVICE_NAME}.service -print) &&
+      { [ -z "\$found" ] ||
+        { [ "\$found" = "\$cgroup" ] &&
+          events=\$(_sudo grep -x 'populated [01]' "\$cgroup/cgroup.events") && [ "\$events" = 'populated 0' ]; }; } || {
+      echo "${SERVICE_NAME} did not stop; refusing the switch." >&2
+      exit 1
+    }
+  fi
   # Inspect the stopped service's writable files by type only.
   _sudo test ! -L '${UPLOADS_DIR}'
   _sudo test -d '${UPLOADS_DIR}'
