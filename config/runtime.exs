@@ -145,9 +145,11 @@ bind_ip =
 
 config :cympho, env: config_env()
 
+# A web-only release (config/prod.exs) never activates goal runs.
 config :cympho,
        :goal_run_activation_enabled?,
-       System.get_env("CYMPHO_GOAL_RUN_ACTIVATION_ENABLED") in ["1", "true", "TRUE", "yes"]
+       Application.get_env(:cympho, :web_only?) != true and
+         System.get_env("CYMPHO_GOAL_RUN_ACTIVATION_ENABLED") in ["1", "true", "TRUE", "yes"]
 
 if config_env() == :prod do
   bootstrap_secret =

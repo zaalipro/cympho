@@ -32,6 +32,63 @@ defmodule Cympho.RuntimeConfigurationTest do
     end
   end
 
+  test "web-only production release refuses local launches and verifies effective settings" do
+    previous = System.get_env("CYMPHO_WEB_ONLY")
+
+    on_exit(fn ->
+      if previous,
+        do: System.put_env("CYMPHO_WEB_ONLY", previous),
+        else: System.delete_env("CYMPHO_WEB_ONLY")
+    end)
+
+    System.put_env("CYMPHO_WEB_ONLY", "0")
+    refute Config.Reader.read!("config/prod.exs", env: :prod)[:cympho][:web_only?]
+    System.put_env("CYMPHO_WEB_ONLY", "1")
+    prod = Config.Reader.read!("config/prod.exs", env: :prod)[:cympho]
+    System.delete_env("CYMPHO_WEB_ONLY")
+
+    disabled = ~w(dispatcher_recover_on_boot? start_health_checker? start_heartbeat_watchdog?
+                  start_backlog_planner? start_oversight_patrol? start_scheduler?
+                  schedule_routine_triggers? llm_router_enabled?)a
+
+    assert prod[:web_only?] == true
+    assert prod[:orchestrator][:enabled] == false
+    assert prod[:agent_heartbeat][:delegate_to_dispatcher] == true
+    for key <- disabled, do: assert(prod[key] == false)
+
+    keys = [:web_only?, :orchestrator, :agent_heartbeat, :goal_run_activation_enabled? | disabled]
+    previous_config = Application.get_all_env(:cympho)
+
+    on_exit(fn ->
+      for key <- [:codex_bwrap_path | keys] do
+        case Keyword.fetch(previous_config, key) do
+          {:ok, value} -> Application.put_env(:cympho, key, value)
+          :error -> Application.delete_env(:cympho, key)
+        end
+      end
+    end)
+
+    for {key, value} <- Keyword.take(prod, keys), do: Application.put_env(:cympho, key, value)
+    runtime = read_runtime_config(%{"CYMPHO_GOAL_RUN_ACTIVATION_ENABLED" => "1"})[:cympho]
+
+    for {key, value} <- Keyword.take(runtime, [:goal_run_activation_enabled?, :web_only?]),
+        do: Application.put_env(:cympho, key, value)
+
+    Application.put_env(:cympho, :codex_bwrap_path, "/bin/sh")
+    refute Cympho.GoalRuns.activation_enabled?()
+    refute Cympho.Orchestrator.Dispatcher.enabled?()
+    assert is_nil(Cympho.Adapters.Bubblewrap.binary())
+    assert {:error, :local_isolation_unavailable} = Cympho.Adapters.LocalSandbox.prepare(%{})
+    check = &Cympho.Release.check_local_cli_isolation!/0
+    assert {:ok, "local agents: disabled\n"} = ExUnit.CaptureIO.with_io(check)
+
+    for {key, value} <- [{:orchestrator, [enabled: true]}, {:start_health_checker?, true}] do
+      Application.put_env(:cympho, key, value)
+      assert_raise RuntimeError, check
+      Application.put_env(:cympho, key, prod[key])
+    end
+  end
+
   test "local sandbox tool roots accept only absolute entries and retain their order" do
     config =
       read_runtime_config(%{"CYMPHO_LOCAL_SANDBOX_TOOL_ROOTS" => ":/opt/node::/opt/tools:"})

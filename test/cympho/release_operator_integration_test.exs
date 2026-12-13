@@ -35,6 +35,7 @@ defmodule Cympho.ReleaseOperatorIntegrationTest do
         local.hex|local.rebar|deps.get|deps.compile|assets.setup) ;;
         assets.deploy) touch priv/digest ;;
         release)
+          test "$CYMPHO_WEB_ONLY" = "$(cat lib/expected-mode 2>/dev/null || printf 0)"
           test -f priv/digest
           test ! -f lib/fail
           root=_build/prod/rel/cympho
@@ -77,6 +78,15 @@ defmodule Cympho.ReleaseOperatorIntegrationTest do
                  "release-revision",
                  manifest
                ])
+    end
+
+    test "exports only a validated build mode, ignoring the ambient value", ctx do
+      File.write!("#{ctx.src}/lib/expected-mode", "1")
+      assert {_, 0} = build(ctx, @revision, ["1"])
+      stub(ctx.tmp, "mix", ~s(touch "#{ctx.tmp}/invoked"; exit 1))
+      assert {"", status} = build(ctx, @revision, ["invalid"])
+      assert status != 0
+      refute File.exists?("#{ctx.tmp}/invoked")
     end
 
     test "rejects invalid revisions and failed compilation without a payload", ctx do
@@ -150,7 +160,7 @@ defmodule Cympho.ReleaseOperatorIntegrationTest do
     File.chmod!("#{tmp}/#{name}", 0o755)
   end
 
-  defp build(ctx, revision) do
+  defp build(ctx, revision, args \\ []) do
     System.cmd(
       "/usr/bin/env",
       [
@@ -158,9 +168,11 @@ defmodule Cympho.ReleaseOperatorIntegrationTest do
         "PATH=#{ctx.tmp}:#{System.fetch_env!("PATH")}",
         "TMPDIR=#{ctx.tmp}",
         "LANG=C.UTF-8",
+        "CYMPHO_WEB_ONLY=ambient",
         "/bin/bash",
         "deploy/build-native.sh",
         revision
+        | args
       ],
       cd: ctx.src
     )

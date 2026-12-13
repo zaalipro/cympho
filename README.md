@@ -232,6 +232,8 @@ This is **first-bootstrap-only**. An installation interrupted before the managed
 
 For an existing installation, run `./deploy.sh` from a clean checkout. It uses the `hostkey` SSH alias, builds natively on the VPS, runs migrations, restarts the service, and verifies the exact revision over HTTPS. It leaves the installed units, environment and proxy configuration alone.
 
+For the web app and API without agent execution, use `./deploy.sh --web-only`. This release needs no bubblewrap. Queued agent tasks stay pending across restarts. Deploy a full release on a host with working agent isolation to enable execution again.
+
 The supplied workflows serve one application origin: production previews are disabled. Only `./deploy.sh --provision` reconciles the maintainer's host configuration, including removing legacy `PREVIEW_HOST` settings and updating certificates without revoking or deleting valid working certificates. Existing explicit `POOL_SIZE` settings are preserved; `5` is not a universal product default.
 
 ### Configuration and secrets

@@ -95,13 +95,16 @@ sudo journalctl -u cympho -f
 
 ### 2.4 Local Agent Isolation Check
 
-On an existing installation, `./deploy.sh` first runs `/usr/bin/true` inside bubblewrap as the service user without loading the application's environment. If the launcher cannot start, the deploy stops before upload or build, leaving the old service running.
+On an existing installation, choose one release mode:
 
-Both modes run the full check after placing the new release and **before** database migrations, the `current` switch and the service start or restart.
+- `./deploy.sh --web-only` runs the web app and API without agent execution. This mode is built into the release, not written to the service environment. It survives restarts and leaves company settings alone. It disables agent dispatch, agent recovery on boot, adapter health checks and scheduled jobs. Queued agent tasks stay pending. Approval and decision processing remain available. It cannot be combined with `--provision`.
+- `./deploy.sh` enables the full runtime. Before upload it runs `/usr/bin/true` inside bubblewrap as the service user without loading the application environment. A failed launch leaves the old service running. Check pending work before switching back from web-only: dispatch can resume at startup.
+
+All modes check the placed release **before** database migrations, the `current` switch and the service start or restart. A web-only deploy requires a successful `local agents: disabled` report instead of launching bubblewrap. A full deploy never accepts that report and never switches to web-only automatically.
 
 It runs `bin/cympho eval 'Cympho.Release.check_local_cli_isolation!()'` from the new release in a transient systemd unit, as `cympho:cympho`, with the new release as working directory, the unit's seven `Environment=` values, `/etc/cympho.env` and then the optional `/etc/cympho-git.env` (same order and precedence as the service), and the unit's `LimitNOFILE`, `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`, `ProtectHome` and `ReadWritePaths`; it is limited to 60 seconds.
 
-What it checks:
+What the full release checks:
 
 - the launcher's own self-test, that the sandbox launcher can start;
 - that a sandboxed command receives the run options and the provider values (from a synthetic provider file the check writes itself, never the service home's provider file) and holds no other open descriptors;
@@ -123,13 +126,13 @@ local isolation claude command: ok
 
 Allowed statuses are `ok` and `failed` for `launcher`, `descriptors` and `process view`, plus `bubblewrap not found` for `launcher`; `claude command` allows `ok`, `not installed` and `failed`. Passing is `ok` for every check, and `not installed` for `claude command` only. The deploy shows nothing else from this step: other release output, such as a configuration error, can quote environment values and is dropped. When no status line appears, no check result was reported (for example an environment file was missing or invalid, the check started but timed out before reporting, or the time limit was hit).
 
-The deploy continues only when the step exits successfully **and** printed all four lines with passing statuses.
+A full deploy continues only when the step exits successfully **and** prints all four lines with passing statuses. Web-only deployments require the single disabled status and exit zero. Mixed reports fail in either mode.
 
-On failure the deploy stops with "Local agent isolation check failed". No migration runs, `current` is not switched and the new release is never started; the placed release directory is left in place, as after a failed migration. The default deploy leaves the previous service alone before the switch. After a switch, rollback restores the previous release and its prior running or stopped state. It does not reverse migrations.
+On failure the deploy stops with "Local agent isolation check failed". No migration runs, `current` is not switched and the new release is never started; the placed release directory is left in place, as after a failed migration. An existing-host upgrade leaves the previous service running through the build, release check and migrations. During web-only activation it stops the old service before changing `current`, so the stop command uses the running release's credentials. Recovery restores the previous release and its prior running or stopped state. It does not reverse migrations.
 
 With `--provision`, recovery also restores environment and unit snapshots and can restart the previous service even before the switch. Restarting clears the service's private temporary directory, including unsaved checkout work and private CLI homes. On a first install, a missing `current` link can produce an unexpected-current-release message because the absent link resolves to its own path. Read the recovery messages and resolve any restoration failure before redeploying.
 
-Deploys now need bubblewrap on the host: without it the check reports `bubblewrap not found` and the deploy stops.
+Only full releases need bubblewrap on the host. Without it, use a web-only release or resolve the launcher prerequisite before deploying the full runtime.
 
 Limits: it proves the sandbox starts on this host under the checked-in unit for this release at deploy time. It does not run the Claude CLI or reach a provider (verify a real run after deploying); it does not apply local drop-ins or overrides of the installed unit (`cympho.service.d/`); later host changes are not re-checked by it (each launch still refuses to run unsandboxed).
 

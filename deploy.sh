@@ -21,10 +21,11 @@
 # runs database migrations, activates it and restarts the service. It adds only
 # its own source, snapshot and release directories and leaves the service user,
 # systemd units, runtime environment files and nginx as they are. --provision
-# runs the full bootstrap for a fresh host.
+# runs the full bootstrap for a fresh host. --web-only deploys a release
+# built with local agents switched off, so the host needs no bubblewrap.
 #
 # Target host uses SSH key auth and passwordless sudo — no password required.
-# Usage:     ./deploy.sh [--run-tests] [--provision]
+# Usage:     ./deploy.sh [--run-tests] [--provision | --web-only]
 
 set -euo pipefail
 
@@ -41,6 +42,8 @@ DEPLOY_PORT="${CYMPHO_DEPLOY_PORT:-}"
 DEPLOY_TARGET="${DEPLOY_USER:+${DEPLOY_USER}@}${DEPLOY_HOST}"
 DEPLOY_HOSTNAME=""
 PROVISION=0
+# Set only by --web-only, never from the environment.
+WEB_ONLY=0
 RELEASE_CUTOVER=0
 
 # --- App layout --------------------------------------------------------------
@@ -104,13 +107,17 @@ RELEASE_DIR=""
 
 usage() {
   cat <<EOF
-Usage: ./deploy.sh [--run-tests] [--provision]
+Usage: ./deploy.sh [--run-tests] [--provision | --web-only]
 
   --run-tests   Run 'mix test' locally before deploying (default: skip).
   --provision   Bootstrap a fresh host: service user, directories, runtime
                 environment, systemd units, nginx and certbot. Without it the
                 deploy requires an existing installation; it runs database
                 migrations, switches the release and restarts the service.
+  --web-only    Deploy to an existing installation a release whose local
+                agents, dispatcher and background agent work are switched off
+                at build time. The host needs no bubblewrap. Not with
+                --provision.
 
 TLS + routing are handled by the host's nginx; with --provision certbot issues
 or renews one cert for ${DOMAIN}. Point DNS here. Production previews are
@@ -160,11 +167,16 @@ if [[ "${CYMPHO_DEPLOY_SOURCE_ONLY:-0}" != "1" ]]; then
       --run-tests) SKIP_TESTS=0 ;;
       --skip-tests) SKIP_TESTS=1 ;;
       --provision) PROVISION=1 ;;
+      --web-only) WEB_ONLY=1 ;;
       -h|--help) usage; exit 0 ;;
       *) echo "Unknown argument: $1" >&2; usage >&2; exit 1 ;;
     esac
     shift
   done
+  if [[ "${WEB_ONLY}" == "1" && "${PROVISION}" == "1" ]]; then
+    echo "--web-only deploys to an existing installation; it cannot be combined with --provision." >&2
+    exit 1
+  fi
 
   [[ "${APP_NAME}" =~ ^[a-z][a-z0-9_]{0,63}$ ]] || {
     echo "CYMPHO_APP_NAME must be a safe lowercase release name." >&2; exit 1;
@@ -517,10 +529,16 @@ if [[ "${CYMPHO_DEPLOY_SOURCE_ONLY:-0}" != "1" ]]; then
   init_deploy_traps
   # Only the reviewed build inputs go into source/, which is the only directory
   # synced; the lock output and scratch files stay outside it.
-  mkdir "${DEPLOY_CONTEXT}/source"
-  git --no-replace-objects -C "${REPO_DIR}" archive --format=tar "${SOURCE_REVISION}^{commit}" -- \
-    .tool-versions mix.exs mix.lock assets bin config deploy lib priv |
-    tar -xf - -C "${DEPLOY_CONTEXT}/source"
+  # The private context stays 0700; only the source synced to the host is
+  # pinned to 022 so the service's build user can read it whatever the
+  # operator's umask.
+  (
+    umask 022
+    mkdir "${DEPLOY_CONTEXT}/source"
+    git --no-replace-objects -C "${REPO_DIR}" archive --format=tar "${SOURCE_REVISION}^{commit}" -- \
+      .tool-versions mix.exs mix.lock assets bin config deploy lib priv |
+      tar -xf - -C "${DEPLOY_CONTEXT}/source"
+  )
   if find "${DEPLOY_CONTEXT}" -xdev -type l -print -quit | grep -q .; then
     echo "Refusing to deploy: symlinks are not permitted in the extracted source archive." >&2
     exit 1
@@ -1473,6 +1491,23 @@ if [ -n "${recovery_mode}" ] &&
   cutover=1
   _sudo touch "\$reconcile"
   _sudo sync -d "\$snapshot"
+  if [ '${WEB_ONLY:-0}' = 1 ]; then
+    # ExecStop resolves current, so stop the web-only candidate while current
+    # still names it and its cookie; the old link is published only after.
+    [ "\$(readlink -- '${CURRENT_LINK}' 2>/dev/null || true)" = "\$deploy_release" ] || {
+      echo "current release changed before cleanup recovery" >&2
+      exit 76
+    }
+    _sudo systemctl stop ${SERVICE_NAME}
+    case "\$(_sudo systemctl is-active ${SERVICE_NAME} 2>/dev/null || true)" in
+      inactive|failed) ;;
+      *) echo "${SERVICE_NAME} did not stop; refusing recovery." >&2; exit 1 ;;
+    esac
+    [ "\$(readlink -- '${CURRENT_LINK}' 2>/dev/null || true)" = "\$deploy_release" ] || {
+      echo "current release changed before cleanup recovery" >&2
+      exit 76
+    }
+  fi
   if [ -n "\$previous_release" ]; then
     rollback_link='${CURRENT_LINK}.cympho-recovery-${DEPLOY_NONCE}.tmp'
     _sudo test ! -e "\$rollback_link"
@@ -1487,10 +1522,36 @@ if [ '${PROVISION}' != 1 ]; then
   # An existing-host deploy installed no unit and changed no enablement, so
   # nothing is written back; the service is restored only after a cutover.
   if [ "\$cutover" = 1 ]; then
+    if [ '${WEB_ONLY:-0}' = 1 ]; then
+      [ "\$(readlink -- '${CURRENT_LINK}' 2>/dev/null || true)" = '${PREVIOUS_RELEASE}' ] || {
+        echo "current release changed before cleanup recovery" >&2
+        exit 76
+      }
+    fi
     if [ "\$main_active_state" = active ]; then
       _sudo systemctl restart ${SERVICE_NAME}
     else
       _sudo systemctl stop ${SERVICE_NAME}
+    fi
+    if [ '${WEB_ONLY:-0}' = 1 ]; then
+      # Web-only: keep the snapshot and its marker until the previous release
+      # is verified, so a later recovery retries the restore.
+      restored=0
+      if [ "\$main_active_state" = active ]; then
+        for _ in \$(seq 1 15); do
+          if env CYMPHOCTL_SERVICE_NAME='${SERVICE_NAME}' CYMPHOCTL_HEALTH_PORT='${APP_PORT:-}' CYMPHOCTL_APP_HOST='${DOMAIN:-}' CYMPHOCTL_HEALTH_VALIDATOR='${SOURCE_DIR}/bin/cympho-health-validator' '${SOURCE_DIR}/bin/cymphoctl' readiness --expect-revision '${PREVIOUS_REVISION:-}' >/dev/null; then
+            restored=1
+            break
+          fi
+          sleep 2
+        done
+      elif [ "\$(_sudo systemctl is-active ${SERVICE_NAME} 2>/dev/null || true)" = inactive ]; then
+        restored=1
+      fi
+      [ "\$restored" = 1 ] || {
+        echo "The previous release did not verify; keeping the recovery snapshot." >&2
+        exit 1
+      }
     fi
   fi
   _sudo rm -rf -- "\$snapshot"
@@ -1778,6 +1839,12 @@ _sudo test -L ${CURRENT_LINK} && _sudo test -d ${CURRENT_LINK}/ || {
   echo "Existing installation has no current release; use --provision for a fresh host." >&2
   exit 1
 }
+EOF
+
+if [[ "${WEB_ONLY}" == "1" ]]; then
+  echo "Web-only release: local agents are off, so the agent sandbox is not checked."
+else
+run_remote_script <<EOF
 _sudo test -x /usr/bin/bwrap || { echo "Agent sandbox launcher /usr/bin/bwrap is not installed." >&2; exit 1; }
 # Launch one empty sandbox as the service user with the unit's hardening and
 # no service or provider environment. Any failure stops the deploy here,
@@ -1805,6 +1872,7 @@ _sudo systemd-run --wait --pipe --quiet --collect \
   exit 1
 }
 EOF
+fi
 
 step "Creating the source directory"
 run_remote_script <<EOF
@@ -2011,7 +2079,7 @@ _sudo systemd-run --wait --pipe --quiet --collect \
   --property=CPUQuota=200% \
   --working-directory=${SOURCE_DIR} \
   /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
-  /bin/bash deploy/build-native.sh '${BUILD_REVISION}' < /dev/null \
+  /bin/bash deploy/build-native.sh '${BUILD_REVISION}' '${WEB_ONLY}' < /dev/null \
   | tar -C ${SOURCE_DIR}/_rel -xf -
 symlink=\$(_sudo find ${SOURCE_DIR}/_rel -type l -print -quit)
 [ -z "\$symlink" ] || { echo "release payload contains a forbidden symlink: \$symlink" >&2; exit 1; }
@@ -2363,7 +2431,29 @@ rollback_release() {
       rollback_link_ok=0
       unit_restore_ok=0
       env_restore_ok=0
-      if restore_runtime_env; then
+      local candidate_stopped=1
+      # Web-only: ExecStop resolves current, so the candidate is stopped while
+      # current still names it; the synced marker lets EXIT recovery retry, and
+      # atomic_current_link rechecks the link before moving it back.
+      if [[ "${WEB_ONLY}" == "1" ]] && ! run_remote_script <<EOF
+snapshot='${UNIT_SNAPSHOT_DIR}'
+_sudo test ! -L "\$snapshot"
+_sudo test -d "\$snapshot"
+[ "\$(readlink -- '${CURRENT_LINK}' 2>/dev/null || true)" = '${RELEASE_DIR}' ]
+_sudo test ! -L "\$snapshot/service-reconcile"
+_sudo touch "\$snapshot/service-reconcile"
+_sudo sync -d "\$snapshot"
+[ "\$(readlink -- '${CURRENT_LINK}' 2>/dev/null || true)" = '${RELEASE_DIR}' ]
+_sudo systemctl stop ${SERVICE_NAME}
+case "\$(_sudo systemctl is-active ${SERVICE_NAME} 2>/dev/null || true)" in
+  inactive|failed) ;;
+  *) echo "${SERVICE_NAME} did not stop; refusing the rollback switch." >&2; exit 1 ;;
+esac
+EOF
+      then
+        candidate_stopped=0
+      fi
+      if [[ "${candidate_stopped}" == "1" ]] && restore_runtime_env; then
         env_restore_ok=1
       fi
       if [[ "${env_restore_ok}" == "1" ]] &&
@@ -2515,14 +2605,20 @@ check_report=\$(_sudo systemd-run --wait --pipe --collect --quiet \
   --property=ProtectHome=true \
   '--property=ReadWritePaths=/opt/cympho/data/uploads /opt/cympho/data/import-transfers /opt/cympho/claude-home' \
   ${RELEASE_DIR}/bin/${APP_NAME} eval 'Cympho.Release.check_local_cli_isolation!()' </dev/null 2>/dev/null |
-  grep -a -x -E 'local isolation launcher: (ok|failed|bubblewrap not found)|local isolation (descriptors|process view): (ok|failed)|local isolation claude command: (ok|failed|not installed)') || check_status=\$?
+  grep -a -x -E 'local isolation launcher: (ok|failed|bubblewrap not found)|local isolation (descriptors|process view): (ok|failed)|local isolation claude command: (ok|failed|not installed)|local agents: disabled') || check_status=\$?
 [ -z "\$check_report" ] || printf '%s\n' "\$check_report"
 check_passed='local isolation launcher: ok
 local isolation descriptors: ok
 local isolation process view: ok
 local isolation claude command:'
 [ "\$check_status" = 0 ]
-[ "\$check_report" = "\$check_passed ok" ] || [ "\$check_report" = "\$check_passed not installed" ]
+# A web-only release must report exactly that its local agents are off; any
+# other release must pass every isolation check. Neither admits the other.
+if [ '${WEB_ONLY:-0}' = 1 ]; then
+  [ "\$check_report" = 'local agents: disabled' ]
+else
+  [ "\$check_report" = "\$check_passed ok" ] || [ "\$check_report" = "\$check_passed not installed" ]
+fi
 EOF
 
 step "Running database migrations"
@@ -2551,11 +2647,53 @@ if [ "\$observed_current" != "${PREVIOUS_RELEASE}" ]; then
   echo "Current release changed after this deploy began; refusing a stale cutover." >&2
   exit 1
 fi
+if [ '${WEB_ONLY}' = 1 ]; then
+  # ExecStop runs the stop command of the release that current names, and
+  # every release has its own cookie, so the prior service is stopped while current still names it. The
+  # synced marker makes old-link recovery restore the prior active state.
+  snapshot='${UNIT_SNAPSHOT_DIR}'
+  _sudo test ! -L "\$snapshot"
+  _sudo test -d "\$snapshot"
+  _sudo test ! -L "\$snapshot/service-reconcile"
+  _sudo touch "\$snapshot/service-reconcile"
+  _sudo sync -d "\$snapshot"
+  [ "\$(readlink -- '${CURRENT_LINK}' 2>/dev/null || true)" = "${PREVIOUS_RELEASE}" ] || {
+    echo "Current release changed while the marker synced; refusing the switch." >&2
+    exit 1
+  }
+  _sudo systemctl stop ${SERVICE_NAME}
+  [ "\$(_sudo systemctl is-active ${SERVICE_NAME} 2>/dev/null || true)" = inactive ] || {
+    echo "${SERVICE_NAME} did not stop; refusing the switch." >&2
+    exit 1
+  }
+  # Inspect the stopped service's writable files by type only.
+  _sudo test ! -L '${UPLOADS_DIR}'
+  _sudo test -d '${UPLOADS_DIR}'
+  odd=\$(_sudo find '${UPLOADS_DIR}' ! -type d ! \( -type f -links 1 \) -print -quit)
+  [ -z "\$odd" ] || { echo "Uploads hold an entry that is not a directory or singly linked file." >&2; exit 1; }
+  for entry in .cld:f .gitconfig:f .ssh:d .config:d .config/git:d; do
+    path='${DEPLOY_ROOT}/claude-home/'"\${entry%:*}"
+    if _sudo test -L "\$path"; then
+      echo "Service home entry \${entry%:*} is a symlink; refusing the switch." >&2
+      exit 1
+    elif _sudo test -e "\$path" && ! _sudo test "-\${entry##*:}" "\$path"; then
+      echo "Service home entry \${entry%:*} has an unexpected type; refusing the switch." >&2
+      exit 1
+    fi
+  done
+  observed_current=\$(readlink -- '${CURRENT_LINK}' 2>/dev/null || true)
+  if [ "\$observed_current" != "${PREVIOUS_RELEASE}" ]; then
+    echo "Current release changed while the service stopped; refusing the switch." >&2
+    exit 1
+  fi
+fi
 _sudo test ! -e '${CURRENT_LINK}.cympho-activate-${DEPLOY_NONCE}.tmp'
 _sudo test ! -L '${CURRENT_LINK}.cympho-activate-${DEPLOY_NONCE}.tmp'
 _sudo ln -s '${RELEASE_DIR}' '${CURRENT_LINK}.cympho-activate-${DEPLOY_NONCE}.tmp'
 _sudo mv -fT -- '${CURRENT_LINK}.cympho-activate-${DEPLOY_NONCE}.tmp' '${CURRENT_LINK}'
-if _sudo systemctl is-active --quiet ${SERVICE_NAME}; then
+if [ '${WEB_ONLY}' = 1 ]; then
+  _sudo systemctl start ${SERVICE_NAME}
+elif _sudo systemctl is-active --quiet ${SERVICE_NAME}; then
   _sudo systemctl restart ${SERVICE_NAME}
 else
   _sudo systemctl start ${SERVICE_NAME}

@@ -85,7 +85,7 @@ git -C "$FIXTURE" reset -q --hard "$INITIAL_REVISION"
 
 run_fixture() {
   set +e
-  OUTPUT="$(bash "$FIXTURE/deploy.sh" 2>&1)"
+  OUTPUT="$(bash "$FIXTURE/deploy.sh" "$@" 2>&1)"
   STATUS=$?
   set -e
 }
@@ -195,6 +195,7 @@ cd -- "${@: -2:1}" || exit 1
 shopt -s dotglob
 export LC_ALL=C
 printf '%s\n' * >>"$DEPLOY_RUN_LOG.inputs"
+find . ! -perm -0044 -print >>"$DEPLOY_RUN_LOG.private"
 EOF
 chmod +x "$FAKE_BIN/remote" "$FAKE_BIN/rsync"
 
@@ -299,6 +300,30 @@ grep -qx '_sudo test ! -L /opt/cympho/db.env' "$DEPLOY_RUN_LOG" && grep -qx '_su
   fail "the database port read must check no-link and regular-file separately"
 FAKE_NO_DB_ENV=1 CYMPHO_DB_PORT=6502 db_port_case ||
   fail "an explicit CYMPHO_DB_PORT must not require db.env"
+
+# Web-only changes only the launcher preflight and the builder's second argument.
+: >"$DEPLOY_RUN_LOG"
+run_fixture --web-only --provision
+[[ "$STATUS" != 0 && ! -s "$DEPLOY_RUN_LOG" ]] || fail "web-only must reject provisioning before SSH"
+FAKE_PREVIOUS_OK=1 FAKE_BWRAP_FAILURE=1 run_fixture --web-only
+grep -q '^build reached$' "$DEPLOY_RUN_LOG" || fail "web-only must reach the build without a launcher"
+grep -Eq "build-native.sh '?${INITIAL_REVISION}'? '?1'? " "$DEPLOY_RUN_LOG" || fail "missing web-only build argument"
+grep -Fq '/etc/systemd/system/cympho.service' "$DEPLOY_RUN_LOG" &&
+  grep -Fq 'validate_managed_directory_path' "$DEPLOY_RUN_LOG" || fail "web-only skipped installation or path checks"
+if grep -Eq '/usr/bin/bwrap|cympho-sandbox-preflight-|(install|tee|mv) .*(/etc/cympho.env|/etc/systemd/system/)' "$DEPLOY_RUN_LOG"; then
+  fail "web-only must not probe the launcher or replace environment files or units"
+fi
+: >"$DEPLOY_RUN_LOG"
+WEB_ONLY=1 CYMPHO_WEB_ONLY=1 FAKE_PREVIOUS_OK=1 run_fixture
+grep -Fq '/usr/bin/bwrap' "$DEPLOY_RUN_LOG" &&
+  grep -Eq "build-native.sh '?${INITIAL_REVISION}'? '?0'? " "$DEPLOY_RUN_LOG" || fail "ambient flags must not select web-only"
+
+# A private operator umask must not make the synced source unreadable to the
+# service's build user; only the extracted source is pinned to 022.
+: >"$DEPLOY_RUN_LOG"; rm -f -- "$DEPLOY_RUN_LOG.private"
+(umask 077; FAKE_PREVIOUS_OK=1 run_fixture; [[ "$(umask)" == 0077 ]]) || fail "the operator umask must stay unchanged"
+grep -q '^rsync ' "$DEPLOY_RUN_LOG" && [[ -f "$DEPLOY_RUN_LOG.private" && ! -s "$DEPLOY_RUN_LOG.private" ]] ||
+  fail "extracted source must be world-readable under a private umask: $(head -3 "$DEPLOY_RUN_LOG.private" 2>/dev/null)"
 
 grep -Fq 'snapshot_runtime_env' "$ROOT/deploy.sh" ||
   fail "deploy must snapshot runtime environment files before mutation"

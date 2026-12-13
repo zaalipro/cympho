@@ -349,22 +349,42 @@ _sudo() {
       printf '%s\n' "$*" >>"$FIXTURE_LOG"
       case "$2" in
         is-enabled) echo enabled ;;
-        restart|stop) [ ! -e "$FIXTURE_DROP" ] || { rm -f -- "$FIXTURE_DROP"; exit 255; } ;;
+        is-active) state="$(cat "$FIXTURE_STATE" 2>/dev/null || echo inactive)"; echo "$state"; [ "$state" = active ] ;;
+        restart|stop) [ ! -e "$FIXTURE_DROP" ] || { rm -f -- "$FIXTURE_DROP"; exit 255; }
+          printf '%s resolves %s\n' "$2" "$(readlink -- "$FIXTURE_CURRENT" 2>/dev/null || true)" >>"$FIXTURE_LOG"
+          if [ "$2" = restart ]; then echo active >"$FIXTURE_STATE"
+          elif [ -z "${FIXTURE_STOP_STAYS:-}" ] && [ "$(cat "$FIXTURE_STATE" 2>/dev/null || true)" = active ]; then echo inactive >"$FIXTURE_STATE"; fi
+          if [ "$2" = stop ] && [ -n "${FIXTURE_STOP_SWAP:-}" ]; then ln -sfn "$FIXTURE_SWAP_TARGET" "$FIXTURE_CURRENT"; fi ;;
       esac ;;
     stat) echo 0 ;;
-    sync) ;;
-    mv) shift 2; [ "$1" = -- ] && shift
+    sync) [ -z "${FIXTURE_SYNC_SWAP:-}" ] || ln -sfn "$FIXTURE_SWAP_TARGET" "$FIXTURE_CURRENT" ;;
+    touch) printf '%s\n' "$*" >>"$FIXTURE_LOG"; "$@" ;;
+    mv) printf '%s\n' "$*" >>"$FIXTURE_LOG"; shift 2; [ "$1" = -- ] && shift
       if mv --version >/dev/null 2>&1; then command mv -fT -- "$@"; else command mv -fh -- "$@"; fi ;;
     *) "$@" ;;
   esac
 }
+sleep() { :; }
 FAKE
 run_fenced_ssh_nonfatal() {
   sed -e '/^_sudo() { sudo "\$@"; }$/{r '"$TMP_DIR/fake-sudo" -e 'd;}' | bash
 }
 export FIXTURE_ETC="$TMP_DIR/etc" FIXTURE_LOG="$TMP_DIR/systemctl.log" FIXTURE_DROP="$TMP_DIR/drop"
-mkdir -p "$FIXTURE_ETC" "$TMP_DIR/releases/old" "$TMP_DIR/releases/new" "$TMP_DIR/snapshot" "$TMP_DIR/source/deploy"
+export FIXTURE_STATE="$TMP_DIR/state" FIXTURE_CURRENT="$TMP_DIR/current" FIXTURE_SWAP_TARGET="$TMP_DIR/other"
+export FIXTURE_NOT_READY="$TMP_DIR/not-ready"
+mkdir -p "$FIXTURE_ETC" "$TMP_DIR/releases/old" "$TMP_DIR/releases/new" "$TMP_DIR/snapshot" "$TMP_DIR/source/deploy" "$TMP_DIR/source/bin"
 touch "$TMP_DIR/source/deploy/cympho.service" "$TMP_DIR/source/deploy/cympho-git-agent.service"
+# Ready only when the service runs and the release current names carries the
+# expected identity, asked for through the trusted source validator.
+cat >"$TMP_DIR/source/bin/cymphoctl" <<'FAKE'
+#!/usr/bin/env bash
+printf 'readiness %s\n' "${3:-}" >>"$FIXTURE_LOG"
+[ "$1 $2" = "readiness --expect-revision" ] && [ ! -e "$FIXTURE_NOT_READY" ] &&
+  [ "$(cat "$FIXTURE_STATE")" = active ] && [ "$(cat "$FIXTURE_CURRENT/identity")" = "$3" ] &&
+  [ "$CYMPHOCTL_SERVICE_NAME:$CYMPHOCTL_HEALTH_PORT:$CYMPHOCTL_APP_HOST" = cympho:4000:example.test ] &&
+  [ "$CYMPHOCTL_HEALTH_VALIDATOR" = "${0%/cymphoctl}/cympho-health-validator" ]
+FAKE
+chmod +x "$TMP_DIR/source/bin/cymphoctl"
 CURRENT_LINK="$TMP_DIR/current" PREVIOUS_RELEASE="$TMP_DIR/releases/old" RELEASE_DIR="$TMP_DIR/releases/new"
 UNIT_SNAPSHOT_DIR="$TMP_DIR/snapshot" SOURCE_DIR="$TMP_DIR/source" SERVICE_NAME=cympho
 DEPLOY_CONTEXT="$TMP_DIR" DEPLOY_NONCE=deadbeef DEPLOY_LOCK_PID=$$ PROVISION=0 RELEASE_CUTOVER=0 UNIT_SNAPSHOT_ACTIVE=1
@@ -392,4 +412,211 @@ restore_systemd_units under-recovered-lock || { echo "not ok - pre-cutover recov
 ! grep -Eq 'systemctl (restart|stop)' "$FIXTURE_LOG" ||
   { echo "not ok - pre-cutover recovery must not touch the running service" >&2; exit 1; }
 echo "ok - interrupted existing-host recovery restarts the previous release on retry"
-echo "1..2"
+
+# Behavioral: a web-only activation stops the prior service while the current
+# link still names it (ExecStop uses that release's cookie), inspects the
+# stopped service's files, rechecks the link and only then switches and starts.
+ACT="$(mkdir "$TMP_DIR/act" && cd -- "$TMP_DIR/act" && pwd -P)"
+export ACT ACT_LOG="$TMP_DIR/act.log"
+ACTIVATION="$(awk '/^step "Activating release and restarting service"/{c=1} /^step "Attested readiness check/{c=0} c' "$ROOT/deploy.sh")"
+cat >"$TMP_DIR/act-sudo" <<'FAKE'
+_sudo() {
+  printf '%s\n' "$*" >>"$ACT_LOG"
+  case "$1" in
+    systemctl)
+      case "$2" in
+        stop)
+          printf 'stop identity %s\n' "$(cat "$ACT/current/identity")" >>"$ACT_LOG"
+          [ -n "${ACT_STOP_STAYS:-}" ] || : >"$ACT/stopped"
+          [ -z "${ACT_STOP_SWAP:-}" ] || ln -sfn "$ACT/other" "$ACT/current" ;;
+        start|restart)
+          printf '%s identity %s\n' "$2" "$(cat "$ACT/current/identity")" >>"$ACT_LOG"
+          rm -f "$ACT/stopped" ;;
+        is-active) if [ -e "$ACT/stopped" ]; then echo inactive; return 3; else echo active; fi ;;
+        *) return 98 ;;
+      esac ;;
+    mv) shift 2; [ "$1" = -- ] && shift
+      if mv --version >/dev/null 2>&1; then command mv -fT -- "$@"; else command mv -fh -- "$@"; fi ;;
+    sync) [ -z "${ACT_SYNC_SWAP:-}" ] || ln -sfn "$ACT/other" "$ACT/current" ;;
+    *) "$@" ;;
+  esac
+}
+FAKE
+act_setup() {
+  rm -rf -- "$ACT" && mkdir -p "$ACT"/{old,new,other,snapshot,uploads/sub,claude-home/.ssh,claude-home/.config/git}
+  echo previous >"$ACT/old/identity"; echo new >"$ACT/new/identity"; echo other >"$ACT/other/identity"
+  ln -s "$ACT/old" "$ACT/current"
+  echo enabled >"$ACT/snapshot/main-unit.enabled"; echo active >"$ACT/snapshot/main-unit.active"
+  : >"$ACT/uploads/sub/file"
+  echo ACT_SECRET_VALUE >"$ACT/claude-home/.cld"; : >"$ACT/claude-home/.gitconfig"
+  : >"$ACT_LOG"; rm -f -- "$TMP_DIR/act-rollback"
+}
+act_run() (
+  step() { :; }
+  rollback_release() { printf '%s\n' "$1" >"$TMP_DIR/act-rollback"; return 1; }
+  run_remote_script() { { printf '%s\n' 'set -euo pipefail'; cat "$TMP_DIR/act-sudo"; cat; } | bash; }
+  WEB_ONLY="${ACT_WEB_ONLY:-1}" PROVISION=0 SERVICE_NAME=cympho DEPLOY_NONCE=deadbeef DEPLOY_ROOT="$ACT"
+  CURRENT_LINK="$ACT/current" PREVIOUS_RELEASE="$ACT/old" RELEASE_DIR="$ACT/new"
+  UNIT_SNAPSHOT_DIR="$ACT/snapshot" UPLOADS_DIR="$ACT/uploads"
+  eval "${ACTIVATION}"$'\n'
+)
+act_fail() {
+  [ "$(readlink -- "$ACT/current")" = "$1" ] || { echo "not ok - $2: link must stay unswitched" >&2; exit 1; }
+  ! grep -Eq '^(start|restart) identity' "$ACT_LOG" || { echo "not ok - $2: no service may start" >&2; exit 1; }
+  [ -s "$TMP_DIR/act-rollback" ] || { echo "not ok - $2: failure must reach rollback" >&2; exit 1; }
+}
+
+act_setup
+act_run >"$TMP_DIR/act.out" 2>&1 || { cat "$TMP_DIR/act.out" >&2; echo "not ok - web-only activation must succeed" >&2; exit 1; }
+grep -qx 'stop identity previous' "$ACT_LOG" || { echo "not ok - web-only must stop the prior release through its own link" >&2; exit 1; }
+grep -qx 'start identity new' "$ACT_LOG" || { echo "not ok - web-only must start the new release after the switch" >&2; exit 1; }
+! grep -q '^restart identity' "$ACT_LOG" || { echo "not ok - web-only must not restart across releases" >&2; exit 1; }
+[ "$(readlink -- "$ACT/current")" = "$ACT/new" ] || { echo "not ok - web-only must switch the link" >&2; exit 1; }
+[ -f "$ACT/snapshot/service-reconcile" ] || { echo "not ok - web-only must leave the reconcile marker in the snapshot" >&2; exit 1; }
+sync_line="$(grep -nx "sync -d $ACT/snapshot" "$ACT_LOG" | head -1 | cut -d: -f1)"
+stop_line="$(grep -nx 'systemctl stop cympho' "$ACT_LOG" | head -1 | cut -d: -f1)"
+[ -n "$sync_line" ] && [ -n "$stop_line" ] && [ "$sync_line" -lt "$stop_line" ] ||
+  { echo "not ok - the reconcile marker must be synced before the stop" >&2; exit 1; }
+
+act_setup; ACT_STOP_STAYS=1 act_run >/dev/null 2>&1 && { echo "not ok - a service still active after stop must fail" >&2; exit 1; }
+act_fail "$ACT/old" "still-active service"
+act_setup; ACT_STOP_SWAP=1 act_run >/dev/null 2>&1 && { echo "not ok - a link changed during the stop must fail" >&2; exit 1; }
+act_fail "$ACT/other" "link changed during stop"
+act_setup; ACT_SYNC_SWAP=1 act_run >/dev/null 2>&1 && { echo "not ok - a link changed at marker sync must fail" >&2; exit 1; }
+! grep -qx 'systemctl stop cympho' "$ACT_LOG" || { echo "not ok - a link changed at marker sync must stop nothing" >&2; exit 1; }
+act_fail "$ACT/other" "link changed at marker sync"
+# An alias resolving to the prior release is still a different literal link,
+# which recovery refuses, so it must refuse before the stop.
+act_setup; rm -rf -- "$ACT/other" && ln -s "$ACT/old" "$ACT/other"
+ACT_SYNC_SWAP=1 act_run >/dev/null 2>&1 && { echo "not ok - an alias to the prior release at marker sync must fail" >&2; exit 1; }
+! grep -qx 'systemctl stop cympho' "$ACT_LOG" || { echo "not ok - an alias to the prior release at marker sync must stop nothing" >&2; exit 1; }
+act_fail "$ACT/other" "alias to the prior release at marker sync"
+
+act_bad() {
+  local label="$1"; shift
+  act_setup; "$@"
+  if act_run >"$TMP_DIR/act.out" 2>&1; then echo "not ok - $label must be refused" >&2; exit 1; fi
+  ! grep -q ACT_SECRET_VALUE "$TMP_DIR/act.out" "$ACT_LOG" || { echo "not ok - $label: home file contents must not be read" >&2; exit 1; }
+  grep -qx 'stop identity previous' "$ACT_LOG" || { echo "not ok - $label must be inspected after the stop" >&2; exit 1; }
+  act_fail "$ACT/old" "$label"
+}
+act_bad "symlinked uploads directory" eval 'rm -rf "$ACT/uploads" && mkdir "$ACT/real-uploads" && ln -s "$ACT/real-uploads" "$ACT/uploads"'
+act_bad "symlink inside uploads" ln -s /etc/hosts "$ACT/uploads/sub/link"
+act_bad "hard link inside uploads" ln "$ACT/uploads/sub/file" "$ACT/uploads/hard"
+act_bad "fifo inside uploads" mkfifo "$ACT/uploads/pipe"
+act_bad "symlinked .cld" eval 'rm "$ACT/claude-home/.cld" && ln -s /etc/hosts "$ACT/claude-home/.cld"'
+act_bad "directory .gitconfig" eval 'rm "$ACT/claude-home/.gitconfig" && mkdir "$ACT/claude-home/.gitconfig"'
+act_bad "regular-file .ssh" eval 'rm -r "$ACT/claude-home/.ssh" && : >"$ACT/claude-home/.ssh"'
+act_bad "symlinked .config" eval 'mv "$ACT/claude-home/.config" "$ACT/cfg" && ln -s "$ACT/cfg" "$ACT/claude-home/.config"'
+act_bad "symlinked .config/git" eval 'rmdir "$ACT/claude-home/.config/git" && ln -s "$ACT/old" "$ACT/claude-home/.config/git"'
+
+# Absent optional home entries are accepted.
+act_setup; rm -rf -- "$ACT/claude-home/.cld" "$ACT/claude-home/.gitconfig" "$ACT/claude-home/.ssh" "$ACT/claude-home/.config"
+act_run >/dev/null 2>&1 || { echo "not ok - absent home entries must be accepted" >&2; exit 1; }
+
+# The marker left by a failed inspection makes old-link recovery restart the
+# prior service even though the link never moved.
+act_setup; ln -s /etc/hosts "$ACT/uploads/link"
+act_run >/dev/null 2>&1 && { echo "not ok - fixture inspection must fail" >&2; exit 1; }
+CURRENT_LINK="$ACT/current" PREVIOUS_RELEASE="$ACT/old" RELEASE_DIR="$ACT/new" UNIT_SNAPSHOT_DIR="$ACT/snapshot" UNIT_SNAPSHOT_ACTIVE=1
+WEB_ONLY=1 FIXTURE_CURRENT="$ACT/current" PREVIOUS_REVISION=previous APP_PORT=4000 DOMAIN=example.test
+: >"$FIXTURE_LOG"
+restore_systemd_units under-recovered-lock || { echo "not ok - recovery after a web-only stop must succeed" >&2; exit 1; }
+grep -qx 'systemctl restart cympho' "$FIXTURE_LOG" && grep -qx 'readiness previous' "$FIXTURE_LOG" ||
+  { echo "not ok - recovery after a web-only stop must restart and verify the prior service" >&2; exit 1; }
+[ "$(readlink -- "$ACT/current")" = "$ACT/old" ] || { echo "not ok - recovery must keep the old link" >&2; exit 1; }
+
+# Normal mode keeps its activation: no early stop and no marker.
+act_setup; ACT_WEB_ONLY=0 act_run >/dev/null 2>&1 || { echo "not ok - normal activation must succeed" >&2; exit 1; }
+! grep -q '^stop identity' "$ACT_LOG" && [ ! -e "$ACT/snapshot/service-reconcile" ] &&
+  grep -qx 'restart identity new' "$ACT_LOG" || { echo "not ok - normal activation must be unchanged" >&2; exit 1; }
+echo "ok - web-only activation stops the prior release before the switch and recovers on failure"
+
+# Behavioral: after a web-only cutover (for example a post-start readiness
+# failure), both the explicit rollback and the EXIT recovery stop the running
+# candidate while current still names it (ExecStop uses that release's cookie),
+# and only then move the link back and restart the previous release.
+eval "$(awk '/^atomic_current_link\(\)/{c=1} /^snapshot_runtime_env\(\)/{c=0} c' "$ROOT/deploy.sh")"
+eval "$(awk '/^rollback_release\(\)/{c=1} /^step "Placing release/{c=0} c' "$ROOT/deploy.sh")"
+RB="$(mkdir "$TMP_DIR/rb" && cd -- "$TMP_DIR/rb" && pwd -P)"
+run_remote_script() { { printf '%s\n' 'set -euo pipefail' '_sudo() { sudo "$@"; }'; cat; } | run_fenced_ssh_nonfatal; }
+run_ssh_capture() { local __v="$1" __out; shift; __out="$(bash -c 'sudo() { "$@"; }; '"$*")"; printf -v "$__v" '%s' "$__out"; }
+run_ssh() { return 0; }
+restore_runtime_env() { printf 'env restore\n' >>"$FIXTURE_LOG"; }
+rb_setup() {
+  rm -rf -- "$RB" && mkdir -p "$RB"/{old,new,other,snapshot}
+  echo previous >"$RB/old/identity"; echo new >"$RB/new/identity"
+  ln -s "$RB/new" "$RB/current"
+  echo enabled >"$RB/snapshot/main-unit.enabled"; echo "${2:-active}" >"$RB/snapshot/main-unit.active"
+  echo "${1:-active}" >"$FIXTURE_STATE"; : >"$FIXTURE_LOG"; rm -f -- "$FIXTURE_NOT_READY"
+  CURRENT_LINK="$RB/current" PREVIOUS_RELEASE="$RB/old" RELEASE_DIR="$RB/new" UNIT_SNAPSHOT_DIR="$RB/snapshot"
+  FIXTURE_CURRENT="$RB/current" FIXTURE_SWAP_TARGET="$RB/other" WEB_ONLY=1 RELEASE_CUTOVER=0 UNIT_SNAPSHOT_ACTIVE=1
+  PREVIOUS_REVISION=previous APP_PORT=4000 DOMAIN=example.test ENV_SNAPSHOT_ACTIVE=0
+}
+rb_line() { { grep -nx -- "$1" "$FIXTURE_LOG" || true; } | head -1 | cut -d: -f1; }
+rb_ordered() {
+  local label="$1" marker stop mv restart
+  marker="$(rb_line "touch $RB/snapshot/service-reconcile")"
+  stop="$(rb_line "stop resolves $RB/new")"
+  mv="$({ grep -n "^mv -fT -- .*cympho.* $RB/current\$" "$FIXTURE_LOG" || true; } | head -1 | cut -d: -f1)"
+  restart="$(rb_line "restart resolves $RB/old")"
+  [ -n "$marker" ] && [ -n "$stop" ] && [ -n "$mv" ] && [ -n "$restart" ] &&
+    [ "$marker" -lt "$stop" ] && [ "$stop" -lt "$mv" ] && [ "$mv" -lt "$restart" ] ||
+    { cat "$FIXTURE_LOG" >&2; echo "not ok - $label: marker, candidate stop, link move, restart must run in order" >&2; exit 1; }
+  [ "$(readlink -- "$RB/current")" = "$RB/old" ] || { echo "not ok - $label: previous link must be restored" >&2; exit 1; }
+  ! grep -q "resolves $RB/old" <(sed -n "1,${mv}p" "$FIXTURE_LOG") ||
+    { echo "not ok - $label: the previous release must not be touched before the link moves" >&2; exit 1; }
+}
+rb_refused() {
+  local label="$1" link="$2"
+  [ "$(readlink -- "$RB/current")" = "$link" ] || { echo "not ok - $label: link must stay unchanged" >&2; exit 1; }
+  ! grep -Eq '^(restart resolves|mv -fT)' "$FIXTURE_LOG" ||
+    { cat "$FIXTURE_LOG" >&2; echo "not ok - $label: no link move or restart may follow" >&2; exit 1; }
+  [ "$(cat "$RB/old/identity")" = previous ] && [ -f "$RB/snapshot/service-reconcile" ] ||
+    { echo "not ok - $label: previous release and durable marker must be kept" >&2; exit 1; }
+}
+rb_explicit() { ( rollback_release "Readiness check failed" ) >"$TMP_DIR/rb.out" 2>&1 || true; }
+
+for state in active failed; do
+  rb_setup "$state"; rb_explicit
+  rb_ordered "explicit rollback from $state candidate"
+  grep -q 'Rollback readiness verified' "$TMP_DIR/rb.out" || { cat "$TMP_DIR/rb.out" >&2; echo "not ok - explicit rollback from $state candidate must finish" >&2; exit 1; }
+  env_line="$(rb_line 'env restore')"; stop_line="$(rb_line "stop resolves $RB/new")"
+  [ -n "$env_line" ] && [ "$stop_line" -lt "$env_line" ] || { echo "not ok - environment restore must follow the candidate stop" >&2; exit 1; }
+  rb_setup "$state"; restore_systemd_units under-recovered-lock || { cat "$FIXTURE_LOG" >&2; echo "not ok - recovery from $state candidate must succeed" >&2; exit 1; }
+  rb_ordered "recovery from $state candidate"
+done
+rb_setup; FIXTURE_STOP_STAYS=1 rb_explicit; rb_refused "explicit rollback with a candidate that stays active" "$RB/new"
+rb_setup; if FIXTURE_STOP_STAYS=1 restore_systemd_units under-recovered-lock 2>/dev/null; then echo "not ok - recovery must refuse a candidate that stays active" >&2; exit 1; fi
+rb_refused "recovery with a candidate that stays active" "$RB/new"
+rb_setup; FIXTURE_STOP_SWAP=1 rb_explicit; rb_refused "explicit rollback after current changed during the stop" "$RB/other"
+rb_setup; if FIXTURE_STOP_SWAP=1 restore_systemd_units under-recovered-lock 2>/dev/null; then echo "not ok - recovery must refuse a current link changed during the stop" >&2; exit 1; fi
+rb_refused "recovery after current changed during the stop" "$RB/other"
+rb_no_stop() { ! grep -q '^stop resolves' "$FIXTURE_LOG" || { echo "not ok - $1: nothing may be stopped" >&2; exit 1; }; }
+rb_setup; FIXTURE_SYNC_SWAP=1 rb_explicit; rb_refused "explicit rollback after current changed at marker sync" "$RB/other"
+rb_no_stop "explicit rollback after current changed at marker sync"
+rb_setup; if FIXTURE_SYNC_SWAP=1 restore_systemd_units under-recovered-lock 2>/dev/null; then echo "not ok - recovery must refuse a current link changed at marker sync" >&2; exit 1; fi
+rb_refused "recovery after current changed at marker sync" "$RB/other"; rb_no_stop "recovery after current changed at marker sync"
+# A previous release that does not verify keeps the snapshot and its marker
+# (and the active flag), and a later retry restores and verifies it.
+rb_setup; : >"$FIXTURE_NOT_READY"
+if restore_systemd_units under-recovered-lock 2>/dev/null; then echo "not ok - recovery must fail while the previous release is not ready" >&2; exit 1; fi
+[ -f "$RB/snapshot/service-reconcile" ] && [ "$UNIT_SNAPSHOT_ACTIVE" = 1 ] && [ "$(readlink -- "$RB/current")" = "$RB/old" ] ||
+  { echo "not ok - unverified recovery must keep the snapshot, marker and old link" >&2; exit 1; }
+rm -f -- "$FIXTURE_NOT_READY"; : >"$FIXTURE_LOG"
+restore_systemd_units under-recovered-lock || { cat "$FIXTURE_LOG" >&2; echo "not ok - recovery retry must succeed once ready" >&2; exit 1; }
+grep -qx "restart resolves $RB/old" "$FIXTURE_LOG" && grep -qx 'readiness previous' "$FIXTURE_LOG" && [ ! -e "$RB/snapshot" ] && [ "$UNIT_SNAPSHOT_ACTIVE" = 0 ] ||
+  { echo "not ok - recovery retry must restart, verify and retire the snapshot" >&2; exit 1; }
+# A previously inactive service is confirmed inactive, without readiness.
+rb_setup active inactive; restore_systemd_units under-recovered-lock || { echo "not ok - recovery to an inactive service must succeed" >&2; exit 1; }
+grep -qx "stop resolves $RB/old" "$FIXTURE_LOG" && ! grep -q '^readiness' "$FIXTURE_LOG" && [ ! -e "$RB/snapshot" ] ||
+  { cat "$FIXTURE_LOG" >&2; echo "not ok - recovery must confirm the previously inactive state" >&2; exit 1; }
+# Normal mode keeps its rollback: no early stop, the link moves before the restart.
+rb_setup; WEB_ONLY=0; rb_explicit
+! grep -q '^stop resolves' "$FIXTURE_LOG" && grep -qx "restart resolves $RB/old" "$FIXTURE_LOG" ||
+  { cat "$FIXTURE_LOG" >&2; echo "not ok - normal explicit rollback must be unchanged" >&2; exit 1; }
+rb_setup; WEB_ONLY=0; restore_systemd_units under-recovered-lock || { echo "not ok - normal recovery must succeed" >&2; exit 1; }
+! grep -q '^stop resolves' "$FIXTURE_LOG" && grep -qx "restart resolves $RB/old" "$FIXTURE_LOG" ||
+  { cat "$FIXTURE_LOG" >&2; echo "not ok - normal recovery must be unchanged" >&2; exit 1; }
+echo "ok - web-only rollback and recovery stop the candidate through its own link before restoring the previous release"
+echo "1..4"

@@ -4,7 +4,13 @@ defmodule Cympho.Adapters.Bubblewrap do
   @realpath_executables ["/usr/bin/realpath", "/bin/realpath"]
   @bwrap_executables ["/usr/bin/bwrap", "/bin/bwrap"]
 
+  # A web-only release has no local agents: no launcher, so every local CLI
+  # launch and probe is refused.
   def binary do
+    if Application.get_env(:cympho, :web_only?) == true, do: nil, else: find_binary()
+  end
+
+  defp find_binary do
     configured = Application.get_env(:cympho, :codex_bwrap_path)
 
     ([configured] ++ @bwrap_executables ++ [System.find_executable("bwrap")])

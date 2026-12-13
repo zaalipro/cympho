@@ -60,21 +60,51 @@ defmodule Cympho.Release do
   starting the application. Does no database, provider or network work. Prints
   one fixed status line per check and raises if any check fails. Outside Linux
   there is nothing to check.
+
+  A web-only release instead checks that local agents are really off and then
+  prints only `local agents: disabled`.
   """
   def check_local_cli_isolation! do
     load_app()
 
-    if LocalSandbox.required?() do
-      statuses = [{"launcher", launcher_status()} | directory_statuses()]
-      for {name, status} <- statuses, do: IO.puts("local isolation #{name}: #{status}")
+    cond do
+      Application.get_env(@app, :web_only?) == true ->
+        if local_agents_off?(),
+          do: IO.puts("local agents: disabled"),
+          else: raise("web-only release has local agent work switched on")
 
-      if Enum.all?(statuses, &passed?/1),
-        do: :ok,
-        else: raise("local isolation check failed")
-    else
-      IO.puts("local isolation: not required on this system")
-      :ok
+      LocalSandbox.required?() ->
+        check_local_sandbox!()
+
+      true ->
+        IO.puts("local isolation: not required on this system")
+        :ok
     end
+  end
+
+  @web_only_off ~w(dispatcher_recover_on_boot? start_health_checker? start_heartbeat_watchdog?
+                   start_backlog_planner? start_oversight_patrol? start_scheduler?
+                   schedule_routine_triggers? llm_router_enabled?
+                   goal_run_activation_enabled?)a
+
+  # Every setting the web-only build switches off, read back as the release
+  # will start, plus the launcher lookup every local CLI start goes through.
+  defp local_agents_off? do
+    heartbeat = Application.get_env(@app, :agent_heartbeat, [])
+
+    not Cympho.Orchestrator.Dispatcher.enabled?() and
+      Enum.all?(@web_only_off, &(Application.get_env(@app, &1) == false)) and
+      Keyword.keyword?(heartbeat) and Keyword.get(heartbeat, :delegate_to_dispatcher) == true and
+      is_nil(Bubblewrap.binary())
+  end
+
+  defp check_local_sandbox! do
+    statuses = [{"launcher", launcher_status()} | directory_statuses()]
+    for {name, status} <- statuses, do: IO.puts("local isolation #{name}: #{status}")
+
+    if Enum.all?(statuses, &passed?/1),
+      do: :ok,
+      else: raise("local isolation check failed")
   end
 
   defp passed?({"claude command", "not installed"}), do: true
