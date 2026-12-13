@@ -183,7 +183,7 @@ fi
 if [[ "$OUTPUT" == *"==> Verifying Postgres"* ]]; then
   fail "an invalid previous manifest must abort before Postgres preflight"
 fi
-if [[ "$OUTPUT" == *"==> Building release via Docker"* ]]; then
+if [[ "$OUTPUT" == *"==> Building native release"* ]]; then
   fail "an invalid previous manifest must abort before release build"
 fi
 if grep -Fq 'cympho-migrate-' "$DEPLOY_RUN_LOG"; then

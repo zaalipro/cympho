@@ -2,10 +2,11 @@
 #
 # Deploy Cympho to the target host.
 #
-#   * Builds a self-contained release (bundled ERTS) inside a throwaway Debian
-#     Docker builder using the pinned Elixir 1.19.5 / OTP 28 image — the host's
-#     system Elixir is too old to build with. The release RUNS natively under
-#     systemd (no container at runtime).
+#   * Builds a self-contained release (bundled ERTS) natively on the host with
+#     deploy/build-native.sh in a transient sandboxed systemd unit. If the
+#     host's default Elixir/OTP does not match .tool-versions, the builder
+#     downloads the pinned Ubuntu 24.04 x86_64 builds into its scratch directory
+#     and checks their SHA256 digests. The release RUNS natively under systemd.
 #   * Postgres runs natively under systemd on the host, bound to loopback. The
 #     script does not provision it — see the "Verifying Postgres" step for what
 #     to create by hand on a fresh host.
@@ -77,7 +78,6 @@ DEPLOY_EPOCH_FILE="${CYMPHO_DEPLOY_EPOCH_FILE:-${DEPLOY_EPOCH_FILE}}"
 DEPLOY_REMOTE_COMMAND_PREFIX="${CYMPHO_DEPLOY_REMOTE_COMMAND_PREFIX:-}"
 DEPLOY_EPOCH="${DEPLOY_EPOCH:-}"
 DEPLOY_NONCE=""
-BUILD_IMAGE_TAG=""
 UNIT_SNAPSHOT_DIR=""
 UNIT_SNAPSHOT_ACTIVE=0
 UNIT_SNAPSHOT_CLEANUP_DEBT=0
@@ -228,7 +228,6 @@ DEPLOY_CONTEXT="${DEPLOY_CONTEXT:-$(mktemp -d "${TMPDIR:-/tmp}/cympho-deploy.XXX
 DEPLOY_LOCK_OUTPUT="${DEPLOY_LOCK_OUTPUT:-${DEPLOY_CONTEXT}/deploy-lock.out}"
 DEPLOY_EPOCH="${DEPLOY_EPOCH:-$(new_deploy_epoch)}"
 DEPLOY_NONCE="${DEPLOY_NONCE:-$(python3 -c 'import secrets; print(secrets.token_hex(4))')}"
-BUILD_IMAGE_TAG="${APP_NAME}-build:${BUILD_REVISION:0:12}-${DEPLOY_NONCE}"
 SOURCE_DIR="${SOURCES_DIR}/${BUILD_REVISION:0:12}-${DEPLOY_NONCE}"
 UNIT_SNAPSHOT_DIR="${DEPLOY_ROOT}/unit-snapshots/${BUILD_REVISION:0:12}-${DEPLOY_NONCE}"
 ENV_SNAPSHOT_DIR="${DEPLOY_ROOT}/env-snapshots/${BUILD_REVISION:0:12}-${DEPLOY_NONCE}"
@@ -1677,10 +1676,6 @@ command -v systemctl >/dev/null 2>&1 || { echo "systemd required" >&2; exit 1; }
 command -v systemd-run >/dev/null 2>&1 || { echo "systemd-run required (migration runner)" >&2; exit 1; }
 command -v bash >/dev/null 2>&1 || { echo "bash required (operator CLI)" >&2; exit 1; }
 command -v curl >/dev/null 2>&1 || { echo "curl required (readiness probe)" >&2; exit 1; }
-# Docker is only used to build the release (deploy/build.Dockerfile pins
-# Elixir 1.19.5 / OTP 28; the host's system Elixir is 1.18.4). Nothing runs in
-# a container at runtime.
-command -v docker >/dev/null 2>&1 || { echo "docker required (release builder)" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "python3 required (operator readiness validator)" >&2; exit 1; }
 
 _sudo install -d -m 0755 -o root -g root ${DEPLOY_ROOT}
@@ -1813,6 +1808,46 @@ if [[ -n "${PREVIOUS_RELEASE}" && -z "${PREVIOUS_REVISION}" ]]; then
   echo "Current release has no valid trusted revision manifest; refusing deployment." >&2
   exit 1
 fi
+
+step "Building native release (deps + assets + release; first run is slow)"
+run_remote_script <<EOF
+# The build runs from the sealed read-only source as a transient dynamic user
+# with no application environment; only the release tar stream leaves it, and
+# the deploy operator (never root) extracts it into a fresh private _rel.
+umask 077
+[ "\$EUID" -ne 0 ] || { echo "refusing to extract the release as root" >&2; exit 1; }
+_sudo mkdir -m 0700 ${SOURCE_DIR}/_rel
+_sudo install -d -m 0700 -o ${DEPLOY_USER} -g ${DEPLOY_USER} ${SOURCE_DIR}/_rel
+_sudo systemd-run --wait --pipe --quiet --collect \
+  --unit=cympho-build-${DEPLOY_NONCE} \
+  --property=DynamicUser=yes \
+  --property=PrivateTmp=yes \
+  --property=ProtectSystem=strict \
+  --property=ProtectHome=yes \
+  --property=NoNewPrivileges=yes \
+  --property=RuntimeMaxSec=3600s \
+  --working-directory=${SOURCE_DIR} \
+  /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+  /bin/bash deploy/build-native.sh '${BUILD_REVISION}' < /dev/null \
+  | tar -C ${SOURCE_DIR}/_rel -xf -
+symlink=\$(_sudo find ${SOURCE_DIR}/_rel -type l -print -quit)
+[ -z "\$symlink" ] || { echo "release payload contains a forbidden symlink: \$symlink" >&2; exit 1; }
+_sudo test ! -L ${SOURCE_DIR}/_rel/releases/COOKIE
+_sudo test -f ${SOURCE_DIR}/_rel/releases/COOKIE
+_sudo chown -R root:${APP_USER} ${SOURCE_DIR}/_rel
+_sudo chmod -R u=rX,g=rX,o= ${SOURCE_DIR}/_rel
+_sudo chmod 0440 ${SOURCE_DIR}/_rel/releases/COOKIE
+_sudo test "\$(_sudo readlink -f -- ${SOURCE_DIR}/_rel)" = ${SOURCE_DIR}/_rel
+_sudo test -z "\$(_sudo find ${SOURCE_DIR}/_rel \\( ! -user root -o -perm /022 \\) -print -quit)"
+_sudo test -x ${SOURCE_DIR}/_rel/bin/${APP_NAME} || { echo "release binary missing" >&2; exit 1; }
+_sudo test -x ${SOURCE_DIR}/_rel/bin/cymphoctl || { echo "operator CLI missing" >&2; exit 1; }
+manifest_revision=\$(_sudo python3 '${SOURCE_DIR}/bin/cympho-health-validator' release-revision '${SOURCE_DIR}/_rel/release-info.json')
+[ "\$manifest_revision" = "${BUILD_REVISION}" ] || {
+  echo "trusted release manifest revision does not match the requested build revision" >&2
+  exit 1
+}
+echo "Release built and sealed."
+EOF
 
 step "Snapshotting runtime environment"
 snapshot_runtime_env
@@ -2035,7 +2070,7 @@ EOF
 step "Verifying Postgres (native, ${DB_PORT})"
 run_remote_script <<EOF
 # Postgres runs natively under systemd — there is no container to start. We
-# only assert the cluster is up and the app's database exists before building
+# only assert the cluster is up and the app's database exists before migrating
 # and cutting over, so a dead database fails the deploy early rather than
 # after the release symlink has moved.
 if ! _sudo -u postgres pg_isready -h 127.0.0.1 -p ${DB_PORT} -q; then
@@ -2056,36 +2091,8 @@ fi
 echo "Postgres reachable, database present."
 EOF
 
-step "Building release via Docker (deps + assets + release; first run is slow)"
+step "Verifying compiled release identity"
 run_remote_script <<EOF
-cd ${SOURCE_DIR}
-image=${BUILD_IMAGE_TAG}
-cid=""
-cleanup_build() {
-  if [ -n "\$cid" ]; then docker rm -f "\$cid" >/dev/null 2>&1 || true; fi
-  docker image rm "\$image" >/dev/null 2>&1 || true
-}
-trap cleanup_build EXIT
-docker build --build-arg CYMPHO_BUILD_REVISION=${BUILD_REVISION} -f deploy/build.Dockerfile -t "\$image" .
-# docker cp extracts as root. Keep the exact source tree read-only and grant
-# the deploy operator only this ignored artifact output directory.
-_sudo rm -rf ${SOURCE_DIR}/_rel
-_sudo install -d -m 0700 -o ${DEPLOY_USER} -g ${DEPLOY_USER} ${SOURCE_DIR}/_rel
-cid=\$(docker create "\$image")
-docker cp "\${cid}:/rel/." ${SOURCE_DIR}/_rel/
-docker rm "\${cid}" >/dev/null
-cid=""
-symlink=\$(_sudo find ${SOURCE_DIR}/_rel -type l -print -quit)
-[ -z "\$symlink" ] || { echo "release payload contains a forbidden symlink: \$symlink" >&2; exit 1; }
-_sudo test ! -L ${SOURCE_DIR}/_rel/releases/COOKIE
-_sudo test -f ${SOURCE_DIR}/_rel/releases/COOKIE
-_sudo chown -R root:${APP_USER} ${SOURCE_DIR}/_rel
-_sudo chmod -R u=rX,g=rX,o= ${SOURCE_DIR}/_rel
-_sudo chmod 0440 ${SOURCE_DIR}/_rel/releases/COOKIE
-_sudo test "\$(_sudo readlink -f -- ${SOURCE_DIR}/_rel)" = ${SOURCE_DIR}/_rel
-_sudo test -z "\$(_sudo find ${SOURCE_DIR}/_rel \\( ! -user root -o -perm /022 \\) -print -quit)"
-_sudo test -x ${SOURCE_DIR}/_rel/bin/${APP_NAME} || { echo "release binary missing" >&2; exit 1; }
-_sudo test -x ${SOURCE_DIR}/_rel/bin/cymphoctl || { echo "operator CLI missing" >&2; exit 1; }
 manifest_revision=\$(_sudo python3 '${SOURCE_DIR}/bin/cympho-health-validator' release-revision '${SOURCE_DIR}/_rel/release-info.json')
 [ "\$manifest_revision" = "${BUILD_REVISION}" ] || {
   echo "trusted release manifest revision does not match the requested build revision" >&2
@@ -2107,7 +2114,7 @@ compiled_revision=\$(_sudo systemd-run --wait --pipe --collect --quiet \
   echo "manifest and compiled release identities disagree" >&2
   exit 1
 }
-echo "Release extracted."
+echo "Release identity verified."
 EOF
 
 # --- Activate ---------------------------------------------------------------

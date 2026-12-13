@@ -2,30 +2,203 @@ defmodule Cympho.ReleaseOperatorIntegrationTest do
   use ExUnit.Case, async: true
 
   @repo_root Path.expand("../..", __DIR__)
-  @build_dockerfile File.read!(Path.join(@repo_root, "deploy/build.Dockerfile"))
+  @builder Path.join(@repo_root, "deploy/build-native.sh")
+  @revision "0123456789abcdef0123456789abcdef01234567"
   @deploy_script File.read!(Path.join(@repo_root, "deploy.sh"))
   @validator File.read!(Path.join(@repo_root, "bin/cympho-health-validator"))
 
-  test "the native release carries the CLI and an identity manifest from one build revision" do
-    assert @build_dockerfile =~ "ARG CYMPHO_BUILD_REVISION\n"
-    refute @build_dockerfile =~ "ARG CYMPHO_BUILD_REVISION="
-    assert @build_dockerfile =~ "ENV CYMPHO_BUILD_REVISION=${CYMPHO_BUILD_REVISION}"
-    assert @build_dockerfile =~ "grep -Eq '^[0-9a-fA-F]{7,64}$'"
-    refute @build_dockerfile =~ "|unknown"
-    assert @build_dockerfile =~ "COPY bin bin"
-    assert @build_dockerfile =~ ~s(install -m 0755 bin/cymphoctl "$release_root/bin/cymphoctl")
+  describe "native release builder" do
+    setup do
+      assert File.regular?(@builder), "missing deploy/build-native.sh"
+      tmp = Path.join(System.tmp_dir!(), "native-build-#{System.unique_integer([:positive])}")
+      File.mkdir!(tmp)
+      on_exit(fn -> File.rm_rf!(tmp) end)
+      src = Path.join(tmp, "src")
 
-    assert @build_dockerfile =~
-             ~s(install -m 0755 bin/cympho-health-validator "$release_root/bin/cympho-health-validator")
+      for dir <- ~w(deploy assets bin config lib priv), do: File.mkdir_p!("#{src}/#{dir}")
 
-    assert @build_dockerfile =~ ~s(> "$release_root/release-info.json")
-    assert @build_dockerfile =~ ~s("$app_version" "$CYMPHO_BUILD_REVISION")
+      for file <-
+            ~w(.tool-versions deploy/build-native.sh bin/cymphoctl bin/cympho-health-validator) do
+        File.cp!(Path.join(@repo_root, file), "#{src}/#{file}")
+      end
+
+      File.write!("#{src}/mix.exs", ~s([\n  version: "2.3.4"\n]\n))
+      File.write!("#{src}/mix.lock", "%{}")
+      File.chmod!("#{src}/priv", 0o555)
+
+      File.write!("#{tmp}/mix", """
+      #!/bin/bash
+      set -eu
+      touch "$TMPDIR/mix_lock_fixture"
+      printf 'mix %s\\n' "$*"
+      case "$1" in
+        local.hex|local.rebar|deps.get|deps.compile|assets.setup) ;;
+        assets.deploy) touch priv/digest ;;
+        release)
+          test -f priv/digest
+          test ! -f lib/fail
+          root=_build/prod/rel/cympho
+          mkdir -p "$root/bin" "$root/releases"
+          printf 'fixture' > "$root/releases/COOKIE"
+          printf '%s' "$CYMPHO_BUILD_REVISION" > "$root/bin/cympho"
+          chmod +x "$root/bin/cympho" ;;
+        *) exit 1 ;;
+      esac
+      """)
+
+      File.chmod!("#{tmp}/mix", 0o755)
+      stub(tmp, "curl", "exit 1")
+      %{tmp: tmp, src: src}
+    end
+
+    test "streams only a release with executable tools and the compiled revision", ctx do
+      {payload, status} = build(ctx, @revision)
+      assert status == 0
+      assert Enum.sort(File.ls!(ctx.tmp)) == ~w(curl mix src)
+      out = "#{ctx.tmp}/out"
+      File.mkdir!(out)
+      File.write!("#{ctx.tmp}/release.tar", payload)
+      assert {_, 0} = System.cmd("tar", ["-C", out, "-xf", "#{ctx.tmp}/release.tar"])
+      assert File.read!("#{out}/bin/cympho") == @revision
+      refute File.exists?("#{ctx.src}/priv/digest")
+      refute File.exists?("#{out}/mix.exs")
+
+      for tool <- ~w(cymphoctl cympho-health-validator) do
+        assert {_, 0} = System.cmd("/bin/test", ["-x", "#{out}/bin/#{tool}"])
+        assert File.read!("#{out}/bin/#{tool}") == File.read!("#{ctx.src}/bin/#{tool}")
+      end
+
+      manifest = "#{out}/release-info.json"
+      assert File.read!(manifest) =~ "2.3.4"
+
+      assert {@revision <> "\n", 0} ==
+               System.cmd("python3", [
+                 "#{out}/bin/cympho-health-validator",
+                 "release-revision",
+                 manifest
+               ])
+    end
+
+    test "rejects invalid revisions and failed compilation without a payload", ctx do
+      assert {"", status} = build(ctx, "unknown")
+      assert status != 0
+      File.touch!("#{ctx.src}/lib/fail")
+      assert {"", status} = build(ctx, @revision)
+      assert status != 0
+      assert Enum.sort(File.ls!(ctx.tmp)) == ~w(curl mix src)
+    end
+
+    test "broken default Elixir on Ubuntu 24.04 x86_64 triggers a pinned download but rejects corrupt bytes before extraction",
+         %{tmp: tmp} = ctx do
+      stub(tmp, "elixir", "exit 1")
+      stub(tmp, "uname", ~S(test "$1" = -m && echo x86_64))
+
+      stub(tmp, "grep", """
+      case "$*" in
+        '-qx ID=ubuntu /etc/os-release'|'-qx VERSION_ID="24.04" /etc/os-release') exit 0 ;;
+        *) exec /usr/bin/grep "$@" ;;
+      esac
+      """)
+
+      stub(tmp, "curl", """
+      args="$*"
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          -o|--output) printf corrupt > "$2" && printf '%s' "$args" > "#{tmp}/downloaded"; exit $? ;;
+        esac
+        shift
+      done
+      exit 1
+      """)
+
+      stub(tmp, "sha256sum", """
+      PATH=/usr/bin:/bin
+      if command -v sha256sum >/dev/null; then
+        tee "#{tmp}/checksum" | sha256sum "$@"
+      else
+        tee "#{tmp}/checksum" | shasum -a 256 "$@"
+      fi
+      """)
+
+      for tool <- ~w(tar python3), do: stub(tmp, tool, ~s(touch "#{tmp}/extracted"; exit 1))
+
+      assert {"", status} = build(ctx, @revision)
+      assert File.exists?("#{tmp}/downloaded"), "no compiler download attempted"
+      assert status != 0
+
+      assert File.read!("#{tmp}/downloaded") =~
+               ~r{https://(builds\.hex\.pm|github\.com/(erlef/otp_builds|elixir-lang/elixir))/\S*(28\.4\.3|1\.19\.5)}
+
+      assert [_, digest] = Regex.run(~r/^([0-9a-f]{64}) /i, File.read!("#{tmp}/checksum"))
+      assert File.read!(@builder) =~ digest
+      refute File.exists?("#{tmp}/extracted")
+
+      assert Enum.sort(File.ls!(tmp)) ==
+               ~w(checksum curl downloaded elixir grep mix python3 sha256sum src tar uname)
+    end
+
+    test "rejects a mismatched OTP patch without a payload", ctx do
+      pins = "#{ctx.src}/.tool-versions"
+      File.write!(pins, String.replace(File.read!(pins), ~r/erlang \S+/, "erlang 28.4.999"))
+      assert {"", status} = build(ctx, @revision)
+      assert status != 0
+    end
+  end
+
+  defp stub(tmp, name, body) do
+    File.write!("#{tmp}/#{name}", "#!/bin/bash\n#{body}\n")
+    File.chmod!("#{tmp}/#{name}", 0o755)
+  end
+
+  defp build(ctx, revision) do
+    System.cmd(
+      "/usr/bin/env",
+      [
+        "-i",
+        "PATH=#{ctx.tmp}:#{System.fetch_env!("PATH")}",
+        "TMPDIR=#{ctx.tmp}",
+        "LANG=C.UTF-8",
+        "/bin/bash",
+        "deploy/build-native.sh",
+        revision
+      ],
+      cd: ctx.src
+    )
+  end
+
+  test "an isolated native build and manifest check precede runtime changes" do
+    refute String.contains?(String.downcase(@deploy_script), "docker"), "Docker still in deploy"
+
+    {previous, _} =
+      :binary.match(@deploy_script, "Current release has no valid trusted revision manifest")
+
+    {snapshot, _} = :binary.match(@deploy_script, ~s(step "Snapshotting runtime environment"))
+    build = binary_part(@deploy_script, previous, snapshot - previous)
+
+    for required <- [
+          "systemd-run",
+          "--pipe",
+          "--wait",
+          "--collect",
+          "DynamicUser=yes",
+          "ProtectHome=yes",
+          "RuntimeMaxSec=",
+          "/usr/bin/env -i",
+          "umask 077",
+          "Building native release",
+          ~s(| tar -C ${SOURCE_DIR}/_rel -xf -),
+          ~S|[ "\$manifest_revision" = "${BUILD_REVISION}" ]|
+        ] do
+      assert String.contains?(build, required), "missing native build protection: #{required}"
+    end
+
+    assert Regex.match?(~r|/bin/bash deploy/build-native\.sh\s+['"]?\$\{BUILD_REVISION\}|, build)
+    assert Regex.match?(~r|<\s*/dev/null|, build)
+    refute String.contains?(build, "EnvironmentFile=")
+    assert File.read!(@builder) =~ "--check-locked"
   end
 
   test "deploy supplies, verifies, and probes the exact attested revision" do
-    assert @deploy_script =~
-             "docker build --build-arg CYMPHO_BUILD_REVISION=${BUILD_REVISION}"
-
     assert @deploy_script =~ "test -x ${SOURCE_DIR}/_rel/bin/cymphoctl"
     assert @deploy_script =~ ~S|[ "\$manifest_revision" = "${BUILD_REVISION}" ]|
 
@@ -263,8 +436,7 @@ defmodule Cympho.ReleaseOperatorIntegrationTest do
     assert @deploy_script =~ ~s(kill "${DEPLOY_LOCK_PID}")
     assert @deploy_script =~ ~s(wait "${DEPLOY_LOCK_PID}")
 
-    assert @deploy_script =~
-             ~s(BUILD_IMAGE_TAG="${APP_NAME}-build:${BUILD_REVISION:0:12}-${DEPLOY_NONCE}")
+    refute String.contains?(@deploy_script, "BUILD_IMAGE_TAG"), "obsolete build image tag"
 
     assert @deploy_script =~
              ~S|RELEASE_ID="$(date -u +%Y%m%d%H%M%S)-${BUILD_REVISION:0:12}-${DEPLOY_NONCE}"|
@@ -275,8 +447,6 @@ defmodule Cympho.ReleaseOperatorIntegrationTest do
     assert @deploy_script =~
              "Current release changed after this deploy began; refusing a stale cutover."
 
-    assert @deploy_script =~ "trap cleanup_build EXIT"
-    assert @deploy_script =~ ~S|docker image rm "\$image"|
     assert @deploy_script =~ "cleanup_remote_source_dir"
     assert @deploy_script =~ ~S|_sudo rm -rf -- "\$source"|
   end

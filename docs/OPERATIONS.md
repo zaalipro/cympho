@@ -37,7 +37,7 @@ The repository supplies two different workflows. **`deploy.sh` is not an upgrade
 
 | | Interactive production installer (`install.sh`) | Maintainer release deployment (`deploy.sh`) |
 |---|---|---|
-| Intended use | First bootstrap on a Debian/Ubuntu VPS with systemd, using the Debian/Ubuntu `apt` path | Deployment to the maintainer's prepared Linux host over SSH; builds in Docker, runs the release natively |
+| Intended use | First bootstrap on a Debian/Ubuntu VPS with systemd, using the Debian/Ubuntu `apt` path | Deployment to the maintainer's prepared Linux host over SSH; builds natively on the host in a transient sandboxed systemd unit (no Docker), runs the release natively |
 | Source | A clean Git checkout at an exact commit, staged into a root-owned, read-only snapshot under `/var/lib/cympho/source/` | Attested source and timestamped releases under the fixed `/opt/cympho` layout |
 | Application environment | `.env` in the original installation checkout, referenced by the generated systemd unit | `/etc/cympho.env` |
 | Reverse proxy | Caddy; the domain is prompted during installation | Nginx and Certbot; checked-in defaults target `cympho.llmotions.com` |
@@ -45,6 +45,8 @@ The repository supplies two different workflows. **`deploy.sh` is not an upgrade
 | Database / owner | Provisions the database on first bootstrap and seeds the supplied admin and company | Expects PostgreSQL to be provisioned separately; does not seed an owner |
 
 Run the installer from a terminal in the checkout, not through a pipe. Production requires a clean Git checkout with no tracked changes or untracked, non-ignored files. It is **first-bootstrap-only** once `/etc/systemd/system/cympho.service` exists, including a symlink at that path. There is **no managed in-place updater**. A retry after an attempt interrupted before the managed systemd unit was published must retain its valid `.env`; validation reuses existing credentials rather than rotating them. Do not delete the unit or environment file to bypass these checks. Unsafe environment/source paths are refused, and Caddy candidates are validated before activation, with guarded restoration on failure.
+
+The native build needs `cc`, `make`, `git`, `tar`, `curl`, `sha256sum`, `python3` and outbound HTTPS. It does not install compilers system-wide. If the host tools do not match `.tool-versions`, `deploy/build-native.sh` can fetch Erlang/OTP 28.4.3 and Elixir 1.19.5 (OTP 28) from `builds.hex.pm` on Ubuntu 24.04 x86_64. It verifies both SHA-256 digests before extraction, checks the versions again and removes the temporary tools after the build. Other platforms need matching tools already installed.
 
 The maintainer workflow is a **separate fixed-layout workflow**. Its checked-in unit fixes the app, service and Unix account to `cympho`, the root to `/opt/cympho`, the environment to `/etc/cympho.env`, and the port to `4000`; incompatible overrides are rejected. Its host/domain defaults and certificate setup are maintainer-specific, not requirements for other installations.
 

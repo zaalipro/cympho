@@ -32,6 +32,7 @@ Thumbs.db
 # Backup files
 *.bak
 .claude/worktrees/
+.specs/
 erl_crash.dump
 
 *.png
