@@ -59,9 +59,12 @@ defmodule Cympho.Application do
       Cympho.RateLimiting.AgentActionLimiter,
       Cympho.WebhookDedup,
       Cympho.EventStore,
+      # Operator-only memory of recent Monitor cleanup receipts (no DB).
+      Cympho.Monitor.Storage,
       # Poller-backed VM and runtime measurements. DB-free and defensive, so it
       # runs in every environment.
       Cympho.Telemetry.Metrics,
+      monitor_sampler_child(),
       Cympho.Orchestrator.Dispatcher,
       backlog_planner_child(),
       oversight_patrol_child(),
@@ -132,6 +135,15 @@ defmodule Cympho.Application do
   defp health_checker_child do
     if Application.get_env(:cympho, :start_health_checker?, true) do
       {Cympho.Adapters.HealthChecker, []}
+    end
+  end
+
+  # Host readings for the operator Monitor, web-only releases included. Off
+  # until an operator is configured; never started in test (tests opt in), and
+  # the test check comes first so test builds never consult the allowlist.
+  defp monitor_sampler_child do
+    if Application.get_env(:cympho, :env) != :test and Cympho.Monitor.Access.enabled?() do
+      Cympho.Monitor.Sampler
     end
   end
 

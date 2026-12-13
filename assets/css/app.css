@@ -23,6 +23,8 @@
 @import "r3-pages/hire.css";
 @import "r3-pages/company.css";
 @import "r3-pages/ops.css";
+@import "r3-pages/monitor.css";
+@import "r3-pages/monitor-files.css";
 
 /* ============================================
    Cympho Design Tokens — Paper & Ink (r3)
@@ -94,6 +96,8 @@
   --sw-l-page:#eaeaea;--sw-l-card:#ffffff;--sw-l-ink:#161616;--sw-l-line:#dfdfdf;--sw-d-page:#0d0c0b;--sw-d-card:#201f1d;--sw-d-paper:#e6e3dd;--sw-d-line:#302e2b;
   /* labelled categories (Spending › By runtime, Advanced) and the numeral on a chosen tile filled with --accent */
   --cat-1:#2563c9;--cat-2:#6d4fd8;--cat-3:#6b6b6b;--on-accent:#101012;
+  /* the Monitor's one data series: meters and history lines */
+  --monitor-plot:#2563c9;
   /* inverse surface = the resolution card: ink in light (134) */
   --inv-top:#2b2b2b;--inv-mid:#161616;--inv-bot:#0e0e0e;
   --inv-sh:0 30px 60px -22px rgba(0,0,0,.48),0 12px 24px -12px rgba(0,0,0,.30),inset 0 1px 0 rgba(255,255,255,.08);

@@ -47,6 +47,8 @@
   --sw-l-page:#eaeaea;--sw-l-card:#ffffff;--sw-l-ink:#161616;--sw-l-line:#dfdfdf;--sw-d-page:#0d0c0b;--sw-d-card:#201f1d;--sw-d-paper:#e6e3dd;--sw-d-line:#302e2b;
   /* labelled categories (Spending › By runtime, Advanced) and the numeral on a chosen tile filled with --accent */
   --cat-1:#7ba4f2;--cat-2:#a993f2;--cat-3:#9a958e;--on-accent:#141312;
+  /* the Monitor's one data series: meters and history lines */
+  --monitor-plot:#6695ed;
   /* inverse surface = the resolution card: paper in dark (problem in ink, resolution on paper) */
   --inv-top:#e6e3dd;--inv-mid:#dedad3;--inv-bot:#d6d2cb;
   --inv-sh:0 30px 60px -22px rgba(0,0,0,.85),0 12px 24px -12px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,255,255,.8);
@@ -114,6 +116,8 @@
   --sw-l-page:#eaeaea;--sw-l-card:#ffffff;--sw-l-ink:#161616;--sw-l-line:#dfdfdf;--sw-d-page:#0d0c0b;--sw-d-card:#201f1d;--sw-d-paper:#e6e3dd;--sw-d-line:#302e2b;
   /* labelled categories (Spending › By runtime, Advanced) and the numeral on a chosen tile filled with --accent */
   --cat-1:#7ba4f2;--cat-2:#a993f2;--cat-3:#9a958e;--on-accent:#141312;
+  /* the Monitor's one data series: meters and history lines */
+  --monitor-plot:#6695ed;
   /* inverse surface = the resolution card: paper in dark (problem in ink, resolution on paper) */
   --inv-top:#e6e3dd;--inv-mid:#dedad3;--inv-bot:#d6d2cb;
   --inv-sh:0 30px 60px -22px rgba(0,0,0,.85),0 12px 24px -12px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,255,255,.8);

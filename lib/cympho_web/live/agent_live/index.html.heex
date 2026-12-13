@@ -13,6 +13,10 @@
     >
       Hire Remote Agent
     </.app_link>
+    <%!-- Monitor is a Team page for server operators only; phones show no rail pages, so Team links it too. --%>
+    <.pill :if={Cympho.Monitor.Access.operator?(@current_user)} navigate={~p"/monitor"}>
+      Monitor
+    </.pill>
     <%!-- Hire is secondary (S2); in the all-clear state it is the Next step's primary instead. --%>
     <.pill :if={@next_item || !@runtime_enabled?} navigate={~p"/agents/new"}>
       <.r3_icon name="i-plus" />Hire

@@ -50,7 +50,10 @@
     shell_company = assigns[:current_company]
 
     on_settings? =
-      match?({"settings", _}, CymphoWeb.Components.NavRail.current(@conn.request_path)) %>
+      match?({"settings", _}, CymphoWeb.Components.NavRail.current(@conn.request_path))
+
+    # The company shown is one of the user's memberships, read for this request.
+    monitor? = shell_company != nil and Cympho.Monitor.Access.operator?(assigns[:current_user]) %>
     <%!-- Phone only (r3.css): company tile, Search, New task, Settings. A deep page draws the same tools in its own header. --%>
     <header :if={shell?} class="topbar" aria-label="Company and quick actions">
       <.company_tile company={shell_company} />
@@ -89,6 +92,7 @@
           current_path={@conn.request_path}
           company_count={length(assigns[:user_companies] || [])}
           inbox_count={assigns[:nav_inbox_count] || 0}
+          monitor={monitor?}
         />
         {if shell_company && assigns[:current_user],
           do:

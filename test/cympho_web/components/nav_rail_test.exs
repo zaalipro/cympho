@@ -167,6 +167,51 @@ defmodule CymphoWeb.Components.NavRailTest do
     assert Floki.attribute(settings, "data-nav-roots") == ["/settings,/settings/*"]
   end
 
+  describe "Monitor, for server operators only" do
+    defp team_kids(doc) do
+      [team] =
+        doc
+        |> Floki.find(".dest > ul > li")
+        |> Enum.filter(&(Floki.find(&1, ~s(a.d[href="/agents"])) != []))
+
+      team |> Floki.find(".kids li") |> Enum.map(&{Floki.text(&1), Floki.attribute(&1, "class")})
+    end
+
+    test "an operator finds Monitor under Team, after Org chart, as a Simple page" do
+      doc = nav(current_path: "/monitor", monitor: true)
+
+      labels = doc |> Floki.find("a.d .lbl") |> Enum.map(&Floki.text/1)
+      assert labels == ~w(Home Inbox Tasks Team Spending Settings)
+      assert current(doc) == [{"Team", "true"}]
+
+      assert [{"People", _}, {"Org chart", _}, {"Monitor", class} | _] = team_kids(doc)
+      refute Enum.any?(class, &(&1 =~ "ui-advanced-only"))
+      assert [monitor] = Floki.find(doc, ~s(.kids a[href="/monitor"]))
+      assert Floki.attribute(monitor, "aria-current") == ["page"]
+
+      [team] = Floki.find(doc, ~s(a.d[href="/agents"]))
+
+      assert "/monitor" in (team
+                            |> Floki.attribute("data-nav-matches")
+                            |> hd()
+                            |> String.split(","))
+
+      assert [_] = Floki.find(nav(current_path: "/agents", monitor: true), ~s(a[href="/monitor"]))
+    end
+
+    test "anyone else gets no trace of it, even on its path" do
+      for opts <- [[], [monitor: false]], path <- ["/agents", "/monitor"] do
+        html = render_rail([current_path: path] ++ opts)
+
+        refute html =~ "/monitor"
+        refute html =~ "Monitor"
+      end
+
+      assert current(nav(current_path: "/monitor")) == []
+      assert Enum.map(team_kids(nav([])), &elem(&1, 0)) |> Enum.take(2) == ["People", "Org chart"]
+    end
+  end
+
   test "keeps runtime controls and mode switching out of the navigation" do
     html = render_rail([])
 

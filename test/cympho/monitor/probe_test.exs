@@ -1,0 +1,347 @@
+defmodule Cympho.Monitor.ProbeTest.TrapAdapter do
+  @moduledoc false
+  def type, do: raise("type/0 must not run on the spawn path")
+end
+
+defmodule Cympho.Monitor.ProbeTest do
+  use ExUnit.Case, async: false
+
+  alias Cympho.AdapterSessions
+  alias Cympho.Adapters.{Adapter, HttpAdapter, ProcessAdapter}
+  alias Cympho.Monitor.Probe
+  alias Cympho.RuntimeAdmission
+  alias Cympho.RuntimeAdmission.MemoryProbe
+
+  setup do
+    admission =
+      start_supervised!({
+        RuntimeAdmission,
+        name: nil,
+        max_total_runs: 20,
+        max_local_runs: 20,
+        memory_check?: false,
+        recover_fun: fn -> [] end
+      })
+
+    %{admission: admission, company_id: Ecto.UUID.generate()}
+  end
+
+  describe "registered adapter workers" do
+    test "attributes a launched Port worker's live RSS and drops it after exit", ctx do
+      agent_id = Ecto.UUID.generate()
+
+      worker =
+        start_worker(ctx, agent_id, ProcessAdapter,
+          runtime_context: true,
+          ports: 1,
+          started?: true
+        )
+
+      sample = Probe.sample()
+      bytes = sample.agents[{ctx.company_id, agent_id}]
+      assert is_integer(bytes)
+      assert bytes > 0
+      assert Probe.sample().agents[{ctx.company_id, agent_id}] > 0
+      assert sample.active[{ctx.company_id, :process}] == 1
+      # The harness that runs here, which a runtime fallback can change.
+      assert sample.runtimes == %{{ctx.company_id, agent_id} => :process}
+
+      stop_worker(worker)
+
+      sample = Probe.sample()
+      refute Map.has_key?(sample.agents, {ctx.company_id, agent_id})
+      refute Map.has_key?(sample.active, {ctx.company_id, :process})
+      refute Map.has_key?(sample.runtimes, {ctx.company_id, agent_id})
+    end
+
+    test "unknown is never zero: pre-launch, ambiguous ports and partial agents", ctx do
+      [pending, ambiguous, mixed] = for _ <- 1..3, do: Ecto.UUID.generate()
+
+      workers = [
+        start_worker(ctx, pending, ProcessAdapter, ports: 1, started?: false),
+        start_worker(ctx, ambiguous, ProcessAdapter, ports: 2, started?: true),
+        start_worker(ctx, mixed, ProcessAdapter, ports: 1, started?: true),
+        start_worker(ctx, mixed, ProcessAdapter, ports: 0, started?: false)
+      ]
+
+      sample = Probe.sample()
+
+      for agent_id <- [pending, ambiguous, mixed] do
+        assert Map.fetch(sample.agents, {ctx.company_id, agent_id}) == {:ok, nil}
+        # Unmeasured, yet known to run locally.
+        assert sample.runtimes[{ctx.company_id, agent_id}] == :process
+      end
+
+      assert sample.active[{ctx.company_id, :process}] == 4
+
+      Enum.each(workers, &stop_worker/1)
+    end
+
+    test "gateway workers count as active but never as local memory", ctx do
+      agent_id = Ecto.UUID.generate()
+      worker = start_worker(ctx, agent_id, HttpAdapter, ports: 1, started?: false)
+
+      sample = Probe.sample()
+      refute Map.has_key?(sample.agents, {ctx.company_id, agent_id})
+      refute Map.has_key?(sample.runtimes, {ctx.company_id, agent_id})
+      assert sample.active[{ctx.company_id, :http}] == 1
+
+      stop_worker(worker)
+    end
+
+    test "only owner-tagged workers carry an attribution tag", ctx do
+      parent = self()
+
+      untagged =
+        AdapterSessions.spawn_registered(make_ref(), [], fn ->
+          send(parent, {:ready, self()})
+
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      assert_receive {:ready, ^untagged}, 1_000
+      assert AdapterSessions.monitor_tag(untagged) == nil
+      stop_worker(untagged)
+
+      agent_id = Ecto.UUID.generate()
+      tagged = start_worker(ctx, agent_id, ProcessAdapter, ports: 0, started?: false)
+      assert AdapterSessions.monitor_tag(tagged) == {ctx.company_id, agent_id, :process}
+      stop_worker(tagged)
+      assert AdapterSessions.monitor_tag(tagged) == nil
+    end
+
+    test "tagging maps known modules passively and never calls an adapter callback", ctx do
+      parent = self()
+      agent_id = Ecto.UUID.generate()
+      trap = Cympho.Monitor.ProbeTest.TrapAdapter
+
+      worker =
+        AdapterSessions.spawn_registered(
+          make_ref(),
+          [runtime_owner: {ctx.company_id, agent_id, trap}],
+          fn ->
+            send(parent, {:ready, self()})
+            receive do: (:stop -> :ok)
+          end
+        )
+
+      assert_receive {:ready, ^worker}, 1_000
+      assert AdapterSessions.monitor_tag(worker) == {ctx.company_id, agent_id, trap}
+      stop_worker(worker)
+    end
+
+    test "a launched CLI's child processes count toward its agent", ctx do
+      agent_id = Ecto.UUID.generate()
+      worker = start_worker(ctx, agent_id, ProcessAdapter, ports: 1, started?: true, child?: true)
+      assert_receive {:os_pid, ^worker, os_pid}, 1_000
+
+      bytes = Probe.sample().agents[{ctx.company_id, agent_id}]
+      {:ok, rows} = Probe.parse_ps(elem(System.cmd("ps", ["-A", "-o", "pid=,ppid=,rss="]), 0))
+      children = for {pid, ^os_pid, _rss} <- rows, do: pid
+      [own_kib] = for {^os_pid, _ppid, rss} <- rows, do: rss
+
+      assert children != []
+      assert is_integer(bytes) and bytes > own_kib * 1024
+
+      stop_worker(worker)
+    end
+
+    test "an unavailable session ledger yields no agents and unknown activity" do
+      assert Probe.measure({:error, :not_started}) == {%{}, nil, %{}}
+    end
+  end
+
+  describe "process snapshot attribution" do
+    test "sums descendants once, nearest root wins, unknown roots stay nil" do
+      rows = [
+        {1, 0, 100},
+        {10, 1, 1_000},
+        {11, 10, 200},
+        {12, 11, 50},
+        {30, 10, 70},
+        {31, 30, 5},
+        {20, 1, 300},
+        {21, 20, 40},
+        {40, 1, 9},
+        {41, 40, 9}
+      ]
+
+      roots = [a: 10, b: 30, c: 20, expired: 99, dup1: 40, dup2: 40, closed: nil]
+
+      assert Probe.attribute(roots, {:ok, rows}) == %{
+               a: 1_250 * 1024,
+               b: 75 * 1024,
+               c: 340 * 1024,
+               expired: nil,
+               dup1: nil,
+               dup2: nil,
+               closed: nil
+             }
+    end
+
+    test "a missing snapshot leaves every root unknown" do
+      assert Probe.attribute([a: 10, b: 20], :error) == %{a: nil, b: nil}
+    end
+
+    test "parses numeric pid, ppid and rss rows only" do
+      assert Probe.parse_ps("    1     0  15872\n  350     1  23552\n") ==
+               {:ok, [{1, 0, 15_872}, {350, 1, 23_552}]}
+
+      assert Probe.parse_ps("1 0\n") == :error
+      assert Probe.parse_ps("1 0 x\n") == :error
+      assert Probe.parse_ps("1 0 -5\n") == :error
+      assert Probe.parse_ps("1 0 5\n1 0 6\n") == :error
+      assert Probe.parse_ps("") == :error
+    end
+  end
+
+  describe "volume and host readings" do
+    test "parses POSIX df output in KiB" do
+      linux =
+        "Filesystem     1024-blocks      Used Available Capacity Mounted on\n" <>
+          "/dev/sda1         41152736  12345678  26688024      32% /\n"
+
+      assert Probe.parse_df(linux) == %{
+               total: 41_152_736 * 1024,
+               used: 12_345_678 * 1024,
+               available: 26_688_024 * 1024
+             }
+
+      spaced =
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n" <>
+          "map auto home 2048 1024 512 67% /Volumes/a b\n"
+
+      assert Probe.parse_df(spaced) == %{
+               total: 2048 * 1024,
+               used: 1024 * 1024,
+               available: 512 * 1024
+             }
+
+      assert Probe.parse_df(
+               "Filesystem 1024-blocks Used Available Capacity Mounted on\nfs 0 0 0 100% /\n"
+             ) ==
+               nil
+
+      assert Probe.parse_df("df: cannot read\n") == nil
+    end
+
+    test "a helper still running after its wait is skipped, not stacked, until it exits" do
+      assert Probe.command("sleep", ["0.4"], 50) == :error
+
+      {elapsed_us, busy} = :timer.tc(fn -> Probe.command("sleep", ["0"], 1_000) end)
+      assert busy == :error and elapsed_us < 300_000
+
+      Process.sleep(600)
+      assert Probe.command("sleep", ["0"], 1_000) == {:ok, ""}
+    end
+
+    test "host memory ignores cgroup limits and reports missing as unavailable" do
+      files = %{
+        "/proc/meminfo" => "MemTotal: 8000 kB\nMemAvailable: 6000 kB\n",
+        "/proc/self/cgroup" => "0::/tenant.slice\n",
+        "/sys/fs/cgroup/tenant.slice/memory.max" => "1024\n",
+        "/sys/fs/cgroup/tenant.slice/memory.current" => "512\n"
+      }
+
+      assert MemoryProbe.host_sample(&Map.fetch(files, &1)) ==
+               {:ok, %{available_bytes: 6000 * 1024, total_bytes: 8000 * 1024, source: :host}}
+
+      assert MemoryProbe.host_sample(fn _ -> {:error, :enoent} end) == {:error, :unavailable}
+    end
+
+    test "sample has the contract shape with host, volume and BEAM bytes" do
+      sample = Probe.sample()
+
+      assert Enum.sort(Map.keys(sample)) ==
+               [:active, :agents, :app_ram, :at, :disk, :ram, :runtimes]
+
+      assert %DateTime{microsecond: {0, 0}} = sample.at
+      assert_usage(sample.ram)
+      assert sample.ram.used + sample.ram.available == sample.ram.total
+      assert_usage(sample.disk)
+      assert is_integer(sample.app_ram) and sample.app_ram > 0
+      assert is_map(sample.agents) and is_map(sample.active)
+    end
+  end
+
+  defp assert_usage(%{used: used, total: total, available: available}) do
+    assert is_integer(used) and used >= 0
+    assert is_integer(total) and total > 0
+    assert is_integer(available) and available >= 0
+  end
+
+  # Admission allows one claim per controller, so each worker gets its own
+  # controller, which lives until its worker exits.
+  defp start_worker(ctx, agent_id, adapter, opts) do
+    parent = self()
+
+    spawn(fn ->
+      {:ok, token} = RuntimeAdmission.checkout(adapter, ctx.admission)
+      claim = {token, ctx.admission, Adapter.execution_class(adapter)}
+      worker = spawn_worker(ctx, agent_id, adapter, claim, parent, opts)
+      ref = Process.monitor(worker)
+      receive do: ({:DOWN, ^ref, :process, ^worker, _reason} -> :ok)
+    end)
+
+    assert_receive {:ready, worker}, 1_000
+    worker
+  end
+
+  defp spawn_worker(ctx, agent_id, adapter, claim, parent, opts) do
+    session_id = make_ref()
+
+    owner =
+      if opts[:runtime_context] do
+        [
+          runtime_context: %Cympho.RuntimeContext{
+            company_id: ctx.company_id,
+            issue_id: Ecto.UUID.generate(),
+            agent_id: agent_id,
+            adapter: adapter,
+            adapter_config: %{},
+            cwd: System.tmp_dir!()
+          }
+        ]
+      else
+        [runtime_owner: {ctx.company_id, agent_id, adapter}]
+      end
+
+    # `cat | cat` under sh gives the port real children; closing stdin ends them all.
+    {executable, args} =
+      if opts[:child?],
+        do: {System.find_executable("sh"), [args: ["-c", "cat | cat"]]},
+        else: {System.find_executable("cat"), []}
+
+    AdapterSessions.spawn_registered(
+      session_id,
+      [runtime_admission_claim: claim] ++ owner,
+      fn ->
+        ports =
+          for _ <- List.duplicate(nil, opts[:ports]),
+              do: Port.open({:spawn_executable, executable}, [:binary | args])
+
+        if opts[:child?] do
+          {:os_pid, os_pid} = Port.info(hd(ports), :os_pid)
+          send(parent, {:os_pid, self(), os_pid})
+          # Let sh fork its pipeline before the sample is taken.
+          Process.sleep(200)
+        end
+
+        if opts[:started?], do: :ok = AdapterSessions.local_process_started(session_id)
+        send(parent, {:ready, self()})
+
+        receive do
+          :stop -> Enum.each(ports, &Port.close/1)
+        end
+      end
+    )
+  end
+
+  defp stop_worker(worker) do
+    ref = Process.monitor(worker)
+    send(worker, :stop)
+    assert_receive {:DOWN, ^ref, :process, ^worker, :normal}, 1_000
+  end
+end

@@ -1,0 +1,115 @@
+/* r3 page CSS: Monitor's local files (CymphoWeb.MonitorLive.Files): the storage breakdown,
+   the cleanup dialog and the cleanup log. Imported by app.css after monitor.css.
+   - Every selector starts with .cy-r3 and a mon- class, so nothing leaks to other pages;
+     names shared with monitor.css (readings) take a mon-file- prefix instead.
+   - No colour literal: tokens only. The footprint bars are one series in --monitor-plot.
+   - Phone rules under @media (max-width:640px); the dialog becomes r3.css's bottom sheet there. */
+
+.cy-r3 .mon-store{gap:0;padding:8px 16px 12px}
+.cy-r3 .mon-store-h{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px;padding:12px 8px 18px}
+.cy-r3 .mon-store-h .h2{font-size:18px;line-height:24px;font-weight:550;letter-spacing:-.02em;color:var(--ink-hi)}
+.cy-r3 :is(.mon-store,.mon-dlg,.mon-log) .muted{color:var(--ink-2);font-weight:400}
+.cy-r3 .mon-sub{margin-top:3px;font-size:13px;color:var(--ink-2)}
+.cy-r3 .mon-acts{display:flex;flex-wrap:wrap;gap:8px}
+.cy-r3 .mon-file-note{margin:0 8px 14px;padding:12px 14px;border-radius:12px;background:var(--band);font-size:13px;line-height:19px;color:var(--ink-2)}
+
+/* the footprint: label, bar, value; the value is text and the bar is decoration */
+.cy-r3 .mon-file-kinds{width:100%;border-collapse:collapse;margin-bottom:14px;font-size:13px}
+.cy-r3 .mon-file-kinds th{width:170px;padding:5px 8px;text-align:left;font-weight:500;color:var(--ink)}
+.cy-r3 .mon-file-kinds th small{display:block;font-size:12px;font-weight:400;color:var(--ink-2)}
+.cy-r3 .mon-file-kinds td{padding:5px 8px}
+.cy-r3 .mon-file-kinds td.mono{width:96px;text-align:right;color:var(--ink);white-space:nowrap}
+.cy-r3 .mon-bar{display:block;height:10px;border-radius:0 4px 4px 0;background:var(--band)}
+.cy-r3 .mon-bar i{display:block;height:100%;border-radius:0 4px 4px 0;background:var(--monitor-plot)}
+
+.cy-r3 .mon-group-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:14px 8px;border-top:1px solid var(--hair);font-size:13px}
+
+/* harness and agent tables (r3.css .tbl) */
+.cy-r3 :is(.mon-store,.mon-dlg) .tbl .num{text-align:right}
+.cy-r3 .mon-store .tbl tbody :is(th,td){height:58px}
+.cy-r3 .mon-file-who{display:flex;align-items:center;gap:12px}
+.cy-r3 .mon-name{display:grid;gap:2px;min-width:0}
+.cy-r3 .mon-name b{font-weight:500;color:var(--ink)}
+.cy-r3 .mon-name small{font-size:12px;line-height:16px;color:var(--ink-2)}
+.cy-r3 .mon-act{text-align:right}
+/* Manage during a scan: focusable (focus can return to it) but inert, drawn like r3's disabled pill */
+.cy-r3 .mon-act .pl[aria-disabled="true"]{background:transparent;border-style:dashed;box-shadow:none;color:var(--ink-2);cursor:not-allowed;opacity:.55}
+.cy-r3 .mon-file-size{white-space:nowrap}
+.cy-r3 .mon-file-none{color:var(--ink-2)}
+.cy-r3 .mon-file-none[colspan]{text-align:center}
+.cy-r3 .mon-file-remote{display:block;font-size:12px;line-height:16px;color:var(--ink-2)}
+.cy-r3 .mon-lock{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink-2);white-space:nowrap}
+.cy-r3 .mon-foot-n{padding:12px 8px 4px;border-top:1px solid var(--hair);font-size:12px;line-height:17px;color:var(--ink-2)}
+/* subagent depth indents the name, so the phone cell padding below cannot reset it */
+.cy-r3 .mon-file-agents tr[data-depth="1"]{--depth:1}
+.cy-r3 .mon-file-agents tr[data-depth="2"]{--depth:2}
+.cy-r3 .mon-file-agents tr[data-depth="3"]{--depth:3}
+.cy-r3 .mon-file-agents .mon-name{margin-left:calc(var(--depth,0) * 18px)}
+.cy-r3 .mon-file-agents tr:not([data-depth="0"]) .mon-name{padding-left:10px;border-left:1px solid var(--spine)}
+
+/* the recent cleanup log */
+.cy-r3 .mon-log{display:block;padding:0}
+.cy-r3 .mon-log summary{display:flex;align-items:center;gap:6px;min-height:52px;padding:0 24px;font-weight:500;cursor:pointer}
+.cy-r3 .mon-log :is(ul,p){padding:0 24px 16px}
+.cy-r3 .mon-log li{padding:8px 0;border-top:1px solid var(--hair);font-size:13px;color:var(--ink-2)}
+
+/* the cleanup dialog: paper over the scrim (r3.css .dlg), its one decision on ink */
+.cy-r3 .mon-dlg .dlg{max-width:540px;gap:16px}
+.cy-r3 .mon-dh{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.cy-r3 .mon-dt{margin-top:6px;font-size:22px;line-height:28px;font-weight:550;letter-spacing:-.03em;color:var(--ink-hi)}
+.cy-r3 .mon-intro{font-size:14px;line-height:21px;color:var(--ink-2)}
+.cy-r3 .mon-perm{display:flex;align-items:flex-start;gap:8px;padding:12px 14px;border-radius:12px;background:var(--band);font-size:13px;line-height:19px;color:var(--ink-2)}
+.cy-r3 .mon-perm .ico{flex:none;margin-top:1px}
+.cy-r3 .mon-split{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.cy-r3 .mon-split dt{font-size:12px;color:var(--ink-2)}
+.cy-r3 .mon-split dd{font-size:16px;font-weight:500;color:var(--ink)}
+.cy-r3 .mon-file-line{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;font-size:13px}
+.cy-r3 .mon-file-line>span{display:grid;gap:2px}
+.cy-r3 .mon-file-line small{font-size:12px;color:var(--ink-2)}
+.cy-r3 .mon-st{font-size:15px;font-weight:550;color:var(--ink)}
+.cy-r3 .mon-dlg .tbl-w{max-height:38dvh;overflow:auto}
+.cy-r3 .mon-dlg .tbl tbody :is(th,td){height:40px}
+.cy-r3 .mon-facts li{padding:9px 0;border-bottom:1px solid var(--hair);font-size:13px;color:var(--ink-2)}
+.cy-r3 .mon-facts b{font-weight:550;color:var(--ink)}
+.cy-r3 .mon-ack{display:flex;align-items:flex-start;gap:12px;min-height:44px;font-size:14px;line-height:20px;color:var(--inv-ink-hi);cursor:pointer}
+.cy-r3 .mon-ack input{flex:none;width:18px;height:18px;margin:1px 0 0;accent-color:var(--inv-accent)}
+.cy-r3 .mon-hold{font-size:13px;color:var(--inv-ink-2)}
+.cy-r3 .mon-done{display:flex;align-items:center;gap:10px;font-size:15px;color:var(--ink)}
+
+@media (max-width:640px){
+  .cy-r3 .mon-store{padding:8px}
+  .cy-r3 .mon-store-h{padding:6px 6px 12px}
+  .cy-r3 .mon-acts{width:100%}
+  .cy-r3 .mon-acts .pl{flex:1}
+  .cy-r3 .mon-file-kinds th{width:118px}
+  .cy-r3 .mon-file-kinds td.mono{width:72px}
+  .cy-r3 :is(.mon-cache,.mon-group-bar .muted,.mon-h .kt){display:none}
+  .cy-r3 .mon-store .tbl :is(thead th,tbody th,tbody td){padding:0 6px}
+  /* harness rows stack: name and size, then sessions and Manage; no sideways scroll */
+  .cy-r3 .mon-h,.cy-r3 .mon-h tbody{display:block}
+  .cy-r3 .mon-h thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+  .cy-r3 .mon-h tr{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 12px;padding:10px 6px;border-top:1px solid var(--hair)}
+  .cy-r3 .mon-h tr:first-child{border-top:0}
+  .cy-r3 .mon-store .mon-h tbody :is(th,td){height:auto;padding:0;border:0;background:none}
+  .cy-r3 .mon-h tbody th{grid-area:1/1}
+  .cy-r3 .mon-h .mon-file-size{grid-area:1/2;text-align:right}
+  .cy-r3 .mon-h .mon-file-sess{grid-area:2/1}
+  .cy-r3 .mon-h .mon-act{grid-area:2/2}
+  /* Not measured, the repeated sub and the lock say nothing the status line does not. The two
+     cells are hidden from sight only, so a screen reader still reads each cell under its header. */
+  .cy-r3 .mon-h tr:not([data-status="managed"]) :is(.mon-file-size,.mon-act){position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+  .cy-r3 .mon-h tr:not([data-status="managed"]) .mon-name small{display:none}
+  .cy-r3 .mon-h tr:not([data-status="managed"]) .mon-file-sess{grid-column:1/-1}
+  .cy-r3 .mon-file-agents .mon-name{margin-left:calc(var(--depth,0) * 10px)}
+  .cy-r3 .mon-lock{white-space:normal}
+  .cy-r3 .mon-split{gap:8px}
+  .cy-r3 .mon-split dd{font-size:14px}
+  .cy-r3 .mon-dt{font-size:20px;line-height:26px}
+  .cy-r3 .mon-dlg .ib{width:44px;height:44px}
+  .cy-r3 .mon-ack input{width:20px;height:20px}
+}
+
+@media (forced-colors:active){
+  .cy-r3 .mon-bar{outline:1px solid CanvasText}
+  .cy-r3 .mon-bar i{forced-color-adjust:none;background:CanvasText}
+}

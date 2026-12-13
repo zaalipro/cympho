@@ -218,6 +218,18 @@ defmodule CymphoWeb.Router do
       live "/companies/:id", CompanyLive.Show
     end
 
+    # Server operators only (Cympho.Monitor.Access): no company role opens it,
+    # so CompanyRBAC's role hooks are replaced by MonitorAccess, which rechecks
+    # the operator, the membership and the session on every callback.
+    live_session :monitor,
+      on_mount: [
+        {CymphoWeb.UserAuth, :default},
+        {CymphoWeb.UserAuth, :require_company},
+        CymphoWeb.MonitorAccess
+      ] do
+      live "/monitor", MonitorLive
+    end
+
     # Legacy URLs → Settings hub (kept so old bookmarks/deep-links resolve).
     get "/settings", LegacyRedirectController, :settings
     get "/adapters", LegacyRedirectController, :adapters

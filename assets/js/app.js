@@ -1,6 +1,7 @@
 import "phoenix_html"
 import {Socket} from "phoenix"
 import {LiveSocket} from "phoenix_live_view"
+import "./monitor_chart"
 
 // Paper & Ink: light/dark/system; tokens in app.css/themes.css, the mode is
 // <html data-mode> (see the phx:set-theme listener). This noop preserves the
@@ -2525,6 +2526,39 @@ const CompanyImportTransfer = {
   }
 };
 
+// Monitor: remembers the minute/hour choice per signed-in user in this browser.
+// The key holds only the user's id and "minute" or "hour"; nothing is cleared.
+const MonitorInterval = {
+  mounted() {
+    const user = this.el.dataset.user;
+    const key = user ? `cympho-monitor-interval:${user}` : null;
+    const valid = (value) => value === "minute" || value === "hour";
+    this.restore = () => {
+      let saved = null;
+      try {
+        saved = key && localStorage.getItem(key);
+      } catch (_e) {
+        /* storage disabled — the server default applies */
+      }
+      if (valid(saved) && saved !== this.el.dataset.interval) this.pushEvent("interval", {value: saved});
+    };
+    this.restore();
+
+    this.handleEvent("monitor:interval", ({value}) => {
+      if (!key || !valid(value)) return;
+      try {
+        localStorage.setItem(key, value);
+      } catch (_e) {
+        /* storage disabled — the choice lasts for this visit */
+      }
+    });
+  },
+  // A reconnect mounts the view again on the server default (minute); runs after the rejoin patch.
+  reconnected() {
+    this.restore();
+  }
+};
+
 // Boot
 const csrfToken = document.querySelector("meta[name='csrf-token']")?.getAttribute("content");
 const liveSocket = new LiveSocket("/live", Socket, {
@@ -2543,7 +2577,8 @@ const liveSocket = new LiveSocket("/live", Socket, {
     InfiniteScroll,
     CopyToClipboard,
     CompanyImportTransfer,
-    ServerOpen
+    ServerOpen,
+    MonitorInterval
   }
 });
 

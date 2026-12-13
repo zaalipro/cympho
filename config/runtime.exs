@@ -394,6 +394,24 @@ if dashboard_user && dashboard_password do
   config :cympho, :beam_dashboard, username: dashboard_user, password: dashboard_password
 end
 
+# Monitor (/monitor) shows the host's memory and disk and can remove saved
+# files, so no company role opens it: only the user ids listed here (comma
+# separated), and each still sees only companies they belong to. Unset or
+# empty turns Monitor off; anything that is not a user id stops the boot.
+monitor_operator_ids =
+  System.get_env("CYMPHO_MONITOR_OPERATOR_IDS", "")
+  |> String.split(",")
+  |> Enum.map(&String.trim/1)
+  |> Enum.reject(&(&1 == ""))
+  |> Enum.map(fn value ->
+    if Regex.match?(~r/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i, value),
+      do: String.downcase(value),
+      else: raise("CYMPHO_MONITOR_OPERATOR_IDS must list user ids separated by commas")
+  end)
+  |> Enum.uniq()
+
+config :cympho, :monitor_operator_ids, monitor_operator_ids
+
 # Sentry crash reporting. When SENTRY_DSN is unset (typical dev/test), the
 # SDK silently no-ops — no network calls, no errors. Production sets the env.
 if sentry_dsn = System.get_env("SENTRY_DSN") do

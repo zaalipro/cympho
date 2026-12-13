@@ -1443,6 +1443,7 @@ defmodule Cympho.Orchestrator do
           |> run_opts(config, runtime_context)
           |> Keyword.put(:wake_context, wake_context)
           |> Keyword.put(:runtime_issue_id, session.issue.id)
+          |> put_legacy_runtime_owner(session, module, runtime_context)
           |> Keyword.put(
             :runtime_admission_claim,
             {
@@ -1565,6 +1566,19 @@ defmodule Cympho.Orchestrator do
     merged_opts = Keyword.merge(session.opts || [], opts)
     Cympho.AgentPrompt.build_budgeted(session.issue, session.agent_id, merged_opts)
   end
+
+  # Lets the operator monitor attribute legacy runs that have no RuntimeContext.
+  defp put_legacy_runtime_owner(opts, session, module, nil) do
+    case Map.get(session.issue, :company_id) do
+      company_id when is_binary(company_id) ->
+        Keyword.put(opts, :runtime_owner, {company_id, session.agent_id, module})
+
+      _ ->
+        opts
+    end
+  end
+
+  defp put_legacy_runtime_owner(opts, _session, _module, _runtime_context), do: opts
 
   defp project_prompt_runtime_context(module, %Cympho.RuntimeContext{} = context) do
     if function_exported?(module, :prompt_runtime_context, 1) do

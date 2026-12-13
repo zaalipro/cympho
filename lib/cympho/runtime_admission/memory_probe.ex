@@ -42,6 +42,28 @@ defmodule Cympho.RuntimeAdmission.MemoryProbe do
     _, _ -> {:error, :unavailable}
   end
 
+  @doc """
+  Reads whole-host memory only, ignoring cgroup limits: `/proc/meminfo` on
+  Linux, `os_mon` elsewhere (macOS: free plus inactive pages).
+  """
+  @spec host_sample() :: {:ok, sample()} | {:error, :unavailable}
+  def host_sample do
+    case :os.type() do
+      {:unix, :linux} -> host_sample(&File.read/1)
+      _ -> os_mon_system_sample()
+    end
+  end
+
+  @doc false
+  @spec host_sample((String.t() -> {:ok, binary()} | {:error, term()})) ::
+          {:ok, sample()} | {:error, :unavailable}
+  def host_sample(read_fun) when is_function(read_fun, 1) do
+    case read_host(read_fun) do
+      %{} = host -> normalized_sample(host.available_bytes, host.total_bytes, :host)
+      nil -> {:error, :unavailable}
+    end
+  end
+
   @doc false
   @spec system_sample((-> keyword() | map())) :: {:ok, sample()} | {:error, :unavailable}
   def system_sample(system_fun) when is_function(system_fun, 0) do

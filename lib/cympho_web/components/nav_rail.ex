@@ -96,6 +96,10 @@ defmodule CymphoWeb.Components.NavRail do
   # one Tasks page (List | Board, the Mine chip), so All tasks stays marked.
   @kid_views %{"/issues" => ~w(/kanban /my-issues)}
 
+  # Monitor is a Team page for server operators only (Cympho.Monitor.Access).
+  # Everyone else gets no trace of it: no link, no match, not even on /monitor.
+  @monitor_kid {"/monitor", "Monitor", :simple}
+
   @doc "The destination table (single source for the server render and app.js)."
   def destinations, do: @destinations
 
@@ -103,26 +107,30 @@ defmodule CymphoWeb.Components.NavRail do
   The current destination for a path: `{key, "page" | "true"}`, or nil when the
   path belongs to no destination (Search, Docs).
   """
-  def current(path) when is_binary(path) do
-    Enum.find_value(@destinations, fn dest ->
+  def current(path), do: current(path, @destinations)
+
+  defp current(path, destinations) when is_binary(path) do
+    Enum.find_value(destinations, fn dest ->
       if Enum.any?(dest.matches, &prefix_match?(path, &1)) do
         {dest.key, if(Enum.any?(dest.roots, &root_match?(path, &1)), do: "page", else: "true")}
       end
     end)
   end
 
-  def current(_path), do: nil
+  defp current(_path, _destinations), do: nil
 
   attr :current_path, :string, required: true
   attr :inbox_count, :integer, default: 0
   attr :company_count, :integer, default: 0
+  attr :monitor, :boolean, default: false, doc: "true only for a server operator"
   attr :rest, :global
 
   def nav_rail(assigns) do
-    current = current(assigns.current_path)
+    table = Enum.map(@destinations, &with_monitor(&1, assigns.monitor))
+    current = current(assigns.current_path, table)
 
     destinations =
-      Enum.map(@destinations, fn dest ->
+      Enum.map(table, fn dest ->
         state =
           case current do
             {key, state} when key == dest.key -> state
@@ -225,6 +233,19 @@ defmodule CymphoWeb.Components.NavRail do
     </span>
     """
   end
+
+  # Monitor sits right after Org chart, and /monitor makes Team current.
+  defp with_monitor(%{key: "team"} = dest, true) do
+    kids =
+      Enum.flat_map(dest.kids, fn
+        {"/org-chart", _, _} = kid -> [kid, @monitor_kid]
+        kid -> [kid]
+      end)
+
+    %{dest | matches: dest.matches ++ ["/monitor"], kids: kids}
+  end
+
+  defp with_monitor(dest, _monitor), do: dest
 
   # A destination's page: "page" on its own path and its views, "true" on the
   # pages below it. The views go to app.js as data-nav-views (nil attrs are

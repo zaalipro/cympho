@@ -311,15 +311,25 @@ defmodule Cympho.Adapters.LocalSandbox do
   defp scoped_home(_root, :disposable), do: {:ok, nil}
 
   defp scoped_home(root, {:scoped, company, agent, issue}) do
-    with true <- Enum.all?([company, agent, issue], &uuid?/1),
-         {:ok, homes} <- ensure_directory(root, "homes"),
-         {:ok, company} <- ensure_directory(homes, company),
-         {:ok, agent} <- ensure_directory(company, agent) do
-      ensure_directory(agent, issue)
+    if Enum.all?([company, agent, issue], &uuid?/1) do
+      with_scoped_lock(company, agent, issue, fn ->
+        with {:ok, homes} <- ensure_directory(root, "homes"),
+             {:ok, company} <- ensure_directory(homes, company),
+             {:ok, agent} <- ensure_directory(company, agent) do
+          ensure_directory(agent, issue)
+        end
+      end)
     else
-      _error -> @unavailable
+      @unavailable
     end
   end
+
+  @doc false
+  # A scoped launch selects its home under this host-local lock, after its
+  # worker has registered, and Cympho.Monitor.Home deletes saved files under the
+  # same lock after checking that the issue has no worker.
+  def with_scoped_lock(company, agent, issue, fun) when is_function(fun, 0),
+    do: :global.trans({{__MODULE__, :scoped_home, company, agent, issue}, self()}, fun, [node()])
 
   defp uuid?(id) when is_binary(id) and byte_size(id) == 36,
     do: match?({:ok, _}, Ecto.UUID.cast(id))

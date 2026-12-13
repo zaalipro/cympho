@@ -510,6 +510,33 @@ defmodule Cympho.Adapters.LocalSandboxTest do
     refute File.exists?(home_path(disposable))
   end
 
+  test "scoped home selection waits while its scope lock is held", ctx do
+    {company, agent, _issue} = @scope
+    issue = Ecto.UUID.generate()
+    test = self()
+
+    holder =
+      spawn(fn ->
+        LocalSandbox.with_scoped_lock(company, agent, issue, fn ->
+          send(test, :held)
+
+          receive do
+            :release -> :ok
+          end
+        end)
+      end)
+
+    on_exit(fn -> Process.exit(holder, :kill) end)
+    assert_receive :held
+    request = %{ctx.request | home: {:scoped, company, agent, issue}}
+    task = Task.async(fn -> LocalSandbox.prepare(request, ctx.fake) end)
+    refute Task.yield(task, 100)
+    send(holder, :release)
+    assert {:ok, launch} = Task.await(task)
+    on_exit(fn -> LocalSandbox.cleanup(launch) end)
+    assert Path.basename(home_path(launch)) == issue
+  end
+
   test "concurrent first use creates one private root", ctx do
     previous = LocalSandbox.remembered_root()
     :persistent_term.erase(@root_key)

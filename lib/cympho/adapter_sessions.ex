@@ -10,6 +10,7 @@ defmodule Cympho.AdapterSessions do
   use GenServer
 
   @registration_timeout_ms 1_000
+  @monitor_tag_key {__MODULE__, :monitor_tag}
 
   ## Client API
 
@@ -28,6 +29,7 @@ defmodule Cympho.AdapterSessions do
     controller = self()
     start_ref = make_ref()
     metadata = Map.put(ledger_metadata(opts), :controller_pid, controller)
+    monitor_tag = monitor_tag_from_opts(opts)
 
     {worker, worker_monitor} =
       spawn_monitor(fn ->
@@ -57,6 +59,7 @@ defmodule Cympho.AdapterSessions do
         receive do
           {__MODULE__, :start_registered, ^start_ref} ->
             Process.demonitor(controller_monitor, [:flush])
+            if monitor_tag, do: Process.put(@monitor_tag_key, monitor_tag)
             fun.()
 
           {:DOWN, ^controller_monitor, :process, ^controller, _reason} ->
@@ -121,6 +124,19 @@ defmodule Cympho.AdapterSessions do
 
   @doc "Returns the live worker registered for a session."
   def owner(session_id), do: call_if_started({:owner, session_id})
+
+  @doc """
+  Returns the `{company_id, agent_id, adapter_type}` an adapter worker was
+  started for, or nil. Reads only that one key from the worker's own dictionary.
+  """
+  def monitor_tag(pid) when is_pid(pid) and node(pid) == node() do
+    case :erlang.process_info(pid, {:dictionary, @monitor_tag_key}) do
+      {{:dictionary, @monitor_tag_key}, {_company_id, _agent_id, _adapter} = tag} -> tag
+      _ -> nil
+    end
+  end
+
+  def monitor_tag(_pid), do: nil
 
   @doc false
   def owner_for_controller(controller_pid) when is_pid(controller_pid) do
@@ -595,6 +611,38 @@ defmodule Cympho.AdapterSessions do
       recovery_claim: recovery_claim(opts),
       issue_id: Keyword.get(opts, :runtime_issue_id) || runtime_context_issue_id(opts)
     }
+  end
+
+  # Runtime-context runs carry their owner; legacy runs get it from the orchestrator.
+  defp monitor_tag_from_opts(opts) do
+    case Keyword.get(opts, :runtime_context) || Keyword.get(opts, :runtime_owner) do
+      %{company_id: company_id, agent_id: agent_id, adapter: adapter} ->
+        monitor_tag(company_id, agent_id, adapter)
+
+      {company_id, agent_id, adapter} ->
+        monitor_tag(company_id, agent_id, adapter)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp monitor_tag(company_id, agent_id, adapter)
+       when is_binary(company_id) and is_binary(agent_id) and is_atom(adapter) and
+              not is_nil(adapter) do
+    {company_id, agent_id, adapter_key(adapter)}
+  end
+
+  defp monitor_tag(_company_id, _agent_id, _adapter), do: nil
+
+  # A registered module maps to its key from the adapter registry's table;
+  # no adapter code runs on the spawn path, and anything else keeps its atom.
+  defp adapter_key(adapter) do
+    Enum.find_value(Cympho.Adapters.Registry.all(), adapter, fn {key, module} ->
+      if module == adapter, do: key
+    end)
+  rescue
+    ArgumentError -> adapter
   end
 
   defp runtime_context_issue_id(opts) do
