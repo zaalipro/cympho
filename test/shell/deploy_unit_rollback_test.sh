@@ -325,6 +325,71 @@ activation_end = deploy.index('\nstep "Attested readiness check', activation_sta
 activation_body = deploy[activation_start:activation_end]
 require_in(activation_body, "mv -fT", "release activation must publish current with atomic rename")
 
+require_in(rollback_body, '[[ "${rollback_link_ok}" == "1" ]] && restore_systemd_units', "explicit rollback must not restore the service before the old link is back")
+require_in(snapshot_body, '[ \'${PROVISION}\' = 1 ] || ! _sudo test -e "\\$snapshot_parent"', "an existing-host deploy must not re-install an existing snapshot parent")
+
 print("ok - deploy snapshots and transactionally restores both systemd units")
-print("1..1")
 PY
+
+# Behavioral: an existing-host recovery that publishes the old link and then
+# loses its connection before the restart must restart on the retry, which
+# sees the old link and has no in-memory cutover. The real restore and CAS
+# functions run locally; only sudo, systemctl and the transport are faked.
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cympho-unit-rollback.XXXXXX")"
+trap 'rm -rf -- "$TMP_DIR"' EXIT
+eval "$(awk '/^run_remote_script_with_current_link_cas\(\)/{c=1} /^atomic_current_link\(\)/{c=0} c' "$ROOT/deploy.sh")"
+eval "$(awk '/^restore_systemd_units\(\)/{c=1} /^commit_systemd_units\(\)/{c=0} c' "$ROOT/deploy.sh")"
+cat >"$TMP_DIR/fake-sudo" <<'FAKE'
+_sudo() {
+  local args=() arg
+  for arg in "$@"; do args+=("${arg/#\/etc\/systemd\/system/$FIXTURE_ETC}"); done
+  set -- "${args[@]}"
+  case "$1" in
+    systemctl)
+      printf '%s\n' "$*" >>"$FIXTURE_LOG"
+      case "$2" in
+        is-enabled) echo enabled ;;
+        restart|stop) [ ! -e "$FIXTURE_DROP" ] || { rm -f -- "$FIXTURE_DROP"; exit 255; } ;;
+      esac ;;
+    stat) echo 0 ;;
+    sync) ;;
+    mv) shift 2; [ "$1" = -- ] && shift
+      if mv --version >/dev/null 2>&1; then command mv -fT -- "$@"; else command mv -fh -- "$@"; fi ;;
+    *) "$@" ;;
+  esac
+}
+FAKE
+run_fenced_ssh_nonfatal() {
+  sed -e '/^_sudo() { sudo "\$@"; }$/{r '"$TMP_DIR/fake-sudo" -e 'd;}' | bash
+}
+export FIXTURE_ETC="$TMP_DIR/etc" FIXTURE_LOG="$TMP_DIR/systemctl.log" FIXTURE_DROP="$TMP_DIR/drop"
+mkdir -p "$FIXTURE_ETC" "$TMP_DIR/releases/old" "$TMP_DIR/releases/new" "$TMP_DIR/snapshot" "$TMP_DIR/source/deploy"
+touch "$TMP_DIR/source/deploy/cympho.service" "$TMP_DIR/source/deploy/cympho-git-agent.service"
+CURRENT_LINK="$TMP_DIR/current" PREVIOUS_RELEASE="$TMP_DIR/releases/old" RELEASE_DIR="$TMP_DIR/releases/new"
+UNIT_SNAPSHOT_DIR="$TMP_DIR/snapshot" SOURCE_DIR="$TMP_DIR/source" SERVICE_NAME=cympho
+DEPLOY_CONTEXT="$TMP_DIR" DEPLOY_NONCE=deadbeef DEPLOY_LOCK_PID=$$ PROVISION=0 RELEASE_CUTOVER=0 UNIT_SNAPSHOT_ACTIVE=1
+ln -s "$RELEASE_DIR" "$CURRENT_LINK"
+echo enabled >"$UNIT_SNAPSHOT_DIR/main-unit.enabled"
+echo active >"$UNIT_SNAPSHOT_DIR/main-unit.active"
+: >"$FIXTURE_DROP"
+if restore_systemd_units under-recovered-lock; then
+  echo "not ok - fixture must drop the connection before the restart" >&2; exit 1
+fi
+[ "$(readlink -- "$CURRENT_LINK")" = "$PREVIOUS_RELEASE" ] || { echo "not ok - recovery must publish the old link" >&2; exit 1; }
+: >"$FIXTURE_LOG"
+restore_systemd_units under-recovered-lock || { echo "not ok - retry must succeed" >&2; exit 1; }
+grep -qx 'systemctl restart cympho' "$FIXTURE_LOG" ||
+  { echo "not ok - retry after an interrupted recovery must restart the previous release" >&2; exit 1; }
+[ ! -e "$UNIT_SNAPSHOT_DIR" ] || { echo "not ok - successful retry must retire the snapshot" >&2; exit 1; }
+
+# Pre-cutover failure stays non-disruptive: old link, no marker, no restart.
+mkdir "$UNIT_SNAPSHOT_DIR"
+echo enabled >"$UNIT_SNAPSHOT_DIR/main-unit.enabled"
+echo active >"$UNIT_SNAPSHOT_DIR/main-unit.active"
+UNIT_SNAPSHOT_ACTIVE=1
+: >"$FIXTURE_LOG"
+restore_systemd_units under-recovered-lock || { echo "not ok - pre-cutover recovery must succeed" >&2; exit 1; }
+! grep -Eq 'systemctl (restart|stop)' "$FIXTURE_LOG" ||
+  { echo "not ok - pre-cutover recovery must not touch the running service" >&2; exit 1; }
+echo "ok - interrupted existing-host recovery restarts the previous release on retry"
+echo "1..2"

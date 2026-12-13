@@ -207,7 +207,7 @@ defmodule Cympho.ReleaseOperatorIntegrationTest do
 
     refute @deploy_script =~ ~s(curl -fsS --max-time 10 '${LOCAL_HEALTH_URL}')
     assert @deploy_script =~ ~s(public_readiness_matches)
-    assert @deploy_script =~ ~S|python3 "${DEPLOY_CONTEXT}/bin/cympho-health-validator"|
+    assert @deploy_script =~ ~S|python3 "${DEPLOY_CONTEXT}/source/bin/cympho-health-validator"|
     assert @validator =~ ~S|release["revision"] != expected_revision|
     assert @deploy_script =~ "Public HTTPS readiness verified at revision ${BUILD_REVISION}"
 
@@ -232,7 +232,7 @@ defmodule Cympho.ReleaseOperatorIntegrationTest do
     assert @deploy_script =~
              ~s(git --no-replace-objects -C "${REPO_DIR}" archive --format=tar "${SOURCE_REVISION}^{commit}")
 
-    assert @deploy_script =~ ~s("${DEPLOY_CONTEXT}/" "${DEPLOY_TARGET}:${SOURCE_DIR}/")
+    assert @deploy_script =~ ~s("${DEPLOY_CONTEXT}/source/" "${DEPLOY_TARGET}:${SOURCE_DIR}/")
     refute @deploy_script =~ "--ignore-submodules"
     assert @deploy_script =~ ~s(git --no-replace-objects -C "${REPO_DIR}" diff --quiet --)
 

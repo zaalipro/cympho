@@ -230,7 +230,9 @@ This is **first-bootstrap-only**. An installation interrupted before the managed
 
 `deploy.sh` is a **separate fixed-layout workflow** for the maintainer's `/opt/cympho` releases, `/etc/cympho.env`, and Nginx installation. It is **not an upgrade continuation of `install.sh`**. Inspect its target and domain before use; a new self-hosted instance does not need to use `cympho.llmotions.com`.
 
-The supplied workflows serve one application origin: production previews are disabled. The maintainer-specific migration removes legacy `PREVIEW_HOST` settings and reconciles certificates to the application domain without revoking or deleting valid working certificates. Existing explicit `POOL_SIZE` settings are preserved; `5` is not a universal product default.
+For an existing installation, run `./deploy.sh` from a clean checkout. It uses the `hostkey` SSH alias, builds natively on the VPS, runs migrations, restarts the service, and verifies the exact revision over HTTPS. It leaves the installed units, environment and proxy configuration alone.
+
+The supplied workflows serve one application origin: production previews are disabled. Only `./deploy.sh --provision` reconciles the maintainer's host configuration, including removing legacy `PREVIEW_HOST` settings and updating certificates without revoking or deleting valid working certificates. Existing explicit `POOL_SIZE` settings are preserved; `5` is not a universal product default.
 
 ### Configuration and secrets
 

@@ -18,9 +18,49 @@ git -C "$FIXTURE" config user.email test@example.test
 git -C "$FIXTURE" config user.name "Cympho test"
 cp "$ROOT/deploy.sh" "$FIXTURE/deploy.sh"
 printf 'tracked\n' >"$FIXTURE/input.txt"
-git -C "$FIXTURE" add deploy.sh input.txt
+printf 'private\n' >"$FIXTURE/private-note.md"
+touch "$FIXTURE"/{.tool-versions,mix.exs,mix.lock}
+for dir in assets bin config deploy lib priv; do
+  mkdir "$FIXTURE/$dir"
+  touch "$FIXTURE/$dir/fixture"
+done
+git -C "$FIXTURE" add .
 git -C "$FIXTURE" commit -qm initial
 INITIAL_REVISION="$(git -C "$FIXTURE" rev-parse HEAD)"
+
+FAKE_BIN="$FIXTURE/fake-bin"
+mkdir "$FAKE_BIN"
+printf 'fake-bin/\n' >>"$FIXTURE/.git/info/exclude"
+export PATH="$FAKE_BIN:$PATH" DEPLOY_RUN_LOG="$FAKE_BIN/run.log"
+export DEPLOY_HOST=ambient.invalid DEPLOY_USER=ambient CYMPHO_DOMAIN=app.example.test CYMPHO_SKIP_TESTS=1
+unset CYMPHO_DEPLOY_HOST CYMPHO_DEPLOY_USER CYMPHO_DEPLOY_PORT CYMPHO_SKIP_HOST_CHECK
+cat >"$FAKE_BIN/ssh" <<'EOF'
+#!/usr/bin/env bash
+if [[ " $* " == *' -G '* ]]; then
+  printf 'config %s\n' "$*" >>"$DEPLOY_RUN_LOG"
+  login=${FAKE_LOGIN:-operator} port=2200
+  [[ " $* " == *' publisher@alternate '* || " $* " == *' -l publisher '* ]] && login=publisher
+  [[ " $* " == *' -p 2222 '* ]] && port=2222
+  printf 'user %s\nport %s\nhostname 192.0.2.40\n' "$login" "$port"
+  exit 0
+fi
+printf 'connect %s\n' "${*:1:$#-1}" >>"$DEPLOY_RUN_LOG"
+if [[ -x "${0%/*}/remote" ]]; then exec "${0%/*}/remote" "$@"; fi
+if [[ "$*" == *"command -v flock"* ]]; then exit 0; fi
+printf 'flock: failed to acquire lock\n' >&2
+exit 75
+EOF
+cat >"$FAKE_BIN/dig" <<'EOF'
+#!/usr/bin/env bash
+printf 'dns %s\n' "$*" >>"$DEPLOY_RUN_LOG"
+case " $* " in
+  *' app.example.test '*) printf '%s\n' "${FAKE_DOMAIN_IP:-192.0.2.40}" ;;
+  *' 192.0.2.40 '*) printf '192.0.2.40\n' ;;
+  *) exit 1 ;;
+esac
+EOF
+for cmd in curl rsync; do printf '#!/bin/sh\nexit 99\n' >"$FAKE_BIN/$cmd"; done
+chmod +x "$FAKE_BIN"/{ssh,dig,rsync,curl}
 
 set +e
 OUTPUT="$(CYMPHO_SERVICE_NAME='bad;touch injected' CYMPHO_SKIP_HOST_CHECK=1 bash "$FIXTURE/deploy.sh" 2>&1)"
@@ -45,7 +85,7 @@ git -C "$FIXTURE" reset -q --hard "$INITIAL_REVISION"
 
 run_fixture() {
   set +e
-  OUTPUT="$(CYMPHO_SKIP_HOST_CHECK=1 bash "$FIXTURE/deploy.sh" 2>&1)"
+  OUTPUT="$(bash "$FIXTURE/deploy.sh" 2>&1)"
   STATUS=$?
   set -e
 }
@@ -72,29 +112,26 @@ run_fixture
   fail "untracked drift must explain the attestation failure"
 
 rm -f "$FIXTURE/untracked.txt"
-FAKE_BIN="$FIXTURE/fake-bin"
-mkdir "$FAKE_BIN"
-printf 'fake-bin/\n' >>"$FIXTURE/.git/info/exclude"
-cat >"$FAKE_BIN/ssh" <<'EOF'
-#!/usr/bin/env bash
-if [[ "$*" == *"command -v flock"* ]]; then exit 0; fi
-printf 'flock: failed to acquire lock\n' >&2
-exit 75
-EOF
-chmod +x "$FAKE_BIN/ssh"
-
-set +e
-OUTPUT="$(PATH="$FAKE_BIN:$PATH" CYMPHO_SKIP_HOST_CHECK=1 bash "$FIXTURE/deploy.sh" 2>&1)"
-STATUS=$?
-set -e
+[[ ! -s "$DEPLOY_RUN_LOG" ]] || fail "source checks must precede SSH configuration and DNS"
+run_fixture
+grep -Eq '^config .* hostkey$' "$DEPLOY_RUN_LOG" || fail "expected ssh -G on hostkey, ignoring ambient deployment variables"
 [[ "$STATUS" == 1 ]] || fail "a held host lock must refuse a concurrent deploy"
 [[ "$OUTPUT" == *"Refusing concurrent deploy"* ]] ||
   fail "a held host lock must produce a stable diagnostic"
 
-DEPLOY_RUN_LOG="$(mktemp "${TMPDIR:-/tmp}/cympho-deploy-run.XXXXXX")"
-cleanup_run_log() { rm -f -- "$DEPLOY_RUN_LOG"; }
-trap 'cleanup; cleanup_run_log' EXIT
-cat >"$FAKE_BIN/ssh" <<'EOF'
+for login in root cympho 'bad;login'; do
+  : >"$DEPLOY_RUN_LOG"
+  FAKE_LOGIN="$login" run_fixture
+  [[ "$STATUS" != 0 ]] && grep -q '^config ' "$DEPLOY_RUN_LOG" &&
+    ! grep -q '^connect ' "$DEPLOY_RUN_LOG" || fail "unsafe resolved login must abort before connection"
+done
+: >"$DEPLOY_RUN_LOG"
+FAKE_DOMAIN_IP=192.0.2.41 run_fixture
+[[ "$STATUS" != 0 ]] && grep -q '^dns .*app.example.test' "$DEPLOY_RUN_LOG" &&
+  ! grep -Eq '^connect |^dns .*hostkey' "$DEPLOY_RUN_LOG" || fail "mismatched DNS must abort before connection"
+
+: >"$DEPLOY_RUN_LOG"
+cat >"$FAKE_BIN/remote" <<'EOF'
 #!/usr/bin/env bash
 command="${!#}"
 case "$command" in
@@ -106,13 +143,34 @@ case "$command" in
   *"if sudo test -L '/opt/cympho/current'"*)
     printf '/opt/cympho/releases/20260101010101'
     ;;
-  *"release-revision"*) exit 1 ;;
+  *"release-revision"*)
+    [[ "${FAKE_PREVIOUS_OK:-0}" == 1 ]] || exit 1
+    printf 'abcdef1234567'
+    ;;
+  *"Cympho.BuildInfo.revision"*) printf 'abcdef1234567' ;;
   *)
     printf '%s\n' "$command" >>"$DEPLOY_RUN_LOG"
-    if [[ "$command" == "bash -s" ||
-          "$command" == *"cympho-deploy-operation"*"'bash' '-s'"* ]]; then
+    if [[ "$command" == *"bash -s"* || "$command" == *"'bash' '-s'"* ]]; then
       body=$(cat)
       printf '%s\n' "$body" >>"$DEPLOY_RUN_LOG"
+      if [[ "$body" == *'DB_PUBLISH_PORT='* ]]; then
+        printf '%s\n' "${FAKE_DB_PORT:-6501}"
+        exit "${FAKE_DB_PORT_STATUS:-0}"
+      fi
+      # An absent db.env: anything but the parent-path check that needs it fails.
+      if [[ "${FAKE_NO_DB_ENV:-0}" == 1 && "$body" == *'/opt/cympho/db.env'* &&
+            "$body" != *'database-env-parent'* ]]; then
+        printf 'db.env missing\n' >>"$DEPLOY_RUN_LOG"
+        exit 1
+      fi
+      if [[ "$body" == *'build-native.sh'* ]]; then
+        printf 'build reached\n' >>"$DEPLOY_RUN_LOG"
+        exit 1
+      fi
+      if [[ "${FAKE_BWRAP_FAILURE:-0}" == 1 && "$body" == *'/usr/bin/bwrap'* ]]; then
+        printf 'probe refused\n' >>"$DEPLOY_RUN_LOG"
+        exit 1
+      fi
       if [[ "${FAKE_MANAGED_PATH_FAILURE:-0}" == 1 &&
             "$body" == *"validate_managed_directory_path"* ]]; then
         printf '%s\n' 'Managed deployment path is not a canonical directory: /opt/cympho/releases' >&2
@@ -130,9 +188,23 @@ esac
 EOF
 cat >"$FAKE_BIN/rsync" <<'EOF'
 #!/usr/bin/env bash
-printf 'rsync %s\n' "$*" >>"$DEPLOY_RUN_LOG"
+while [[ $# -gt 2 && $1 != -e ]]; do shift; done
+[[ $1 == -e ]] || exit 1
+printf 'rsync %s %s\n' "$2" "${!#}" >>"$DEPLOY_RUN_LOG"
+cd -- "${@: -2:1}" || exit 1
+shopt -s dotglob
+export LC_ALL=C
+printf '%s\n' * >>"$DEPLOY_RUN_LOG.inputs"
 EOF
-chmod +x "$FAKE_BIN/ssh" "$FAKE_BIN/rsync"
+chmod +x "$FAKE_BIN/remote" "$FAKE_BIN/rsync"
+
+FAKE_BWRAP_FAILURE=1 run_fixture
+[[ "$STATUS" != 0 ]] && grep -q '^probe refused$' "$DEPLOY_RUN_LOG" || fail "must abort on failed sandbox probe"
+grep -Fq '/usr/bin/true' "$DEPLOY_RUN_LOG" || fail "probe must exercise a real sandbox command"
+if grep -Eq '^rsync |install -d |systemctl .*restart|cympho-migrate-|(install|tee|mv) .*/etc/cympho.env|build-native.sh' "$DEPLOY_RUN_LOG"; then
+  fail "sandbox refusal must leave the existing installation unchanged"
+fi
+: >"$DEPLOY_RUN_LOG"
 
 set +e
 OUTPUT="$(PATH="$FAKE_BIN:$PATH" DEPLOY_RUN_LOG="$DEPLOY_RUN_LOG" \
@@ -165,11 +237,7 @@ if grep -Fq '_sudo install -d -m 0755 -o root -g root /opt/cympho' "$DEPLOY_RUN_
 fi
 : >"$DEPLOY_RUN_LOG"
 
-set +e
-OUTPUT="$(PATH="$FAKE_BIN:$PATH" DEPLOY_RUN_LOG="$DEPLOY_RUN_LOG" \
-  CYMPHO_SKIP_HOST_CHECK=1 bash "$FIXTURE/deploy.sh" 2>&1)"
-STATUS=$?
-set -e
+run_fixture
 [[ "$STATUS" == 1 ]] || fail "an invalid previous manifest must abort deployment"
 [[ "$OUTPUT" == *"Current release has no valid trusted revision manifest; refusing deployment."* ]] ||
   fail "an invalid previous manifest must have a stable diagnostic"
@@ -192,6 +260,45 @@ fi
 if grep -Fq '_sudo ln -sfn /opt/cympho/releases/' "$DEPLOY_RUN_LOG"; then
   fail "an invalid previous manifest must abort before release cutover"
 fi
+
+diff -u <(printf '%s\n' .tool-versions assets bin config deploy lib mix.exs mix.lock priv) "$DEPLOY_RUN_LOG.inputs" ||
+  fail "sync only build inputs, without private notes, lock or temporary files"
+grep -q '^dns .*app.example.test' "$DEPLOY_RUN_LOG" && ! grep -q '^dns .*hostkey' "$DEPLOY_RUN_LOG" ||
+  fail "compare the domain with the resolved address, not the alias"
+for mode in default override; do
+  if [[ $mode == override ]]; then
+    : >"$DEPLOY_RUN_LOG"
+    CYMPHO_DEPLOY_HOST=alternate CYMPHO_DEPLOY_USER=publisher CYMPHO_DEPLOY_PORT=2222 run_fixture
+    grep -Eq '^config .*[@ ]alternate$' "$DEPLOY_RUN_LOG" || fail "resolve the explicit alias"
+  fi
+  for transport in connect rsync; do
+    grep -q "^$transport " "$DEPLOY_RUN_LOG" || fail "missing $transport"
+  done
+  while IFS= read -r line; do
+    [[ $line == *StrictHostKeyChecking=yes* && $line == *UpdateHostKeys=no* ]] || fail "pin host keys for both transports"
+    if [[ $mode == default ]]; then
+      [[ $line =~ [[:space:]](operator@)?hostkey(:|$) && $line != *' -p'* ]] || fail "honor alias login and port"
+    else
+      [[ $line == *'publisher@alternate'* && $line == *' -p 2222 '* ]] || fail "apply explicit transport overrides"
+    fi
+  done < <(grep -E '^(connect|rsync) ' "$DEPLOY_RUN_LOG")
+done
+
+# Database port discovery: a port printed by a failed remote read must not be
+# trusted, a valid read reaches the build, and an explicit port needs no db.env.
+db_port_case() {
+  : >"$DEPLOY_RUN_LOG"
+  FAKE_PREVIOUS_OK=1 run_fixture
+  grep -q '^build reached$' "$DEPLOY_RUN_LOG"
+}
+FAKE_DB_PORT_STATUS=255 db_port_case && fail "a failed database port read must stop before the build"
+[[ "$OUTPUT" == *"DB_PUBLISH_PORT"* ]] || fail "a failed database port read needs a stable diagnostic"
+FAKE_DB_PORT=not-a-port db_port_case && fail "an invalid database port must stop before the build"
+db_port_case || fail "a valid database port must reach the build"
+grep -qx '_sudo test ! -L /opt/cympho/db.env' "$DEPLOY_RUN_LOG" && grep -qx '_sudo test -f /opt/cympho/db.env' "$DEPLOY_RUN_LOG" ||
+  fail "the database port read must check no-link and regular-file separately"
+FAKE_NO_DB_ENV=1 CYMPHO_DB_PORT=6502 db_port_case ||
+  fail "an explicit CYMPHO_DB_PORT must not require db.env"
 
 grep -Fq 'snapshot_runtime_env' "$ROOT/deploy.sh" ||
   fail "deploy must snapshot runtime environment files before mutation"
