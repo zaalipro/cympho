@@ -110,6 +110,13 @@ defmodule Cympho.Orchestrator do
   """
   @spec start_and_run(map(), String.t()) :: {:ok, pid()} | {:error, atom()}
   def start_and_run(%{id: issue_id} = issue, agent_id, opts \\ []) when is_binary(agent_id) do
+    # A web-only release (config/prod.exs) runs no agents, whoever asks.
+    if Application.get_env(:cympho, :web_only?) == true,
+      do: {:error, :web_only},
+      else: do_start_and_run(issue_id, issue, agent_id, opts)
+  end
+
+  defp do_start_and_run(issue_id, issue, agent_id, opts) do
     # `GenServer.start/3` with a `:name` is itself the atomic gate via the
     # Registry — a redundant `Registry.lookup` before it creates a TOCTOU window
     # where a concurrent caller can win and we incorrectly report a permanent

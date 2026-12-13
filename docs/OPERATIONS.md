@@ -48,7 +48,11 @@ Run the installer from a terminal in the checkout, not through a pipe. Productio
 
 The native build needs `cc`, `make`, `git`, `tar`, `curl`, `sha256sum`, `python3` and outbound HTTPS. It does not install compilers system-wide. If the host tools do not match `.tool-versions`, `deploy/build-native.sh` can fetch Erlang/OTP 28.4.3 and Elixir 1.19.5 (OTP 28) from `builds.hex.pm` on Ubuntu 24.04 x86_64. It verifies both SHA-256 digests before extraction, checks the versions again and removes the temporary tools after the build. Other platforms need matching tools already installed.
 
-The maintainer workflow is a **separate fixed-layout workflow**. Its checked-in unit fixes the app, service and Unix account to `cympho`, the root to `/opt/cympho`, the environment to `/etc/cympho.env`, and the port to `4000`; incompatible overrides are rejected. Its host/domain defaults and certificate setup are maintainer-specific, not requirements for other installations.
+The maintainer workflow is a **separate fixed-layout workflow**. Its checked-in unit fixes the app, service and Unix account to `cympho`, the root to `/opt/cympho`, the environment to `/etc/cympho.env`, and the port to `4000`; incompatible overrides are rejected.
+
+For an existing installation, run `./deploy.sh` from a clean checkout. SSH and rsync use the `hostkey` alias and require a known host key and a non-root login with passwordless sudo. Use `CYMPHO_DEPLOY_HOST`, `CYMPHO_DEPLOY_USER` or `CYMPHO_DEPLOY_PORT` to override the alias settings. Generic `DEPLOY_HOST` and `DEPLOY_USER` are ignored. Database checks use `DB_PUBLISH_PORT` from `/opt/cympho/db.env` unless `CYMPHO_DB_PORT` is set. Migrations use the service's `DATABASE_URL`; verify that both point to the same cluster and take a backup first.
+
+The default deploy syncs only committed build inputs, checks both installed units against the revision, builds the release, runs migrations, switches `current`, starts or restarts the service and verifies local and public readiness. It does not rewrite the environment, units, Nginx or TLS. Use `--provision` only to set up or deliberately reconcile that host configuration; its database check defaults to port `5432`.
 
 ### 2.2 Maintainer File System Layout and Unit
 
@@ -91,11 +95,16 @@ sudo journalctl -u cympho -f
 
 ### 2.4 Local Agent Isolation Check
 
-`deploy.sh` runs this check after placing the new release and **before** database migrations, the `current` switch and the service start or restart.
+On an existing installation, choose one release mode:
+
+- `./deploy.sh --web-only` runs the web app and API without agent execution. This mode is built into the release, not written to the service environment. It survives restarts and leaves company settings alone. It disables agent dispatch, agent recovery on boot, adapter health checks and scheduled jobs. Queued agent tasks stay pending. Approval and decision processing remain available. It cannot be combined with `--provision`.
+- `./deploy.sh` enables the full runtime. Before upload it runs `/usr/bin/true` inside bubblewrap as the service user without loading the application environment. A failed launch leaves the old service running. Check pending work before switching back from web-only: dispatch can resume at startup.
+
+All modes check the placed release **before** database migrations, the `current` switch and the service start or restart. A web-only deploy requires a successful `local agents: disabled` report instead of launching bubblewrap. A full deploy never accepts that report and never switches to web-only automatically.
 
 It runs `bin/cympho eval 'Cympho.Release.check_local_cli_isolation!()'` from the new release in a transient systemd unit, as `cympho:cympho`, with the new release as working directory, the unit's seven `Environment=` values, `/etc/cympho.env` and then the optional `/etc/cympho-git.env` (same order and precedence as the service), and the unit's `LimitNOFILE`, `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`, `ProtectHome` and `ReadWritePaths`; it is limited to 60 seconds.
 
-What it checks:
+What the full release checks:
 
 - the launcher's own self-test, that the sandbox launcher can start;
 - that a sandboxed command receives the run options and the provider values (from a synthetic provider file the check writes itself, never the service home's provider file) and holds no other open descriptors;
@@ -117,11 +126,13 @@ local isolation claude command: ok
 
 Allowed statuses are `ok` and `failed` for `launcher`, `descriptors` and `process view`, plus `bubblewrap not found` for `launcher`; `claude command` allows `ok`, `not installed` and `failed`. Passing is `ok` for every check, and `not installed` for `claude command` only. The deploy shows nothing else from this step: other release output, such as a configuration error, can quote environment values and is dropped. When no status line appears, no check result was reported (for example an environment file was missing or invalid, the check started but timed out before reporting, or the time limit was hit).
 
-The deploy continues only when the step exits successfully **and** printed all four lines with passing statuses.
+A full deploy continues only when the step exits successfully **and** prints all four lines with passing statuses. Web-only deployments require the single disabled status and exit zero. Mixed reports fail in either mode.
 
-On failure the deploy stops with "Local agent isolation check failed". No migration runs, `current` is not switched and the new release is never started; the placed release directory is left in place, as after a failed migration. The deploy's normal recovery then attempts to restore the environment file and unit snapshots: a service that was running before the deploy is restarted on the previous release, which empties its private temporary directory (unsaved checkout work and the private CLI homes are lost); a stopped service stays stopped. On a first install the deploy also reports that an unexpected current release exists; that message is expected from the missing `current` link, because the absent link resolves to its own path. Cleanup then attempts to restore the environment and unit snapshots. Read the recovery messages that follow it: if any of them reports a restoration failure, resolve that before redeploying.
+On failure the deploy stops with "Local agent isolation check failed". No migration runs, `current` is not switched and the new release is never started; the placed release directory is left in place, as after a failed migration. An existing-host upgrade leaves the previous service running through the build, release check and migrations. During web-only activation it stops the old service before changing `current`, so the stop command uses the running release's credentials. Recovery restores the previous release and its prior running or stopped state. It does not reverse migrations.
 
-Deploys now need bubblewrap on the host: without it the check reports `bubblewrap not found` and the deploy stops.
+With `--provision`, recovery also restores environment and unit snapshots and can restart the previous service even before the switch. Restarting clears the service's private temporary directory, including unsaved checkout work and private CLI homes. On a first install, a missing `current` link can produce an unexpected-current-release message because the absent link resolves to its own path. Read the recovery messages and resolve any restoration failure before redeploying.
+
+Only full releases need bubblewrap on the host. Without it, use a web-only release or resolve the launcher prerequisite before deploying the full runtime.
 
 Limits: it proves the sandbox starts on this host under the checked-in unit for this release at deploy time. It does not run the Claude CLI or reach a provider (verify a real run after deploying); it does not apply local drop-ins or overrides of the installed unit (`cympho.service.d/`); later host changes are not re-checked by it (each launch still refuses to run unsandboxed).
 
@@ -218,15 +229,15 @@ The supplied production workflows put Bandit on `127.0.0.1:4000` behind a TLS-te
 ### 5.1 Proxy Configuration by Workflow
 
 - **Installer / Caddy:** the prompted bare domain must resolve to the server before activation. `install.sh` writes `/etc/caddy/cympho.caddy` with `reverse_proxy 127.0.0.1:4000` and a managed import in `/etc/caddy/Caddyfile`. It validates the candidate and final configuration before reload. Local exact-revision readiness is checked by the installer; verify public HTTPS separately.
-- **Maintainer / Nginx:** `deploy.sh` manages a domain-specific site under `/etc/nginx/sites-available/`, linked from `sites-enabled`. New sites forward WebSocket upgrades and HTTPS information to port 4000, and Certbot configures TLS. It checks both local and public exact-revision readiness. The domain, DNS and certificate notes in section 5.2 describe this workflow, not a universal Cympho host.
+- **Maintainer / Nginx:** `deploy.sh --provision` manages a domain-specific site under `/etc/nginx/sites-available/`, linked from `sites-enabled`. New sites forward WebSocket upgrades and HTTPS information to port 4000, and Certbot configures TLS. Ordinary upgrades use the existing site. Both modes check local and public exact-revision readiness. The domain, DNS and certificate notes in section 5.2 describe this workflow, not a universal Cympho host.
 
 For both workflows, `CYMPHO_TRUSTED_PROXY_IPS=127.0.0.1,::1` trusts the local proxy. Production only honors `X-Forwarded-Proto: https` from a trusted immediate peer; forwarding the header without configuring that trust is insufficient. If your proxy is elsewhere, allow only its actual addresses/CIDRs. Do not broaden trust to arbitrary clients to fix redirect loops.
 
 ### 5.2 Untrusted Runtime Previews & Maintainer DNS
 
-With the supplied workflows, **production previews are disabled**: production defaults to no preview host, and both scripts remove stale `PREVIEW_HOST` assignments. The runtime can accept an explicitly configured, separate preview origin in a custom deployment, but neither workflow provisions one. Never serve untrusted previews from the authenticated application origin.
+With the supplied workflows, **production previews are disabled** by default. `install.sh` and `deploy.sh --provision` remove stale `PREVIEW_HOST` assignments; ordinary upgrades leave the existing environment unchanged. The runtime can accept an explicitly configured, separate preview origin in a custom deployment, but neither workflow provisions one. Never serve untrusted previews from the authenticated application origin.
 
-**Maintainer-specific:** for the checked-in `deploy.sh` domain default, production DNS ownership requires only `cympho.llmotions.com`. Existing fixed-layout deployments are reconciled to main-only by `deploy.sh`, which removes legacy `PREVIEW_HOST` settings, unlinks the legacy preview Nginx site, and reconciles the application's certificate to the chosen domain without revoking or deleting working certificates. Operators of that host can retire legacy preview DNS records after confirming nothing else uses them. Other installations use their own `APP_HOST` and DNS; this is not an installer upgrade procedure.
+**Maintainer-specific:** for the checked-in `deploy.sh` domain default, production DNS ownership requires only `cympho.llmotions.com`. Existing fixed-layout deployments are reconciled to main-only by `deploy.sh --provision`, which removes legacy `PREVIEW_HOST` settings, unlinks the legacy preview Nginx site, and reconciles the application's certificate to the chosen domain without revoking or deleting working certificates. Operators of that host can retire legacy preview DNS records after confirming nothing else uses them. Other installations use their own `APP_HOST` and DNS; this is not an installer upgrade procedure.
 
 ---
 

@@ -3,7 +3,10 @@
 # Builds a self-contained Cympho release (bundled ERTS) natively on the host.
 #
 # Usage (from the read-only source snapshot as the working directory):
-#   /bin/bash deploy/build-native.sh <git-revision>
+#   /bin/bash deploy/build-native.sh <git-revision> [web-only: 0|1]
+#
+# web-only 1 builds a release whose local agents are switched off
+# (config/prod.exs reads CYMPHO_WEB_ONLY at build time only). Default 0.
 #
 # The source tree is never written: the allowlisted build inputs are copied
 # into a private scratch directory, built there, and only the release is
@@ -17,6 +20,12 @@ umask 077
 revision="${1:-}"
 if ! [[ "$revision" =~ ^[0-9a-fA-F]{7,64}$ ]]; then
   echo "invalid build revision" >&2
+  exit 1
+fi
+
+web_only="${2-0}"
+if ! [[ "$web_only" =~ ^[01]$ ]]; then
+  echo "invalid web-only mode" >&2
   exit 1
 fi
 
@@ -82,6 +91,7 @@ release_root="$app/_build/prod/rel/cympho"
   export TMPDIR="$scratch"
   export MIX_ENV=prod
   export CYMPHO_BUILD_REVISION="$revision"
+  export CYMPHO_WEB_ONLY="$web_only"
   export ELIXIR_ERL_OPTIONS="+S 2:2"
 
   if ! toolchain_matches; then

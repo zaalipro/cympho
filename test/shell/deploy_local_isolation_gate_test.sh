@@ -20,6 +20,7 @@ fail() {
   exit 1
 }
 
+unset WEB_ONLY
 APP_USER=cympho
 APP_NAME=cympho
 DEPLOY_NONCE=deadbeef
@@ -403,4 +404,27 @@ run_gate o 0 "$LAUNCHER_OK" "$DESCRIPTORS_OK" "$DESCRIPTORS_OK" "$PROCESS_VIEW_O
 assert_rollback "$LAUNCHER_OK" "$DESCRIPTORS_OK" "$DESCRIPTORS_OK" "$PROCESS_VIEW_OK" "$CLAUDE_OK"
 
 printf 'ok - only a complete passing report admits the release and no raw output or environment value is shown\n'
-printf '1..4\n'
+disabled='local agents: disabled'
+full=("$LAUNCHER_OK" "$DESCRIPTORS_OK" "$PROCESS_VIEW_OK" "$CLAUDE_OK")
+WEB_ONLY=1
+run_gate web-only 0 "$disabled"
+[ ! -e "$TMP_DIR/rollback-reason" ] || fail "web-only: disabled report was rolled back"
+[ "$gate_output" = "==> Checking local agent isolation in the new release
+$disabled" ] || fail "web-only: unexpected status output"
+assert_no_leaks
+run_gate web-error 1 "$disabled"
+assert_rollback "$disabled"
+run_gate web-duplicate 0 "$disabled" "$disabled"
+assert_rollback "$disabled" "$disabled"
+gate_stderr_line="$disabled"
+run_gate web-stderr 0
+assert_rollback
+run_gate web-full 0 "${full[@]}"
+assert_rollback "${full[@]}"
+WEB_ONLY=0
+run_gate full-web 0 "$disabled"
+assert_rollback "$disabled"
+run_gate mixed 0 "${full[@]}" "$disabled"
+assert_rollback "${full[@]}" "$disabled"
+printf 'ok - only the requested release mode passes the placed-release check\n'
+printf '1..5\n'
