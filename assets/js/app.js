@@ -1148,11 +1148,22 @@ const AdapterConfigFields = {
   },
   rememberProfile(event) {
     event?.stopPropagation?.();
+    this.pendingPanelFields.delete('native:agent[native][endpoint]');
+    this.pendingPanelFields.delete('native:agent[native][model]');
 
     const option = this.profileSelect?.selectedOptions?.[0];
     const adapter = option?.dataset?.adapter;
+    // A named profile sets its adapter's fields; stale Custom edits must not be restored over them.
+    if (adapter && adapter !== 'native') {
+      Array.from(this.pendingPanelFields.keys())
+        .filter((key) => key.startsWith(`${adapter}:`))
+        .forEach((key) => this.pendingPanelFields.delete(key));
+    }
 
-    if (this.profileSelect) {
+    this.pendingPanelFields.delete('native:agent[native][summarize_at]');
+
+    // A select fires both input and change; push the selection once.
+    if (this.profileSelect && event?.type !== 'input') {
       this.pushEvent('select_runtime_profile', {
         profile_id: this.profileSelect.value || 'custom'
       });
@@ -1180,14 +1191,24 @@ const AdapterConfigFields = {
   rememberPanelField(event) {
     const target = event.target;
     if (!target || !target.name) return;
+    if (target.type === 'hidden') return;
 
     const panel = target.closest('[data-adapter-panel]');
     if (!panel || panel.hidden || panel.classList.contains('hidden')) return;
 
     const adapter = panel.dataset.adapterPanel;
     if (!adapter) return;
+    if (adapter === 'native' && target.name === 'agent[native][preset]') {
+      ['thinking', 'summarize_at', 'helpers', 'max_steps'].forEach((field) =>
+        this.pendingPanelFields.delete(`native:agent[native][${field}]`)
+      );
+    }
 
-    this.pendingPanelFields.set(`${adapter}:${target.name}`, target.value);
+    if (target.type === 'checkbox') {
+      this.pendingPanelFields.set(`${adapter}:${target.name}:${target.value}`, target.checked);
+    } else {
+      this.pendingPanelFields.set(`${adapter}:${target.name}`, target.value);
+    }
     this.sync();
   },
   _restorePendingPanelFields() {
@@ -1196,10 +1217,23 @@ const AdapterConfigFields = {
     if (!panel) return;
 
     panel.querySelectorAll('input[name], select[name], textarea[name]').forEach((control) => {
+      if (control.type === 'hidden') return;
+
+      if (control.type === 'checkbox') {
+        const checkKey = `${adapter}:${control.name}:${control.value}`;
+        if (this.pendingPanelFields.has(checkKey)) control.checked = this.pendingPanelFields.get(checkKey);
+        return;
+      }
+
       const key = `${adapter}:${control.name}`;
       if (!this.pendingPanelFields.has(key)) return;
 
       const value = this.pendingPanelFields.get(key);
+      if (control.type === 'radio') {
+        control.checked = control.value === value;
+        return;
+      }
+
       if (control.tagName === 'SELECT') {
         const hasOption = Array.from(control.options).some((option) => option.value === value);
         if (hasOption) control.value = value;
@@ -1250,7 +1284,7 @@ const AdapterConfigFields = {
       panel.classList.toggle('hidden', !visible);
       if (visible) this._syncProviderModelSelect(panel);
       panel.querySelectorAll('input, select, textarea, button').forEach((control) => {
-        control.disabled = !visible;
+        control.disabled = !visible || control.hasAttribute('data-keep-disabled');
       });
     });
   }

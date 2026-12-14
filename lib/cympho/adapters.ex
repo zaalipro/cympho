@@ -11,6 +11,7 @@ defmodule Cympho.Adapters do
   alias Cympho.Adapters.Registry
 
   @default_adapter :claude_code
+  @native_missing "Native agent is not registered on this server."
 
   @doc """
   Lists all registered adapters with their metadata.
@@ -178,6 +179,13 @@ defmodule Cympho.Adapters do
   ## Private
 
   defp resolve_chain([], _config), do: {:error, :unknown_adapter}
+
+  defp resolve_chain([:native | _rest], config) do
+    case Registry.lookup(:native) do
+      {:ok, module} -> Registry.check_selected(:native, module, config, true)
+      :error -> {:error, {:no_adapter_available, [{:native, @native_missing}]}}
+    end
+  end
 
   defp resolve_chain([type | rest], config) do
     case Registry.lookup(type) do

@@ -237,6 +237,12 @@ defmodule Cympho.Adapters.Error do
     category_tuple(category, category_message(category, nil), detail)
   end
 
+  defp classify({:native_failure, category, message}, _raw, _adapter)
+       when is_binary(message) do
+    category = normalise_category(category)
+    {category, category_title(category), message, nil, nil}
+  end
+
   defp classify(reason, _raw, _adapter) when is_map_key(@local_refusal_hints, reason) do
     {:runtime_blocked, category_title(:runtime_blocked), LocalSandbox.refusal_message(reason),
      nil, Map.fetch!(@local_refusal_hints, reason)}

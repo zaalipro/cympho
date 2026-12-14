@@ -183,7 +183,8 @@ defmodule Cympho.Runtime do
 
     # Resolution can fall back to a local adapter when the requested name is not registered.
     LocalSandbox.required?() and
-      (Adapters.Registry.lookup(adapter) == :error or
+      (adapter in [:native, "native"] or
+         Adapters.Registry.lookup(adapter) == :error or
          Adapter.execution_class(adapter) == :local_process)
   end
 
@@ -192,7 +193,7 @@ defmodule Cympho.Runtime do
   defp verify_eligibility(%Issue{} = issue, %Agent{} = agent, opts) do
     with :ok <- verify_company(issue, agent),
          :ok <- verify_agent(agent, issue, opts),
-         :ok <- verify_repo_delivery_runtime(issue, agent),
+         :ok <- verify_repo_delivery_runtime(issue, agent, opts),
          :ok <- verify_stage_gate(issue, agent),
          {:ok, env, secret_keys} <- resolve_env(agent, opts),
          managed_checkout? = managed_checkout_required?(effective_adapter(agent, opts)),
@@ -310,17 +311,32 @@ defmodule Cympho.Runtime do
     end
   end
 
-  defp verify_repo_delivery_runtime(%Issue{} = issue, %Agent{} = agent) do
+  defp verify_repo_delivery_runtime(%Issue{} = issue, %Agent{} = agent, opts) do
     role = Cympho.Orchestrator.Dispatcher.Router.infer_role(issue)
 
     if role in @repo_delivery_roles and
-         not Cympho.AgentRuntimeCapabilities.repo_delivery_capable?(agent,
+         not Cympho.AgentRuntimeCapabilities.repo_delivery_capable?(
+           repo_delivery_agent(agent, opts),
            load_secret_keys?: true
          ) do
       {:error, {:repo_delivery_runtime_unavailable, role}}
     else
       :ok
     end
+  end
+
+  # A Native attempt is judged by the adapter and tools it will really run with (20.2).
+  defp repo_delivery_agent(agent, opts) do
+    adapter = effective_adapter(agent, opts)
+
+    if :native in [agent.adapter, adapter],
+      do: %{
+        agent
+        | adapter: adapter,
+          config: merged_adapter_config(agent, opts),
+          runtime_config: %{}
+      },
+      else: agent
   end
 
   defp resolve_env(%Agent{} = agent, opts) do
@@ -374,8 +390,12 @@ defmodule Cympho.Runtime do
     end)
   end
 
-  defp effective_adapter(agent, opts),
-    do: Keyword.get(opts, :adapter, agent.adapter) || :claude_code
+  defp effective_adapter(agent, opts) do
+    case Keyword.get(opts, :adapter, agent.adapter) || :claude_code do
+      "native" -> :native
+      adapter -> adapter
+    end
+  end
 
   defp merged_adapter_config(agent, opts) do
     agent
@@ -387,8 +407,11 @@ defmodule Cympho.Runtime do
     adapter = effective_adapter(agent, opts)
     config = merged_adapter_config(agent, opts)
 
-    case with_secret_backed_api_key(config, adapter, env) do
+    case api_key_config(config, adapter, env, agent) do
       {:error, :missing_api_key} = error ->
+        error
+
+      {:error, {:no_adapter_available, _}} = error ->
         error
 
       config when is_map(config) ->
@@ -418,6 +441,14 @@ defmodule Cympho.Runtime do
   defp agent_config(%Agent{} = agent) do
     Map.merge(agent.config || %{}, agent.runtime_config || %{})
   end
+
+  # Native agents read model keys only from company-scope secrets.
+  defp api_key_config(config, adapter, _env, %Agent{company_id: company_id})
+       when adapter in [:native, "native"],
+       do: Cympho.Native.Provider.put_api_key(config, company_id)
+
+  defp api_key_config(config, adapter, env, _agent),
+    do: with_secret_backed_api_key(config, adapter, env)
 
   defp with_secret_backed_api_key(config, :codex, env) do
     api_key =

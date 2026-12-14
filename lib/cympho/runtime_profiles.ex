@@ -320,6 +320,115 @@ defmodule Cympho.RuntimeProfiles do
             "pricing" => @gpt_5_4_mini_pricing
           }),
         runtime_config: %{}
+      },
+      %{
+        id: "native-claude-sonnet",
+        name: "Native: Claude Sonnet 5.5",
+        adapter: "native",
+        posture: "Recommended",
+        description:
+          "Runs inside Cympho with Claude Sonnet 5.5. Needs ANTHROPIC_API_KEY in Settings > Secrets.",
+        config: %{
+          "provider" => "anthropic",
+          "model" => "claude-sonnet-5-5",
+          "context_window" => 1_000_000,
+          "pricing" => %{
+            "claude-sonnet-5-5" => %{
+              "input_usd_per_mtok" => "2.00",
+              "cached_input_usd_per_mtok" => "0.10",
+              "output_usd_per_mtok" => "10.00"
+            }
+          }
+        },
+        runtime_config: %{}
+      },
+      %{
+        id: "native-claude-haiku",
+        name: "Native: Claude Haiku 5.5",
+        adapter: "native",
+        posture: "Low cost",
+        description:
+          "Runs inside Cympho with Claude Haiku 5.5. Needs ANTHROPIC_API_KEY in Settings > Secrets.",
+        config: %{
+          "provider" => "anthropic",
+          "model" => "claude-haiku-5-5",
+          "context_window" => 1_000_000,
+          "pricing" => %{
+            "claude-haiku-5-5" => %{
+              "input_usd_per_mtok" => "0.50",
+              "cached_input_usd_per_mtok" => "0.05",
+              "output_usd_per_mtok" => "2.50"
+            }
+          }
+        },
+        runtime_config: %{}
+      },
+      %{
+        id: "native-claude-opus",
+        name: "Native: Claude Opus 5.5",
+        adapter: "native",
+        posture: "Highest quality",
+        description:
+          "Runs inside Cympho with Claude Opus 5.5. Needs ANTHROPIC_API_KEY in Settings > Secrets.",
+        config: %{
+          "provider" => "anthropic",
+          "model" => "claude-opus-5-5",
+          "context_window" => 1_000_000,
+          "pricing" => %{
+            "claude-opus-5-5" => %{
+              "input_usd_per_mtok" => "4.00",
+              "cached_input_usd_per_mtok" => "0.20",
+              "output_usd_per_mtok" => "20.00"
+            }
+          }
+        },
+        runtime_config: %{}
+      },
+      %{
+        id: "native-openai-responses",
+        name: "Native: OpenAI GPT-5.4 mini",
+        adapter: "native",
+        posture: "OpenAI",
+        description:
+          "Runs inside Cympho with OpenAI GPT-5.4 mini. Needs OPENAI_API_KEY in Settings > Secrets.",
+        config: %{
+          "provider" => "openai",
+          "model" => "gpt-5.4-mini",
+          "context_window" => 400_000,
+          "pricing" => @gpt_5_4_mini_pricing
+        },
+        runtime_config: %{}
+      },
+      %{
+        id: "native-google-gemini",
+        name: "Native: Gemini 3.5 Flash-Lite",
+        adapter: "native",
+        posture: "Google",
+        description:
+          "Runs inside Cympho with Gemini 3.5 Flash-Lite. Needs GOOGLE_API_KEY in Settings > Secrets.",
+        config: %{
+          "provider" => "google",
+          "model" => "gemini-3.5-flash-lite",
+          "context_window" => 1_048_576,
+          "pricing" => %{
+            "gemini-3.5-flash-lite" => %{
+              "input_usd_per_mtok" => "0.30",
+              "cached_input_usd_per_mtok" => "0.03",
+              "output_usd_per_mtok" => "2.50"
+            }
+          }
+        },
+        runtime_config: %{}
+      },
+      %{
+        id: "native-compatible-custom",
+        name: "Native: OpenAI-compatible endpoint",
+        adapter: "native",
+        posture: "Custom endpoint",
+        description:
+          "Runs inside Cympho against an OpenAI-compatible endpoint you enter. Set the endpoint and model in How it runs.",
+        config: %{"provider" => "openai_compatible"},
+        runtime_config: %{}
       }
     ]
   end
@@ -383,6 +492,33 @@ defmodule Cympho.RuntimeProfiles do
 
   def config(profile_id), do: get!(profile_id).config || %{}
   def runtime_config(profile_id), do: get!(profile_id).runtime_config || %{}
+
+  def native_profiles, do: Enum.filter(all(), &(&1.adapter == "native"))
+
+  def native?(id) do
+    case get(normalize_id(id)) do
+      %{adapter: "native"} -> true
+      _ -> false
+    end
+  end
+
+  def native_default_id, do: "native-claude-sonnet"
+
+  def coerce_for_adapter(profile_id, adapter) do
+    adapter =
+      if is_atom(adapter) and not is_nil(adapter), do: Atom.to_string(adapter), else: adapter
+
+    cond do
+      adapter == "native" and not native?(profile_id) ->
+        native_default_id()
+
+      is_binary(adapter) and adapter != "" and adapter != "native" and native?(profile_id) ->
+        custom_id()
+
+      true ->
+        normalize_id(profile_id)
+    end
+  end
 
   def fallback_profile_ids(agent_or_profile_id)
 

@@ -4092,4 +4092,67 @@ defmodule CymphoWeb.AgentLiveTest do
       File.rm_rf!(dir)
     end)
   end
+
+  describe "Native profile switching" do
+    @describetag membership_role: "admin"
+
+    test "Reset first keeps a preselected Native profile", %{conn: conn} do
+      {:ok, view, html} = live(conn, "/agents/new?runtime_profile_id=native-openai-responses")
+      assert html =~ "gpt-5.4-mini"
+
+      html = render_click(view, "reset_native_options", %{})
+      assert html =~ "gpt-5.4-mini"
+      refute html =~ "claude-sonnet-5-5"
+    end
+
+    test "the Codex card drops another adapter's model", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/agents/new")
+
+      render_change(view, "validate", %{
+        "agent" => %{
+          "adapter" => "openai_chat",
+          "runtime_profile_id" => "custom",
+          "model" => "qwen3.7-plus"
+        }
+      })
+
+      refute render_click(view, "pick_harness", %{"harness" => "codex"}) =~ "qwen3.7-plus"
+    end
+
+    test "switching to the compatible profile does not reuse saved fields", %{conn: conn} do
+      {:ok, agent} =
+        create_agent(%{
+          name: "Native Switch Agent",
+          role: :engineer,
+          status: :idle,
+          adapter: :native,
+          config: Cympho.RuntimeProfiles.config("native-claude-sonnet"),
+          runtime_config: %{
+            "profile_id" => "native-claude-sonnet",
+            "provider" => "anthropic",
+            "endpoint" => "http://stale.example/v1"
+          }
+        })
+
+      {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+      render_hook(view, "select_runtime_profile", %{"profile_id" => "native-compatible-custom"})
+
+      params = %{
+        "agent" => %{
+          "adapter" => "native",
+          "runtime_profile_id" => "native-compatible-custom",
+          "native" => %{"endpoint" => "http://typed.example/v1/chat/completions", "model" => ""}
+        }
+      }
+
+      render_change(view, "config_validate", params)
+      render_submit(view, "config_save", params)
+
+      updated = Agents.get_agent!(agent.id)
+      assert updated.config["endpoint"] == "http://typed.example/v1/chat/completions"
+      refute updated.config["model"] == "claude-sonnet-5-5"
+      refute Map.has_key?(updated.runtime_config, "provider")
+      refute Map.has_key?(updated.runtime_config, "endpoint")
+    end
+  end
 end

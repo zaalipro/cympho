@@ -142,6 +142,13 @@ defmodule Cympho.Companies do
     end
   end
 
+  @doc "Saves the company's Native agent defaults (Settings > Adapters > Native agent)."
+  def update_native_defaults(%Company{} = company, defaults) when is_map(defaults) do
+    company
+    |> Ecto.Changeset.change(native_defaults: Cympho.Native.Defaults.to_stored(defaults))
+    |> Repo.update()
+  end
+
   def pause_company(%Company{} = company, reason \\ "Paused from dashboard") do
     case do_pause_company(company, reason, cancel_wakes?: false) do
       {:ok, updated, _runtime_stop} -> {:ok, updated}

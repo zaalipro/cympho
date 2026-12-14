@@ -41,7 +41,8 @@ defmodule Cympho.RuntimeCapacity do
       label: level_label(level),
       summary: agent_summary(level, adapter, max_jobs, running_runs),
       hint: agent_hint(level, adapter),
-      slot_label: slot_label(max_jobs, local?)
+      slot_label:
+        slot_label(max_jobs, if(adapter in [:native, "native"], do: :native, else: local?))
     }
   end
 
@@ -89,6 +90,8 @@ defmodule Cympho.RuntimeCapacity do
 
   def local_adapter?(adapter), do: Adapter.execution_class(adapter) == :local_process
   def gateway_adapter?(adapter), do: Adapter.execution_class(adapter) == :gateway
+
+  def runtime_type(adapter) when adapter in [:native, "native"], do: "Runs inside Cympho"
 
   def runtime_type(adapter) do
     if local_adapter?(adapter), do: "Local CLI/process", else: "Remote gateway"
@@ -141,6 +144,11 @@ defmodule Cympho.RuntimeCapacity do
   defp agent_summary(:high, adapter, max_jobs, _running_runs),
     do: "#{adapter_label(adapter)} is configured for #{max_jobs} concurrent OS-backed jobs."
 
+  defp agent_hint(level, adapter)
+       when level in [:safe, :watch] and adapter in [:native, "native"],
+       do:
+         "Runs inside Cympho; memory pressure comes from the commands it runs, not from a CLI process."
+
   defp agent_hint(:safe, adapter) do
     if local_adapter?(adapter) do
       "BEAM supervision stays light; memory pressure mostly comes from the spawned CLI."
@@ -184,6 +192,7 @@ defmodule Cympho.RuntimeCapacity do
   defp level_label(:watch), do: "Watch"
   defp level_label(:high), do: "High pressure"
 
+  defp slot_label(max_jobs, :native), do: "#{max_jobs} in-process slot#{plural(max_jobs)}"
   defp slot_label(max_jobs, true), do: "#{max_jobs} local CLI slot#{plural(max_jobs)}"
   defp slot_label(max_jobs, false), do: "#{max_jobs} gateway slot#{plural(max_jobs)}"
 

@@ -10,6 +10,9 @@ defmodule Cympho.Adapters.MockAdapter do
     * `%{error: reason}` — sent as `{:turn_ended_with_error, session_id, reason}`
     * `:silent` — sends `:session_started` but no further messages (used
       by the stuck-engineer test). Stays in the script slot until cleared.
+    * `%{tool_calls_completed: [map()], result: result}` - sends each map of the
+      optional `stale_tool_calls` under a fresh session id first, then each map
+      as `{:tool_call_completed, session_id, map}`, then the result
 
   Use `script/3` to push entries onto a key, `clear/0` to wipe everything,
   and `clear/2` for a specific pair. The adapter raises in `register_builtin/0`
@@ -76,6 +79,15 @@ defmodule Cympho.Adapters.MockAdapter do
               # `:silent` sticks — re-insert so subsequent runs also stall.
               :ets.insert(@table, {key, [:silent | lookup_queue(key)]})
               wait_for_silent_stop(session_id, recipient_pid, recipient_monitor)
+
+            {:ok, %{tool_calls_completed: calls, result: result} = entry} when is_list(calls) ->
+              entry
+              |> Map.get(:stale_tool_calls, [])
+              |> Enum.each(&send(recipient_pid, {:tool_call_completed, make_ref(), &1}))
+
+              Enum.each(calls, &send(recipient_pid, {:tool_call_completed, session_id, &1}))
+              send(recipient_pid, {:turn_completed, session_id, result})
+              send(recipient_pid, {:session_ended, session_id, :normal})
 
             {:ok, %{result: result}} ->
               send(recipient_pid, {:turn_completed, session_id, result})

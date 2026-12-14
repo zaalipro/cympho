@@ -1,0 +1,28 @@
+/* r3 page CSS: Native agent harness cards, panel, summary (Hire, Agent) and the to-do card (issue page). Tokens only. */
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-harness{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:16px}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-hcard{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--frame);color:var(--ink);text-align:left;cursor:pointer}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-hcard.is-on{border-color:var(--accent);box-shadow:var(--sh-raise)}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-hcard-t{font-weight:550;color:var(--ink-hi)}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-hcard-s,.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-hcard-m{font-size:12px;line-height:17px;color:var(--ink-2)}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-badge,.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-chip{padding:1px 8px;border-radius:999px;background:var(--accent);color:var(--on-accent);font-size:11px;font-weight:550}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-panel{display:grid;gap:16px;margin-top:12px}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-group{display:grid;gap:8px;margin:0;padding:12px 14px;border:1px solid var(--hair);border-radius:12px;background:var(--well)}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-h,.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-group legend{padding:0 4px;font-size:13px;font-weight:550;color:var(--ink-hi)}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-field{display:grid;gap:4px}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-label{font-size:12px;font-weight:500;color:var(--ink)}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-hint,.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-note,.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-tile-s{font-size:12px;line-height:17px;color:var(--ink-2)}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-tile{display:flex;align-items:flex-start;gap:8px;padding:6px 4px}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-tile-t{font-weight:500;color:var(--ink)}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-reset{justify-self:start;padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--tray);color:var(--ink);font-size:12px}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-links{margin:0;padding-left:18px;font-size:12px;color:var(--ink-2)}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-sum{display:grid;gap:8px;font-size:13px;color:var(--inv-ink-hi)}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-sum-h{font-weight:550;color:var(--inv-ink-hi)}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-sum-note{font-size:12px;color:var(--inv-ink-2)}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-bars{display:grid;gap:6px;margin:0;padding:0;list-style:none}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-bars li{display:grid;grid-template-columns:90px 1fr auto;align-items:center;gap:8px}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-bar{display:block;height:8px;border-radius:4px;background:var(--inv-accent)}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-bar-codex{width:100%}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-bar-claude{width:40%}
+.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-bar-native{width:2%}
+.cy-r3 [data-page="task"] .nat-todos pre{margin:0;white-space:pre-wrap;font-family:var(--mono);font-size:13px;color:var(--ink)}
+@media (max-width:640px){.cy-r3 :is([data-page="hire"],[data-page="agent"]) .nat-harness{grid-template-columns:1fr 1fr}}

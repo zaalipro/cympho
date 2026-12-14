@@ -32,7 +32,8 @@ defmodule Cympho.Monitor do
     http: "HTTP",
     openai_chat: "OpenAI Chat",
     openclaw: "OpenClaw",
-    agrenting: "Agrenting"
+    agrenting: "Agrenting",
+    native: "Native agent"
   }
 
   @doc "Reads samples and agent rows for one company."
@@ -299,6 +300,8 @@ defmodule Cympho.Monitor do
   # harnesses run with disposable homes and gateway adapters run elsewhere.
   defp harness_status(:claude_code, %{harness_status: :ok}), do: :managed
   defp harness_status(:claude_code, _inventory), do: :unavailable
+
+  defp harness_status(:native, _inventory), do: :in_process
 
   defp harness_status(adapter, _inventory),
     do: if(remote?(adapter), do: :remote, else: :temporary)

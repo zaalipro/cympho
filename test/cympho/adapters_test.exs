@@ -322,7 +322,8 @@ defmodule Cympho.AdaptersTest do
             :openai_chat,
             :openclaw,
             :process,
-            :agrenting
+            :agrenting,
+            :native
           ] do
         assert builtin in types, "expected built-in adapter #{inspect(builtin)} to be registered"
       end
@@ -343,6 +344,7 @@ defmodule Cympho.AdaptersTest do
             :openclaw,
             :process,
             :agrenting,
+            :native,
             :mock
           ] do
         assert {:ok, module} = Registry.lookup(type)

@@ -532,7 +532,7 @@ defmodule CymphoWeb.IssueLive.Components.SwarmConfig do
   defp harness_options do
     adapter_options =
       Agent.adapter_options()
-      |> Enum.reject(&(&1 in [:http, :agrenting]))
+      |> Enum.reject(&(&1 in [:http, :agrenting, :native]))
       |> Enum.map(fn adapter ->
         {adapter |> to_string() |> String.replace("_", " ") |> String.capitalize(),
          to_string(adapter)}

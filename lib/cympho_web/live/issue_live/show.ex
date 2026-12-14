@@ -1561,13 +1561,29 @@ defmodule CymphoWeb.IssueLive.Show do
   end
 
   def handle_info({:document_updated, updated_document}, socket) do
-    if socket.assigns.selected_document &&
-         socket.assigns.selected_document.id == updated_document.id do
-      revisions = Documents.list_revisions(updated_document.id)
-      {:noreply, assign(socket, revisions: revisions)}
+    if updated_document.issue_id == socket.assigns.issue.id do
+      socket = assign(socket, documents: Documents.list_documents(socket.assigns.issue.id))
+
+      if socket.assigns.selected_document &&
+           socket.assigns.selected_document.id == updated_document.id do
+        {:noreply,
+         assign(socket,
+           revisions: Documents.list_revisions(updated_document.id),
+           selected_document: updated_document
+         )}
+      else
+        {:noreply, socket}
+      end
     else
-      documents = Documents.list_documents(socket.assigns.issue.id)
-      {:noreply, assign(socket, documents: documents)}
+      {:noreply, socket}
+    end
+  end
+
+  def handle_info({:document_created, document}, socket) do
+    if document.issue_id == socket.assigns.issue.id do
+      {:noreply, assign(socket, documents: Documents.list_documents(socket.assigns.issue.id))}
+    else
+      {:noreply, socket}
     end
   end
 

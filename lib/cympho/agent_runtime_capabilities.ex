@@ -45,6 +45,7 @@ defmodule Cympho.AgentRuntimeCapabilities do
     case adapter_name(map_value(agent, :adapter)) do
       "process" -> process_repo_delivery_capable?(agent)
       "agrenting" -> agrenting_repo_delivery_capable?(agent, opts)
+      "native" -> native_repo_delivery_capable?(agent)
       adapter -> adapter in @repo_delivery_adapters
     end
   end
@@ -57,6 +58,14 @@ defmodule Cympho.AgentRuntimeCapabilities do
     explicit_repo_capable?(agent) or
       process_preset(agent) in @repo_delivery_process_presets or
       process_command(agent) in @repo_delivery_process_commands
+  end
+
+  defp native_repo_delivery_capable?(agent) do
+    config =
+      Map.merge(map_value(agent, :config) || %{}, map_value(agent, :runtime_config) || %{})
+
+    tools = Cympho.Native.Options.from_config(config).tools
+    "files" in tools and "commands" in tools
   end
 
   defp explicit_repo_capable?(agent) do

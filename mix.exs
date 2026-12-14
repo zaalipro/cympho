@@ -43,6 +43,8 @@ defmodule Cympho.MixProject do
       {:tailwind, "~> 0.2"},
       {:swoosh, "~> 1.5"},
       {:finch, "~> 0.13"},
+      {:sagents, "~> 0.21.8"},
+      {:langchain, "~> 0.17.0"},
       {:gen_smtp, "~> 1.2"},
       # {:telegex, "~> 0.5"},
       {:telemetry_metrics, "~> 1.0"},

@@ -23,6 +23,12 @@ defmodule Cympho.Application do
       Cympho.Repo,
       {Phoenix.PubSub, name: Cympho.PubSub},
       {Task.Supervisor, name: Cympho.TaskSupervisor},
+      # Native agent processes (sagents). After PubSub and before the
+      # Endpoint, so agents stop and save before Repo and PubSub stop.
+      Sagents.Supervisor,
+      # Native AgentSupervisor trees, started :temporary so a forced
+      # stop is never restarted (Cympho.Native.Server).
+      Cympho.Native.Supervisor,
       Cympho.Readiness.Cache,
       Cympho.Companies.ImportDecodeAdmission,
       import_transfer_sweeper_child(),
@@ -81,6 +87,8 @@ defmodule Cympho.Application do
       max_seconds: 10,
       name: Cympho.Supervisor
     ]
+
+    :ok = Cympho.Native.LogFilter.install()
 
     case Supervisor.start_link(children, opts) do
       {:ok, pid} ->

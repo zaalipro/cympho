@@ -550,13 +550,19 @@ defmodule CymphoWeb.MonitorLive.Readings do
         </div>
         <span class="mon-now mono">
           <span class="sr">{if @stale?, do: "Last", else: "Now"}</span>{size(@row.ram) ||
-            if(local_now?(@row), do: "Unavailable", else: "Remote now")}
+            if(local_now?(@row),
+              do: "Unavailable",
+              else: if(@row.adapter == :native, do: "Inside Cympho now", else: "Remote now")
+            )}
         </span>
         <span class="mon-peak mono">
           <span class="sr">Peak</span>{size(@row.peak) || "–"}
         </span>
       <% else %>
-        <span class="mon-remote">Remote · not measured</span>
+        <span :if={@row.adapter == :native} class="mon-remote">
+          Inside Cympho &middot; per-agent memory not measured
+        </span>
+        <span :if={@row.adapter != :native} class="mon-remote">Remote · not measured</span>
       <% end %>
       <%!-- A remote parent opens only to list its subagents; it has no local history. --%>
       <button

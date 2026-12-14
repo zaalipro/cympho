@@ -17,6 +17,7 @@ defmodule CymphoWeb.AgentLive.Show do
   alias Cympho.HeartbeatEngine
   alias Cympho.Issues
   alias Cympho.IssueThreadInteractions
+  alias Cympho.Native.Options
   alias Cympho.Orchestrator.Dispatcher
   alias Cympho.OwnerAttention
   alias Cympho.RuntimeCapacity
@@ -33,6 +34,7 @@ defmodule CymphoWeb.AgentLive.Show do
   alias CymphoWeb.UserAuth
 
   import CymphoWeb.Format, only: [format_datetime: 1]
+  import CymphoWeb.NativeAgentComponents, only: [native_panel: 1]
 
   @valid_tabs ~w(dashboard instructions skills configuration runs)
   @entry_file "AGENTS.md"
@@ -110,21 +112,36 @@ defmodule CymphoWeb.AgentLive.Show do
   def handle_event("config_validate", %{"agent" => agent_params} = params, socket) do
     env_rows = env_rows_from_params(params, socket.assigns.env_rows)
     permissions = permissions_from_params(params, socket.assigns.permissions)
-    selected_profile_id = selected_profile_from_params(agent_params, socket.assigns.agent)
+
+    selected_profile_id =
+      agent_params
+      |> selected_profile_from_params(socket.assigns.agent)
+      |> RuntimeProfiles.coerce_for_adapter(agent_params["adapter"])
+
     env_rows = env_rows_with_profile_defaults(selected_profile_id, env_rows)
 
     selected_adapter =
       selected_adapter_from_params(agent_params, socket.assigns.agent, selected_profile_id)
 
     runtime = runtime_form_from_params(agent_params, socket.assigns.agent, selected_profile_id)
-    billing = billing_params(agent_params, runtime.model)
+    native_options = Options.from_params(agent_params["native"], socket.assigns.native_options)
+
+    native_profile =
+      native_profile_for(socket.assigns.agent, selected_profile_id, agent_params["native"])
+
+    native_options = clamp_summarize(native_options, native_profile)
+
+    model = billing_model(selected_adapter, runtime, native_profile)
+    billing = billing_params(agent_params, model)
 
     full_params =
       agent_params
       |> Map.put("adapter", selected_adapter)
       |> Map.put(
         "config",
-        build_adapter_config(socket.assigns.agent, selected_adapter, runtime, selected_profile_id)
+        socket.assigns.agent
+        |> build_adapter_config(selected_adapter, runtime, selected_profile_id)
+        |> Options.put_config(selected_adapter, native_options, native_profile)
       )
       |> Map.put(
         "runtime_config",
@@ -133,7 +150,7 @@ defmodule CymphoWeb.AgentLive.Show do
           env_rows,
           selected_profile_id,
           billing,
-          runtime.model
+          model
         )
       )
       |> Map.put("permissions", permissions)
@@ -151,7 +168,9 @@ defmodule CymphoWeb.AgentLive.Show do
      |> assign(:selected_adapter, selected_adapter)
      |> assign_runtime_profile(selected_profile_id)
      |> assign_runtime_form(runtime)
-     |> assign(:billing, billing_form(socket.assigns.agent, runtime.model, billing))
+     |> assign(:billing, billing_form(socket.assigns.agent, model, billing))
+     |> assign(:native_options, native_options)
+     |> assign(:native_profile, native_profile)
      |> assign(:adapter_health_check_result, nil)
      |> assign(:instruction_patch_feedback, nil)
      |> assign(:form, to_form(changeset))
@@ -161,21 +180,36 @@ defmodule CymphoWeb.AgentLive.Show do
   def handle_event("config_save", %{"agent" => agent_params} = params, socket) do
     env_rows = env_rows_from_params(params, socket.assigns.env_rows)
     permissions = permissions_from_params(params, socket.assigns.permissions)
-    selected_profile_id = selected_profile_from_params(agent_params, socket.assigns.agent)
+
+    selected_profile_id =
+      agent_params
+      |> selected_profile_from_params(socket.assigns.agent)
+      |> RuntimeProfiles.coerce_for_adapter(agent_params["adapter"])
+
     env_rows = env_rows_with_profile_defaults(selected_profile_id, env_rows)
 
     selected_adapter =
       selected_adapter_from_params(agent_params, socket.assigns.agent, selected_profile_id)
 
     runtime = runtime_form_from_params(agent_params, socket.assigns.agent, selected_profile_id)
-    billing = billing_params(agent_params, runtime.model)
+    native_options = Options.from_params(agent_params["native"], socket.assigns.native_options)
+
+    native_profile =
+      native_profile_for(socket.assigns.agent, selected_profile_id, agent_params["native"])
+
+    native_options = clamp_summarize(native_options, native_profile)
+
+    model = billing_model(selected_adapter, runtime, native_profile)
+    billing = billing_params(agent_params, model)
 
     full_params =
       agent_params
       |> Map.put("adapter", selected_adapter)
       |> Map.put(
         "config",
-        build_adapter_config(socket.assigns.agent, selected_adapter, runtime, selected_profile_id)
+        socket.assigns.agent
+        |> build_adapter_config(selected_adapter, runtime, selected_profile_id)
+        |> Options.put_config(selected_adapter, native_options, native_profile)
       )
       |> Map.put(
         "runtime_config",
@@ -184,7 +218,7 @@ defmodule CymphoWeb.AgentLive.Show do
           env_rows,
           selected_profile_id,
           billing,
-          runtime.model
+          model
         )
       )
       |> Map.put("permissions", permissions)
@@ -226,7 +260,9 @@ defmodule CymphoWeb.AgentLive.Show do
         {:noreply,
          socket
          |> put_flash(:error, message)
-         |> assign(:billing, billing_form(socket.assigns.agent, runtime.model, billing))}
+         |> assign(:billing, billing_form(socket.assigns.agent, model, billing))
+         |> assign(:native_options, native_options)
+         |> assign(:native_profile, native_profile)}
 
       {:error, changeset} ->
         {:noreply,
@@ -238,7 +274,9 @@ defmodule CymphoWeb.AgentLive.Show do
          |> assign(:selected_adapter, selected_adapter)
          |> assign_runtime_profile(selected_profile_id)
          |> assign_runtime_form(runtime)
-         |> assign(:billing, billing_form(socket.assigns.agent, runtime.model, billing))
+         |> assign(:billing, billing_form(socket.assigns.agent, model, billing))
+         |> assign(:native_options, native_options)
+         |> assign(:native_profile, native_profile)
          |> assign(:adapter_health_check_result, nil)
          |> assign(:instruction_patch_feedback, nil)
          |> assign(:form, to_form(Map.put(changeset, :action, :update)))}
@@ -400,6 +438,13 @@ defmodule CymphoWeb.AgentLive.Show do
     {:noreply, assign(socket, permissions: permissions, setup_edited?: true)}
   end
 
+  def handle_event("reset_native_options", _params, socket) do
+    {:noreply,
+     socket
+     |> assign(:native_options, Options.reset_to_preset(socket.assigns.native_options))
+     |> assign(:setup_edited?, true)}
+  end
+
   def handle_event("select_runtime_profile", %{"profile_id" => profile_id}, socket) do
     profile_id = RuntimeProfiles.normalize_id(profile_id)
 
@@ -416,13 +461,18 @@ defmodule CymphoWeb.AgentLive.Show do
         runtime_form_fallback(socket.assigns.agent, selected_adapter, profile_id)
       end
 
+    native_profile =
+      native_profile_for(socket.assigns.agent, profile_id, nil)
+
     {:noreply,
      socket
      |> assign(:selected_adapter, selected_adapter)
      |> assign_runtime_profile(profile_id)
      |> assign_env_rows_for_profile(profile_id)
      |> assign_runtime_form(runtime)
-     |> refresh_billing(runtime.model)
+     |> refresh_billing(billing_model(selected_adapter, runtime, native_profile))
+     |> assign(:native_profile, native_profile)
+     |> assign(:native_options, clamp_summarize(socket.assigns.native_options, native_profile))
      |> assign(:adapter_health_check_result, nil)
      |> assign(:setup_edited?, true)}
   end
@@ -776,6 +826,8 @@ defmodule CymphoWeb.AgentLive.Show do
   # The Setup form as the saved agent has it; `setup_edited?` turns true on the
   # first unsaved edit.
   defp assign_setup_form(%{assigns: %{agent: agent}} = socket) do
+    native_profile = native_profile_for(agent, RuntimeProfiles.from_agent(agent), nil)
+
     socket
     |> assign(:setup_edited?, false)
     |> assign(:env_vars, RuntimeEnv.from_agent(agent))
@@ -783,11 +835,48 @@ defmodule CymphoWeb.AgentLive.Show do
     |> assign(:selected_adapter, selected_adapter_from_agent(agent))
     |> assign_runtime_profile(RuntimeProfiles.from_agent(agent))
     |> assign_runtime_form(runtime_form_from_agent(agent))
-    |> assign(:billing, billing_form(agent, runtime_form_from_agent(agent).model, %{}))
+    |> assign(
+      :billing,
+      billing_form(
+        agent,
+        billing_model(
+          selected_adapter_from_agent(agent),
+          runtime_form_from_agent(agent),
+          native_profile
+        ),
+        %{}
+      )
+    )
+    |> assign(:native_options, Options.from_config(agent.config))
+    |> assign(:native_profile, native_profile)
     |> assign(:adapter_health_check_result, nil)
     |> assign(:instruction_patch_feedback, nil)
     |> assign(:permissions, normalise_permissions(agent.permissions))
     |> assign(:form, to_form(Agents.change_agent(agent)))
+  end
+
+  # The effective Native profile: the profile config plus the typed compatible
+  # endpoint and model. Saved values fill in only for the agent's saved profile.
+  defp native_profile_for(agent, profile_id, native_params) do
+    Options.effective_profile(
+      RuntimeProfiles.get!(profile_id).config || %{},
+      agent.config,
+      native_params,
+      profile_id != RuntimeProfiles.from_agent(agent)
+    )
+  end
+
+  defp clamp_summarize(options, native_profile),
+    do: %{options | summarize_at: Options.summarize_limit(options, native_profile)}
+
+  defp billing_model("native", _runtime, native_profile), do: native_profile["model"]
+  defp billing_model(_adapter, runtime, _native_profile), do: runtime.model
+
+  defp native_budget_id(agent) do
+    case Cympho.Budgets.get_active_agent_budget(agent.company_id, agent.id) do
+      %{id: id} -> id
+      _ -> nil
+    end
   end
 
   defp assign_agent_record(socket, agent) do
@@ -1153,7 +1242,8 @@ defmodule CymphoWeb.AgentLive.Show do
       "openclaw_harness_id",
       "runtime_profile_id",
       "billing_mode",
-      "pricing"
+      "pricing",
+      "native"
     ])
     |> normalize_parent_id()
   end
@@ -1339,7 +1429,10 @@ defmodule CymphoWeb.AgentLive.Show do
     # model/command now live in the adapter config the form just saved;
     # leaving stale copies here would override that edit at runtime
     # (Runtime.agent_config/1 merges runtime_config last).
-    |> Map.drop(["model", "command"])
+    |> Map.drop(["model", "command", "native"])
+    # A Native profile's provider and endpoint live in config; stale overrides
+    # here would win at dispatch.
+    |> Map.drop(if RuntimeProfiles.native?(profile_id), do: ["provider", "endpoint"], else: [])
     |> Map.merge(profile_runtime_config)
     |> Map.put("env", Map.merge(profile_env, env))
     |> Map.put("profile_id", RuntimeProfiles.normalize_id(profile_id))
@@ -2658,8 +2751,12 @@ defmodule CymphoWeb.AgentLive.Show do
     blocked_count = Enum.count(items, &(&1.status == :blocked))
     attention_count = Enum.count(items, &(&1.status == :attention))
 
+    # A Native agent has no command; its blocked checks are config checks.
+    native_blocked? = adapter == "native" and blocked_count > length(spending_items)
+
     status =
       cond do
+        native_blocked? -> :missing_config
         # Besides spending limits, only a missing command blocks.
         blocked_count > length(spending_items) -> :command_not_found
         spending_items != [] -> :spending_limit
@@ -2668,10 +2765,15 @@ defmodule CymphoWeb.AgentLive.Show do
         true -> :ready
       end
 
+    count =
+      if native_blocked?,
+        do: attention_count + (blocked_count - length(spending_items)),
+        else: attention_count
+
     %{
-      label: readiness_label(status, attention_count),
+      label: readiness_label(status, count),
       status: status,
-      summary: adapter_readiness_summary(adapter, status, attention_count),
+      summary: adapter_readiness_summary(adapter, status, count),
       items: items
     }
   end
@@ -2855,6 +2957,14 @@ defmodule CymphoWeb.AgentLive.Show do
       required_config_item(config, "max_price", "Max price per run"),
       readiness_item(:ok, "Delivery mode", config["delivery_mode"] || "output")
     ]
+  end
+
+  defp readiness_items("native", runtime) do
+    Cympho.RuntimePreflight.native_readiness_items(%{
+      agent: runtime.agent,
+      native_profile: Map.get(runtime, :native_profile),
+      native_options: Map.get(runtime, :native_options)
+    })
   end
 
   defp readiness_items(_adapter, _runtime) do
@@ -3348,6 +3458,7 @@ defmodule CymphoWeb.AgentLive.Show do
   defp adapter_label_human("openclaw"), do: "OpenClaw"
   defp adapter_label_human("process"), do: "Process"
   defp adapter_label_human("agrenting"), do: "Agrenting"
+  defp adapter_label_human("native"), do: "Native agent"
   defp adapter_label_human(:claude_code), do: "Claude Code"
   defp adapter_label_human(:codex), do: "Codex"
   defp adapter_label_human(:cursor), do: "Cursor"
@@ -3356,6 +3467,7 @@ defmodule CymphoWeb.AgentLive.Show do
   defp adapter_label_human(:openclaw), do: "OpenClaw"
   defp adapter_label_human(:process), do: "Process"
   defp adapter_label_human(:agrenting), do: "Agrenting"
+  defp adapter_label_human(:native), do: "Native agent"
   defp adapter_label_human(other), do: to_string(other)
 
   def reports_count(%{children: children}) when is_list(children), do: length(children)

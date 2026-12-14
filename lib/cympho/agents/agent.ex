@@ -60,7 +60,8 @@ defmodule Cympho.Agents.Agent do
         :openai_chat,
         :openclaw,
         :process,
-        :agrenting
+        :agrenting,
+        :native
       ]
 
     field :health_status, Ecto.Enum,
@@ -387,7 +388,17 @@ defmodule Cympho.Agents.Agent do
   def role_title(role), do: role_label(role)
 
   def adapter_options,
-    do: [:claude_code, :codex, :cursor, :http, :openai_chat, :openclaw, :process, :agrenting]
+    do: [
+      :claude_code,
+      :codex,
+      :cursor,
+      :http,
+      :openai_chat,
+      :openclaw,
+      :process,
+      :agrenting,
+      :native
+    ]
 
   def health_status_options, do: [:healthy, :degraded, :unavailable]
 

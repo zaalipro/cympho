@@ -57,6 +57,11 @@ defmodule Cympho.RuntimeAdmission do
     safe_call(server, {:available, Adapter.execution_class(adapter)})
   end
 
+  @doc "Claims a slot for one Native agent command (a short-lived local process)."
+  @spec checkout_command(GenServer.server()) :: {:ok, token()} | {:error, reason()}
+  def checkout_command(server \\ __MODULE__),
+    do: safe_call(server, {:checkout, :local_command})
+
   @spec release(token(), GenServer.server()) :: :ok
   def release(token, server \\ __MODULE__)
 
@@ -70,14 +75,14 @@ defmodule Cympho.RuntimeAdmission do
   def release(_token, _server), do: :ok
 
   @doc "Confirms that an adopted local worker has successfully opened its OS Port."
-  @spec local_process_started(token(), GenServer.server()) ::
+  @spec local_process_started(token(), GenServer.server(), timeout()) ::
           :ok | {:error, :claim_not_found | :not_claim_holder | :not_local_process}
-  def local_process_started(token, server \\ __MODULE__)
+  def local_process_started(token, server \\ __MODULE__, timeout \\ 5_000)
 
-  def local_process_started(token, server) when is_reference(token),
-    do: safe_call(server, {:local_process_started, token})
+  def local_process_started(token, server, timeout) when is_reference(token),
+    do: safe_call(server, {:local_process_started, token}, timeout)
 
-  def local_process_started(_token, _server), do: {:error, :claim_not_found}
+  def local_process_started(_token, _server, _timeout), do: {:error, :claim_not_found}
 
   @doc "Transfers a claim's liveness monitor from its controller to an adapter worker."
   @spec adopt(token(), pid(), GenServer.server()) :: :ok | {:error, atom()}
@@ -274,7 +279,8 @@ defmodule Cympho.RuntimeAdmission do
 
   def handle_call({:local_process_started, token}, {holder_pid, _tag}, state) do
     case Map.get(state.holders, token) do
-      %{pid: ^holder_pid, execution_class: :local_process} = holder ->
+      %{pid: ^holder_pid, execution_class: class} = holder
+      when class in [:local_process, :local_command] ->
         state = %{
           state
           | holders: Map.put(state.holders, token, %{holder | start_pending?: false}),
@@ -285,7 +291,7 @@ defmodule Cympho.RuntimeAdmission do
 
         {:reply, :ok, state}
 
-      %{execution_class: :local_process} ->
+      %{execution_class: class} when class in [:local_process, :local_command] ->
         {:reply, {:error, :not_claim_holder}, state}
 
       %{execution_class: :gateway} ->
@@ -410,7 +416,7 @@ defmodule Cympho.RuntimeAdmission do
       state.recovery_status == :recovering ->
         {{:error, :admission_unavailable}, state}
 
-      total_running(state) >= state.max_total_runs ->
+      execution_class != :local_command and total_running(state) >= state.max_total_runs ->
         {{:error, :total_slots_exhausted}, state}
 
       execution_class == :gateway ->
@@ -597,7 +603,8 @@ defmodule Cympho.RuntimeAdmission do
             controller_pid: pid,
             monitor: monitor,
             execution_class: execution_class,
-            start_pending?: execution_class == :local_process and state.memory_check?,
+            start_pending?:
+              execution_class in [:local_process, :local_command] and state.memory_check?,
             recovered?: false
           }),
         monitors: Map.put(state.monitors, monitor, token)
@@ -943,8 +950,8 @@ defmodule Cympho.RuntimeAdmission do
     :telemetry.execute([:cympho, :runtime_admission, event], measurements, metadata)
   end
 
-  defp safe_call(server, message) do
-    GenServer.call(server, message)
+  defp safe_call(server, message, timeout \\ 5_000) do
+    GenServer.call(server, message, timeout)
   catch
     :exit, _ -> {:error, :admission_unavailable}
   end
@@ -959,11 +966,15 @@ defmodule Cympho.RuntimeAdmission do
     |> positive_integer(min(max(:erlang.system_info(:schedulers_online) * 2, 4), 32))
   end
 
-  defp total_running(state), do: map_size(state.holders)
+  defp total_running(state),
+    do:
+      Enum.count(state.holders, fn {_token, holder} ->
+        holder.execution_class != :local_command
+      end)
 
   defp local_running(state) do
     Enum.count(state.holders, fn {_token, holder} ->
-      holder.execution_class == :local_process
+      holder.execution_class in [:local_process, :local_command]
     end)
   end
 
@@ -973,7 +984,8 @@ defmodule Cympho.RuntimeAdmission do
 
   defp local_start_pending?(state) do
     Enum.any?(state.holders, fn {_token, holder} ->
-      holder.execution_class == :local_process and Map.get(holder, :start_pending?, false)
+      holder.execution_class in [:local_process, :local_command] and
+        Map.get(holder, :start_pending?, false)
     end)
   end
 
@@ -984,6 +996,7 @@ defmodule Cympho.RuntimeAdmission do
   defp boolean(_value, default), do: default
 
   defp normalize_execution_class(:gateway), do: :gateway
+  defp normalize_execution_class(:local_command), do: :local_command
   defp normalize_execution_class(_unknown_or_local), do: :local_process
 
   defp replacement_worker(token, %{

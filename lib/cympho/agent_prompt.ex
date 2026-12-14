@@ -2712,6 +2712,11 @@ defmodule Cympho.AgentPrompt do
     "Codex containment: `/workspace` is the only usable working-tree path inside this run. Host-side paths such as `/tmp/...` that appear in earlier comments are not visible in the sandbox; run commands from the current cwd or `$CYMPHO_WORKSPACE` instead of targeting those paths."
   end
 
+  defp adapter_execution_guidance(%Cympho.RuntimeContext{adapter: adapter})
+       when adapter in [Cympho.Adapters.NativeAdapter, :native, "native"] do
+    "Native agent: you work inside the issue workspace through Cympho tools. Use relative paths with read_file, write_file, edit_file, search_files and list_files; run tests and git with run_command when it is offered. Finish with a short summary of what you changed and how you checked it."
+  end
+
   defp adapter_execution_guidance(_context), do: nil
 
   defp current_run_guidance(run_id) when is_binary(run_id) do

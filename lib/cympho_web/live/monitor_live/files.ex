@@ -191,7 +191,10 @@ defmodule CymphoWeb.MonitorLive.Files do
                 <td class="num mono">{size(a.workspace_bytes)}</td>
                 <td class="num mono">{agent_harness(a, @harnesses)}</td>
                 <td class="num mono">
-                  {agent_total(a)}<small :if={a.remote?} class="mon-file-remote">+ remote not measured</small>
+                  {agent_total(a)}<small
+                    :if={a.remote? and a.adapter != :native}
+                    class="mon-file-remote"
+                  >+ remote not measured</small>
                 </td>
               <% end %>
             </tr>
@@ -633,7 +636,7 @@ defmodule CymphoWeb.MonitorLive.Files do
   defp share(_bytes, total) when total in [nil, 0], do: 0
   defp share(bytes, total), do: Float.round(bytes * 100 / total, 2)
 
-  defp harness_icon(status) when status in [:managed, :temporary], do: "i-term"
+  defp harness_icon(status) when status in [:managed, :temporary, :in_process], do: "i-term"
   defp harness_icon(_status), do: "i-question"
 
   defp harness_sub(%{status: :managed, sessions: homes}) do
@@ -644,16 +647,22 @@ defmodule CymphoWeb.MonitorLive.Files do
   end
 
   defp harness_sub(%{status: :temporary}), do: "Temporary home"
+  defp harness_sub(%{status: :in_process}), do: "Inside Cympho"
   defp harness_sub(%{status: :remote}), do: "Remote"
   defp harness_sub(_h), do: "Not verified"
 
   defp status_line(:temporary), do: "Temporary · discarded after each run"
+  defp status_line(:in_process), do: "Inside Cympho \u00B7 no harness files on this server"
   defp status_line(:remote), do: "Remote · not on this server"
   defp status_line(_status), do: "Not available · could not be verified"
 
   defp manage_text(%{status: :temporary, label: label}),
     do:
       "Temporary · #{label} runs in a home that is discarded after each run. Nothing is saved on this server to clean."
+
+  defp manage_text(%{status: :in_process, label: label}),
+    do:
+      "Inside Cympho \u00B7 #{label} runs inside the Cympho server. It keeps no harness files to clean; its saved conversations are in the database."
 
   defp manage_text(%{status: :remote, label: label}),
     do: "Remote · #{label} runs on its own gateway. Its files are not on this server."
@@ -686,6 +695,10 @@ defmodule CymphoWeb.MonitorLive.Files do
   defp agent_sub(a, harnesses), do: harness_label(a.adapter, harnesses)
 
   # A remote agent's own harness runs on its gateway; only local subagent homes are measured.
+  defp agent_harness(%{adapter: :native, harness_bytes: b}, _harnesses)
+       when not (is_integer(b) and b > 0),
+       do: "None"
+
   defp agent_harness(%{remote?: true, harness_bytes: b}, _harnesses)
        when not (is_integer(b) and b > 0),
        do: "Remote"
@@ -711,6 +724,10 @@ defmodule CymphoWeb.MonitorLive.Files do
   defp local_bytes(a),
     do: [a.workspace_bytes, a.harness_bytes] |> Enum.filter(&is_integer/1) |> Enum.sum()
 
+  defp remote_line(%{adapter: :native, workspace_bytes: 0, harness_bytes: 0}),
+    do: "Inside Cympho \u00B7 no files yet"
+
+  defp remote_line(%{adapter: :native}), do: "Inside Cympho \u00B7 local files not measured"
   defp remote_line(%{workspace_bytes: 0, harness_bytes: 0}), do: "Remote · not on this server"
   defp remote_line(_a), do: "Remote · local files not measured"
 

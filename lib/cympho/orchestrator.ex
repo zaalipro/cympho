@@ -36,6 +36,7 @@ defmodule Cympho.Orchestrator do
     no_work_retry_count: 0,
     turn_count: 0,
     tool_traces: %{},
+    completed_call_ids: MapSet.new(),
     fallback_errors: [],
     adapter_session_seen?: false,
     adapter_session_misses: 0,
@@ -307,7 +308,12 @@ defmodule Cympho.Orchestrator do
   # the run or trigger a second fallback.
   @impl true
   def handle_info({event, msg_session_id, _payload}, %__MODULE__{session_id: current} = session)
-      when event in [:tool_call_detected, :turn_completed, :turn_ended_with_error] and
+      when event in [
+             :tool_call_detected,
+             :tool_call_completed,
+             :turn_completed,
+             :turn_ended_with_error
+           ] and
              not is_nil(current) and msg_session_id != current do
     Logger.warning("[Orchestrator] Ignoring message from stale adapter session",
       issue_id: session.issue.id,
@@ -366,6 +372,44 @@ defmodule Cympho.Orchestrator do
       )
 
     {:noreply, %{session | turn_count: session.turn_count + 1, tool_traces: updated_tool_traces}}
+  end
+
+  @impl true
+  def handle_info({:tool_call_completed, _session_id, tool_call}, %__MODULE__{} = session)
+      when is_map(tool_call) do
+    call_id = tool_call["id"]
+
+    if MapSet.member?(session.completed_call_ids, call_id) do
+      {:noreply, session}
+    else
+      arguments =
+        (tool_call["input"] || %{})
+        |> Map.put("_native_call_id", call_id)
+        |> Map.put("_native_run_id", session.run_id)
+
+      {_tool_traces, _trace_id} =
+        capture_tool_call(tool_call, session.issue, session.agent_id, %{}, session.run_id, %{
+          status: tool_call["status"],
+          tool_result: blank_to_nil(tool_call["result"]),
+          tool_arguments: arguments,
+          occurred_at: DateTime.utc_now() |> DateTime.truncate(:second)
+        })
+
+      _ =
+        Instrumenter.record_tool_call(
+          session,
+          tool_call["name"],
+          tool_call["input"] || %{},
+          tool_call["result"] || ""
+        )
+
+      {:noreply,
+       %{
+         session
+         | turn_count: session.turn_count + 1,
+           completed_call_ids: MapSet.put(session.completed_call_ids, call_id)
+       }}
+    end
   end
 
   @impl true
@@ -488,7 +532,10 @@ defmodule Cympho.Orchestrator do
       # while the first worker still owns node capacity.
       finish_failed_session(session, reason)
     else
-      case maybe_start_provider_fallback(session, reason) do
+      case native_overflow_or_fallback(session, reason) do
+        {:native_overflow, overflow} ->
+          stop_before_adapter_dispatch(session, overflow)
+
         {:ok, fallback_session} ->
           {:noreply, fallback_session}
 
@@ -1245,7 +1292,7 @@ defmodule Cympho.Orchestrator do
 
       case HeartbeatEngine.create_run(run_attrs) do
         {:ok, run} ->
-          {:ok, %{session | run_id: run.id}}
+          {:ok, %{session | run_id: run.id, completed_call_ids: MapSet.new()}}
 
         {:error, reason} ->
           Logger.warning("[Orchestrator] Failed to create engine run: #{inspect(reason)}")
@@ -1827,6 +1874,20 @@ defmodule Cympho.Orchestrator do
       :none
     end
   end
+
+  defp native_overflow_or_fallback(session, {:prompt_input_budget_exceeded, %{}} = reason) do
+    if match?(
+         %Cympho.RuntimeContext{adapter: Cympho.Adapters.NativeAdapter},
+         session.runtime_context
+       ) do
+      {:native_overflow, reason}
+    else
+      maybe_start_provider_fallback(session, reason)
+    end
+  end
+
+  defp native_overflow_or_fallback(session, reason),
+    do: maybe_start_provider_fallback(session, reason)
 
   defp stop_before_adapter_dispatch(
          %__MODULE__{} = session,
@@ -3397,21 +3458,25 @@ defmodule Cympho.Orchestrator do
     end)
   end
 
-  defp capture_tool_call(tool_call, issue, agent_id, tool_traces, run_id) do
+  defp capture_tool_call(tool_call, issue, agent_id, tool_traces, run_id, extra_attrs \\ %{}) do
     try do
-      attrs = %{
-        trace_type: "tool_invocation",
-        tool_name: tool_call["name"],
-        tool_arguments: tool_call["input"] || %{},
-        status: "pending",
-        company_id: issue.company_id,
-        agent_id: agent_id,
-        issue_id: issue.id,
-        run_id: run_id,
-        actor_type: "agent",
-        actor_id: agent_id,
-        occurred_at: DateTime.utc_now()
-      }
+      attrs =
+        Map.merge(
+          %{
+            trace_type: "tool_invocation",
+            tool_name: tool_call["name"],
+            tool_arguments: tool_call["input"] || %{},
+            status: "pending",
+            company_id: issue.company_id,
+            agent_id: agent_id,
+            issue_id: issue.id,
+            run_id: run_id,
+            actor_type: "agent",
+            actor_id: agent_id,
+            occurred_at: DateTime.utc_now()
+          },
+          extra_attrs
+        )
 
       case Cympho.ToolCallTraces.create_tool_call_trace(attrs) do
         {:ok, trace} ->
@@ -3446,4 +3511,9 @@ defmodule Cympho.Orchestrator do
         {tool_traces, nil}
     end
   end
+
+  defp blank_to_nil(value) when is_binary(value),
+    do: if(String.trim(value) == "", do: nil, else: value)
+
+  defp blank_to_nil(_value), do: nil
 end

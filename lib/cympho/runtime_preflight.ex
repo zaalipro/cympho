@@ -87,6 +87,44 @@ defmodule Cympho.RuntimePreflight do
   end
 
   @doc """
+  Returns the Native agent readiness items: provider, model, endpoint (only for
+  `openai_compatible`), company-scope model API key and command sandbox.
+
+  The config is the agent's `config` merged with `runtime_config`, then the
+  optional effective `native_profile` merged over it, then the optional Setup
+  draft `native_options` put under `"native"`.
+  """
+  @spec native_readiness_items(%{agent: map()}) :: [map()]
+  def native_readiness_items(%{agent: agent} = runtime) do
+    saved =
+      (map_value(agent, :config) || %{})
+      |> Map.merge(map_value(agent, :runtime_config) || %{})
+
+    # The effective profile deletes "model"/"endpoint" when it clears them,
+    # so a supplied profile must not let the saved values show through.
+    config =
+      case Map.get(runtime, :native_profile) do
+        %{} = profile -> saved |> Map.drop(["model", "endpoint"]) |> Map.merge(profile)
+        _ -> saved
+      end
+
+    config =
+      case Map.get(runtime, :native_options) do
+        %{} = options -> Map.put(config, "native", Cympho.Native.Options.to_config(options))
+        _ -> config
+      end
+
+    runtime = Map.put(runtime, :native_config, config)
+
+    endpoint_items =
+      if config["provider"] == "openai_compatible", do: [native_endpoint_item(runtime)], else: []
+
+    [native_provider_item(runtime), native_model_item(runtime)] ++
+      endpoint_items ++
+      [native_key_item(runtime), native_sandbox_item(runtime)]
+  end
+
+  @doc """
   Returns a non-secret preflight summary for an issue's dispatch path.
 
   This uses the dispatcher's read-only routing preview, so assigned agents that
@@ -583,8 +621,98 @@ defmodule Cympho.RuntimePreflight do
     ]
   end
 
+  defp readiness_items("native", runtime), do: native_readiness_items(runtime)
+
   defp readiness_items(_adapter, _runtime) do
     [item(:attention, "Adapter contract", "This adapter does not expose readiness checks yet.")]
+  end
+
+  defp native_provider_item(%{native_config: config} = runtime) do
+    provider = config["provider"]
+
+    if provider in Cympho.Native.Provider.providers() do
+      item(:ok, "Provider", provider)
+    else
+      shown = if is_binary(provider) and String.trim(provider) != "", do: provider, else: "none"
+
+      item(
+        :blocked,
+        "Provider",
+        "Native agent supports anthropic, openai, openai_compatible, and google providers; this runtime has #{shown}.",
+        target_path: agent_config_path(runtime, "agent-runtime-profile"),
+        target_label: "Change profile"
+      )
+    end
+  end
+
+  defp native_model_item(%{native_config: config}) do
+    if present?(config["model"]) do
+      item(:ok, "Native model", config["model"])
+    else
+      item(:attention, "Native model", "Choose a model in How it runs.")
+    end
+  end
+
+  defp native_endpoint_item(%{native_config: config, agent: agent}) do
+    endpoint = config["endpoint"]
+
+    cond do
+      not present?(endpoint) ->
+        item(:attention, "Endpoint", "Add the endpoint in How it runs.")
+
+      not String.starts_with?(endpoint, "https://") ->
+        item(:blocked, "Endpoint", "Native agent requires an HTTPS endpoint.")
+
+      not Cympho.Native.Provider.endpoint_allowed?(map_value(agent, :company_id), endpoint) ->
+        item(
+          :blocked,
+          "Endpoint",
+          "Native agent sends company API keys only to known provider hosts; save this endpoint as OPENAI_BASE_URL in Settings > Secrets first."
+        )
+
+      true ->
+        item(:ok, "Endpoint", URI.parse(endpoint).host)
+    end
+  end
+
+  defp native_key_item(%{native_config: config, agent: agent} = runtime) do
+    case Cympho.Native.Provider.first_company_key(map_value(agent, :company_id), config) do
+      key when is_binary(key) ->
+        item(:ok, "Model API key", "#{key} in Secrets")
+
+      nil ->
+        key =
+          List.first(
+            Cympho.Native.Provider.key_names(
+              config["provider"],
+              config["endpoint"],
+              config["model"]
+            )
+          )
+
+        item(:attention, "Model API key", "Add #{key || "a provider key"} in Settings > Secrets.",
+          target_path:
+            secret_setup_path(
+              key,
+              "Model API key for the Native agent",
+              Map.get(runtime, :return_to)
+            ),
+          target_label: "Add secret"
+        )
+    end
+  end
+
+  defp native_sandbox_item(%{native_config: config}) do
+    if "commands" in Cympho.Native.Options.from_config(config).tools and
+         is_binary(Cympho.Adapters.LocalSandbox.missing_prerequisite()) do
+      item(
+        :blocked,
+        "Command sandbox",
+        "Native agent needs bubblewrap when Commands are enabled. Install bubblewrap or disable Commands."
+      )
+    else
+      item(:ok, "Command sandbox", "Commands run in the issue workspace.")
+    end
   end
 
   defp openai_chat_credential_keys(runtime) do

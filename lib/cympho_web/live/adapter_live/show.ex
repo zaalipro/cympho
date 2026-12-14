@@ -28,7 +28,15 @@ defmodule CymphoWeb.AdapterLive.Show do
             do: Agents.list_agents_by_adapter(key, company_id),
             else: []
 
-        config = config_for_agents(adapter.config_schema, agents, key, company_id)
+        native_company =
+          if key == :native and is_binary(company_id),
+            do: Cympho.Companies.get_company!(company_id)
+
+        config =
+          if key == :native,
+            do: Cympho.Native.Defaults.effective(native_company),
+            else: config_for_agents(adapter.config_schema, agents, key, company_id)
+
         health = Adapters.check_health(key, config)
 
         socket =
@@ -42,6 +50,8 @@ defmodule CymphoWeb.AdapterLive.Show do
           |> assign(:config_schema, adapter.config_schema)
           |> assign(:can_manage_adapter_settings, can_manage_adapter_settings?(socket))
           |> assign(:pending_sensitive_config, %{})
+          |> assign(:native_company, native_company)
+          |> assign(:native_pending, %{})
           |> assign(:validation_error, nil)
           |> assign(:test_result, nil)
 
@@ -67,6 +77,10 @@ defmodule CymphoWeb.AdapterLive.Show do
   end
 
   @impl true
+  def handle_event("test_health", _params, %{assigns: %{adapter_key: :native}} = socket) do
+    authorize_adapter_settings(socket, fn -> native_check(socket) end)
+  end
+
   def handle_event("test_health", _params, socket) do
     authorize_adapter_settings(socket, fn ->
       result = Adapters.check_health(socket.assigns.adapter_key, socket.assigns.config)
@@ -74,7 +88,10 @@ defmodule CymphoWeb.AdapterLive.Show do
     end)
   end
 
-  @impl true
+  def handle_event("send_test_heartbeat", _params, %{assigns: %{adapter_key: :native}} = socket) do
+    authorize_adapter_settings(socket, fn -> native_check(socket) end)
+  end
+
   def handle_event("send_test_heartbeat", _params, socket) do
     authorize_adapter_settings(socket, fn ->
       key = socket.assigns.adapter_key
@@ -94,7 +111,29 @@ defmodule CymphoWeb.AdapterLive.Show do
     end)
   end
 
-  @impl true
+  def handle_event(
+        "validate_config",
+        %{"config" => config_params},
+        %{assigns: %{adapter_key: :native}} = socket
+      ) do
+    authorize_adapter_settings(socket, fn ->
+      pending = native_pending(socket, config_params)
+
+      validation_error =
+        case Cympho.Native.Defaults.validate(native_merged(socket, pending)) do
+          :ok -> nil
+          {:error, message} -> message
+        end
+
+      {:noreply,
+       assign(socket,
+         native_pending: pending,
+         config: native_draft(socket, pending),
+         validation_error: validation_error
+       )}
+    end)
+  end
+
   def handle_event("validate_config", %{"config" => config_params}, socket) do
     authorize_adapter_settings(socket, fn ->
       {config, pending_sensitive_config} = normalized_form_config(config_params, socket)
@@ -119,9 +158,60 @@ defmodule CymphoWeb.AdapterLive.Show do
     end)
   end
 
-  @impl true
   def handle_event("save_config", params, socket) do
     authorize_adapter_settings(socket, fn -> save_config(params, socket) end)
+  end
+
+  defp native_pending(socket, config_params),
+    do: normalize_config_keys(config_params, socket.assigns.config_schema)
+
+  defp native_merged(socket, pending),
+    do:
+      Cympho.Native.Defaults.merge_overrides(
+        socket.assigns.native_company.native_defaults,
+        pending
+      )
+
+  defp native_draft(socket, pending),
+    do: Map.merge(Cympho.Native.Defaults.effective(socket.assigns.native_company), pending)
+
+  defp native_check(socket) do
+    case Cympho.Native.Defaults.validate(native_merged(socket, socket.assigns.native_pending)) do
+      :ok -> {:noreply, put_flash(socket, :info, "Native defaults are valid.")}
+      {:error, message} -> {:noreply, put_flash(socket, :error, "Validation failed: #{message}")}
+    end
+  end
+
+  defp save_config(%{"config" => config_params}, %{assigns: %{adapter_key: :native}} = socket) do
+    pending = native_pending(socket, config_params)
+    config = native_merged(socket, pending)
+
+    with :ok <- Cympho.Native.Defaults.validate(config),
+         {:ok, company} <-
+           Cympho.Companies.update_native_defaults(socket.assigns.native_company, config) do
+      {:noreply,
+       socket
+       |> assign(:native_company, company)
+       |> assign(:config, Cympho.Native.Defaults.effective(company))
+       |> assign(:native_pending, %{})
+       |> assign(:validation_error, nil)
+       |> put_flash(:info, "Native defaults saved. They apply to every Native agent's next run.")}
+    else
+      {:error, reason} when is_binary(reason) ->
+        {:noreply,
+         socket
+         |> assign(:native_pending, pending)
+         |> assign(:config, native_draft(socket, pending))
+         |> assign(:validation_error, reason)
+         |> put_flash(:error, "Validation failed: #{reason}")}
+
+      {:error, _changeset} ->
+        {:noreply,
+         socket
+         |> assign(:native_pending, pending)
+         |> assign(:config, native_draft(socket, pending))
+         |> put_flash(:error, "Native defaults were not saved.")}
+    end
   end
 
   defp save_config(%{"config" => config_params}, socket) do

@@ -108,12 +108,19 @@
           <:item term="Readiness">
             <span class="hr-st" data-testid="new-agent-readiness-label">
               <.status_word
-                kind={if @hire_readiness.status == :needs_key, do: :waiting, else: :done}
+                kind={
+                  if @hire_readiness.status in [:needs_key, :needs_config],
+                    do: :waiting,
+                    else: :done
+                }
                 word={@hire_readiness.label}
               />
             </span>
           </:item>
-          <:item :if={@hire_readiness.status != :needs_key} term="Starts with">
+          <:item
+            :if={@hire_readiness.status not in [:needs_key, :needs_config]}
+            term="Starts with"
+          >
             {@hire_readiness.summary}
           </:item>
           <:item
@@ -135,7 +142,12 @@
       </.band_card>
 
       <.band_card id="hr-run-t" title="How it runs">
-        <div data-testid="new-agent-runtime-section" class="ui-advanced-only">
+        <.harness_cards selected={harness_for(@selected_adapter, @process_preset)} />
+        <div
+          :if={@selected_adapter != "native"}
+          data-testid="new-agent-runtime-section"
+          class="ui-advanced-only"
+        >
           <div data-testid="new-agent-runtime-profile" class="flds">
             <.native_select
               id="new-agent-runtime-profile-select"
@@ -373,6 +385,32 @@
               />
             </div>
           </div>
+          <.native_panel
+            options={@native_options}
+            provider={@native_profile["provider"]}
+            model={@native_profile["model"]}
+            endpoint={@native_profile["endpoint"]}
+            profile_id={@selected_runtime_profile_id}
+            profiles={Cympho.RuntimeProfiles.native_profiles()}
+            profile_select?={true}
+            hidden={@selected_adapter != "native"}
+            key_name={
+              Cympho.Native.Provider.first_company_key(
+                @current_company && @current_company.id,
+                @native_profile
+              )
+            }
+            missing_key={
+              List.first(
+                Cympho.Native.Provider.key_names(
+                  @native_profile["provider"],
+                  @native_profile["endpoint"],
+                  @native_profile["model"]
+                )
+              )
+            }
+            max_summarize={Options.summarize_max(@native_profile)}
+          />
         </div>
       </.band_card>
 
@@ -410,12 +448,18 @@
       </.band_card>
 
       <:effect>
+        <.native_summary
+          :if={@selected_adapter == "native" and is_nil(@pending_approval_id)}
+          options={@native_options}
+          model={@native_profile["model"]}
+          preset_label={Options.preset_label(@native_options.preset)}
+        />
         <%= cond do %>
           <% @pending_approval_id -> %>
             <.ink_note>
               Agent hire requires board approval. A request has been submitted and is pending review.
             </.ink_note>
-          <% @hire_readiness.status == :needs_key -> %>
+          <% @hire_readiness.status in [:needs_key, :needs_config] -> %>
             <div data-testid="new-agent-hire-gate">
               <.ink_note>{@hire_readiness.summary}</.ink_note>
             </div>

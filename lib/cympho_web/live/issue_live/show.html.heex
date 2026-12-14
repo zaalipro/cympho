@@ -166,6 +166,15 @@
     </section>
   </Task.task_deliverables>
   <Task.task_runs v={v} />
+  <section
+    :if={todo = Enum.find(@documents || [], &(&1.key == "native-todos"))}
+    class="card nat-todos"
+    id="native-todos"
+    data-testid="native-todos"
+  >
+    <h2>{todo.title}</h2>
+    <pre>{todo.body}</pre>
+  </section>
   <Task.task_details issue={@issue} v={v} cost={@task_cost} />
 
   <div :if={@child_tree != []} class="card subtasks">

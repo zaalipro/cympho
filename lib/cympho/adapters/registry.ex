@@ -15,6 +15,8 @@ defmodule Cympho.Adapters.Registry do
 
   use GenServer
 
+  @native_missing "Native agent is not registered on this server."
+
   @type adapter_key :: atom()
   @type adapter_module :: module()
 
@@ -153,7 +155,8 @@ defmodule Cympho.Adapters.Registry do
       {:openai_chat, Cympho.Adapters.OpenAIChatAdapter},
       {:openclaw, Cympho.Adapters.OpenClawAdapter},
       {:process, Cympho.Adapters.ProcessAdapter},
-      {:agrenting, Cympho.Adapters.AgrentingAdapter}
+      {:agrenting, Cympho.Adapters.AgrentingAdapter},
+      {:native, Cympho.Adapters.NativeAdapter}
     ]
 
     if include_mock_adapter?() do
@@ -231,6 +234,13 @@ defmodule Cympho.Adapters.Registry do
   end
 
   defp resolve_chain([], _config, _validate?), do: {:error, :no_adapter}
+
+  defp resolve_chain([:native | _rest], config, validate?) do
+    case lookup(:native) do
+      {:ok, module} -> check_selected(:native, module, config, validate?)
+      :error -> {:error, {:no_adapter_available, [{:native, @native_missing}]}}
+    end
+  end
 
   defp resolve_chain([type | rest], config, validate?) do
     case lookup(type) do

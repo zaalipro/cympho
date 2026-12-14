@@ -923,8 +923,11 @@ defmodule Cympho.AgentsTest do
                :openai_chat,
                :openclaw,
                :process,
-               :agrenting
+               :agrenting,
+               :native
              ]
+
+      assert {"Native agent", "native"} in CymphoWeb.AgentLive.New.adapter_options()
     end
   end
 
@@ -973,7 +976,8 @@ defmodule Cympho.AgentsTest do
             :openai_chat,
             :openclaw,
             :process,
-            :agrenting
+            :agrenting,
+            :native
           ] do
         changeset =
           Agents.change_agent(%Agent{}, %{name: "Test", role: :engineer, adapter: adapter})

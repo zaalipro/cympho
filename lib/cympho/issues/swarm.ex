@@ -96,7 +96,8 @@ defmodule Cympho.Issues.Swarm do
             profile: String.t() | nil,
             pool: [String.t()],
             profile_ids: [String.t()]
-          }
+          },
+          native_rejected?: boolean()
         }
 
   @doc """
@@ -117,13 +118,15 @@ defmodule Cympho.Issues.Swarm do
     enabled? = raw_enabled?(raw)
     agent_count = raw_agent_count(raw)
     proxy = raw_proxy(raw, attrs)
-    mix = raw_mix(raw, agent_count)
+    native_rejected? = names_native?(raw)
+    mix = raw_mix(raw, agent_count, native_rejected?)
 
     %{
       enabled: enabled?,
       agent_count: agent_count,
       mix: mix,
-      proxy: proxy
+      proxy: proxy,
+      native_rejected?: native_rejected?
     }
   end
 
@@ -156,10 +159,22 @@ defmodule Cympho.Issues.Swarm do
   def launch(%Issue{} = parent, attrs) when is_map(attrs) do
     config = normalize_config(attrs)
 
-    if config.enabled and authorized?(attrs) do
-      do_launch(parent, config)
-    else
-      {:ok, parent}
+    cond do
+      not (config.enabled and authorized?(attrs)) ->
+        {:ok, parent}
+
+      config.native_rejected? and config.mix == [] ->
+        SwarmEvents.record(parent, %{
+          event_type: "launch_failed",
+          status: "error",
+          message: "Swarm launch failed: Native agents cannot join a swarm yet.",
+          metadata: %{"reason" => "native_swarm_unsupported"}
+        })
+
+        {:error, :native_swarm_unsupported}
+
+      true ->
+        do_launch(parent, config)
     end
   end
 
@@ -1031,19 +1046,25 @@ defmodule Cympho.Issues.Swarm do
     }
   end
 
-  defp raw_mix(raw, agent_count) do
+  defp raw_mix(raw, agent_count, native_rejected?) do
     case normalize_mix_rows(get_param(raw, :mix_rows)) do
+      # Every enabled structured row named Native: do not fall back to the
+      # text mix, which the form fills with a default line.
       [] ->
-        raw
-        |> get_param(:mix)
-        |> normalize_mix()
-        |> case do
-          [] -> default_mix(agent_count)
-          mix -> mix
-        end
+        if rows_name_native?(raw), do: [], else: text_mix(raw, agent_count, native_rejected?)
 
       mix ->
         mix
+    end
+  end
+
+  defp text_mix(raw, agent_count, native_rejected?) do
+    raw
+    |> get_param(:mix)
+    |> normalize_mix()
+    |> case do
+      [] -> if native_rejected?, do: [], else: default_mix(agent_count)
+      mix -> mix
     end
   end
 
@@ -1183,7 +1204,7 @@ defmodule Cympho.Issues.Swarm do
       |> get_param(:role)
       |> normalize_worker_role_optional()
 
-    if role != :invalid do
+    if role != :invalid and not native_entry?(entry) do
       {adapter, process_preset} =
         normalize_harness(
           get_param(entry, :harness) || get_param(entry, :adapter),
@@ -1205,6 +1226,45 @@ defmodule Cympho.Issues.Swarm do
   end
 
   defp parse_mix_entry(_entry), do: nil
+
+  defp native_entry?(entry),
+    do: native_harness?(get_param(entry, :harness)) or native_harness?(get_param(entry, :adapter))
+
+  defp native_harness?(value) when value in [nil, ""], do: false
+
+  defp native_harness?(value),
+    do: value |> to_string() |> String.trim() |> String.downcase() == "native"
+
+  defp names_native?(raw),
+    do: rows_name_native?(raw) or mix_names_native?(get_param(raw, :mix))
+
+  defp rows_name_native?(raw) do
+    rows =
+      case get_param(raw, :mix_rows) do
+        rows when is_map(rows) -> Map.values(rows)
+        rows when is_list(rows) -> rows
+        _ -> []
+      end
+
+    rows
+    |> Enum.map(&normalize_map/1)
+    |> Enum.any?(&(truthy?(get_param(&1, :enabled)) and native_entry?(&1)))
+  end
+
+  defp mix_names_native?(mix) when is_list(mix),
+    do: Enum.any?(mix, &(is_map(&1) and native_entry?(&1)))
+
+  defp mix_names_native?(mix) when is_binary(mix) do
+    mix
+    |> String.split("\n")
+    |> Enum.any?(fn line ->
+      line
+      |> String.split(~r/\s*[|,]\s*/, trim: true)
+      |> Enum.any?(&(&1 |> String.trim() |> String.downcase() == "native"))
+    end)
+  end
+
+  defp mix_names_native?(_mix), do: false
 
   defp normalize_worker_role(role) do
     case Agent.normalize_role(role) do

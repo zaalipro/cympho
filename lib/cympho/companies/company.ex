@@ -4,6 +4,7 @@ defmodule Cympho.Companies.Company do
 
   @primary_key {:id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
+  @type t :: %__MODULE__{}
   schema "companies" do
     field :name, :string
     field :slug, :string
@@ -20,6 +21,7 @@ defmodule Cympho.Companies.Company do
     field :brand_color, :string, default: "#D97757"
     field :logo_url, :string
     field :governance_config, :map, default: %{}
+    field :native_defaults, :map, default: %{}
 
     has_many :memberships, Cympho.Companies.CompanyMembership
     has_many :users, through: [:memberships, :user]

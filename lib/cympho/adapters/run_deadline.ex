@@ -100,12 +100,24 @@ defmodule Cympho.Adapters.RunDeadline do
   @spec observe(t(), binary(), term(), pid()) :: t()
   def observe(%__MODULE__{} = deadline, data, session_id, recipient_pid)
       when is_binary(data) and is_pid(recipient_pid) do
+    observe_bytes(deadline, byte_size(data), session_id, recipient_pid)
+  end
+
+  def observe(%__MODULE__{} = deadline, _data, _session_id, _recipient_pid), do: touch(deadline)
+
+  @doc """
+  Like `observe/4`, but counts a given number of bytes instead of a binary's
+  size, so a caller can report output it does not hold as text.
+  """
+  @spec observe_bytes(t(), non_neg_integer(), term(), pid()) :: t()
+  def observe_bytes(%__MODULE__{} = deadline, bytes, session_id, recipient_pid)
+      when is_integer(bytes) and bytes >= 0 and is_pid(recipient_pid) do
     now = System.monotonic_time(:millisecond)
 
     deadline = %{
       deadline
       | last_output_at: now,
-        bytes: deadline.bytes + byte_size(data),
+        bytes: deadline.bytes + bytes,
         chunks: deadline.chunks + 1
     }
 
@@ -120,8 +132,6 @@ defmodule Cympho.Adapters.RunDeadline do
       deadline
     end
   end
-
-  def observe(%__MODULE__{} = deadline, _data, _session_id, _recipient_pid), do: touch(deadline)
 
   defp report_due?(%__MODULE__{last_report_at: nil}, _now), do: true
 

@@ -201,7 +201,9 @@
             provider: @runtime_provider,
             secret_count: @secret_count,
             secret_keys: @secret_keys,
-            spending_limit_items: @spending_limit_items
+            spending_limit_items: @spending_limit_items,
+            native_profile: assigns[:native_profile],
+            native_options: assigns[:native_options]
           }) %>
         <% fix = readiness_fix(readiness, @agent, @from) %>
         <h2 class="gl-h">How it runs</h2>
@@ -1705,7 +1707,9 @@
             provider: @runtime_provider,
             secret_count: @secret_count,
             secret_keys: @secret_keys,
-            spending_limit_items: @spending_limit_items
+            spending_limit_items: @spending_limit_items,
+            native_profile: assigns[:native_profile],
+            native_options: assigns[:native_options]
           }) %>
         <div class="ui-advanced-only mt-5 border-t border-border pt-4">
           <div class="flex flex-wrap items-start justify-between gap-3">
@@ -2183,6 +2187,30 @@
             </p>
           </div>
         </div>
+        <.native_panel
+          options={@native_options}
+          provider={@native_profile["provider"]}
+          model={@native_profile["model"]}
+          endpoint={@native_profile["endpoint"]}
+          profile_id={@selected_runtime_profile_id}
+          profile_select?={false}
+          hidden={selected_adapter != "native"}
+          agent_id={@agent.id}
+          key_name={Cympho.Native.Provider.first_company_key(@agent.company_id, @native_profile)}
+          missing_key={
+            List.first(
+              Cympho.Native.Provider.key_names(
+                @native_profile["provider"],
+                @native_profile["endpoint"],
+                @native_profile["model"]
+              )
+            )
+          }
+          budget_id={native_budget_id(@agent)}
+          show_reset={true}
+          reset_label={Options.preset_label(@native_options.preset)}
+          max_summarize={Options.summarize_max(@native_profile)}
+        />
       </.panel>
 
       <%!-- Billing: how a USD hard stop counts this agent's runs. Shown in
