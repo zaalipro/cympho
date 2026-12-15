@@ -175,7 +175,7 @@ The development command defaults to `cz`, a user-provided Claude-compatible wrap
 - **Bandit:** HTTP server behind the Phoenix endpoint.
 - **Adapters and extensions:** runtime integrations, skills, capability-gated plugins, REST endpoints, and the agent tool API.
 
-Delegated idle heartbeat workers avoid per-agent polling timers; shared dispatch, health, and recovery services still run periodically. See the [dated benchmark records](docs/benchmarks.md) and [historical comparison register](paperclip_gap.md) for methodology and limitations—not a claim of current platform-wide superiority.
+Delegated idle heartbeat workers avoid per-agent polling timers; shared dispatch, health, and recovery services still run periodically. See the [dated benchmark records](docs/benchmarks.md) for methodology and limitations—not a claim of current platform-wide superiority.
 
 ## Development and validation
 
@@ -249,7 +249,7 @@ Production boot explicitly rejects a missing/empty encryption key, unset JWT sig
 
 Run release migrations using `Cympho.Release.migrate` **under the service identity and with its production environment loaded**. Release evaluation does not automatically read a checkout `.env` or `/etc/cympho.env`. Paths and environment files differ between the two installation layouts.
 
-See the [Operations Guide](docs/OPERATIONS.md) for deployment boundaries, environment configuration, migrations, resource profiles, backups, and recovery, and the [Security Policy](SECURITY.md) for reporting vulnerabilities.
+See the [Operations Guide](docs/OPERATIONS.md) for deployment boundaries, environment configuration, migrations, resource profiles, backups, and recovery.
 
 ## Documentation index
 
@@ -263,10 +263,7 @@ See the [Operations Guide](docs/OPERATIONS.md) for deployment boundaries, enviro
 - [Observability & Diagnostics](docs/OBSERVABILITY.md): Sentry, `/beam` LiveDashboard, traces, and telemetry export.
 - [Mobile QA Guide](docs/MOBILE_QA.md): Responsive testing and viewport checks.
 - [Performance & Resource Benchmarks](docs/benchmarks.md): Dated measurements and benchmark methodology.
-- [Paperclip Comparison & Gap Register](paperclip_gap.md): Historical comparative audit and gap tracking.
 - [Architecture Review & Triage Record](docs/ARCHITECTURE_REVIEW.md): Historical architecture findings.
 - [Real-World Autonomy Smoke Transcript](docs/LLMOTIONS_REAL_WORLD_SMOKE.md): Historical live-run verification record.
 - [UI Copy Audit](docs/UI_COPY_AUDIT.md): Copy conventions and historical changes.
-- [Design System](DESIGN.md): Paper & Ink, appearance modes, navigation, and shared components.
 - [Agent Guidelines](AGENTS.md): Repository instructions and engineering conventions.
-- [Security Policy](SECURITY.md) · [Contributing Guide](CONTRIBUTING.md) · [Roadmap](ROADMAP.md)

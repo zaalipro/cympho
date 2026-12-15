@@ -3125,9 +3125,11 @@ defmodule CymphoWeb.AgentLiveTest do
       |> form("#new-agent-form", %{
         "agent" => %{"name" => "Voted Hire", "role" => "engineer", "parent_id" => ""}
       })
-      |> render_submit()
+      |> render_submit(%{"agent" => %{"env_profile_id" => "claude-cz"}})
 
       approval = Repo.get_by!(BoardApproval, company_id: company.id)
+      refute Map.has_key?(approval.proposal_data["attrs"], "env_profile_id")
+      refute Map.has_key?(approval.proposal_data["attrs"], "form_rev")
       doc = main_doc(view)
 
       assert Floki.attribute(doc, ".ink a.pd", "href") == ["/board-approvals/#{approval.id}"]

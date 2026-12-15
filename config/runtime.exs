@@ -363,7 +363,7 @@ if s3_bucket = System.get_env("S3_BUCKET") do
   ex_aws_config =
     if s3_endpoint = System.get_env("S3_ENDPOINT") do
       Keyword.put(ex_aws_config, :s3,
-        scheme: :https,
+        scheme: "https://",
         host: s3_endpoint,
         port: 443
       )
@@ -374,7 +374,7 @@ if s3_bucket = System.get_env("S3_BUCKET") do
   config :ex_aws, ex_aws_config
 
   config :ex_aws, :s3,
-    scheme: :https,
+    scheme: "https://",
     host: System.get_env("S3_HOST", "s3.amazonaws.com"),
     port: 443
 end

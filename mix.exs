@@ -77,10 +77,6 @@ defmodule Cympho.MixProject do
       {:mock, "~> 0.3", only: :test},
       {:mdex, "~> 0.14"},
       {:sentry, "~> 10.0"},
-      # Hackney is Sentry's default HTTP client at boot. Even with DSN unset
-      # (no events sent), the SDK's Application.start/2 instantiates the
-      # client, so the dep has to be available.
-      {:hackney, "~> 1.20"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev], runtime: false}
     ]

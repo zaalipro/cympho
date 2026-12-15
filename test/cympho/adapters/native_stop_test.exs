@@ -460,9 +460,12 @@ defmodule Cympho.Adapters.NativeStopTest do
     with_mock Cympho.Native.Server, [:passthrough],
       start_run: fn _run, _worker, _owner ->
         send(test, {:starting, self()})
+        # A failed assertion never sends :go; the test's exit releases the start.
+        ref = Process.monitor(test)
 
         receive do
           :go -> {:error, :revoked}
+          {:DOWN, ^ref, :process, _, _} -> {:error, :revoked}
         end
       end do
       sid = NativeAdapter.run(issue, agent.id, self(), c.opts)
@@ -480,6 +483,7 @@ defmodule Cympho.Adapters.NativeStopTest do
       fake_worker = spawn(fn -> Process.sleep(:infinity) end)
       fake_sup = spawn(fn -> Process.sleep(:infinity) end)
       fake_server = spawn(fn -> Process.sleep(:infinity) end)
+      on_exit(fn -> Enum.each([fake_worker, fake_sup, fake_server], &Process.exit(&1, :kill)) end)
 
       assert eventually(fn ->
                pid = Process.whereis(Broker)
@@ -489,6 +493,7 @@ defmodule Cympho.Adapters.NativeStopTest do
              end)
 
       %{owner: owner_b} = Broker.run(id)
+      on_exit(fn -> Broker.close(id, owner_b) end)
 
       :ok =
         Broker.put_generation(id, owner_b, %{
@@ -502,9 +507,6 @@ defmodule Cympho.Adapters.NativeStopTest do
       assert_receive {:turn_ended_with_error, ^sid, {:cancelled, :test}}, 10_000
       assert Process.alive?(fake_sup)
       assert Process.alive?(fake_server)
-
-      Broker.close(id, owner_b)
-      Enum.each([fake_worker, fake_sup, fake_server], &Process.exit(&1, :kill))
     end
   end
 

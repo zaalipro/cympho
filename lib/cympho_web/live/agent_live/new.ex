@@ -55,6 +55,7 @@ defmodule CymphoWeb.AgentLive.New do
      |> assign(:page_title, "Hire")
      |> assign(:pending_approval_id, nil)
      |> assign(:env_text, env_text)
+     |> assign(:form_rev, 0)
      |> assign(:hire_context, hire_context(params, company, role))
      |> assign(:hire_form_path, hire_form_path(params))
      |> assign(:return_to, return_to(params))
@@ -77,7 +78,7 @@ defmodule CymphoWeb.AgentLive.New do
 
   @impl true
   def handle_event("validate", %{"agent" => agent_params}, socket) do
-    {:noreply, apply_agent_params(socket, agent_params)}
+    {:noreply, apply_agent_params(socket, Map.delete(agent_params, "form_rev"))}
   end
 
   def handle_event("pick_harness", %{"harness" => harness}, socket) do
@@ -111,10 +112,26 @@ defmodule CymphoWeb.AgentLive.New do
     {:noreply,
      socket
      |> assign(:native_options, options)
+     |> update(:form_rev, &(&1 + 1))
      |> apply_agent_params(params)}
   end
 
   def handle_event("save", %{"agent" => agent_params}, socket) do
+    {rev, agent_params} = Map.pop(agent_params, "form_rev")
+
+    if stale_form?(rev, socket) do
+      {:noreply,
+       put_flash(
+         socket,
+         :error,
+         "The form changed while you clicked Hire. Check it and click Hire again."
+       )}
+    else
+      save_agent(socket, agent_params)
+    end
+  end
+
+  defp save_agent(socket, agent_params) do
     company = socket.assigns[:current_company]
 
     selected_profile_id =
@@ -122,7 +139,11 @@ defmodule CymphoWeb.AgentLive.New do
       |> selected_profile_from_params()
       |> RuntimeProfiles.coerce_for_adapter(agent_params["adapter"])
 
-    agent_params = Map.put(agent_params, "runtime_profile_id", selected_profile_id)
+    agent_params =
+      agent_params
+      |> drop_shown_env(socket, selected_profile_id)
+      |> Map.put("runtime_profile_id", selected_profile_id)
+
     native_options = Options.from_params(agent_params["native"], socket.assigns.native_options)
     env_text = env_text_from_params(agent_params, selected_profile_id)
     agent_params = Map.put(agent_params, "env_text", env_text)
@@ -248,6 +269,26 @@ defmodule CymphoWeb.AgentLive.New do
       else: params
   end
 
+  # The env box was drawn for the form's env_profile_id (the socket's profile when
+  # absent, as in server-driven changes); its generated text stays with that profile.
+  defp drop_shown_env(params, socket, selected_profile_id) do
+    {shown, params} = Map.pop(params, "env_profile_id")
+
+    shown =
+      if is_binary(shown),
+        do: RuntimeProfiles.normalize_id(shown),
+        else: socket.assigns[:selected_runtime_profile_id]
+
+    if shown != selected_profile_id,
+      do: drop_profile_env(params, shown),
+      else: params
+  end
+
+  # A form sent before the browser drew the server's last profile, adapter or
+  # Native reset carries an older form_rev. Params without one are current.
+  defp stale_form?(rev, socket),
+    do: is_binary(rev) and rev != Integer.to_string(socket.assigns.form_rev)
+
   defp native_draft(params) do
     Map.update(params, "native", nil, &Map.take(&1 || %{}, ["endpoint", "model"]))
   end
@@ -279,14 +320,10 @@ defmodule CymphoWeb.AgentLive.New do
       |> selected_profile_from_params()
       |> RuntimeProfiles.coerce_for_adapter(agent_params["adapter"])
 
-    previous = socket.assigns[:selected_runtime_profile_id]
-
     agent_params =
-      if selected_profile_id != previous,
-        do: drop_profile_env(agent_params, previous),
-        else: agent_params
-
-    agent_params = Map.put(agent_params, "runtime_profile_id", selected_profile_id)
+      agent_params
+      |> drop_shown_env(socket, selected_profile_id)
+      |> Map.put("runtime_profile_id", selected_profile_id)
 
     native_options =
       Options.from_params(
@@ -331,7 +368,15 @@ defmodule CymphoWeb.AgentLive.New do
       )
       |> Map.put(:action, :validate)
 
+    # A new profile or adapter redraws fields (env, model, command) the browser has not drawn yet.
+    form_rev =
+      if selected_profile_id == socket.assigns[:selected_runtime_profile_id] and
+           selected_adapter == socket.assigns[:selected_adapter],
+         do: socket.assigns.form_rev,
+         else: socket.assigns.form_rev + 1
+
     socket
+    |> assign(:form_rev, form_rev)
     |> assign(:env_text, env_text)
     |> assign(:selected_adapter, selected_adapter)
     |> assign_runtime_profile(selected_profile_id)
@@ -614,7 +659,8 @@ defmodule CymphoWeb.AgentLive.New do
       "openclaw_endpoint",
       "openclaw_runtime",
       "openclaw_harness_id",
-      "native"
+      "native",
+      "env_profile_id"
     ])
     |> normalize_parent_id()
     |> normalize_runtime_env()

@@ -27,4 +27,9 @@ defmodule Cympho.SentryIntegrationTest do
     require Logger
     assert :ok = Logger.error("sentry-integration-test: this is a fake error")
   end
+
+  test "Sentry sends through Finch, not hackney" do
+    assert Application.get_env(:sentry, :client) == Cympho.SentryFinchClient
+    refute Code.ensure_loaded?(:hackney)
+  end
 end

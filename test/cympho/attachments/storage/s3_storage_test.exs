@@ -65,4 +65,38 @@ defmodule Cympho.Attachments.Storage.S3StorageTest do
       Application.put_env(:cympho, :s3_host, @host)
     end
   end
+
+  describe "read_file/1" do
+    setup do
+      keys = [:access_key_id, :secret_access_key, :req_opts]
+      saved = for key <- keys, do: {key, Application.fetch_env(:ex_aws, key)}
+
+      on_exit(fn ->
+        for {key, value} <- saved do
+          case value do
+            {:ok, v} -> Application.put_env(:ex_aws, key, v)
+            :error -> Application.delete_env(:ex_aws, key)
+          end
+        end
+      end)
+
+      Application.put_env(:ex_aws, :access_key_id, "AKIDTEST")
+      Application.put_env(:ex_aws, :secret_access_key, "test-secret")
+      Application.put_env(:ex_aws, :req_opts, plug: {Req.Test, __MODULE__})
+
+      :ok
+    end
+
+    test "sends a GET through ExAws' Req client" do
+      test_pid = self()
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        send(test_pid, {:s3, conn.method, conn.request_path})
+        Plug.Conn.send_resp(conn, 200, "hello")
+      end)
+
+      assert S3Storage.read_file("issue/k.txt") == {:ok, "hello"}
+      assert_received {:s3, "GET", "/test-bucket/issue/k.txt"}
+    end
+  end
 end

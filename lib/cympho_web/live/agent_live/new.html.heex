@@ -430,8 +430,15 @@
             help="The role already sets the working defaults. Add rules here only if your company needs them."
             wrapper_class="full"
           />
+          <input type="hidden" name="agent[form_rev]" value={@form_rev} />
+          <input
+            type="hidden"
+            id={"new-agent-env-profile-#{@selected_runtime_profile_id}"}
+            name="agent[env_profile_id]"
+            value={@selected_runtime_profile_id}
+          />
           <.input
-            id="new-agent-env-text"
+            id={"new-agent-env-text-#{@selected_runtime_profile_id}"}
             name="agent[env_text]"
             label="Environment variables"
             type="textarea"

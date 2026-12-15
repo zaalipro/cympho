@@ -11,7 +11,7 @@ defmodule Cympho.RuntimeConfigurationTest do
     "CYMPHO_IMPORT_SPOOL_DIR" => "/var/lib/cympho/import-transfers"
   }
 
-  @profile_env ~w(CYMPHO_RESOURCE_PROFILE CYMPHO_MAX_CONCURRENT_AGENTS CYMPHO_MAX_LOCAL_AGENT_RUNS CYMPHO_LOCAL_AGENT_MEMORY_RESERVE_MB CYMPHO_FINCH_POOL_SIZE POOL_SIZE CYMPHO_UPLOADS_DIR CYMPHO_LOCAL_SANDBOX_TOOL_ROOTS CYMPHO_GOAL_RUN_ACTIVATION_ENABLED)
+  @profile_env ~w(CYMPHO_RESOURCE_PROFILE CYMPHO_MAX_CONCURRENT_AGENTS CYMPHO_MAX_LOCAL_AGENT_RUNS CYMPHO_LOCAL_AGENT_MEMORY_RESERVE_MB CYMPHO_FINCH_POOL_SIZE POOL_SIZE CYMPHO_UPLOADS_DIR CYMPHO_LOCAL_SANDBOX_TOOL_ROOTS CYMPHO_GOAL_RUN_ACTIVATION_ENABLED S3_BUCKET S3_HOST S3_SCHEME S3_ENDPOINT AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION)
 
   @tag :goal_activation_gate
   test "goal run activation defaults off and accepts only explicit opt-ins in every environment" do
@@ -310,6 +310,46 @@ defmodule Cympho.RuntimeConfigurationTest do
     assert_raise RuntimeError, ~r/PREVIEW_HOST must use a different origin from APP_HOST/, fn ->
       read_runtime_config(%{"PREVIEW_HOST" => "cympho.example.test"})
     end
+  end
+
+  test "S3 config from S3_BUCKET downloads through ExAws' Req client" do
+    config =
+      read_runtime_config(%{
+        "S3_BUCKET" => "runtime-bucket",
+        "AWS_ACCESS_KEY_ID" => "AKIDTEST",
+        "AWS_SECRET_ACCESS_KEY" => "test-secret"
+      })
+
+    cympho = Keyword.take(config[:cympho], [:s3_bucket, :s3_host, :s3_scheme])
+    ex_aws = Keyword.put(config[:ex_aws], :req_opts, plug: {Req.Test, __MODULE__})
+
+    saved =
+      for {app, kv} <- [cympho: cympho, ex_aws: ex_aws],
+          {key, _} <- kv,
+          do: {app, key, Application.fetch_env(app, key)}
+
+    on_exit(fn ->
+      for {app, key, value} <- saved do
+        case value do
+          {:ok, v} -> Application.put_env(app, key, v)
+          :error -> Application.delete_env(app, key)
+        end
+      end
+    end)
+
+    for {app, kv} <- [cympho: cympho, ex_aws: ex_aws],
+        {key, value} <- kv,
+        do: Application.put_env(app, key, value)
+
+    test_pid = self()
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      send(test_pid, {:s3, conn.scheme, conn.host, conn.request_path})
+      Plug.Conn.send_resp(conn, 200, "hello")
+    end)
+
+    assert Cympho.Attachments.Storage.S3Storage.read_file("issue/k.txt") == {:ok, "hello"}
+    assert_received {:s3, :https, "s3.amazonaws.com", "/runtime-bucket/issue/k.txt"}
   end
 
   defp read_runtime_config(overrides, environment \\ :prod) do

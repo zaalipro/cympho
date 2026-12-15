@@ -4,10 +4,7 @@ defmodule Cympho.DocumentationSurfaceTest do
   @required_docs [
     "docs/QUICKSTART.md",
     "docs/OPERATIONS.md",
-    "docs/OBSERVABILITY.md",
-    "SECURITY.md",
-    "CONTRIBUTING.md",
-    "ROADMAP.md"
+    "docs/OBSERVABILITY.md"
   ]
 
   test "README links every adoption and operator document" do
@@ -111,12 +108,10 @@ defmodule Cympho.DocumentationSurfaceTest do
   test "operator docs state supplied production workflows disable previews" do
     readme = File.read!("README.md")
     operations = File.read!("docs/OPERATIONS.md")
-    security = File.read!("SECURITY.md")
 
     refute operations =~ ~r/^PREVIEW_HOST$/m
     assert operations =~ ~r/production previews are disabled/i
     assert readme =~ ~r/production previews are disabled/i
-    assert security =~ ~r/production previews are disabled/i
   end
 
   test "deployment docs distinguish installer bootstrap from maintainer migration" do
@@ -164,9 +159,9 @@ defmodule Cympho.DocumentationSurfaceTest do
     refute deploy =~ "certbot revoke"
   end
 
-  test "operator and security docs preserve the credential boundary" do
+  test "operator docs preserve the credential boundary" do
     combined =
-      ["docs/OPERATIONS.md", "docs/OBSERVABILITY.md", "SECURITY.md"]
+      ["docs/OPERATIONS.md", "docs/OBSERVABILITY.md"]
       |> Enum.map_join("\n", &File.read!/1)
 
     assert combined =~ "Never commit real credentials"

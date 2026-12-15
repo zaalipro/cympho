@@ -94,4 +94,3 @@ mix cympho.compare           # Human-readable comparison table
 mix cympho.compare --json    # Machine-readable evaluation report
 mix cympho.compare --strict  # Exits non-zero if any regression check fails
 ```
-For the comprehensive upstream gap analysis, refer to [`paperclip_gap.md`](../paperclip_gap.md).

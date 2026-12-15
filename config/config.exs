@@ -141,7 +141,9 @@ config :phoenix, :filter_parameters, ["password", "secret", "token", "api_key"]
 config :sentry,
   environment_name: config_env(),
   enable_source_code_context: true,
-  root_source_code_paths: [File.cwd!()]
+  root_source_code_paths: [File.cwd!()],
+  # Finch, not Sentry's default hackney client (hackney is not a dependency).
+  client: Cympho.SentryFinchClient
 
 config :cympho, Cympho.Scheduler,
   jobs: [
@@ -178,6 +180,9 @@ config :cympho, :review_nudges,
   max_re_emits: 3
 
 config :swoosh, :api_client, Swoosh.ApiClient.Finch
+
+# ExAws defaults to hackney, which is not a dependency; S3 requests go through Req.
+config :ex_aws, http_client: ExAws.Request.Req
 
 config :cympho, Cympho.Mailer, finch_name: Cympho.Finch
 

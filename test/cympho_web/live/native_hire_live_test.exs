@@ -20,6 +20,7 @@ defmodule CymphoWeb.NativeHireLiveTest do
   @llmotions "https://cli.llmotions.com/v1/chat/completions"
   @page_scope ~s{.cy-r3 :is([data-page="hire"],[data-page="agent"])}
   @task_scope ~s{.cy-r3 [data-page="task"]}
+  @stale_save "The form changed while you clicked Hire. Check it and click Hire again."
 
   defp put_secret(company, key, attrs \\ %{}) do
     {:ok, secret} =
@@ -56,6 +57,23 @@ defmodule CymphoWeb.NativeHireLiveTest do
   end
 
   defp agent_named(company, name), do: Repo.get_by(Agent, company_id: company.id, name: name)
+
+  defp env_text_for(profile_id) do
+    RuntimeProfiles.runtime_config(profile_id)["env"]
+    |> Enum.sort()
+    |> Enum.map_join("\n", fn {k, v} -> "#{k}=#{v}" end)
+  end
+
+  # The form's rev, profile and env box as a render drew them: what the browser
+  # still holds when it acts before the next reply lands.
+  defp shown_fields(html) do
+    doc = Floki.parse_document!(html)
+    [rev] = Floki.attribute(doc, ~s(input[name="agent[form_rev]"]), "value")
+    [shown] = Floki.attribute(doc, ~s(input[name="agent[env_profile_id]"]), "value")
+    [box] = Floki.find(doc, ~s(textarea[name="agent[env_text]"]))
+    env = box |> Floki.text() |> String.replace_prefix("\n", "")
+    %{"form_rev" => rev, "env_profile_id" => shown, "env_text" => env}
+  end
 
   # Splits a selector list on the commas outside parentheses.
   defp selectors(text) do
@@ -249,6 +267,251 @@ defmodule CymphoWeb.NativeHireLiveTest do
 
       env = agent_named(company, "Typed Env").runtime_config["env"]
       assert env["ANTHROPIC_MODEL"] == "typed-model"
+    end
+
+    test "Custom Claude Code keeps pasted env that matches another profile", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "ANTHROPIC_API_KEY")
+      {:ok, view, _html} = live(conn, "/agents/new")
+
+      pick(view, "claude_code")
+
+      pasted =
+        RuntimeProfiles.runtime_config("claude-qwen-dashscope")["env"]
+        |> Enum.sort()
+        |> Enum.map_join("\n", fn {k, v} -> "#{k}=#{v}" end)
+
+      submit(view, %{
+        "name" => "Pasted Env",
+        "role" => "engineer",
+        "parent_id" => "",
+        "env_text" => pasted
+      })
+
+      agent = agent_named(company, "Pasted Env")
+      assert agent.runtime_config["profile_id"] == "custom"
+      env = agent.runtime_config["env"]
+      assert env["ANTHROPIC_BASE_URL"] == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+      assert env["ANTHROPIC_MODEL"] == "qwen3.7-plus"
+    end
+
+    test "Hire clicked before the profile switch's reply is refused, then saves clean", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "ANTHROPIC_API_KEY")
+      {:ok, view, _html} = live(conn, "/agents/new")
+
+      view |> form("#new-agent-form", %{"agent" => %{"name" => "Quick Save"}}) |> render_change()
+      before = profile(view, "claude-qwen-dashscope")
+      profile(view, "claude-cz")
+
+      view |> form("#new-agent-form") |> render_submit(%{"agent" => shown_fields(before)})
+
+      assert text(main_doc(view), ".flash-line .flash-msg.err") == @stale_save
+      assert agent_named(company, "Quick Save") == nil
+
+      view |> form("#new-agent-form") |> render_submit()
+
+      agent = agent_named(company, "Quick Save")
+      assert agent.runtime_config["profile_id"] == "claude-cz"
+      refute Map.has_key?(agent.runtime_config["env"] || %{}, "ANTHROPIC_BASE_URL")
+    end
+
+    test "a field typed before the switch's reply leaves the old profile's env behind", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "ANTHROPIC_API_KEY")
+      {:ok, view, _html} = live(conn, "/agents/new")
+
+      before = profile(view, "claude-qwen-dashscope")
+      profile(view, "claude-cz")
+
+      view
+      |> form("#new-agent-form", %{"agent" => %{"name" => "Quick Edit"}})
+      |> render_change(%{"agent" => shown_fields(before)})
+
+      view |> form("#new-agent-form") |> render_submit()
+
+      agent = agent_named(company, "Quick Edit")
+      assert agent.runtime_config["profile_id"] == "claude-cz"
+      refute Map.has_key?(agent.runtime_config["env"] || %{}, "ANTHROPIC_BASE_URL")
+    end
+
+    test "env typed before the switch's reply is kept under the new profile", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "ANTHROPIC_API_KEY")
+      {:ok, view, _html} = live(conn, "/agents/new")
+
+      before = render(view)
+      profile(view, "claude-cz")
+
+      view
+      |> form("#new-agent-form", %{"agent" => %{"name" => "Typed Env"}})
+      |> render_change(%{"agent" => Map.put(shown_fields(before), "env_text", "FOO=1")})
+
+      view |> form("#new-agent-form") |> render_submit()
+
+      agent = agent_named(company, "Typed Env")
+      assert agent.runtime_config["profile_id"] == "claude-cz"
+      assert agent.runtime_config["env"]["FOO"] == "1"
+    end
+
+    test "Hire clicked before a profile and a harness reply is refused before the key check", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, "/agents/new")
+
+      before = render(view)
+      profile(view, "claude-qwen-dashscope")
+      pick(view, "claude_code")
+
+      view
+      |> form("#new-agent-form", %{
+        "agent" => %{"name" => "Racer", "runtime_profile_id" => "claude-qwen-dashscope"}
+      })
+      |> render_submit(%{"agent" => shown_fields(before)})
+
+      doc = main_doc(view)
+      assert text(doc, ".flash-line .flash-msg.err") == @stale_save
+      assert selected(doc, "#new-agent-runtime-profile-select") == ["custom"]
+    end
+
+    test "Hire clicked before the Codex card's reply is refused", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "ANTHROPIC_API_KEY")
+      {:ok, view, _html} = live(conn, "/agents/new")
+
+      before = render(view)
+      pick(view, "codex")
+
+      view
+      |> form("#new-agent-form", %{
+        "agent" => %{"name" => "Fast Click", "adapter" => "claude_code"}
+      })
+      |> render_submit(%{"agent" => shown_fields(before)})
+
+      assert text(main_doc(view), ".flash-line .flash-msg.err") == @stale_save
+      assert agent_named(company, "Fast Click") == nil
+    end
+
+    test "DashScope's env edited and then restored still leaves with the profile", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "ANTHROPIC_API_KEY")
+      {:ok, view, _html} = live(conn, "/agents/new")
+
+      generated =
+        view |> profile("claude-qwen-dashscope") |> shown_fields() |> Map.fetch!("env_text")
+
+      view
+      |> form("#new-agent-form", %{
+        "agent" => %{"name" => "Undo", "env_text" => generated <> "\nEXTRA=1"}
+      })
+      |> render_change()
+
+      view |> form("#new-agent-form", %{"agent" => %{"env_text" => generated}}) |> render_change()
+      profile(view, "claude-cz")
+      view |> form("#new-agent-form") |> render_submit()
+
+      agent = agent_named(company, "Undo")
+      assert agent.runtime_config["profile_id"] == "claude-cz"
+      refute Map.has_key?(agent.runtime_config["env"] || %{}, "ANTHROPIC_BASE_URL")
+    end
+
+    test "a reconnect during a profile switch leaves the old profile's env behind", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "ANTHROPIC_API_KEY")
+      {:ok, old_view, _html} = live(conn, "/agents/new")
+      before = profile(old_view, "claude-qwen-dashscope")
+
+      # Form recovery replays the old page's form, its select already on claude-cz,
+      # into a fresh process that starts on Custom.
+      {:ok, view, _html} = live(conn, "/agents/new")
+
+      validate(
+        view,
+        Map.merge(shown_fields(before), %{
+          "name" => "Recovered",
+          "runtime_profile_id" => "claude-cz"
+        })
+      )
+
+      view |> form("#new-agent-form") |> render_submit()
+
+      agent = agent_named(company, "Recovered")
+      assert agent.runtime_config["profile_id"] == "claude-cz"
+      refute Map.has_key?(agent.runtime_config["env"] || %{}, "ANTHROPIC_BASE_URL")
+    end
+
+    test "a reconnect keeps env pasted under Custom on a page opened for DashScope", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "ANTHROPIC_API_KEY")
+      url = "/agents/new?runtime_profile_id=claude-qwen-dashscope"
+      {:ok, old_view, _html} = live(conn, url)
+      shown = old_view |> profile("custom") |> shown_fields()
+      pasted = env_text_for("claude-qwen-dashscope")
+
+      {:ok, view, _html} = live(conn, url)
+
+      validate(
+        view,
+        Map.merge(shown, %{
+          "name" => "Recovered Paste",
+          "runtime_profile_id" => "custom",
+          "adapter" => "claude_code",
+          "env_text" => pasted
+        })
+      )
+
+      view |> form("#new-agent-form") |> render_submit()
+
+      agent = agent_named(company, "Recovered Paste")
+      assert agent.runtime_config["profile_id"] == "custom"
+      assert agent.runtime_config["env"]["ANTHROPIC_MODEL"] == "qwen3.7-plus"
+    end
+
+    test "a profile switch redraws the env box, so a focused box cannot keep the old text", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, "/agents/new")
+
+      env_box_id = fn html ->
+        html
+        |> Floki.parse_document!()
+        |> Floki.attribute(~s(textarea[name="agent[env_text]"]), "id")
+      end
+
+      before = view |> profile("claude-qwen-dashscope") |> env_box_id.()
+      refute view |> profile("claude-cz") |> env_box_id.() == before
+    end
+
+    # A pending Hire locks the old marker input, so only a new id makes the
+    # browser swap it together with the box instead of patching a private clone.
+    test "a profile switch redraws the env profile marker with the env box", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/agents/new")
+
+      marker_id = fn html ->
+        html
+        |> Floki.parse_document!()
+        |> Floki.attribute(~s(input[name="agent[env_profile_id]"]), "id")
+      end
+
+      [before] = view |> profile("claude-qwen-dashscope") |> marker_id.()
+      [now] = view |> profile("claude-cz") |> marker_id.()
+      refute now == before
     end
 
     test "Claude Code after Antigravity needs the Anthropic key", %{conn: conn} do
