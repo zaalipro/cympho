@@ -9,6 +9,7 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
   import Phoenix.LiveViewTest
 
   alias Cympho.{Comments, Companies, IssueThreadInteractions, Issues, R3Fixtures, Repo, Users}
+  alias Cympho.Finances.TokenUsage
   alias Cympho.Issues.IssueThreadInteraction
   alias Cympho.WorkProducts
   alias Cympho.WorkProducts.IssueWorkProduct
@@ -714,6 +715,82 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
 
     view |> element(".next .ink .pw") |> render_click()
     assert Repo.get!(IssueThreadInteraction, confirmation.id).status == :accepted
+  end
+
+  test "runs we couldn't price never read as $0", %{conn: conn, nw: nw} do
+    for key <- ["NW-5", "NW-6"] do
+      Repo.insert!(%TokenUsage{
+        company_id: nw.company.id,
+        agent_id: nw.agents["Ada"].id,
+        issue_id: nw.issues[key].id,
+        provider: "native",
+        model: "custom",
+        input_tokens: 100,
+        total_tokens: 100,
+        cost_usd: Decimal.new(0),
+        metadata: %{"accounting" => %{"cost_source" => "unknown"}}
+      })
+    end
+
+    {:ok, view, _html} = open(conn, nw, "NW-5")
+    details = text(doc(view), "aside.task-aside")
+    assert details =~ "Unknown: no price for this model"
+    refute details =~ "$0 so far"
+
+    {:ok, view, _html} = open(conn, nw, "NW-6")
+
+    assert text(doc(view), "aside.task-aside") =~
+             "$6.85 so far, plus runs we couldn't price"
+  end
+
+  test "an unpriced run finishing while the page is open updates the cost", %{
+    conn: conn,
+    nw: nw
+  } do
+    issue = nw.issues["NW-5"]
+    {:ok, view, _html} = open(conn, nw, "NW-5")
+    assert text(doc(view), "aside.task-aside") =~ "$0"
+
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    run =
+      Repo.insert!(%Cympho.HeartbeatEngine.Run{
+        issue_id: issue.id,
+        company_id: nw.company.id,
+        agent_id: nw.agents["Ada"].id,
+        status: "completed",
+        adapter: "native",
+        inserted_at: now,
+        started_at: now,
+        completed_at: now
+      })
+
+    Repo.insert!(%TokenUsage{
+      company_id: nw.company.id,
+      agent_id: nw.agents["Ada"].id,
+      issue_id: issue.id,
+      provider: "native",
+      model: "custom",
+      input_tokens: 100,
+      total_tokens: 100,
+      cost_usd: Decimal.new(0),
+      metadata: %{"accounting" => %{"cost_source" => "unknown"}}
+    })
+
+    send(view.pid, %Phoenix.Socket.Broadcast{
+      topic: "company:#{nw.company.id}:runs",
+      event: "run_status",
+      payload: %{
+        company_id: nw.company.id,
+        issue_id: issue.id,
+        resource_id: run.id,
+        status: "completed"
+      }
+    })
+
+    details = text(doc(view), "aside.task-aside")
+    assert details =~ "Unknown: no price for this model"
+    refute details =~ "$0 so far"
   end
 
   # An in-review task with the evidence the review gates need (a tagged

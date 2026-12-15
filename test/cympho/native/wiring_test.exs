@@ -261,6 +261,7 @@ defmodule Cympho.Native.WiringTest do
 
     runtime = Enum.find(sections, &(Map.get(&1, :id) == :runtime))
     assert runtime.content =~ @guidance
+    assert runtime.content =~ "`cympho-actions` is not a tool"
   end
 
   test "swarm refuses Native rows (19.4)", %{company: company} do

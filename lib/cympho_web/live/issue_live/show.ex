@@ -118,6 +118,7 @@ defmodule CymphoWeb.IssueLive.Show do
            reply_n: 0,
            task_item: nil,
            task_cost: Decimal.new(0),
+           task_cost_unpriced?: false,
            previous_assignee_id: nil,
            task_close_blockers: []
          )
@@ -2106,6 +2107,7 @@ defmodule CymphoWeb.IssueLive.Show do
         assign(socket,
           task_item: item,
           task_cost: Costs.issue_total(company_id, issue.id),
+          task_cost_unpriced?: Costs.issue_unpriced?(company_id, issue.id),
           previous_assignee_id: Activities.previous_assignee_id(issue.id),
           task_close_blockers: close_blockers(issue, item)
         )

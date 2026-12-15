@@ -689,6 +689,7 @@ defmodule CymphoWeb.IssueLive.Show.Task do
   attr :issue, :map, required: true
   attr :v, :map, required: true
   attr :cost, :any, required: true
+  attr :unpriced, :boolean, default: false
   attr :mobile, :boolean, default: false
 
   def task_details(assigns) do
@@ -700,13 +701,13 @@ defmodule CymphoWeb.IssueLive.Show.Task do
       phx-mounted={JS.ignore_attributes("open")}
     >
       <summary><span class="h2">Details</span> <.r3_icon name="i-chev-down" /></summary>
-      <.details_list issue={@issue} v={@v} cost={@cost} />
+      <.details_list issue={@issue} v={@v} cost={@cost} unpriced={@unpriced} />
     </details>
     <aside :if={!@mobile} class="aside task-aside card" aria-labelledby="dt-t">
       <div class="card-h band">
         <h2 class="h2" id="dt-t">Details</h2>
       </div>
-      <.details_list issue={@issue} v={@v} cost={@cost} />
+      <.details_list issue={@issue} v={@v} cost={@cost} unpriced={@unpriced} />
     </aside>
     """
   end
@@ -714,6 +715,7 @@ defmodule CymphoWeb.IssueLive.Show.Task do
   attr :issue, :map, required: true
   attr :v, :map, required: true
   attr :cost, :any, required: true
+  attr :unpriced, :boolean, default: false
 
   defp details_list(assigns) do
     ~H"""
@@ -725,9 +727,13 @@ defmodule CymphoWeb.IssueLive.Show.Task do
         <span class="mono">{clock(@issue.inserted_at)}</span><span :if={@v.names.creator}> by {@v.names.creator}</span>
       </:item>
       <:item term="Task cost">
-        <span class="mono">{money(@cost)}</span> {if @issue.status in [:done, :cancelled],
-          do: "in total",
-          else: "so far"}
+        <%= if @unpriced and !positive(@cost) do %>
+          Unknown: no price for this model
+        <% else %>
+          <span class="mono">{money(@cost)}</span> {if @issue.status in [:done, :cancelled],
+            do: "in total",
+            else: "so far"}<span :if={@unpriced}>, plus runs we couldn't price</span>
+        <% end %>
       </:item>
       <:item term="Advanced">
         <.link class="ul" navigate={"/workspace/#{@issue.id}"}>Work files</.link><span aria-hidden="true"> · </span><.link

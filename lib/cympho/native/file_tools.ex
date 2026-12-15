@@ -330,7 +330,7 @@ defmodule Cympho.Native.FileTools do
     end
   end
 
-  defp start_path(run, nil) do
+  defp start_path(run, path) when path in [nil, "", ".", "./"] do
     root = Paths.root_path(run.workspace)
     {:ok, root, root}
   end

@@ -33,6 +33,20 @@ defmodule Cympho.Native.PathsTest do
     assert Paths.resolve(ws, "link/x", :write) == {:error, @link}
   end
 
+  test "a leading ./ resolves like the path without it", %{ws: ws} do
+    assert Paths.resolve(ws, "./new/f.ex", :write) ==
+             {:ok, Path.join(Path.expand(ws), "new/f.ex")}
+
+    assert Paths.resolve(ws, "./.git/config", :write) == {:error, @git}
+
+    for path <- ["./", "./..", "./../x", "./a//b"], mode <- [:read, :write] do
+      assert Paths.resolve(ws, path, mode) == {:error, @outside}, inspect({path, mode})
+    end
+
+    File.ln_s!(System.tmp_dir!(), Path.join(ws, "link"))
+    assert Paths.resolve(ws, "./link/x", :read) == {:error, @link}
+  end
+
   test ".git is readable but not writable", %{ws: ws} do
     assert Paths.resolve(ws, ".git/config", :write) == {:error, @git}
     assert {:ok, _full} = Paths.resolve(ws, ".git/config", :read)

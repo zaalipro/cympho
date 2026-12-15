@@ -51,6 +51,40 @@ defmodule Cympho.R3ReadsTest do
     end
   end
 
+  describe "Costs.issue_unpriced?/2" do
+    test "flags a task with usage that has no price for its model", %{nw: nw, other: other} do
+      refute Costs.issue_unpriced?(nw.company.id, nw.issues["NW-6"].id)
+
+      Repo.insert!(%TokenUsage{
+        company_id: nw.company.id,
+        agent_id: nw.agents["Ravi"].id,
+        issue_id: nw.issues["NW-5"].id,
+        provider: "native",
+        model: "custom",
+        input_tokens: 100,
+        total_tokens: 100,
+        cost_usd: Decimal.new(0),
+        metadata: %{"accounting" => %{"cost_source" => "unknown"}}
+      })
+
+      Repo.insert!(%TokenUsage{
+        company_id: nw.company.id,
+        agent_id: nw.agents["Ravi"].id,
+        issue_id: nw.issues["NW-4"].id,
+        provider: "native",
+        model: "custom",
+        input_tokens: 100,
+        total_tokens: 100,
+        cost_usd: Decimal.new(0),
+        metadata: %{"accounting" => %{"cost_source" => "flat_rate"}}
+      })
+
+      assert Costs.issue_unpriced?(nw.company.id, nw.issues["NW-5"].id)
+      refute Costs.issue_unpriced?(other.company.id, nw.issues["NW-5"].id)
+      refute Costs.issue_unpriced?(nw.company.id, nw.issues["NW-4"].id)
+    end
+  end
+
   describe "Costs.unattributed_total/2" do
     test "sums spend not tied to a task", %{nw: nw} do
       assert Decimal.equal?(Costs.unattributed_total(nw.company.id, 30), "37.20")

@@ -35,7 +35,13 @@
     review_changes={@review_changes}
     reply_id={reply_id}
   />
-  <Task.task_details issue={@issue} v={v} cost={@task_cost} mobile />
+  <Task.task_details
+    issue={@issue}
+    v={v}
+    cost={@task_cost}
+    unpriced={@task_cost_unpriced?}
+    mobile
+  />
   <Task.task_thread issue={@issue} v={v} reply_id={reply_id} />
   <Task.task_deliverables
     v={v}
@@ -175,7 +181,7 @@
     <h2>{todo.title}</h2>
     <pre>{todo.body}</pre>
   </section>
-  <Task.task_details issue={@issue} v={v} cost={@task_cost} />
+  <Task.task_details issue={@issue} v={v} cost={@task_cost} unpriced={@task_cost_unpriced?} />
 
   <div :if={@child_tree != []} class="card subtasks">
     <CymphoWeb.IssueLive.Show.ChildIssues.child_issues

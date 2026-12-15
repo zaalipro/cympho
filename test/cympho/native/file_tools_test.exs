@@ -106,6 +106,27 @@ defmodule Cympho.Native.FileToolsTest do
       assert File.read!(Path.join(ws, "a.txt")) == "b b"
     end
 
+    test ". ./ and empty mean the workspace root for list and search", %{ws: ws, run: run} do
+      File.write!(Path.join(ws, "a.txt"), "hello\n")
+      File.mkdir_p!(Path.join(ws, ".git"))
+      File.write!(Path.join(ws, ".git/config"), "hello")
+
+      for p <- [".", "./", ""] do
+        assert FileTools.list_files(run, %{"path" => p}) == {:ok, "a.txt"}
+
+        assert FileTools.search_files(run, %{"pattern" => "hello", "path" => p}) ==
+                 {:ok, "a.txt:1: hello"}
+      end
+
+      assert FileTools.read_file(run, %{"path" => "./a.txt"}) == {:ok, "hello\n"}
+
+      assert FileTools.write_file(run, %{"path" => ".", "content" => "x"}) ==
+               {:error, "Path is outside the issue workspace."}
+
+      assert FileTools.list_files(run, %{"path" => "./.."}) ==
+               {:error, "Path is outside the issue workspace."}
+    end
+
     test "search_files results", %{ws: ws, run: run} do
       File.write!(Path.join(ws, "a.txt"), "hello\nother\n")
       File.write!(Path.join(ws, "b.txt"), "say hello\n")

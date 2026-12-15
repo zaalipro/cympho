@@ -2714,7 +2714,7 @@ defmodule Cympho.AgentPrompt do
 
   defp adapter_execution_guidance(%Cympho.RuntimeContext{adapter: adapter})
        when adapter in [Cympho.Adapters.NativeAdapter, :native, "native"] do
-    "Native agent: you work inside the issue workspace through Cympho tools. Use relative paths with read_file, write_file, edit_file, search_files and list_files; run tests and git with run_command when it is offered. Finish with a short summary of what you changed and how you checked it."
+    "Native agent: you work inside the issue workspace through Cympho tools. Use relative paths with read_file, write_file, edit_file, search_files and list_files; run tests and git with run_command when it is offered. Finish with a short summary of what you changed and how you checked it. `cympho-actions` is not a tool, so never call it: put the one fenced `cympho-actions` JSON block from the response contract in your final message, after that summary."
   end
 
   defp adapter_execution_guidance(_context), do: nil

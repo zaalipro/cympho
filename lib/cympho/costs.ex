@@ -138,6 +138,14 @@ defmodule Cympho.Costs do
     |> decimal_or_zero()
   end
 
+  @doc "True when some of the issue's usage has no price for its model (cost_source unknown)."
+  def issue_unpriced?(company_id, issue_id) when is_binary(company_id) and is_binary(issue_id) do
+    token_usage_query(company_id)
+    |> where([tu], tu.issue_id == ^issue_id)
+    |> where([tu], fragment("?->'accounting'->>'cost_source'", tu.metadata) == "unknown")
+    |> Repo.exists?()
+  end
+
   @doc "Spend in the last `days` that is not tied to any issue."
   def unattributed_total(company_id, days \\ 30) when is_binary(company_id) do
     since = DateTime.utc_now() |> DateTime.add(-days * 86400, :second)

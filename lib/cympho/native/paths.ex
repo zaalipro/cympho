@@ -11,6 +11,8 @@ defmodule Cympho.Native.Paths do
   @git "Native file tools do not write inside .git."
 
   @spec resolve(String.t(), term(), :read | :write) :: {:ok, String.t()} | {:error, String.t()}
+  def resolve(workspace, "./" <> path, mode), do: resolve(workspace, path, mode)
+
   def resolve(workspace, path, mode) do
     with :ok <- check_raw(path),
          root = Path.expand(workspace),
