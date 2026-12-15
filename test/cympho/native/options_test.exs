@@ -84,34 +84,6 @@ defmodule Cympho.Native.OptionsTest do
   end
 
   describe "config and summary helpers" do
-    test "put_config stores the trimmed endpoint, model and native map" do
-      profile =
-        effective_profile(
-          %{"provider" => "openai_compatible"},
-          nil,
-          %{"endpoint" => " https://x.example/v1/chat/completions ", "model" => "m1"},
-          false
-        )
-
-      config = put_config(%{"provider" => "openai_compatible"}, "native", defaults(), profile)
-      assert config["endpoint"] == "https://x.example/v1/chat/completions"
-      assert config["model"] == "m1"
-      assert config["native"] == to_config(defaults())
-    end
-
-    test "effective_profile keeps saved values unless the profile changed" do
-      saved = %{"endpoint" => "https://s.example/v1", "model" => "saved"}
-      profile = %{"provider" => "openai_compatible"}
-
-      kept = effective_profile(profile, saved, nil, false)
-      assert kept["endpoint"] == "https://s.example/v1"
-      assert kept["model"] == "saved"
-
-      dropped = effective_profile(profile, saved, nil, true)
-      refute Map.has_key?(dropped, "endpoint")
-      refute Map.has_key?(dropped, "model")
-    end
-
     test "reset_to_preset returns the preset values" do
       options = %{defaults() | preset: "low_cost", helpers: 2, tools: ["web"]}
 
@@ -122,7 +94,6 @@ defmodule Cympho.Native.OptionsTest do
     test "labels, limits, changes and memory estimate" do
       assert preset_label("max_quality") == "Max quality"
       assert summarize_max(%{"context_window" => 400_000}) == 400_000
-      assert put_config(%{}, "codex", defaults(), nil) == %{}
 
       assert summarize_limit(%{defaults() | summarize_at: 300_000}, %{
                "context_window" => 200_000

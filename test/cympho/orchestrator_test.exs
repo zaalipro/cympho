@@ -1320,7 +1320,7 @@ defmodule Cympho.OrchestratorTest do
         assert reloaded_agent.pause_reason =~ "Provider circuit breaker paused this agent"
 
         assert reloaded_agent.pause_reason =~
-                 "Fix credentials, quota, or fallback profiles, then resume the agent."
+                 "Fix credentials, quota, or a backup runtime, then resume the agent."
 
         reloaded_wake = Wakes.get_agent_wake!(queued_wake.id)
         assert reloaded_wake.status == "cancelled"
@@ -1329,6 +1329,265 @@ defmodule Cympho.OrchestratorTest do
 
         comments = Comments.list_comments(issue.id)
         assert Enum.any?(comments, &(&1.body =~ "cancelled 1 queued wake"))
+      end
+    end
+
+    for {label, reason} <- [
+          {"a provider limit", {:provider_failure, :rate_limited, "HTTP 429 Too Many Requests"}},
+          {"a provider outage", {:http_error, 503, "service unavailable"}}
+        ] do
+      test "retries #{label} once on the typed backup runtime, not a legacy list", %{
+        agent: agent,
+        agent_id: agent_id,
+        issue: issue
+      } do
+        test_pid = self()
+        MockAdapter.clear()
+        on_exit(fn -> MockAdapter.clear() end)
+
+        {:ok, _agent} =
+          Agents.update_agent(agent, %{
+            config: %{
+              "command" => "cz",
+              "endpoint" => "https://main-gateway.example.com/v1",
+              "api_key" => "sentinel-main-key"
+            },
+            runtime_config: %{
+              "profile_id" => "codex-gpt-5.5",
+              "fallback_profile_ids" => ["codex-mini"],
+              "backup" => %{
+                "adapter" => "codex",
+                "model" => "o4-mini",
+                "endpoint" => "https://backup-gateway.example.com/v1"
+              }
+            }
+          })
+
+        MockAdapter.script(agent_id, issue.id, [
+          %{error: unquote(Macro.escape(reason))},
+          %{result: %{"content" => [%{"type" => "text", "text" => "Backup completed."}]}}
+        ])
+
+        {:ok, checked_out} = Issues.checkout_issue(issue, agent_id)
+
+        with_mocks([
+          {Cympho.Adapters, [],
+           [
+             resolve: fn %{adapter: adapter, config: config} ->
+               send(test_pid, {:resolved_runtime, adapter, config})
+               {:ok, MockAdapter, config}
+             end
+           ]}
+        ]) do
+          assert {:ok, pid} = Orchestrator.start_and_run(checked_out, agent_id)
+          wait_until_stopped(pid)
+
+          assert_received {:resolved_runtime, :claude_code, _primary_config}
+          assert_received {:resolved_runtime, :codex, backup_config}
+          refute_received {:resolved_runtime, _adapter, _config}
+
+          # Only the backup's routing keys route it; the main key stays behind.
+          assert backup_config["model"] == "o4-mini"
+          assert backup_config["base_url"] == "https://backup-gateway.example.com/v1"
+          assert backup_config["endpoint"] == nil
+          assert backup_config["command"] == nil
+          assert backup_config["provider"] == nil
+          refute Map.has_key?(backup_config, "api_key")
+
+          comments = Comments.list_comments(issue.id)
+
+          assert Enum.any?(
+                   comments,
+                   &(&1.body =~ "retrying with the backup runtime (Codex · o4-mini).")
+                 )
+
+          refute Enum.any?(comments, &(&1.body =~ "retrying with runtime profile"))
+          assert Enum.any?(comments, &(&1.body =~ "Backup completed."))
+
+          runs = Cympho.HeartbeatEngine.list_runs_for_issue(issue.id)
+          assert length(runs) == 2
+          assert [%Run{}] = Enum.filter(runs, &(&1.adapter == "codex"))
+        end
+      end
+    end
+
+    test "starts no backup run for a failure that is not a provider limit or outage", %{
+      agent: agent,
+      agent_id: agent_id,
+      issue: issue
+    } do
+      test_pid = self()
+      MockAdapter.clear()
+      on_exit(fn -> MockAdapter.clear() end)
+
+      {:ok, _agent} =
+        Agents.update_agent(agent, %{
+          runtime_config: %{"backup" => %{"adapter" => "codex", "model" => "o4-mini"}}
+        })
+
+      MockAdapter.script(agent_id, issue.id, [%{error: {:http_error, 400, "bad request"}}])
+      {:ok, checked_out} = Issues.checkout_issue(issue, agent_id)
+
+      with_mocks([
+        {Cympho.Adapters, [],
+         [
+           resolve: fn %{adapter: adapter, config: config} ->
+             send(test_pid, {:resolved_runtime, adapter, config})
+             {:ok, MockAdapter, config}
+           end
+         ]}
+      ]) do
+        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, agent_id)
+        wait_until_stopped(pid)
+
+        assert_received {:resolved_runtime, :claude_code, _primary_config}
+        refute_received {:resolved_runtime, _adapter, _config}
+        refute Enum.any?(Comments.list_comments(issue.id), &(&1.body =~ "backup runtime"))
+        assert [_primary] = Cympho.HeartbeatEngine.list_runs_for_issue(issue.id)
+      end
+    end
+
+    test "starts no fallback run without a backup or an explicit list, whatever the profile", %{
+      agent: agent,
+      agent_id: agent_id,
+      issue: issue
+    } do
+      test_pid = self()
+      MockAdapter.clear()
+      on_exit(fn -> MockAdapter.clear() end)
+
+      # codex-gpt-5.5 used to carry a default chain (codex-mini, process-codex).
+      {:ok, _agent} =
+        Agents.update_agent(agent, %{runtime_config: %{"profile_id" => "codex-gpt-5.5"}})
+
+      MockAdapter.script(agent_id, issue.id, [
+        %{error: {:provider_failure, :quota_exceeded, "insufficient_quota"}}
+      ])
+
+      {:ok, checked_out} = Issues.checkout_issue(issue, agent_id)
+
+      with_mocks([
+        {Cympho.Adapters, [],
+         [
+           resolve: fn %{adapter: adapter, config: config} ->
+             send(test_pid, {:resolved_runtime, adapter, config})
+             {:ok, MockAdapter, config}
+           end
+         ]}
+      ]) do
+        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, agent_id)
+        wait_until_stopped(pid)
+
+        assert_received {:resolved_runtime, :claude_code, _primary_config}
+        refute_received {:resolved_runtime, _adapter, _config}
+        refute Enum.any?(Comments.list_comments(issue.id), &(&1.body =~ "retrying with"))
+        assert [_primary] = Cympho.HeartbeatEngine.list_runs_for_issue(issue.id)
+      end
+    end
+
+    test "records a refused backup and tries no other runtime", %{
+      agent: agent,
+      agent_id: agent_id,
+      issue: issue
+    } do
+      test_pid = self()
+      MockAdapter.clear()
+      on_exit(fn -> MockAdapter.clear() end)
+
+      # The backup's host is not approved for company keys and it has no key
+      # of its own; the main agent's stored key must not stand in for one.
+      {:ok, _agent} =
+        Agents.update_agent(agent, %{
+          config: %{"api_key" => "sentinel-main-key"},
+          runtime_config: %{
+            "fallback_profile_ids" => ["codex-mini"],
+            "backup" => %{
+              "adapter" => "openai_chat",
+              "endpoint" => "https://unapproved-gateway.example.net/v1",
+              "model" => "qwen3.6-flash"
+            }
+          }
+        })
+
+      MockAdapter.script(agent_id, issue.id, [
+        %{error: {:http_error, 429, "Too Many Requests"}}
+      ])
+
+      {:ok, checked_out} = Issues.checkout_issue(issue, agent_id)
+
+      with_mocks([
+        {Cympho.Adapters, [],
+         [
+           resolve: fn %{adapter: adapter, config: config} ->
+             send(test_pid, {:resolved_runtime, adapter, config})
+             {:ok, MockAdapter, config}
+           end
+         ]}
+      ]) do
+        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, agent_id)
+        wait_until_stopped(pid)
+
+        assert_received {:resolved_runtime, :claude_code, _primary_config}
+        refute_received {:resolved_runtime, _adapter, _config}
+        refute Enum.any?(Comments.list_comments(issue.id), &(&1.body =~ "retrying with"))
+
+        runs = Cympho.HeartbeatEngine.list_runs_for_issue(issue.id)
+        assert length(runs) == 2
+
+        assert [%Run{status: "failed"} = refused] =
+                 Enum.filter(runs, &(&1.adapter == "openai_chat"))
+
+        assert refused.run_metadata["adapter_error"]["raw"] ==
+                 ~s({:fallback_preflight_failed, "backup", :missing_api_key})
+      end
+    end
+
+    test "a no-work retry of a backup run stays on the backup", %{
+      agent: agent,
+      agent_id: agent_id,
+      issue: issue
+    } do
+      test_pid = self()
+      MockAdapter.clear()
+      on_exit(fn -> MockAdapter.clear() end)
+
+      {:ok, _agent} =
+        Agents.update_agent(agent, %{
+          runtime_config: %{"backup" => %{"adapter" => "codex", "model" => "o4-mini"}}
+        })
+
+      MockAdapter.script(agent_id, issue.id, [
+        %{error: {:http_error, 503, "service unavailable"}},
+        %{error: :no_output},
+        %{result: %{"content" => [%{"type" => "text", "text" => "Retry completed."}]}}
+      ])
+
+      {:ok, checked_out} = Issues.checkout_issue(issue, agent_id)
+
+      with_mocks([
+        {Cympho.Adapters, [],
+         [
+           resolve: fn %{adapter: adapter, config: config} ->
+             send(test_pid, {:resolved_runtime, adapter, config})
+             {:ok, MockAdapter, config}
+           end
+         ]}
+      ]) do
+        assert {:ok, pid} = Orchestrator.start_and_run(checked_out, agent_id)
+        wait_until_stopped(pid)
+
+        assert_received {:resolved_runtime, :claude_code, _primary_config}
+        assert_received {:resolved_runtime, :codex, %{"model" => "o4-mini"}}
+        assert_received {:resolved_runtime, :codex, %{"model" => "o4-mini"}}
+        refute_received {:resolved_runtime, _adapter, _config}
+
+        comments = Comments.list_comments(issue.id)
+        assert Enum.any?(comments, &(&1.body =~ "retrying with the backup runtime"))
+        assert Enum.any?(comments, &(&1.body =~ "retrying once with the same runtime"))
+        assert Enum.any?(comments, &(&1.body =~ "Retry completed."))
+
+        runs = Cympho.HeartbeatEngine.list_runs_for_issue(issue.id)
+        assert Enum.count(runs, &(&1.adapter == "codex")) == 2
       end
     end
 
@@ -3965,7 +4224,7 @@ defmodule Cympho.OrchestratorTest do
       assert agent.pause_reason ==
                "Provider circuit breaker paused this agent after provider rate limiting. " <>
                  "The hands-off run resumes this agent automatically; check credentials, " <>
-                 "quota or fallback profiles if it keeps happening."
+                 "quota or a backup runtime if it keeps happening."
 
       assert Enum.any?(Comments.list_comments(issue.id), fn c ->
                c.author_type == "system" and
@@ -6849,7 +7108,7 @@ defmodule Cympho.OrchestratorTest do
     assert agent.pause_reason ==
              "Provider circuit breaker paused this agent after #{label}. " <>
                "The hands-off run resumes this agent automatically; check credentials, " <>
-               "quota or fallback profiles if it keeps happening."
+               "quota or a backup runtime if it keeps happening."
 
     {agent_comments, others} =
       Enum.split_with(Comments.list_comments(issue_id), &(&1.author_type == "agent"))

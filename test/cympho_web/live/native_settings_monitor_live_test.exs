@@ -13,7 +13,7 @@ defmodule CymphoWeb.NativeSettingsMonitorLiveTest do
   @saved "Native defaults saved. They apply to every Native agent's next run."
   @invalid "Validation failed: timeout_sec must be between 60 and 3600."
   @valid "Native defaults are valid."
-  @provider "Native agent requires a model and provider endpoint in its runtime profile."
+  @provider "Native agent needs a model, and an endpoint for OpenAI-compatible, in How it runs."
   @now ~U[2026-12-14 12:00:00Z]
 
   defp native_agent(company, extra \\ %{}) do

@@ -666,7 +666,7 @@ defmodule CymphoWeb.IssueLive.Show.Sidebar do
           </div>
           <dl class="mt-3 space-y-2 text-caption">
             <div class="grid grid-cols-[68px_1fr] gap-2">
-              <dt class="text-ink-tertiary">Profile</dt>
+              <dt class="text-ink-tertiary">Runs on</dt>
               <dd class="min-w-0 truncate text-ink-muted">{readiness.profile}</dd>
             </div>
             <div class="grid grid-cols-[68px_1fr] gap-2">
@@ -1565,7 +1565,6 @@ defmodule CymphoWeb.IssueLive.Show.Sidebar do
   defp assigned_agent(_issue), do: nil
 
   defp agent_readiness(issue, agent, orchestrator_enabled?, preflight) do
-    profile = Cympho.RuntimeProfiles.get(Cympho.RuntimeProfiles.from_agent(agent))
     pressure = Cympho.RuntimeCapacity.agent(agent, 0)
     health = agent_health_status(agent.health_status)
 
@@ -1579,7 +1578,7 @@ defmodule CymphoWeb.IssueLive.Show.Sidebar do
       health: status,
       health_label: agent_readiness_label(status),
       runtime: "#{adapter_label(agent.adapter)} · #{pressure.slot_label}",
-      profile: (profile && profile.name) || "Custom adapter config",
+      profile: Cympho.Agents.HarnessSetup.runtime_label(agent),
       command: runtime_command(agent),
       model: runtime_model(agent),
       next: agent_readiness_next(agent, health, preflight),

@@ -1,119 +1,23 @@
 defmodule Cympho.RuntimeProfiles do
   @moduledoc """
-  Built-in runtime profiles for agent adapter configuration.
+  Built-in runtime profile data, no longer shown in the UI.
 
-  Profiles are intentionally small and deterministic: they provide good
-  defaults for adapter, model, command, and runtime env without hiding the
-  underlying adapter config. Agents persist the selected profile id in
-  `runtime_config["profile_id"]`; the concrete adapter config is still written
-  to `agent.config` so existing runners keep working.
+  It backs the Hire `?runtime_profile_id=` deep-link prefill, resolves legacy
+  explicit fallback lists (`fallback_profile_ids/1`), and reads the typed
+  backup runtime (`backup_profile/1`). Saves no longer store a profile id;
+  `from_agent/1` only reads one left on older agents.
   """
 
   @custom_id "custom"
-  @quick_presets [
-    %{
-      id: "low_ram",
-      name: "Low RAM",
-      profile_id: "codex-mini",
-      max_concurrent_jobs: 1,
-      description: "Keep one local CLI slot for small laptops and review-mode testing."
-    },
-    %{
-      id: "balanced",
-      name: "Balanced",
-      profile_id: "claude-cm",
-      max_concurrent_jobs: 2,
-      description: "Use the low-cost Claude-compatible wrapper with modest parallelism."
-    },
-    %{
-      id: "fast",
-      name: "Fast",
-      profile_id: "claude-cz",
-      max_concurrent_jobs: 3,
-      description: "Allow more local throughput when RAM and provider quotas are comfortable."
-    },
-    %{
-      id: "qwen_dashscope_flash",
-      name: "Qwen DashScope Flash",
-      profile_id: "openai-chat-qwen-dashscope-flash",
-      max_concurrent_jobs: 1,
-      description: "Use low-cost DashScope Qwen flash chat completions for smoke runs."
-    },
-    %{
-      id: "qwen_dashscope",
-      name: "Qwen DashScope",
-      profile_id: "openai-chat-qwen-dashscope",
-      max_concurrent_jobs: 1,
-      description:
-        "Use stronger DashScope compatible-mode chat completions with one safe gateway slot."
-    },
-    %{
-      id: "qwen_dashscope_intl",
-      name: "Qwen DashScope Intl",
-      profile_id: "openai-chat-qwen-dashscope-intl",
-      max_concurrent_jobs: 1,
-      description: "Use DashScope International compatible-mode chat completions."
-    },
-    %{
-      id: "llmotions_gemma",
-      name: "LLMotions Gemma",
-      profile_id: "openai-chat-llmotions-gemma",
-      max_concurrent_jobs: 1,
-      description: "Use LLMotions Gemma for low-cost CEO/CTO governance smoke runs."
-    },
-    %{
-      id: "llmotions_gemini_flash_low",
-      name: "LLMotions Gemini Flash Low",
-      profile_id: "openai-chat-llmotions-gemini-flash-low",
-      max_concurrent_jobs: 1,
-      description: "Use the lower-cost LLMotions Gemini Flash profile for cheap smoke runs."
-    },
-    %{
-      id: "llmotions_gemini_flash",
-      name: "LLMotions Gemini Flash",
-      profile_id: "openai-chat-llmotions-gemini-flash",
-      max_concurrent_jobs: 1,
-      description: "Use LLMotions Gemini Flash when the smoke run needs a stronger pass."
-    },
-    %{
-      id: "provider_test",
-      name: "Provider test",
-      profile_id: "process-codex",
-      max_concurrent_jobs: 1,
-      description: "Exercise a generic process adapter without opening broad concurrency."
-    }
-  ]
-  @default_fallback_chains %{
-    "codex-gpt-5.5" => ["codex-mini", "process-codex"],
-    "codex-mini" => ["process-codex"],
-    "claude-cz" => ["claude-cm", "openai-chat-qwen-dashscope-flash"],
-    "claude-cm" => ["claude-cz", "openai-chat-qwen-dashscope-flash"],
-    "claude-qwen-dashscope" => [
-      "openai-chat-qwen-dashscope",
-      "openai-chat-qwen-dashscope-flash"
-    ],
-    "openai-chat-qwen-dashscope" => [
-      "openai-chat-qwen-dashscope-flash",
-      "openai-chat-qwen-dashscope-intl"
-    ],
-    "openai-chat-qwen-dashscope-flash" => ["openai-chat-qwen-dashscope-intl"],
-    "openai-chat-qwen-dashscope-intl" => ["openai-chat-qwen-dashscope-flash"],
-    "openai-chat-llmotions-gemma" => [
-      "openai-chat-llmotions-gemini-flash-low",
-      "openai-chat-qwen-dashscope-flash"
-    ],
-    "openai-chat-llmotions-gemini-flash-low" => [
-      "openai-chat-llmotions-gemma"
-    ],
-    "openai-chat-llmotions-gemini-flash" => [
-      "openai-chat-llmotions-gemini-flash-low",
-      "openai-chat-llmotions-gemma"
-    ],
-    "openclaw-zai" => ["openclaw-minimax", "codex-mini"],
-    "openclaw-minimax" => ["openclaw-zai", "codex-mini"],
-    "cursor-auto" => ["codex-mini", "process-codex"],
-    "process-codex" => ["codex-mini"]
+  @backup_titles %{
+    "claude_code" => "Claude Code",
+    "codex" => "Codex",
+    "native" => "Native agent",
+    "openai_chat" => "OpenAI Chat"
   }
+  @backup_routing_keys ~w(model endpoint base_url command provider process_preset args cwd
+    context_window model_arg_template prompt_arg_template prompt_stdin model_env_key url method
+    headers agent_runtime harness_id mode force headless)
 
   # OpenAI standard-tier list price, developers.openai.com/api/docs/models/gpt-5.4-mini,
   # checked 2026-10-19; regional processing adds 10%.
@@ -433,26 +337,6 @@ defmodule Cympho.RuntimeProfiles do
     ]
   end
 
-  def options do
-    Enum.map(all(), &{&1.name, &1.id})
-  end
-
-  def quick_presets, do: @quick_presets
-
-  def quick_preset(id) when is_binary(id), do: Enum.find(@quick_presets, &(&1.id == id))
-  def quick_preset(_), do: nil
-
-  def max_concurrent_jobs_for_profile(profile_id, fallback \\ nil) do
-    profile_id = normalize_id(profile_id)
-
-    @quick_presets
-    |> Enum.find(&(&1.profile_id == profile_id))
-    |> case do
-      %{max_concurrent_jobs: max_jobs} -> max_jobs
-      _ -> fallback
-    end
-  end
-
   def get(id) do
     id = normalize_id(id)
     Enum.find(all(), &(&1.id == id))
@@ -461,8 +345,6 @@ defmodule Cympho.RuntimeProfiles do
   def get!(id), do: get(id) || get!(@custom_id)
 
   def known?(id), do: not is_nil(get(id))
-
-  def custom?(id), do: normalize_id(id) == @custom_id
 
   def normalize_id(nil), do: @custom_id
   def normalize_id(""), do: @custom_id
@@ -483,99 +365,71 @@ defmodule Cympho.RuntimeProfiles do
     )
   end
 
-  def adapter_for(profile_id, fallback_adapter) do
-    case get!(profile_id) do
-      %{adapter: adapter} when is_binary(adapter) and adapter != "" -> adapter
-      _ -> fallback_adapter
-    end
-  end
-
   def config(profile_id), do: get!(profile_id).config || %{}
-  def runtime_config(profile_id), do: get!(profile_id).runtime_config || %{}
 
-  def native_profiles, do: Enum.filter(all(), &(&1.adapter == "native"))
-
-  def native?(id) do
-    case get(normalize_id(id)) do
-      %{adapter: "native"} -> true
-      _ -> false
-    end
-  end
-
-  def native_default_id, do: "native-claude-sonnet"
-
-  def coerce_for_adapter(profile_id, adapter) do
-    adapter =
-      if is_atom(adapter) and not is_nil(adapter), do: Atom.to_string(adapter), else: adapter
-
-    cond do
-      adapter == "native" and not native?(profile_id) ->
-        native_default_id()
-
-      is_binary(adapter) and adapter != "" and adapter != "native" and native?(profile_id) ->
-        custom_id()
-
-      true ->
-        normalize_id(profile_id)
-    end
-  end
-
-  def fallback_profile_ids(agent_or_profile_id)
-
+  # Only an explicit (legacy) list switches runtime; there is no default chain.
   def fallback_profile_ids(%{runtime_config: runtime_config, config: config} = agent) do
     current = from_agent(agent)
 
-    explicit =
-      first_present_list([
-        map_get(runtime_config || %{}, "fallback_profile_ids"),
-        map_get(runtime_config || %{}, "fallback_profiles"),
-        map_get(runtime_config || %{}, "fallback_runtime_profile_ids"),
-        map_get(config || %{}, "fallback_profile_ids"),
-        map_get(config || %{}, "fallback_profiles"),
-        map_get(config || %{}, "fallback_runtime_profile_ids")
-      ])
-
-    ids =
-      case explicit do
-        [] -> Map.get(@default_fallback_chains, current, [])
-        ids -> ids
-      end
-
-    normalize_fallback_ids(ids, current)
+    [
+      map_get(runtime_config || %{}, "fallback_profile_ids"),
+      map_get(runtime_config || %{}, "fallback_profiles"),
+      map_get(runtime_config || %{}, "fallback_runtime_profile_ids"),
+      map_get(config || %{}, "fallback_profile_ids"),
+      map_get(config || %{}, "fallback_profiles"),
+      map_get(config || %{}, "fallback_runtime_profile_ids")
+    ]
+    |> first_present_list()
+    |> normalize_fallback_ids(current)
   end
 
-  def fallback_profile_ids(profile_id) do
-    profile_id = normalize_id(profile_id)
+  # The agent's typed backup runtime (`runtime_config["backup"]`) as a
+  # profile-shaped map, or nil when it is off. `Cympho.Runtime` merges the
+  # agent's own config under this one, so every routing key the backup does
+  # not set is nil.
+  def backup_profile(%{runtime_config: %{} = runtime_config}) do
+    case map_get(runtime_config, "backup") do
+      %{"adapter" => adapter} = backup when is_map_key(@backup_titles, adapter) ->
+        fields = for {key, value} <- backup, present?(value), into: %{}, do: {key, value}
+        {route, env} = backup_route(adapter, fields)
 
-    profile_id
-    |> then(&Map.get(@default_fallback_chains, &1, []))
-    |> normalize_fallback_ids(profile_id)
-  end
+        %{
+          id: "backup",
+          name: Enum.join([@backup_titles[adapter] | List.wrap(fields["model"])], " · "),
+          adapter: adapter,
+          config: Map.merge(Map.new(@backup_routing_keys, &{&1, nil}), route),
+          runtime_config: %{"env" => env}
+        }
 
-  def summary_value(%{config: config, runtime_config: runtime_config}) do
-    runtime_env = runtime_env_from_profile(%{runtime_config: runtime_config})
-
-    cond do
-      present?(config["model"]) -> "Model #{config["model"]}"
-      present?(runtime_env["ANTHROPIC_MODEL"]) -> "Model #{runtime_env["ANTHROPIC_MODEL"]}"
-      present?(config["command"]) -> "Command #{config["command"]}"
-      true -> "Adapter defaults"
+      _ ->
+        nil
     end
   end
 
-  def summary_value(%{config: config}) do
-    cond do
-      present?(config["model"]) -> "Model #{config["model"]}"
-      present?(config["command"]) -> "Command #{config["command"]}"
-      true -> "Adapter defaults"
-    end
+  def backup_profile(_agent), do: nil
+
+  # Claude Code reads its model and base URL from env only.
+  defp backup_route("claude_code", fields) do
+    env =
+      %{"ANTHROPIC_MODEL" => fields["model"], "ANTHROPIC_BASE_URL" => fields["endpoint"]}
+      |> Map.reject(fn {_key, value} -> is_nil(value) end)
+
+    {%{"command" => fields["command"]}, env}
   end
 
-  defp runtime_env_from_profile(%{runtime_config: %{} = runtime_config}) do
-    Map.get(runtime_config, "env") || Map.get(runtime_config, :env) || %{}
+  defp backup_route("codex", fields),
+    do: {%{"model" => fields["model"], "base_url" => fields["endpoint"]}, %{}}
+
+  defp backup_route("native", fields) do
+    {%{
+       "provider" => fields["provider"],
+       "endpoint" => fields["endpoint"],
+       "model" => fields["model"]
+     }, %{}}
   end
 
-  defp runtime_env_from_profile(_profile), do: %{}
+  defp backup_route("openai_chat", fields),
+    do: {%{"endpoint" => fields["endpoint"], "model" => fields["model"]}, %{}}
 
   defp first_present_list(values) do
     Enum.find_value(values, [], fn value ->
@@ -597,6 +451,7 @@ defmodule Cympho.RuntimeProfiles do
     |> Enum.reject(&(&1 == ""))
   end
 
+  defp normalize_list(nil), do: []
   defp normalize_list(value) when is_atom(value), do: [Atom.to_string(value)]
   defp normalize_list(_), do: []
 

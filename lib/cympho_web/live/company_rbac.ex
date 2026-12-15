@@ -60,7 +60,7 @@ defmodule CymphoWeb.Live.CompanyRBAC do
 
   @write_events ~w(
     accept_owner_verification add_comment add_env apply_instruction_patch apply_prompt_plan
-    apply_recommended_instruction_patches apply_runtime_preset approve approve_approval
+    apply_recommended_instruction_patches approve approve_approval
     approve_review approve_spec assign_and_retry assign_issue attach_work_product cast_vote
     change_limit choose_alerts clear_github_pr_number
     clear_recent_searches clear_stale_comment_wakes config_save create_ceo_flow_smoke_issue
@@ -200,18 +200,19 @@ defmodule CymphoWeb.Live.CompanyRBAC do
       cancel_upload cancel_work_product change_days change_page change_tab clear_filters
       close_agent_panel close_prompt_preview close_prompt_receipt close_trace_details
       combobox_assignee combobox_label combobox_priority combobox_project combobox_status
-      combobox_work_mode dismiss_transition_blocker download edit_label export_csv export_json
-      export_svg filter filter_assignee filter_blueprints filter_company filter_label
+      combobox_work_mode discard_setup dismiss_transition_blocker download edit_label export_csv
+      export_json export_svg filter filter_assignee filter_blueprints filter_company filter_label
       filter_priority filter_project filter_search filter_status filter_triage generate_export
       hide_form hide_pause_modal hide_resume_modal hide_revision_diff hide_revisions hide_versions
-      load_more new_file next-page next_step prev_step prevent preview preview_prompt_plan refresh
-      remove_env_row search search_assignee select_agent select_file select_onboarding_path
-      select_run select_runtime_profile select_trace set_slug_strategy set_tab set_timeline_filter
-      show_create_form show_document_revisions show_edit_form show_form show_pause_modal
-      show_resume_modal show_revision_diff show_versions start_editing switch_tab toggle_agent_panel
-      toggle_column toggle_company_stats toggle_instructions_preview toggle_swimlanes toggle_trace
-      update_company_form use_comment_template use_launch_scaffold validate validate_config
-      validate_upload validate_work_product
+      kv_add kv_remove load_more new_file next-page next_step pick_harness prev_step prevent preview
+      preview_prompt_plan refresh remove_env_row reset_native_options search search_assignee
+      select_agent select_file select_onboarding_path select_run select_trace
+      set_slug_strategy set_tab set_timeline_filter show_create_form show_document_revisions
+      show_edit_form show_form show_pause_modal show_resume_modal show_revision_diff show_versions
+      start_editing switch_tab toggle_agent_panel toggle_column toggle_company_stats
+      toggle_instructions_preview toggle_more_harnesses toggle_swimlanes toggle_trace tok_add
+      tok_remove update_company_form use_comment_template use_launch_scaffold validate
+      validate_config validate_upload validate_work_product
     )
   end
 end

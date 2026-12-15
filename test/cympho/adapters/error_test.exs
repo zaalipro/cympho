@@ -56,7 +56,8 @@ defmodule Cympho.Adapters.ErrorTest do
 
     assert error.category == :quota_exceeded
     assert error.title == "Provider quota exceeded"
-    assert error.hint =~ "switch this agent to another runtime profile"
+    assert error.hint =~ "change this agent's setup in How it runs"
+    refute error.hint =~ "runtime profile"
   end
 
   test "classifies provider rate limits" do
@@ -65,6 +66,8 @@ defmodule Cympho.Adapters.ErrorTest do
     assert error.category == :rate_limited
     assert error.title == "Provider rate limited"
     assert error.detail == "too many requests"
+    assert error.hint =~ "change this agent's setup in How it runs"
+    refute error.hint =~ "runtime profile"
   end
 
   test "classifies transient provider outages" do
@@ -73,7 +76,8 @@ defmodule Cympho.Adapters.ErrorTest do
     assert error.category == :provider_unavailable
     assert error.title == "Provider unavailable"
     assert error.detail == "service unavailable"
-    assert error.hint =~ "fallback runtime profile"
+    assert error.hint =~ "backup runtime (How it runs, Advanced)"
+    refute error.hint =~ "runtime profile"
   end
 
   test "classifies timeouts" do

@@ -22,6 +22,8 @@ defmodule Cympho.Adapters.ModelCompatibilityTest do
              ModelCompatibility.validate(:codex, %{"model" => "claude-sonnet-4-6"})
 
     assert message =~ "Codex cannot run Claude-family model"
+    assert message =~ "switch this agent to Claude Code or OpenClaw"
+    refute message =~ "runtime profile"
   end
 
   test "blocks default Claude Code command with OpenAI-family model" do

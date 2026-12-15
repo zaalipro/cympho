@@ -1,8 +1,10 @@
 defmodule CymphoWeb.AgentPricingProfileSwitchTest do
-  # T1-fix gate item 1: adapter_config_base/2 used to shallow-merge
-  # the existing config's "pricing" over the new profile's config, so pricing
-  # kept in `config` replaces the profile's whole pricing map on a switch.
+  # T1-fix gate item 1, after the Setup redesign (spec 02, 3.5): a save
+  # writes rates for the model that runs and keeps every other model's rates,
+  # wherever they are stored.
   use CymphoWeb.LiveCase, async: false
+
+  import Phoenix.LiveViewTest
 
   alias Cympho.{Agents, Finances, RuntimeProfiles}
   alias Cympho.Adapters.CodexAdapter
@@ -10,10 +12,10 @@ defmodule CymphoWeb.AgentPricingProfileSwitchTest do
   @moduletag :capture_log
   @moduletag membership_role: "admin"
 
-  @list_rates %{
-    "input_usd_per_mtok" => "0.75",
-    "output_usd_per_mtok" => "4.50",
-    "cached_input_usd_per_mtok" => "0.075"
+  @owner_rates %{
+    "input_usd_per_mtok" => "0.70",
+    "output_usd_per_mtok" => "4.00",
+    "cached_input_usd_per_mtok" => "0.07"
   }
 
   @qwen_rates %{
@@ -22,8 +24,7 @@ defmodule CymphoWeb.AgentPricingProfileSwitchTest do
     "cached_input_usd_per_mtok" => "0.02"
   }
 
-  test "switching to codex-mini keeps its gpt-5.4-mini rates when config prices only Qwen",
-       %{conn: conn} do
+  test "a save keeps other models' rates", %{conn: conn} do
     {:ok, _policy} =
       Finances.create_budget_policy(%{
         company_id: current_company_id(),
@@ -33,8 +34,7 @@ defmodule CymphoWeb.AgentPricingProfileSwitchTest do
         action_on_exceed: "block"
       })
 
-    # Same as the existing profile-switch test, except the Qwen rates live in
-    # config (the documented Pricing location), not runtime_config.
+    # The Qwen rates live in config (the documented Pricing location).
     {:ok, agent} =
       Agents.create_agent(
         scoped_attrs(%{
@@ -52,16 +52,20 @@ defmodule CymphoWeb.AgentPricingProfileSwitchTest do
 
     {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
-    view
-    |> element("[data-testid='agent-configuration-panel']")
-    |> render_hook("select_runtime_profile", %{"profile_id" => "codex-mini"})
+    view |> element(~s(#agent-runtime-profile button[data-harness="codex"])) |> render_click()
 
-    view |> form("form[phx-submit='config_save']") |> render_submit()
+    view
+    |> form("#agent-setup-form", %{"agent" => %{"h" => %{"model" => "gpt-5.4-mini"}}})
+    |> render_change()
+
+    view
+    |> form("#agent-setup-form", %{"agent" => %{"pricing" => @owner_rates}})
+    |> render_submit()
 
     {:ok, saved} = Agents.get_agent(agent.id)
-    assert RuntimeProfiles.from_agent(saved) == "codex-mini"
+    assert saved.adapter == :codex
 
-    # Under the company hard stop, a gpt-5.4-mini run is priceable.
+    # Under the company hard stop, a gpt-5.4-mini run is priced at the owner's rates.
     assert {:ok, %{"basis" => "agent_pricing"} = pricing} =
              Finances.check_runtime_priceable(
                %{company_id: saved.company_id},
@@ -70,13 +74,10 @@ defmodule CymphoWeb.AgentPricingProfileSwitchTest do
                %{"model" => "gpt-5.4-mini"}
              )
 
-    assert Map.take(pricing, Map.keys(@list_rates)) == @list_rates
+    assert Map.take(pricing, Map.keys(@owner_rates)) == @owner_rates
 
-    # The Qwen rates survive, and codex-mini's own gpt-5.4-mini default rates
-    # are kept alongside them.
-    assert saved.config["pricing"]["qwen3.6-flash"] == @qwen_rates
-
-    assert saved.config["pricing"]["gpt-5.4-mini"] == @list_rates,
-           "saved config pricing: #{inspect(saved.config["pricing"])}"
+    # The Qwen rates survive in config; the new rates sit in runtime_config.
+    assert saved.config["pricing"] == %{"qwen3.6-flash" => @qwen_rates}
+    assert saved.runtime_config["pricing"] == %{"gpt-5.4-mini" => @owner_rates}
   end
 end

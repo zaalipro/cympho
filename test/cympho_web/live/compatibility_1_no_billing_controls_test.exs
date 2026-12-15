@@ -31,7 +31,7 @@ defmodule CymphoWeb.T1Review.Compatibility1NoBillingControlsTest do
            "no billing_mode/pricing field among #{length(form_field_names)} form fields"
   end
 
-  test "a configuration save cannot mark the agent flat-rate", %{conn: conn} do
+  test "a Setup save marks the agent flat-rate", %{conn: conn} do
     {:ok, agent} =
       Agents.create_agent(
         scoped_attrs(%{
@@ -46,21 +46,11 @@ defmodule CymphoWeb.T1Review.Compatibility1NoBillingControlsTest do
 
     {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
-    # Submitted as the event (bypassing the DOM field check) so any accepted
-    # spelling of the setting would persist.
-    render_submit(view, "config_save", %{
-      "agent" => %{
-        "name" => agent.name,
-        "title" => "",
-        "role" => "engineer",
-        "parent_id" => "",
-        "runtime_profile_id" => "cursor-auto",
-        "adapter" => "cursor",
-        "max_concurrent_jobs" => "2",
-        "billing_mode" => "flat_rate"
-      },
-      "billing_mode" => "flat_rate"
+    view
+    |> form("#agent-setup-form", %{
+      "agent" => %{"max_concurrent_jobs" => "2", "billing_mode" => "flat_rate"}
     })
+    |> render_submit()
 
     {:ok, updated} = Agents.get_agent(agent.id)
     # The save itself went through.

@@ -124,9 +124,11 @@ defmodule CymphoWeb.SimpleModeCopyTest do
       {:ok, view, html} = live(conn, "/agents/new")
 
       assert has_element?(view, "[data-testid='new-agent-defaults-summary'].ui-simple-only")
-      assert has_element?(view, "[data-testid='new-agent-runtime-section'].ui-advanced-only")
+      # The harness switcher shows in both modes; run limits and the backup are Advanced only.
       assert has_element?(view, "[data-testid='new-agent-adapter-section']")
       refute has_element?(view, "[data-testid='new-agent-adapter-section'].ui-advanced-only")
+      assert has_element?(view, "#agent-run-limits.ui-advanced-only")
+      assert has_element?(view, "#agent-backup.ui-advanced-only")
       assert html =~ "Friendly defaults are ready"
       assert html =~ "company defaults"
       assert html =~ "change how it runs"

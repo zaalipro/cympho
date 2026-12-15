@@ -926,8 +926,6 @@ defmodule Cympho.AgentsTest do
                :agrenting,
                :native
              ]
-
-      assert {"Native agent", "native"} in CymphoWeb.AgentLive.New.adapter_options()
     end
   end
 

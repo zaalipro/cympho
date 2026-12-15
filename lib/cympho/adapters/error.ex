@@ -542,15 +542,14 @@ defmodule Cympho.Adapters.Error do
     do: "Verify the API key, base URL, model, and provider account access."
 
   defp category_hint(:quota_exceeded),
-    do: "Add provider credits, raise the quota, or switch this agent to another runtime profile."
+    do: "Add provider credits, raise the quota, or change this agent's setup in How it runs."
 
   defp category_hint(:rate_limited),
-    do:
-      "Wait for the provider limit window to reset or switch this agent to another runtime profile."
+    do: "Wait for the provider limit window to reset or change this agent's setup in How it runs."
 
   defp category_hint(:provider_unavailable),
     do:
-      "Retry with a fallback runtime profile, then rerun later if the provider is still unavailable."
+      "Retry with a backup runtime (How it runs, Advanced), then rerun later if the provider is still unavailable."
 
   defp category_hint(:timeout),
     do:

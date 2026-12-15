@@ -341,12 +341,21 @@ defmodule Cympho.Runtime do
 
   defp resolve_env(%Agent{} = agent, opts) do
     profile_env = normalize_env(Keyword.get(opts, :runtime_env, %{}))
-    config_env = Cympho.Agents.RuntimeEnv.from_agent(agent)
+    config_env = agent |> Cympho.Agents.RuntimeEnv.from_agent() |> drop_main_routing(opts)
     secrets_env = safe_resolve_secrets_env(agent.id)
 
-    # The Secrets-store keys travel with the env so diagnostics can redact
-    # every stored value, whatever its name or length.
-    {:ok, profile_env |> Map.merge(config_env) |> Map.merge(secrets_env), Map.keys(secrets_env)}
+    # A fallback/backup env beats the agent's own rows (its ANTHROPIC_MODEL
+    # must win). The Secrets-store keys travel with the env so diagnostics can
+    # redact every stored value, whatever its name or length.
+    {:ok, config_env |> Map.merge(profile_env) |> Map.merge(secrets_env), Map.keys(secrets_env)}
+  end
+
+  # The main agent's Claude Code routing never reaches the backup: what the
+  # backup leaves blank means the provider default, not the main's gateway.
+  defp drop_main_routing(env, opts) do
+    if Keyword.get(opts, :runtime_profile_id) == "backup",
+      do: Map.drop(env, ["ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL"]),
+      else: env
   end
 
   defp normalize_env(env) when is_map(env) do
@@ -405,7 +414,8 @@ defmodule Cympho.Runtime do
 
   defp resolve_adapter(%Agent{} = agent, env, opts) do
     adapter = effective_adapter(agent, opts)
-    config = merged_adapter_config(agent, opts)
+    backup? = Keyword.get(opts, :runtime_profile_id) == "backup"
+    config = agent |> merged_adapter_config(opts) |> drop_main_api_key(backup?)
 
     case api_key_config(config, adapter, env, agent) do
       {:error, :missing_api_key} = error ->
@@ -418,7 +428,10 @@ defmodule Cympho.Runtime do
         if Keyword.get(opts, :validate_config?, true) do
           case Adapters.resolve(%{adapter: adapter, config: config}) do
             {:ok, module, resolved_config} ->
-              case Adapters.ModelCompatibility.validate(module, resolved_config) do
+              case Adapters.ModelCompatibility.validate(
+                     module,
+                     compatibility_config(resolved_config, adapter, env, backup?)
+                   ) do
                 :ok -> {:ok, module, resolved_config}
                 {:error, message} -> {:error, {:adapter_model_mismatch, message}}
               end
@@ -437,6 +450,24 @@ defmodule Cympho.Runtime do
         end
     end
   end
+
+  # The main runtime's stored key never reaches the backup: delete it (a nil
+  # would still block `put_config_new/3`) so the backup resolves its own.
+  defp drop_main_api_key(config, true = _backup?), do: Map.drop(config, ["api_key", :api_key])
+  defp drop_main_api_key(config, false = _backup?), do: config
+
+  # Claude Code's model lives in env only, so a backup run checks that one,
+  # against the command the adapter will actually run (blank = server default).
+  defp compatibility_config(config, adapter, env, true = _backup?)
+       when adapter in [:claude_code, "claude_code"] do
+    command =
+      config["command"] || Application.get_env(:cympho, :claude_code_command) ||
+        System.get_env("CYMPHO_CLAUDE_COMMAND")
+
+    Map.merge(config, %{"model" => env["ANTHROPIC_MODEL"], "command" => command})
+  end
+
+  defp compatibility_config(config, _adapter, _env, _backup?), do: config
 
   defp agent_config(%Agent{} = agent) do
     Map.merge(agent.config || %{}, agent.runtime_config || %{})

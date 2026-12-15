@@ -16,6 +16,7 @@ defmodule Cympho.RuntimeOperations do
   alias Cympho.AgentPromptContract
   alias Cympho.Agents
   alias Cympho.Agents.Agent
+  alias Cympho.Agents.HarnessSetup
   alias Cympho.Activities.Activity
   alias Cympho.Comments.Comment
   alias Cympho.HeartbeatEngine.Run
@@ -32,7 +33,6 @@ defmodule Cympho.RuntimeOperations do
   alias Cympho.ReviewNudges
   alias Cympho.RuntimeAdmission
   alias Cympho.RuntimeCapacity
-  alias Cympho.RuntimeProfiles
   alias Cympho.Secrets.Secret
   alias Cympho.Wakes
   alias Cympho.WorkProducts.IssueWorkProduct
@@ -816,7 +816,7 @@ defmodule Cympho.RuntimeOperations do
   end
 
   defp repo_delivery_target_label(:ready), do: "Review delivery lane"
-  defp repo_delivery_target_label(:text_only), do: "Open runtime profile"
+  defp repo_delivery_target_label(:text_only), do: "Open How it runs"
   defp repo_delivery_target_label(:missing), do: "Add engineer"
 
   defp repo_delivery_hire_target_path(:ready), do: nil
@@ -3291,7 +3291,7 @@ defmodule Cympho.RuntimeOperations do
         name: agent.name,
         role: agent.role,
         adapter: agent.adapter,
-        profile: RuntimeProfiles.get!(RuntimeProfiles.from_agent(agent)).name,
+        profile: HarnessSetup.runtime_label(agent),
         pressure: pressure
       }
     end)

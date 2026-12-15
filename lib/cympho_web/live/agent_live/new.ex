@@ -5,115 +5,112 @@ defmodule CymphoWeb.AgentLive.New do
   alias Cympho.AgentHeartbeat
   alias Cympho.Agents
   alias Cympho.Agents.Agent
+  alias Cympho.Agents.HarnessSetup
   alias Cympho.Agents.RolePlaybook
   alias Cympho.Agents.RuntimeEnv
   alias Cympho.Adapters.RuntimeOptions
   alias Cympho.Comments
   alias Cympho.Issues.AutoAssignment
   alias Cympho.Native.Options
+  alias Cympho.Native.Provider
 
-  import CymphoWeb.NativeAgentComponents,
-    only: [harness_cards: 1, native_panel: 1, native_summary: 1, harness_for: 2]
+  import CymphoWeb.HarnessSetupComponents,
+    only: [
+      harness_switcher: 1,
+      harness_cards: 1,
+      role_chips: 1,
+      reports_to_chips: 1,
+      ink_summary: 1,
+      ink_memory: 1,
+      advanced_more: 1
+    ]
+
+  import CymphoWeb.SetupControls, only: [row: 1, text_field: 1]
 
   alias Cympho.OrgHealth
   alias Cympho.Orchestrator.Dispatcher
-  alias Cympho.RuntimeProfiles
   alias Cympho.Secrets
   alias CymphoWeb.UserAuth
 
   @default_role "engineer"
   @repo_delivery_roles Agent.pr_delivery_roles()
 
-  @default_attrs %{
-    "role" => @default_role,
-    "adapter" => "claude_code",
-    "max_concurrent_jobs" => "3",
-    "instructions" => RolePlaybook.default_overrides_template(:engineer)
-  }
+  # The form's own fields; every other `agent[...]` param belongs to the draft.
+  @identity_keys ~w(name role parent_id instructions)
 
   @impl true
   def mount(params, _session, socket) do
     company = socket.assigns[:current_company]
     role = prefill_role(params)
-    selected_profile_id = selected_profile_from_params(params)
-    attrs = initial_attrs(params, company, selected_profile_id)
-    selected_adapter = selected_adapter_from_params(attrs, selected_profile_id)
-
-    runtime =
-      attrs
-      |> runtime_form_from_params(selected_adapter, selected_profile_id)
-      |> maybe_overlay_company_openai_chat(company, selected_adapter)
-
-    changeset = Agents.change_agent(%Agent{}, attrs)
-
-    env_text = env_text_from_profile(selected_profile_id)
-    profile = RuntimeProfiles.get!(selected_profile_id)
-    native_profile = native_effective_profile(attrs, profile, selected_profile_id)
+    {draft, prefill} = initial_draft(params, company)
 
     {:ok,
      socket
      |> assign(:page_title, "Hire")
      |> assign(:pending_approval_id, nil)
-     |> assign(:env_text, env_text)
      |> assign(:form_rev, 0)
+     |> assign(:more_open, false)
      |> assign(:hire_context, hire_context(params, company, role))
-     |> assign(:hire_form_path, hire_form_path(params))
      |> assign(:return_to, return_to(params))
-     |> assign(:selected_adapter, selected_adapter)
-     |> assign_runtime_profile(selected_profile_id)
-     |> assign_runtime_form(runtime)
+     |> assign(:prefill, prefill)
      |> assign(:reports_to_options, reports_to_options(company, nil))
-     |> assign(:form, to_form(changeset))
-     |> assign(:agent_params, attrs)
-     |> assign(:native_options, Options.from_config(attrs["config"]))
-     |> assign(:native_profile, native_profile)
-     |> assign_hire_readiness(
-       company,
-       selected_adapter,
-       profile,
-       env_text,
-       Map.put(runtime, :native_profile, native_profile)
-     )}
+     |> assign(:native_defaults, Cympho.Native.Defaults.effective(company))
+     |> assign(:env_text, RuntimeEnv.to_text(draft["env"]))
+     |> assign(:draft, draft)
+     |> assign_identity(initial_attrs(params, company, role), nil)
+     |> refresh()}
   end
 
   @impl true
   def handle_event("validate", %{"agent" => agent_params}, socket) do
-    {:noreply, apply_agent_params(socket, Map.delete(agent_params, "form_rev"))}
+    {:noreply, socket |> apply_params(agent_params) |> refresh()}
   end
 
   def handle_event("pick_harness", %{"harness" => harness}, socket) do
-    params =
-      socket.assigns.agent_params
-      |> native_draft()
-      |> harness_params(harness, socket.assigns.selected_runtime_profile_id)
+    draft = socket.assigns.draft
+    picked = HarnessSetup.put_harness(draft, harness)
 
-    {:noreply, apply_agent_params(socket, params)}
-  end
-
-  def handle_event("select_runtime_profile", %{"profile_id" => profile_id}, socket) do
-    params =
-      socket.assigns.agent_params
-      |> native_draft()
-      |> Map.put("runtime_profile_id", profile_id)
-      |> switch_adapter(RuntimeProfiles.adapter_for(profile_id, socket.assigns.selected_adapter))
-
-    params =
-      if profile_id != socket.assigns.selected_runtime_profile_id,
-        do: Map.update!(params, "native", &(&1 && Map.drop(&1, ["endpoint", "model"]))),
-        else: params
-
-    {:noreply, apply_agent_params(socket, params)}
-  end
-
-  def handle_event("reset_native_options", _params, socket) do
-    options = Options.reset_to_preset(socket.assigns.native_options)
-    params = native_draft(socket.assigns.agent_params)
+    # A harness's first visit takes the company's OpenAI Chat secrets, as at mount.
+    picked =
+      if not Map.has_key?(draft["h"] || %{}, picked["harness"]),
+        do: overlay_company_openai_chat(picked, socket.assigns[:current_company]),
+        else: picked
 
     {:noreply,
      socket
-     |> assign(:native_options, options)
-     |> update(:form_rev, &(&1 + 1))
-     |> apply_agent_params(params)}
+     |> assign(:draft, picked)
+     |> bump_form_rev(picked["harness"] != draft["harness"])
+     |> refresh()}
+  end
+
+  def handle_event("toggle_more_harnesses", _params, socket) do
+    {:noreply, update(socket, :more_open, &(!&1))}
+  end
+
+  def handle_event("reset_native_options", _params, socket) do
+    draft =
+      Map.update(socket.assigns.draft, "native", Options.defaults(), &Options.reset_to_preset/1)
+
+    {:noreply, socket |> assign(:draft, draft) |> bump_form_rev(true) |> refresh()}
+  end
+
+  def handle_event("kv_add", %{"field" => field}, socket) do
+    {:noreply, update_harness_field(socket, field, :rows, &(&1 ++ [["", ""]]))}
+  end
+
+  def handle_event("kv_remove", %{"field" => field, "index" => index}, socket) do
+    {:noreply, update_harness_field(socket, field, :rows, &delete_at(&1, index))}
+  end
+
+  def handle_event("tok_add", %{"field" => field, "value" => value}, socket) do
+    case String.trim(to_string(value)) do
+      "" -> {:noreply, socket}
+      token -> {:noreply, update_harness_field(socket, field, :list, &(&1 ++ [token]))}
+    end
+  end
+
+  def handle_event("tok_remove", %{"field" => field, "index" => index}, socket) do
+    {:noreply, update_harness_field(socket, field, :list, &delete_at(&1, index))}
   end
 
   def handle_event("save", %{"agent" => agent_params}, socket) do
@@ -127,57 +124,17 @@ defmodule CymphoWeb.AgentLive.New do
          "The form changed while you clicked Hire. Check it and click Hire again."
        )}
     else
-      save_agent(socket, agent_params)
+      socket |> apply_params(agent_params) |> refresh() |> save_agent()
     end
   end
 
-  defp save_agent(socket, agent_params) do
-    company = socket.assigns[:current_company]
-
-    selected_profile_id =
-      agent_params
-      |> selected_profile_from_params()
-      |> RuntimeProfiles.coerce_for_adapter(agent_params["adapter"])
-
-    agent_params =
-      agent_params
-      |> drop_shown_env(socket, selected_profile_id)
-      |> Map.put("runtime_profile_id", selected_profile_id)
-
-    native_options = Options.from_params(agent_params["native"], socket.assigns.native_options)
-    env_text = env_text_from_params(agent_params, selected_profile_id)
-    agent_params = Map.put(agent_params, "env_text", env_text)
-    selected_adapter = selected_adapter_from_params(agent_params, selected_profile_id)
-
-    runtime =
-      agent_params
-      |> runtime_form_from_params(selected_adapter, selected_profile_id)
-      |> maybe_overlay_company_openai_chat(company, selected_adapter)
-
-    profile = RuntimeProfiles.get!(selected_profile_id)
-
-    native_profile =
-      native_effective_profile(agent_params, profile, socket.assigns.selected_runtime_profile_id)
-
-    readiness =
-      hire_readiness(
-        company,
-        selected_adapter,
-        profile,
-        env_text,
-        Map.put(runtime, :native_profile, native_profile),
-        socket.assigns[:hire_form_path]
-      )
+  defp save_agent(socket) do
+    readiness = socket.assigns.hire_readiness
 
     if readiness.status in [:needs_key, :needs_config] do
       {:noreply,
-       socket
-       |> assign(:env_text, env_text)
-       |> assign(:selected_adapter, selected_adapter)
-       |> assign_runtime_profile(selected_profile_id)
-       |> assign_runtime_form(runtime)
-       |> assign(:hire_readiness, readiness)
-       |> put_flash(
+       put_flash(
+         socket,
          :error,
          if(readiness.status == :needs_key,
            do:
@@ -186,275 +143,131 @@ defmodule CymphoWeb.AgentLive.New do
          )
        )}
     else
-      params =
-        agent_params
-        |> maybe_apply_runtime_profile(selected_profile_id)
-        |> maybe_put_adapter_config(selected_adapter, runtime, selected_profile_id)
-        |> put_native_config(selected_adapter, native_options, native_profile)
-        |> maybe_put_runtime_profile(selected_profile_id)
-        |> maybe_put_profile_concurrency(agent_params, selected_profile_id)
-        |> normalize_agent_params()
-        |> maybe_put_company_id(company)
+      case HarnessSetup.to_attrs(%Agent{}, socket.assigns.draft) do
+        {:ok, attrs} ->
+          create_agent(socket, attrs)
 
-      case Agents.create_agent(params) do
-        {:ok, agent} ->
-          socket = maybe_assign_waiting_role_work(socket, agent)
-          {:noreply, push_navigate(socket, to: socket.assigns.return_to || ~p"/agents")}
-
-        {:error, :pending_board_approval, approval_id} ->
-          socket =
-            socket
-            |> put_flash(
-              :info,
-              "Agent hire requires board approval. " <>
-                "A request has been submitted and is pending review."
-            )
-            |> assign(:pending_approval_id, approval_id)
-
-          {:noreply, socket}
-
-        {:error, changeset} ->
-          {:noreply,
-           socket
-           |> assign(:selected_adapter, selected_adapter)
-           |> assign_runtime_profile(selected_profile_id)
-           |> assign_runtime_form(runtime)
-           |> assign(:hire_readiness, readiness)
-           |> assign(form: to_form(Map.put(changeset, :action, :insert)))}
+        {:error, _errors} ->
+          {:noreply, put_flash(socket, :error, "Fix the marked fields, then click Hire again.")}
       end
     end
   end
 
-  defp harness_params(params, "native", current) do
-    profile_id =
-      if RuntimeProfiles.native?(current), do: current, else: RuntimeProfiles.native_default_id()
+  defp create_agent(socket, attrs) do
+    params =
+      socket.assigns.agent_params
+      |> Map.merge(attrs)
+      |> normalize_parent_id()
+      |> maybe_put_company_id(socket.assigns[:current_company])
 
-    params
-    |> Map.put("adapter", "native")
-    |> Map.put("runtime_profile_id", profile_id)
+    case Agents.create_agent(params) do
+      {:ok, agent} ->
+        socket = maybe_assign_waiting_role_work(socket, agent)
+        {:noreply, push_navigate(socket, to: socket.assigns.return_to || ~p"/agents")}
+
+      {:error, :pending_board_approval, approval_id} ->
+        socket =
+          socket
+          |> put_flash(
+            :info,
+            "Agent hire requires board approval. " <>
+              "A request has been submitted and is pending review."
+          )
+          |> assign(:pending_approval_id, approval_id)
+
+        {:noreply, socket}
+
+      {:error, changeset} ->
+        {:noreply, assign(socket, form: to_form(Map.put(changeset, :action, :insert)))}
+    end
   end
 
-  defp harness_params(params, harness, _current) when harness in ["claude_code", "codex"] do
-    params
-    |> switch_adapter(harness)
-    |> Map.put("runtime_profile_id", RuntimeProfiles.custom_id())
+  # One form change: the Who and Instructions fields go to the changeset,
+  # env_text to the env box, and everything else to the "How it runs" draft.
+  defp apply_params(socket, agent_params) do
+    identity =
+      socket.assigns.agent_params
+      |> Map.merge(Map.take(agent_params, @identity_keys))
+      |> maybe_refresh_instructions_for_role()
+
+    draft_params = Map.drop(agent_params, ["form_rev", "env_text" | @identity_keys])
+
+    env_text =
+      if is_binary(agent_params["env_text"]),
+        do: agent_params["env_text"],
+        else: socket.assigns.env_text
+
+    socket
+    |> assign(:draft, HarnessSetup.put_params(socket.assigns.draft, draft_params))
+    |> assign(:env_text, env_text)
+    |> assign_identity(identity, :validate)
   end
 
-  defp harness_params(params, "antigravity", _current) do
-    Map.merge(params, %{
-      "adapter" => "process",
-      "process_preset" => "antigravity",
-      "runtime_command" => "agy",
-      "provider" => "google",
-      "model" => "",
-      "process_args" => "",
-      "runtime_profile_id" => RuntimeProfiles.custom_id()
-    })
-  end
-
-  defp harness_params(params, _harness, _current), do: params
-
-  # Another adapter's model and command must not carry over; the new adapter's default applies.
-  defp switch_adapter(params, adapter) do
-    if params["adapter"] == adapter,
-      do: params,
-      else: params |> Map.drop(["model", "runtime_command"]) |> Map.put("adapter", adapter)
-  end
-
-  # The previous profile's generated env must not follow the user to another
-  # profile; text the user edited differs from it and is kept.
-  defp drop_profile_env(params, previous) do
-    if params["env_text"] == env_text_from_profile(previous),
-      do: Map.delete(params, "env_text"),
-      else: params
-  end
-
-  # The env box was drawn for the form's env_profile_id (the socket's profile when
-  # absent, as in server-driven changes); its generated text stays with that profile.
-  defp drop_shown_env(params, socket, selected_profile_id) do
-    {shown, params} = Map.pop(params, "env_profile_id")
-
-    shown =
-      if is_binary(shown),
-        do: RuntimeProfiles.normalize_id(shown),
-        else: socket.assigns[:selected_runtime_profile_id]
-
-    if shown != selected_profile_id,
-      do: drop_profile_env(params, shown),
-      else: params
-  end
-
-  # A form sent before the browser drew the server's last profile, adapter or
-  # Native reset carries an older form_rev. Params without one are current.
-  defp stale_form?(rev, socket),
-    do: is_binary(rev) and rev != Integer.to_string(socket.assigns.form_rev)
-
-  defp native_draft(params) do
-    Map.update(params, "native", nil, &Map.take(&1 || %{}, ["endpoint", "model"]))
-  end
-
-  defp native_effective_profile(params, profile, previous_profile_id) do
-    Options.effective_profile(
-      profile.config || %{},
-      nil,
-      params["native"],
-      Map.get(profile, :id) != previous_profile_id
-    )
-  end
-
-  defp put_native_config(params, adapter, options, effective) do
-    Map.put(
-      params,
-      "config",
-      Options.put_config(Map.get(params, "config") || %{}, adapter, options, effective)
-    )
-  end
-
-  defp apply_agent_params(socket, agent_params) do
-    company = socket.assigns[:current_company]
-
-    agent_params = maybe_refresh_instructions_for_role(agent_params)
-
-    selected_profile_id =
-      agent_params
-      |> selected_profile_from_params()
-      |> RuntimeProfiles.coerce_for_adapter(agent_params["adapter"])
-
-    agent_params =
-      agent_params
-      |> drop_shown_env(socket, selected_profile_id)
-      |> Map.put("runtime_profile_id", selected_profile_id)
-
-    native_options =
-      Options.from_params(
-        agent_params["native"],
-        socket.assigns[:native_options] || Options.defaults()
-      )
-
-    env_text = env_text_from_params(agent_params, selected_profile_id)
-    agent_params = Map.put(agent_params, "env_text", env_text)
-    selected_adapter = selected_adapter_from_params(agent_params, selected_profile_id)
-
-    runtime =
-      agent_params
-      |> runtime_form_from_params(selected_adapter, selected_profile_id)
-      |> maybe_overlay_company_openai_chat(company, selected_adapter)
-
-    profile = RuntimeProfiles.get!(selected_profile_id)
-
-    native_profile =
-      native_effective_profile(
-        agent_params,
-        profile,
-        socket.assigns[:selected_runtime_profile_id]
-      )
-
-    native_options = %{
-      native_options
-      | summarize_at: Options.summarize_limit(native_options, native_profile)
-    }
-
+  defp assign_identity(socket, attrs, action) do
     changeset =
       %Agent{}
       |> Agents.change_agent(
-        agent_params
-        |> maybe_apply_runtime_profile(selected_profile_id)
-        |> maybe_put_adapter_config(selected_adapter, runtime, selected_profile_id)
-        |> put_native_config(selected_adapter, native_options, native_profile)
-        |> maybe_put_runtime_profile(selected_profile_id)
-        |> maybe_put_profile_concurrency(agent_params, selected_profile_id)
-        |> normalize_agent_params()
-        |> maybe_put_company_id(company)
+        attrs
+        |> normalize_parent_id()
+        |> maybe_put_company_id(socket.assigns[:current_company])
       )
-      |> Map.put(:action, :validate)
-
-    # A new profile or adapter redraws fields (env, model, command) the browser has not drawn yet.
-    form_rev =
-      if selected_profile_id == socket.assigns[:selected_runtime_profile_id] and
-           selected_adapter == socket.assigns[:selected_adapter],
-         do: socket.assigns.form_rev,
-         else: socket.assigns.form_rev + 1
+      |> Map.put(:action, action)
 
     socket
-    |> assign(:form_rev, form_rev)
-    |> assign(:env_text, env_text)
-    |> assign(:selected_adapter, selected_adapter)
-    |> assign_runtime_profile(selected_profile_id)
-    |> assign_runtime_form(runtime)
+    |> assign(:agent_params, attrs)
     |> assign(:form, to_form(changeset))
-    |> assign(:agent_params, agent_params)
-    |> assign(:native_options, native_options)
-    |> assign(:native_profile, native_profile)
-    |> assign_hire_readiness(
-      company,
-      selected_adapter,
-      profile,
-      env_text,
-      Map.put(runtime, :native_profile, native_profile)
-    )
   end
 
-  def role_options do
-    Agent.role_options()
-    |> Enum.map(fn role -> {role_label(role), to_string(role)} end)
+  # The draft's env is the env box; then everything derived from the draft.
+  defp refresh(socket) do
+    company = socket.assigns[:current_company]
+    draft = Map.put(socket.assigns.draft, "env", RuntimeEnv.parse_text(socket.assigns.env_text))
+    keys = available_keys(company, draft, socket.assigns.env_text)
+    path = current_hire_form_path(socket.assigns.form, socket.assigns.prefill, draft)
+
+    errors = HarnessSetup.errors(draft)
+
+    socket
+    |> assign(:draft, draft)
+    |> assign(:errors, errors)
+    |> assign(:secret_keys, keys |> MapSet.to_list() |> Enum.sort())
+    |> assign(:hire_form_path, path)
+    |> assign(:hire_readiness, hire_readiness(company, draft, errors, keys, path))
   end
 
-  def adapter_options do
-    Agents.adapter_options()
-    |> Enum.map(fn adapter -> {adapter_label(adapter), to_string(adapter)} end)
-  end
+  # A server-side change redraws fields the browser has not drawn yet, so a
+  # Hire sent with the older form_rev is refused (stale_form?/2).
+  defp bump_form_rev(socket, true), do: update(socket, :form_rev, &(&1 + 1))
+  defp bump_form_rev(socket, false), do: socket
 
-  def codex_model_options(current_model \\ nil) do
-    options = Cympho.Adapters.CodexAdapter.model_options()
-    current_model = current_model |> to_string() |> String.trim()
+  # Token and row edits of the selected harness (args, templates, headers, context).
+  defp update_harness_field(socket, field, kind, fun) do
+    draft = socket.assigns.draft
+    harness = draft["harness"]
 
-    if current_model != "" and
-         Enum.all?(options, fn {_label, value} -> value != current_model end) do
-      options ++ [{"#{current_model} (custom)", current_model}]
+    if Enum.any?(HarnessSetup.fields(harness), &match?({^field, _label, ^kind}, &1)) do
+      draft =
+        update_in(draft, [Access.key("h", %{}), Access.key(harness, %{})], fn h ->
+          Map.put(h, field, fun.(List.wrap(h[field])))
+        end)
+
+      socket |> assign(:draft, draft) |> bump_form_rev(true) |> refresh()
     else
-      options
+      socket
     end
   end
 
-  def cursor_model_options, do: RuntimeOptions.cursor_model_options()
-  def openclaw_provider_options, do: RuntimeOptions.openclaw_provider_options()
-  def openclaw_provider_model_options, do: RuntimeOptions.openclaw_provider_model_options()
-  def openclaw_model_options(provider), do: RuntimeOptions.openclaw_model_options(provider)
-  def process_preset_options, do: RuntimeOptions.process_preset_options()
-  def process_provider_options, do: RuntimeOptions.process_provider_options()
-  def process_provider_model_options, do: RuntimeOptions.process_provider_model_options()
-  def process_model_options(provider), do: RuntimeOptions.process_model_options(provider)
-  def runtime_profile_options, do: RuntimeProfiles.options()
-  def runtime_profile_summary(profile), do: RuntimeProfiles.summary_value(profile)
-
-  def runtime_profile_concurrency(profile),
-    do: RuntimeProfiles.max_concurrent_jobs_for_profile(profile.id)
-
-  @doc "What a profile can deliver, as a tag word (nil for Custom and the rest)."
-  def runtime_profile_capability(profile) do
-    if profile.id == RuntimeProfiles.custom_id() do
-      nil
-    else
-      runtime_profile_capability_label(profile)
+  defp delete_at(list, index) do
+    case Integer.parse(to_string(index)) do
+      {i, ""} -> List.delete_at(list, i)
+      _ -> list
     end
   end
 
-  defp runtime_profile_capability_label(profile) do
-    runtime = %{
-      adapter: profile.adapter,
-      config: profile.config || %{},
-      runtime_config: profile.runtime_config || %{}
-    }
-
-    cond do
-      Cympho.AgentRuntimeCapabilities.repo_delivery_capable?(runtime) -> "Repo capable"
-      profile.adapter == "openai_chat" -> "Text/action only"
-      true -> nil
-    end
-  end
-
-  defp slot_label(1), do: "1 slot"
-  defp slot_label(count), do: "#{count} slots"
+  # A form sent before the browser drew the server's last harness, reset or
+  # token change carries an older form_rev. Params without one are current.
+  defp stale_form?(rev, socket),
+    do: is_binary(rev) and rev != Integer.to_string(socket.assigns.form_rev)
 
   defp maybe_put_company_id(params, %{id: company_id}) do
     Map.put(params, "company_id", company_id)
@@ -462,20 +275,30 @@ defmodule CymphoWeb.AgentLive.New do
 
   defp maybe_put_company_id(params, _), do: params
 
-  defp initial_attrs(params, company, profile_id) do
-    role = prefill_role(params)
-
-    @default_attrs
-    |> Map.put("role", to_string(role))
-    |> Map.put("adapter", default_adapter(company))
-    |> Map.put("instructions", RolePlaybook.default_overrides_template(role))
+  defp initial_attrs(params, company, role) do
+    %{"role" => to_string(role), "instructions" => RolePlaybook.default_overrides_template(role)}
     |> maybe_put_prefill_name(params, role)
     |> maybe_put_prefill_parent(params, company)
-    |> maybe_apply_runtime_profile(profile_id)
-    |> maybe_put_runtime_profile(profile_id)
-    |> Map.put("runtime_profile_id", profile_id)
-    |> maybe_put_profile_concurrency(params, profile_id)
-    |> maybe_put_company_id(company)
+  end
+
+  # A deep link `?runtime_profile_id=` prefills that profile's values (the id is
+  # never stored). Otherwise the company default, with its OpenAI Chat secrets.
+  defp initial_draft(params, company) do
+    id = params["runtime_profile_id"]
+
+    case HarnessSetup.prefill_from_profile(id) do
+      nil ->
+        draft =
+          company
+          |> default_adapter()
+          |> HarnessSetup.blank()
+          |> overlay_company_openai_chat(company)
+
+        {draft, nil}
+
+      draft ->
+        {draft, {id, draft["harness"]}}
+    end
   end
 
   defp prefill_role(%{"role" => role}) do
@@ -645,391 +468,6 @@ defmodule CymphoWeb.AgentLive.New do
     "#{name} created. No matching waiting issues needed assignment."
   end
 
-  defp normalize_agent_params(params) do
-    params
-    |> Map.update("adapter", "claude_code", &normalize_adapter/1)
-    |> Map.drop([
-      "model",
-      "provider",
-      "runtime_command",
-      "process_preset",
-      "process_args",
-      "runtime_cwd",
-      "openai_chat_endpoint",
-      "openclaw_endpoint",
-      "openclaw_runtime",
-      "openclaw_harness_id",
-      "native",
-      "env_profile_id"
-    ])
-    |> normalize_parent_id()
-    |> normalize_runtime_env()
-  end
-
-  defp selected_adapter_from_params(params, profile_id) do
-    fallback =
-      params
-      |> Map.get("adapter", "claude_code")
-      |> normalize_adapter()
-
-    profile_id
-    |> RuntimeProfiles.adapter_for(fallback)
-    |> normalize_adapter()
-  end
-
-  defp maybe_apply_runtime_profile(params, profile_id) do
-    if RuntimeProfiles.custom?(profile_id) do
-      params
-    else
-      profile = RuntimeProfiles.get!(profile_id)
-
-      params
-      |> Map.put("adapter", profile.adapter)
-      |> Map.put("config", profile.config || %{})
-    end
-  end
-
-  defp maybe_put_runtime_profile(params, profile_id) do
-    runtime_config =
-      profile_id
-      |> RuntimeProfiles.runtime_config()
-      |> Map.put("profile_id", RuntimeProfiles.normalize_id(profile_id))
-
-    Map.put(params, "runtime_config", runtime_config)
-  end
-
-  defp maybe_put_profile_concurrency(attrs, source_params, profile_id) do
-    cond do
-      explicit_concurrency?(source_params) ->
-        attrs
-
-      max_jobs = RuntimeProfiles.max_concurrent_jobs_for_profile(profile_id) ->
-        Map.put(attrs, "max_concurrent_jobs", to_string(max_jobs))
-
-      true ->
-        attrs
-    end
-  end
-
-  defp explicit_concurrency?(params) do
-    case Map.get(params, "max_concurrent_jobs") do
-      value when is_binary(value) -> String.trim(value) != ""
-      value when is_integer(value) -> true
-      _ -> false
-    end
-  end
-
-  defp maybe_put_adapter_config(params, adapter, runtime, profile_id) do
-    config =
-      params
-      |> Map.get("config", %{})
-      |> adapter_config_base(profile_id)
-      |> build_adapter_config(adapter, runtime)
-
-    Map.put(params, "config", config)
-  end
-
-  defp adapter_config_base(config, profile_id) do
-    if RuntimeProfiles.custom?(profile_id) do
-      config || %{}
-    else
-      RuntimeProfiles.config(profile_id)
-    end
-  end
-
-  defp build_adapter_config(config, "codex", runtime) do
-    config
-    |> Map.put("provider", "openai-codex")
-    |> put_clean("model", runtime.model)
-  end
-
-  defp build_adapter_config(config, "cursor", runtime) do
-    config
-    |> put_clean("command", runtime.command)
-    |> put_clean("model", runtime.model)
-  end
-
-  defp build_adapter_config(config, "openclaw", runtime) do
-    config
-    |> put_clean("provider", runtime.provider)
-    |> put_clean("model", runtime.model)
-    |> put_clean("endpoint", runtime.openclaw_endpoint)
-    |> put_clean("agent_runtime", runtime.openclaw_runtime)
-    |> put_clean("harness_id", runtime.openclaw_harness_id)
-  end
-
-  defp build_adapter_config(config, "openai_chat", runtime) do
-    config
-    |> put_clean("model", runtime.model)
-    |> put_clean("endpoint", runtime.openai_chat_endpoint)
-  end
-
-  defp build_adapter_config(config, "process", runtime) do
-    preset_defaults = RuntimeOptions.process_defaults(runtime.process_preset)
-
-    config
-    |> Map.merge(preset_defaults)
-    |> put_clean("process_preset", runtime.process_preset)
-    |> put_clean("provider", runtime.provider)
-    |> put_clean("model", runtime.model)
-    |> put_clean("command", runtime.command)
-    |> put_clean("args", args_from_text(runtime.process_args))
-    |> put_clean("cwd", runtime.cwd)
-  end
-
-  defp build_adapter_config(config, _adapter, _runtime), do: config
-
-  defp put_clean(map, _key, value) when value in [nil, "", []], do: map
-  defp put_clean(map, key, value), do: Map.put(map, key, value)
-
-  defp assign_runtime_form(socket, runtime) do
-    socket
-    |> assign(:runtime_model, runtime.model)
-    |> assign(:runtime_provider, runtime.provider)
-    |> assign(:runtime_command, runtime.command)
-    |> assign(:process_preset, runtime.process_preset)
-    |> assign(:process_args, runtime.process_args)
-    |> assign(:runtime_cwd, runtime.cwd)
-    |> assign(:openai_chat_endpoint, runtime.openai_chat_endpoint)
-    |> assign(:openclaw_endpoint, runtime.openclaw_endpoint)
-    |> assign(:openclaw_runtime, runtime.openclaw_runtime)
-    |> assign(:openclaw_harness_id, runtime.openclaw_harness_id)
-  end
-
-  defp runtime_form_from_params(params, adapter, profile_id) do
-    fallback = runtime_form_fallback(adapter, profile_id)
-
-    if RuntimeProfiles.custom?(profile_id) do
-      runtime_form_from_custom_params(params, adapter, fallback)
-    else
-      fallback
-    end
-  end
-
-  defp runtime_form_from_custom_params(params, adapter, fallback) do
-    process_preset = param_string(params, "process_preset", fallback.process_preset)
-    preset_defaults = RuntimeOptions.process_defaults(process_preset)
-
-    provider =
-      params
-      |> param_string("provider", fallback.provider)
-      |> default_process_value(adapter, fallback.provider, preset_defaults["provider"])
-      |> default_runtime_provider(adapter)
-
-    command =
-      params
-      |> param_string("runtime_command", fallback.command)
-      |> default_process_value(adapter, fallback.command, preset_defaults["command"])
-
-    %{
-      model: param_string(params, "model", fallback.model),
-      provider: provider,
-      command: command,
-      process_preset: process_preset,
-      process_args: param_string(params, "process_args", fallback.process_args),
-      cwd: param_string(params, "runtime_cwd", fallback.cwd),
-      openai_chat_endpoint:
-        param_string(params, "openai_chat_endpoint", fallback.openai_chat_endpoint),
-      openclaw_endpoint: param_string(params, "openclaw_endpoint", fallback.openclaw_endpoint),
-      openclaw_runtime: param_string(params, "openclaw_runtime", fallback.openclaw_runtime),
-      openclaw_harness_id:
-        param_string(params, "openclaw_harness_id", fallback.openclaw_harness_id)
-    }
-    |> maybe_default_runtime_model(adapter, provider, process_preset)
-  end
-
-  defp runtime_form_fallback(adapter, profile_id) do
-    if RuntimeProfiles.custom?(profile_id) do
-      default_runtime_form(adapter)
-    else
-      profile_id
-      |> RuntimeProfiles.config()
-      |> runtime_form_from_config(adapter)
-    end
-  end
-
-  defp runtime_form_from_config(config, adapter) do
-    config = config || %{}
-    provider = config["provider"] || default_provider(adapter)
-    process_preset = config["process_preset"] || RuntimeOptions.process_default_preset()
-
-    %{
-      model: config["model"] || default_model(adapter, provider, process_preset),
-      provider: provider,
-      command: config["command"] || default_command(adapter, process_preset),
-      process_preset: process_preset,
-      process_args: args_to_text(config["args"]),
-      cwd: config["cwd"] || "",
-      openai_chat_endpoint: if(adapter == "openai_chat", do: config["endpoint"] || "", else: ""),
-      openclaw_endpoint: if(adapter == "openclaw", do: config["endpoint"] || "", else: ""),
-      openclaw_runtime: config["agent_runtime"] || "subagent",
-      openclaw_harness_id: config["harness_id"] || ""
-    }
-  end
-
-  defp default_runtime_form(adapter) do
-    provider = default_provider(adapter)
-    process_preset = RuntimeOptions.process_default_preset()
-
-    %{
-      model: default_model(adapter, provider, process_preset),
-      provider: provider,
-      command: default_command(adapter, process_preset),
-      process_preset: process_preset,
-      process_args: "",
-      cwd: "",
-      openai_chat_endpoint: "",
-      openclaw_endpoint: "",
-      openclaw_runtime: "subagent",
-      openclaw_harness_id: ""
-    }
-  end
-
-  defp maybe_default_runtime_model(%{model: model} = runtime, "codex", _provider, _preset)
-       when is_binary(model) and model != "",
-       do: runtime
-
-  defp maybe_default_runtime_model(runtime, adapter, provider, process_preset) do
-    valid_models =
-      adapter
-      |> runtime_model_options(provider, process_preset)
-      |> Enum.map(fn {_label, value} -> value end)
-
-    if runtime.model in [nil, ""] or
-         (valid_models != [] and runtime.model not in valid_models) do
-      %{runtime | model: default_model(adapter, provider, process_preset)}
-    else
-      runtime
-    end
-  end
-
-  defp runtime_model_options("codex", _provider, _preset),
-    do: Cympho.Adapters.CodexAdapter.model_options()
-
-  defp runtime_model_options("cursor", _provider, _preset),
-    do: RuntimeOptions.cursor_model_options()
-
-  defp runtime_model_options("openclaw", provider, _preset),
-    do: RuntimeOptions.openclaw_model_options(provider)
-
-  defp runtime_model_options("openai_chat", _provider, _preset), do: []
-
-  defp runtime_model_options("process", provider, _preset),
-    do: RuntimeOptions.process_model_options(provider)
-
-  defp runtime_model_options(_adapter, _provider, _preset), do: []
-
-  defp default_provider("openclaw"), do: RuntimeOptions.openclaw_default_provider()
-  defp default_provider("process"), do: ""
-  defp default_provider("codex"), do: "openai-codex"
-  defp default_provider(_), do: ""
-
-  defp default_runtime_provider(provider, "openclaw") when provider in [nil, ""],
-    do: RuntimeOptions.openclaw_default_provider()
-
-  defp default_runtime_provider(provider, _adapter), do: provider || ""
-
-  defp default_process_value(value, "process", stale_value, preset_value)
-       when value in [nil, "", stale_value],
-       do: preset_value || value || ""
-
-  defp default_process_value(value, _adapter, _stale_value, _preset_value), do: value || ""
-
-  defp default_model("codex", _provider, _preset),
-    do: Cympho.Adapters.CodexAdapter.default_model()
-
-  defp default_model("cursor", _provider, _preset), do: RuntimeOptions.cursor_default_model()
-
-  defp default_model("openai_chat", _provider, _preset), do: "qwen3.7-plus"
-
-  defp default_model("openclaw", provider, _preset),
-    do: RuntimeOptions.openclaw_default_model(provider)
-
-  defp default_model("process", provider, _preset) do
-    provider
-    |> RuntimeOptions.process_model_options()
-    |> List.first()
-    |> case do
-      {_label, value} -> value
-      nil -> ""
-    end
-  end
-
-  defp default_model(_, _provider, _preset), do: ""
-
-  defp default_command("cursor", _preset), do: "agent"
-
-  defp default_command("process", preset),
-    do: RuntimeOptions.process_defaults(preset)["command"] || ""
-
-  defp default_command(_, _preset), do: ""
-
-  defp param_string(params, key, fallback) do
-    case Map.get(params, key) do
-      value when is_binary(value) -> String.trim(value)
-      _ -> fallback || ""
-    end
-  end
-
-  defp args_from_text(nil), do: []
-  defp args_from_text(""), do: []
-
-  defp args_from_text(text) when is_binary(text) do
-    text
-    |> String.split("\n", trim: true)
-    |> Enum.map(&String.trim/1)
-    |> Enum.reject(&(&1 == ""))
-  end
-
-  defp args_to_text(args) when is_list(args), do: Enum.join(args, "\n")
-  defp args_to_text(_args), do: ""
-
-  defp selected_profile_from_params(params) do
-    params
-    |> Map.get("runtime_profile_id")
-    |> RuntimeProfiles.normalize_id()
-  end
-
-  defp assign_runtime_profile(socket, profile_id) do
-    profile_id = RuntimeProfiles.normalize_id(profile_id)
-
-    socket
-    |> assign(:runtime_profiles, RuntimeProfiles.all())
-    |> assign(:selected_runtime_profile_id, profile_id)
-    |> assign(:runtime_profile, RuntimeProfiles.get!(profile_id))
-  end
-
-  defp env_text_from_params(params, profile_id) do
-    case Map.get(params, "env_text") do
-      text when is_binary(text) ->
-        if String.trim(text) == "", do: env_text_from_profile(profile_id), else: text
-
-      _ ->
-        env_text_from_profile(profile_id)
-    end
-  end
-
-  defp env_text_from_profile(profile_id) do
-    profile_id
-    |> RuntimeProfiles.runtime_config()
-    |> Map.get("env", %{})
-    |> Enum.sort_by(fn {key, _value} -> key end)
-    |> Enum.map_join("\n", fn {key, value} -> "#{key}=#{value}" end)
-  end
-
-  defp normalize_runtime_env(params) do
-    case Map.pop(params, "env_text") do
-      {nil, params} ->
-        params
-
-      {text, params} ->
-        env_map = RuntimeEnv.parse_text(text)
-        existing = Map.get(params, "runtime_config") || %{}
-        runtime_config = Map.put(existing, "env", env_map)
-        Map.put(params, "runtime_config", runtime_config)
-    end
-  end
-
   defp normalize_parent_id(params) do
     case Map.get(params, "parent_id") do
       "" -> Map.put(params, "parent_id", nil)
@@ -1093,22 +531,22 @@ defmodule CymphoWeb.AgentLive.New do
 
   defp company_openai_chat_ready?(_), do: false
 
-  defp maybe_overlay_company_openai_chat(runtime, %{id: company_id}, "openai_chat") do
-    endpoint = company_secret(company_id, "OPENAI_CHAT_ENDPOINT")
-    model = company_secret(company_id, "OPENAI_CHAT_MODEL")
+  # A blank OpenAI Chat endpoint and model take the company's secrets.
+  defp overlay_company_openai_chat(%{"harness" => "openai_chat"} = draft, %{id: company_id}) do
+    h = get_in(draft, ["h", "openai_chat"]) || %{}
 
-    runtime
-    |> Map.update(:openai_chat_endpoint, "", fn current ->
-      if present?(current), do: current, else: endpoint || ""
-    end)
-    |> Map.update(:model, "", fn current ->
-      if present?(current) and current != default_model("openai_chat", nil, nil),
-        do: current,
-        else: model || current
-    end)
+    fill =
+      for {field, key} <- [{"endpoint", "OPENAI_CHAT_ENDPOINT"}, {"model", "OPENAI_CHAT_MODEL"}],
+          not present?(h[field]),
+          value = company_secret(company_id, key),
+          present?(value),
+          into: %{},
+          do: {field, value}
+
+    if fill == %{}, do: draft, else: HarnessSetup.put_params(draft, %{"h" => fill})
   end
 
-  defp maybe_overlay_company_openai_chat(runtime, _company, _adapter), do: runtime
+  defp overlay_company_openai_chat(draft, _company), do: draft
 
   defp company_secret(company_id, key) do
     case Secrets.get_secret_by_key(company_id, key, scope: "company") do
@@ -1123,18 +561,26 @@ defmodule CymphoWeb.AgentLive.New do
     end
   end
 
-  defp present?(value) when value in [nil, ""], do: false
-  defp present?(_value), do: true
-
-  defp normalize_adapter(nil), do: "claude_code"
-  defp normalize_adapter(""), do: "claude_code"
-  defp normalize_adapter("anthropic"), do: "claude_code"
-  defp normalize_adapter("claude"), do: "claude_code"
-  defp normalize_adapter(value), do: value
+  defp present?(value) when is_binary(value), do: String.trim(value) != ""
+  defp present?(_value), do: false
 
   defp role_label(role), do: Agent.role_label(role)
 
   defp role_value(form), do: form[:role].value || @default_role
+
+  # The Name row's state: the changeset's first error once the form has changed.
+  defp name_state(form) do
+    case form[:name].errors do
+      [error | _] -> %{status: :err, message: CymphoWeb.CoreComponents.translate_error(error)}
+      [] -> %{}
+    end
+  end
+
+  # The ink summary's status pill.
+  defp ink_status(%{status: status, label: label}) when status in [:needs_key, :needs_config],
+    do: {:warn, label}
+
+  defp ink_status(_readiness), do: {:ok, "Ready"}
 
   # The primary's title and screen-reader help, and the ink card's sentence when hiring is open.
   defp hire_help(%{status: :needs_key, primary_key: key}),
@@ -1145,29 +591,6 @@ defmodule CymphoWeb.AgentLive.New do
   defp hire_help(_readiness),
     do:
       "New agents start with this role, company defaults, and reporting line. If work is waiting for this role, it is assigned after hire."
-
-  attr :id, :string, required: true
-  attr :name, :string, required: true
-  attr :label, :string, required: true
-  attr :help, :string, default: nil
-  slot :inner_block, required: true, doc: "the <option>s (they carry data-* the hook reads)"
-
-  # A native <select> in an r3 field: the AdapterConfigFields hook reads its options'
-  # data-adapter / data-provider, which the styled select_menu/1 does not render.
-  defp native_select(assigns) do
-    ~H"""
-    <div class="fld">
-      <label for={@id}>{@label}</label>
-      <span class="nsel">
-        <select id={@id} name={@name} class="fld-sel" aria-describedby={@help && @id <> "-help"}>
-          {render_slot(@inner_block)}
-        </select>
-        <.r3_icon name="i-chev-down" />
-      </span>
-      <p :if={@help} class="help" id={@id <> "-help"}>{@help}</p>
-    </div>
-    """
-  end
 
   @doc """
   One line of "what this role actually does" so the hire choice is made
@@ -1229,73 +652,6 @@ defmodule CymphoWeb.AgentLive.New do
 
   def role_reports_to_hint(_), do: "Usually reports to the CEO"
 
-  defp adapter_label(:claude_code), do: "Claude Code"
-  defp adapter_label(:codex), do: "Codex"
-  defp adapter_label(:cursor), do: "Cursor"
-  defp adapter_label(:http), do: "HTTP"
-  defp adapter_label(:openai_chat), do: "OpenAI Chat"
-  defp adapter_label(:openclaw), do: "OpenClaw"
-  defp adapter_label(:process), do: "Process"
-  defp adapter_label(:agrenting), do: "Agrenting"
-  defp adapter_label(:native), do: "Native agent"
-
-  defp adapter_label("claude_code"), do: adapter_label(:claude_code)
-  defp adapter_label("codex"), do: adapter_label(:codex)
-  defp adapter_label("cursor"), do: adapter_label(:cursor)
-  defp adapter_label("http"), do: adapter_label(:http)
-  defp adapter_label("openai_chat"), do: adapter_label(:openai_chat)
-  defp adapter_label("openclaw"), do: adapter_label(:openclaw)
-  defp adapter_label("process"), do: adapter_label(:process)
-  defp adapter_label("agrenting"), do: adapter_label(:agrenting)
-  defp adapter_label("native"), do: adapter_label(:native)
-  defp adapter_label(adapter) when is_binary(adapter), do: adapter
-
-  defp runtime_profile_secret_setup_path(%{id: id, adapter: "openai_chat"} = profile, return_to)
-       when is_binary(id) do
-    keys = openai_chat_credential_keys(profile)
-    primary = List.first(keys) || "OPENAI_API_KEY"
-
-    secret_setup_path(
-      primary,
-      "#{primary} for OpenAI-compatible chat runtime",
-      return_to
-    )
-  end
-
-  defp runtime_profile_secret_setup_path(%{adapter: "claude_code"}, return_to) do
-    secret_setup_path(
-      "ANTHROPIC_API_KEY",
-      "Anthropic-compatible runtime credential",
-      return_to
-    )
-  end
-
-  defp runtime_profile_secret_setup_path(%{adapter: "codex"}, return_to) do
-    secret_setup_path(
-      "OPENAI_API_KEY",
-      "OpenAI or Codex runtime credential",
-      return_to
-    )
-  end
-
-  defp runtime_profile_secret_setup_path(%{adapter: "process"} = profile, return_to) do
-    keys =
-      RuntimeOptions.process_preset_required_keys(
-        profile_config(profile, "process_preset"),
-        profile_config(profile, "command")
-      )
-
-    case keys do
-      [primary | _] ->
-        secret_setup_path(primary, "#{primary} runtime credential", return_to)
-
-      _ ->
-        nil
-    end
-  end
-
-  defp runtime_profile_secret_setup_path(_profile, _return_to), do: nil
-
   defp secret_setup_path(key, description, return_to) do
     query =
       %{
@@ -1318,28 +674,12 @@ defmodule CymphoWeb.AgentLive.New do
 
   defp maybe_put_return_to(query, _return_to), do: query
 
-  defp assign_hire_readiness(socket, company, adapter, profile, env_text, runtime) do
-    hire_form_path = current_hire_form_path(socket, profile)
+  defp hire_readiness(company, draft, errors, available_keys, hire_form_path) do
+    input = HarnessSetup.readiness_input(draft)
 
-    socket
-    |> assign(:hire_form_path, hire_form_path)
-    |> assign(
-      :hire_readiness,
-      hire_readiness(company, adapter, profile, env_text, runtime, hire_form_path)
-    )
-  end
-
-  defp hire_readiness(company, adapter, profile, env_text, runtime, hire_form_path) do
-    available_keys =
-      if adapter == "native",
-        do: Cympho.Native.Provider.company_key_set(company),
-        else: available_credential_keys(company, env_text)
-
-    required_keys = required_provider_keys(adapter, profile, runtime)
-
-    case native_config_error(company, adapter, runtime[:native_profile]) do
+    case hire_config_error(company, draft["harness"], input, errors) do
       nil ->
-        case required_keys do
+        case required_provider_keys(input) do
           [] ->
             # Simple-mode card only — keep free of runtime/adapter jargon.
             ready_hire_readiness(
@@ -1387,35 +727,61 @@ defmodule CymphoWeb.AgentLive.New do
     end
   end
 
-  defp native_config_error(company, "native", effective) do
-    effective = effective || %{}
+  # Agrenting agents are hired from the marketplace, which sets their remote agent.
+  defp hire_config_error(_company, "agrenting", _input, _errors),
+    do: "Hire Agrenting agents from the marketplace."
 
+  defp hire_config_error(company, "native", input, errors),
+    do: native_config_error(company, input.native_profile || %{}) || native_field_error(errors)
+
+  defp hire_config_error(_company, _harness, _input, _errors), do: nil
+
+  # Native's own field faults (a blank or out-of-range context window) also hold Hire.
+  defp native_field_error(errors) do
+    Enum.find_value(HarnessSetup.fields("native"), fn {field, label, _kind} ->
+      if message = errors["h." <> field], do: "#{label}: #{message}"
+    end)
+  end
+
+  defp native_config_error(company, effective) do
     case Cympho.Adapters.NativeAdapter.validate_config(effective) do
+      # A blank model or endpoint names the field to type; other refusals read as the adapter says.
       {:error, message} ->
-        message
+        cond do
+          effective["provider"] not in Provider.providers() ->
+            message
+
+          not present?(effective["model"]) ->
+            "Type a model for the Native agent."
+
+          effective["provider"] == "openai_compatible" and not present?(effective["endpoint"]) ->
+            "Type the endpoint for the Native agent."
+
+          true ->
+            message
+        end
 
       _ ->
         if effective["provider"] == "openai_compatible" and is_map(company) and
              is_binary(Map.get(company, :id)) and
-             not Cympho.Native.Provider.endpoint_allowed?(company.id, effective["endpoint"]) do
+             not Provider.endpoint_allowed?(company.id, effective["endpoint"]) do
           "Native agent sends company API keys only to known provider hosts; save this endpoint as OPENAI_BASE_URL in Settings > Secrets first."
         end
     end
   end
 
-  defp native_config_error(_company, _adapter, _effective), do: nil
-
-  defp current_hire_form_path(socket, profile) do
-    form = socket.assigns[:form]
-    role = form_field_value(form, :role)
-    name = form_field_value(form, :name)
-    parent_id = form_field_value(form, :parent_id)
-    profile_id = Map.get(profile, :id) || socket.assigns[:selected_runtime_profile_id]
+  # The deep link's profile id stays in the return path while its harness is selected.
+  defp current_hire_form_path(form, prefill, draft) do
+    profile_id =
+      case prefill do
+        {id, harness} -> if harness == draft["harness"], do: id
+        nil -> nil
+      end
 
     hire_form_path(%{
-      "role" => role,
-      "name" => name,
-      "parent_id" => parent_id,
+      "role" => form_field_value(form, :role),
+      "name" => form_field_value(form, :name),
+      "parent_id" => form_field_value(form, :parent_id),
       "runtime_profile_id" => profile_id
     })
   end
@@ -1441,6 +807,12 @@ defmodule CymphoWeb.AgentLive.New do
     }
   end
 
+  # Native reads its model key only from company Secrets; the others also see env lines.
+  defp available_keys(company, %{"harness" => "native"}, _env_text),
+    do: Provider.company_key_set(company)
+
+  defp available_keys(company, _draft, env_text), do: available_credential_keys(company, env_text)
+
   defp available_credential_keys(%{id: company_id}, env_text) when is_binary(company_id) do
     secret_keys =
       company_id
@@ -1464,106 +836,23 @@ defmodule CymphoWeb.AgentLive.New do
     |> MapSet.new()
   end
 
-  defp required_provider_keys("openai_chat", profile, runtime) do
-    openai_chat_credential_keys(%{
-      endpoint:
-        runtime_value(runtime, :openai_chat_endpoint) || profile_config(profile, "endpoint"),
-      model: runtime_value(runtime, :model) || profile_config(profile, "model"),
-      id: Map.get(profile, :id)
-    })
+  defp required_provider_keys(%{adapter: "openai_chat"} = input),
+    do: Provider.key_names("openai_compatible", input.endpoint, input.model)
+
+  defp required_provider_keys(%{adapter: "codex"}), do: ["OPENAI_API_KEY", "CODEX_API_KEY"]
+
+  defp required_provider_keys(%{adapter: "claude_code"} = input),
+    do: RuntimeOptions.process_preset_required_keys("claude_code", input.command || "claude")
+
+  defp required_provider_keys(%{adapter: "process"} = input),
+    do: RuntimeOptions.process_preset_required_keys(input.process_preset, input.command)
+
+  defp required_provider_keys(%{adapter: "native"} = input) do
+    effective = input.native_profile || %{}
+    Provider.key_names(effective["provider"], effective["endpoint"], effective["model"])
   end
 
-  defp required_provider_keys("codex", _profile, _runtime),
-    do: ["OPENAI_API_KEY", "CODEX_API_KEY"]
-
-  defp required_provider_keys("claude_code", profile, runtime) do
-    command =
-      first_present([
-        runtime_value(runtime, :command),
-        profile_config(profile, "command"),
-        "claude"
-      ])
-
-    RuntimeOptions.process_preset_required_keys("claude_code", command)
-  end
-
-  defp required_provider_keys("process", profile, runtime) do
-    preset =
-      first_present([
-        runtime_value(runtime, :process_preset),
-        profile_config(profile, "process_preset")
-      ])
-
-    command =
-      first_present([
-        runtime_value(runtime, :command),
-        profile_config(profile, "command")
-      ])
-
-    RuntimeOptions.process_preset_required_keys(preset, command)
-  end
-
-  defp required_provider_keys("agrenting", _profile, _runtime), do: ["AGRENTING_API_KEY"]
-
-  defp required_provider_keys("native", _profile, runtime) do
-    effective = runtime[:native_profile] || %{}
-
-    Cympho.Native.Provider.key_names(
-      effective["provider"],
-      effective["endpoint"],
-      effective["model"]
-    )
-  end
-
-  defp required_provider_keys(_adapter, _profile, _runtime), do: []
-
-  defp openai_chat_credential_keys(runtime_or_profile) do
-    endpoint =
-      runtime_or_profile
-      |> runtime_value(:endpoint)
-      |> to_string()
-      |> String.downcase()
-
-    model =
-      runtime_or_profile
-      |> runtime_value(:model)
-      |> to_string()
-      |> String.downcase()
-
-    id =
-      runtime_or_profile
-      |> runtime_value(:id)
-      |> to_string()
-      |> String.downcase()
-
-    cond do
-      String.contains?(endpoint, "llmotions") or String.contains?(id, "llmotions") ->
-        ["LLMOTIONS_API_KEY", "OPENAI_API_KEY", "DASHSCOPE_API_KEY", "ANTHROPIC_API_KEY"]
-
-      String.contains?(endpoint, "dashscope") or String.contains?(id, "dashscope") or
-          String.starts_with?(model, "qwen") ->
-        ["DASHSCOPE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "LLMOTIONS_API_KEY"]
-
-      true ->
-        ["OPENAI_API_KEY", "DASHSCOPE_API_KEY", "ANTHROPIC_API_KEY", "LLMOTIONS_API_KEY"]
-    end
-  end
-
-  defp profile_config(%{config: %{} = config}, key), do: Map.get(config, key)
-  defp profile_config(_profile, _key), do: nil
-
-  defp runtime_value(map, key) when is_map(map) do
-    Map.get(map, key) || Map.get(map, to_string(key))
-  end
-
-  defp runtime_value(_map, _key), do: nil
-
-  defp first_present(values) do
-    Enum.find(values, fn
-      value when value in [nil, ""] -> false
-      _value -> true
-    end)
-  end
+  defp required_provider_keys(_input), do: []
 
   defp hire_form_path(params) when is_map(params) do
     query =
@@ -1577,8 +866,6 @@ defmodule CymphoWeb.AgentLive.New do
       encoded -> "/agents/new?#{encoded}"
     end
   end
-
-  defp hire_form_path(_params), do: "/agents/new"
 
   defp issue_example_label(%{identifier: identifier, title: title})
        when is_binary(identifier) and identifier != "" do

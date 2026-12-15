@@ -8,7 +8,7 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
 
   alias Cympho.{Agents, Comments, Companies, Finances, Issues, Orchestrator, Runtime}
   alias Cympho.RuntimeProfiles
-  alias Cympho.Adapters.{Bubblewrap, CodexAdapter, ProcessAdapter}
+  alias Cympho.Adapters.{Bubblewrap, ProcessAdapter}
 
   @moduletag :capture_log
   @moduletag membership_role: "admin"
@@ -102,7 +102,7 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
     {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
     view
-    |> form("form[phx-submit='config_save']", %{
+    |> form("#agent-setup-form", %{
       "agent" => %{
         "pricing" => %{
           "input_usd_per_mtok" => "1.00",
@@ -129,45 +129,43 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
     assert context.metadata["pricing"]["input_usd_per_mtok"] == "1.00"
   end
 
-  for {switch, label} <- [preset: "a quick preset", profile_select: "the profile select"] do
-    test "#{label} does not carry the previous model's rates to the new model", %{
-      conn: conn
-    } do
-      {:ok, agent} =
-        Agents.create_agent(
-          scoped_attrs(%{
-            name: "T1 Review Qwen Agent",
-            role: :engineer,
-            status: :idle,
-            adapter: :openai_chat,
-            config: RuntimeProfiles.config("openai-chat-qwen-dashscope-flash"),
-            runtime_config: %{
-              "profile_id" => "openai-chat-qwen-dashscope-flash",
-              "pricing" => %{"qwen3.6-flash" => @qwen_rates}
-            }
-          })
-        )
+  test "a harness and model switch does not carry the previous model's rates", %{conn: conn} do
+    {:ok, agent} =
+      Agents.create_agent(
+        scoped_attrs(%{
+          name: "T1 Review Qwen Agent",
+          role: :engineer,
+          status: :idle,
+          adapter: :openai_chat,
+          config: RuntimeProfiles.config("openai-chat-qwen-dashscope-flash"),
+          runtime_config: %{
+            "profile_id" => "openai-chat-qwen-dashscope-flash",
+            "pricing" => %{"qwen3.6-flash" => @qwen_rates}
+          }
+        })
+      )
 
-      {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+    {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+    assert rate_value(render(view)) == "0.10"
 
-      # Switch to codex-mini (gpt-5.4-mini), then save the form as rendered.
-      switch_to_codex_mini(view, unquote(switch))
-      view |> form("form[phx-submit='config_save']") |> render_submit()
+    # Switch to Codex on gpt-5.4-mini, then save the form as rendered.
+    view |> element(~s(#agent-runtime-profile button[data-harness="codex"])) |> render_click()
 
-      {:ok, saved} = Agents.get_agent(agent.id)
-      assert RuntimeProfiles.from_agent(saved) == "codex-mini"
-      assert saved.runtime_config["pricing"] == %{"qwen3.6-flash" => @qwen_rates}
+    html =
+      view
+      |> form("#agent-setup-form", %{"agent" => %{"h" => %{"model" => "gpt-5.4-mini"}}})
+      |> render_change()
 
-      # gpt-5.4-mini runs settle at the codex-mini list price, not Qwen's.
-      assert %{"basis" => "agent_pricing", "model" => "gpt-5.4-mini"} =
-               pricing = pricing_snapshot(saved, CodexAdapter)
+    assert rate_value(html) == ""
+    view |> form("#agent-setup-form") |> render_submit()
 
-      assert Map.take(pricing, Map.keys(@list_rates)) == @list_rates
-    end
+    {:ok, saved} = Agents.get_agent(agent.id)
+    assert saved.adapter == :codex
+    assert saved.config["model"] == "gpt-5.4-mini"
+    assert saved.runtime_config["pricing"] == %{"qwen3.6-flash" => @qwen_rates}
   end
 
-  test "clearing a model's rates restores the profile's rates while other models keep theirs",
-       %{conn: conn} do
+  test "clearing a model's rates removes them while other models keep theirs", %{conn: conn} do
     {:ok, _policy} = block_policy(current_company_id())
 
     agent =
@@ -180,16 +178,16 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
     {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
     view
-    |> form("form[phx-submit='config_save']", %{"agent" => %{"pricing" => @blank_rates}})
+    |> form("#agent-setup-form", %{"agent" => %{"pricing" => @blank_rates}})
     |> render_submit()
 
     {:ok, saved} = Agents.get_agent(agent.id)
     assert saved.runtime_config["pricing"] == %{"qwen3.6-flash" => @qwen_rates}
+    refute Map.has_key?(saved.config, "pricing")
 
-    # The cleared model falls back to the profile's rates under the hard stop.
-    assert {:ok, context} = Runtime.preflight(issue, with_fake_codex(saved))
-    assert %{"basis" => "agent_pricing"} = pricing = context.metadata["pricing"]
-    assert Map.take(pricing, Map.keys(@list_rates)) == @list_rates
+    # Nothing prices gpt-5.4-mini any more, so the hard stop refuses it.
+    assert {:error, {:budget_unpriceable_runtime, %{reporting: :tokens}}} =
+             Runtime.preflight(issue, with_fake_codex(saved))
   end
 
   test "the Billing fieldset rejects invalid or incomplete rates without saving", %{conn: conn} do
@@ -206,7 +204,7 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
            "Billing needs both an input and an output rate."}
         ] do
       view
-      |> form("form[phx-submit='config_save']", %{"agent" => %{"pricing" => rates}})
+      |> form("#agent-setup-form", %{"agent" => %{"pricing" => rates}})
       |> render_submit()
 
       flash = :sys.get_state(view.pid).socket.assigns.flash
@@ -231,7 +229,7 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
     {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
     view
-    |> form("form[phx-submit='config_save']", %{"agent" => %{"billing_mode" => "metered"}})
+    |> form("#agent-setup-form", %{"agent" => %{"billing_mode" => "metered"}})
     |> render_submit()
 
     {:ok, saved} = Agents.get_agent(agent.id)
@@ -280,7 +278,7 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
 
     html =
       view
-      |> form("form[phx-submit='config_save']", %{"agent" => %{"pricing" => @owner_rates}})
+      |> form("#agent-setup-form", %{"agent" => %{"pricing" => @owner_rates}})
       |> render_submit()
 
     # Once billing is saved, both tabs report Ready.
@@ -328,15 +326,14 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
     %{agent: agent, issue: issue}
   end
 
-  # The Low RAM preset button, or the profile <select>, whose hook pushes
-  # select_runtime_profile instead of a form change.
-  defp switch_to_codex_mini(view, :preset),
-    do: view |> element("[data-runtime-preset='low_ram']") |> render_click()
-
-  defp switch_to_codex_mini(view, :profile_select) do
-    view
-    |> element("[data-testid='agent-configuration-panel']")
-    |> render_hook("select_runtime_profile", %{"profile_id" => "codex-mini"})
+  defp rate_value(html) do
+    html
+    |> Floki.parse_document!()
+    |> Floki.attribute(
+      ~s(#agent-billing input[name="agent[pricing][input_usd_per_mtok]"]),
+      "value"
+    )
+    |> List.first()
   end
 
   defp block_policy(company_id) do

@@ -1667,8 +1667,15 @@ defmodule Cympho.Orchestrator do
   defp ensure_fallback_profile_ids(%__MODULE__{} = session) do
     ids =
       case safe_get_agent(session.agent_id) do
-        {:ok, agent} -> Cympho.RuntimeProfiles.fallback_profile_ids(agent)
-        {:error, _} -> []
+        {:ok, agent} ->
+          # A typed backup replaces any legacy explicit list.
+          case Cympho.RuntimeProfiles.backup_profile(agent) do
+            nil -> Cympho.RuntimeProfiles.fallback_profile_ids(agent)
+            profile -> [profile]
+          end
+
+        {:error, _} ->
+          []
       end
 
     %{session | fallback_profile_ids: ids}
@@ -1677,10 +1684,10 @@ defmodule Cympho.Orchestrator do
   defp start_next_provider_fallback(%__MODULE__{fallback_profile_ids: []}, _reason), do: :none
 
   defp start_next_provider_fallback(
-         %__MODULE__{fallback_profile_ids: [profile_id | rest]} = session,
+         %__MODULE__{fallback_profile_ids: [entry | rest]} = session,
          reason
        ) do
-    case Cympho.RuntimeProfiles.get(profile_id) do
+    case resolve_fallback(entry) do
       nil ->
         %{session | fallback_profile_ids: rest}
         |> start_next_provider_fallback(reason)
@@ -1689,7 +1696,7 @@ defmodule Cympho.Orchestrator do
         attempt_base =
           session
           |> Map.put(:fallback_profile_ids, rest)
-          |> Map.put(:fallback_errors, session.fallback_errors ++ [{profile_id, reason}])
+          |> Map.put(:fallback_errors, session.fallback_errors ++ [{profile.id, reason}])
           |> Map.put(:no_work_retry_count, 0)
           |> Map.put(:session_id, nil)
           |> Map.put(:tool_traces, %{})
@@ -1710,7 +1717,7 @@ defmodule Cympho.Orchestrator do
                     create_agent_comment(
                       session.issue,
                       session.agent_id,
-                      "#{provider_fallback_label(reason)} on #{runtime_label(session)}; retrying with runtime profile #{profile.name} (`#{profile.id}`)."
+                      "#{provider_fallback_label(reason)} on #{runtime_label(session)}; #{fallback_retry_text(profile)}"
                     )
 
                     {:ok, fallback_session}
@@ -1734,6 +1741,15 @@ defmodule Cympho.Orchestrator do
         end
     end
   end
+
+  defp resolve_fallback(%{} = profile), do: profile
+  defp resolve_fallback(profile_id), do: Cympho.RuntimeProfiles.get(profile_id)
+
+  defp fallback_retry_text(%{id: "backup", name: name}),
+    do: "retrying with the backup runtime (#{name})."
+
+  defp fallback_retry_text(profile),
+    do: "retrying with runtime profile #{profile.name} (`#{profile.id}`)."
 
   defp provider_limit_failure?({:provider_failure, category, _detail})
        when category in [:quota_exceeded, :rate_limited],
@@ -1772,10 +1788,10 @@ defmodule Cympho.Orchestrator do
       if keep_queue? do
         "Provider circuit breaker paused this agent after #{provider_limit_label(reason)}. " <>
           "The hands-off run resumes this agent automatically; check credentials, quota or " <>
-          "fallback profiles if it keeps happening."
+          "a backup runtime if it keeps happening."
       else
         "Provider circuit breaker paused this agent after #{provider_limit_label(reason)}. " <>
-          "Fix credentials, quota, or fallback profiles, then resume the agent."
+          "Fix credentials, quota, or a backup runtime, then resume the agent."
       end
 
     comment_body =
@@ -2049,7 +2065,7 @@ defmodule Cympho.Orchestrator do
   defp prepare_retry_runtime(%__MODULE__{} = attempt_session, %__MODULE__{} = previous_session) do
     case previous_runtime_profile_id(previous_session) do
       profile_id when is_binary(profile_id) and profile_id != "" ->
-        case Cympho.RuntimeProfiles.get(profile_id) do
+        case retry_profile(attempt_session, profile_id) do
           nil -> prepare_runtime(attempt_session)
           profile -> prepare_runtime(attempt_session, profile)
         end
@@ -2058,6 +2074,15 @@ defmodule Cympho.Orchestrator do
         prepare_runtime(attempt_session)
     end
   end
+
+  defp retry_profile(%__MODULE__{} = session, "backup") do
+    case safe_get_agent(session.agent_id) do
+      {:ok, agent} -> Cympho.RuntimeProfiles.backup_profile(agent)
+      {:error, _} -> nil
+    end
+  end
+
+  defp retry_profile(_session, profile_id), do: Cympho.RuntimeProfiles.get(profile_id)
 
   defp previous_runtime_profile_id(%__MODULE__{
          runtime_context: %Cympho.RuntimeContext{metadata: metadata}

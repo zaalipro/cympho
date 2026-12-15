@@ -27,7 +27,7 @@ defmodule Cympho.Adapters.ModelCompatibility do
 
       adapter == "codex" and anthropic_model?(model) ->
         {:error,
-         "Codex cannot run Claude-family model `#{model}`. Choose a Codex/OpenAI model or switch this runtime profile to Claude Code or OpenClaw."}
+         "Codex cannot run Claude-family model `#{model}`. Choose a Codex/OpenAI model or switch this agent to Claude Code or OpenClaw."}
 
       adapter == "claude_code" and default_claude_command?(command) and openai_model?(model) ->
         {:error,

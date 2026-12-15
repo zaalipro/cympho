@@ -1030,7 +1030,7 @@ defmodule CymphoWeb.OperationsLiveTest do
 
       assert html =~ "1 review setup"
       assert html =~ "Repo-capable runtime"
-      assert html =~ "Open runtime profile"
+      assert html =~ "Open How it runs"
 
       assert html =~
                ~s(id="delegated-work-fix-setup-#{child_issue.id}")

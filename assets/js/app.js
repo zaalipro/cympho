@@ -1061,235 +1061,6 @@ const ColorSwatchPicker = {
   }
 };
 
-// Adapter-specific config fields should follow the actual selected adapter,
-// even before LiveView has re-rendered the form.
-const AdapterConfigFields = {
-  mounted() {
-    this.sync = this.sync.bind(this);
-    this.rememberAdapter = this.rememberAdapter.bind(this);
-    this.rememberPanelField = this.rememberPanelField.bind(this);
-    this.adapterSelect = null;
-    this.profileSelect = null;
-    this.pendingAdapter = null;
-    this.pendingPanelFields = new Map();
-    this.rememberProfile = this.rememberProfile.bind(this);
-    this.clearPendingRuntimePreset = this.clearPendingRuntimePreset.bind(this);
-    this.el.addEventListener('change', this.rememberPanelField);
-    this.el.addEventListener('input', this.rememberPanelField);
-    this.el.addEventListener('click', this.clearPendingRuntimePreset);
-    this._bindSelect();
-    this._bindProfileSelect();
-    this.sync();
-  },
-  updated() {
-    this._bindSelect();
-    this._bindProfileSelect();
-    this._restorePendingAdapter();
-    this._restorePendingPanelFields();
-    this.sync();
-  },
-  destroyed() {
-    this._unbindSelect();
-    this._unbindProfileSelect();
-    this.el.removeEventListener('change', this.rememberPanelField);
-    this.el.removeEventListener('input', this.rememberPanelField);
-    this.el.removeEventListener('click', this.clearPendingRuntimePreset);
-  },
-  _bindSelect() {
-    const nextSelect = this.el.querySelector('select[name="agent[adapter]"]');
-    if (nextSelect === this.adapterSelect) return;
-
-    this._unbindSelect();
-    this.adapterSelect = nextSelect;
-
-    if (this.adapterSelect) {
-      this.adapterSelect.addEventListener('change', this.rememberAdapter);
-      this.adapterSelect.addEventListener('input', this.rememberAdapter);
-    }
-  },
-  _unbindSelect() {
-    if (!this.adapterSelect || !this.rememberAdapter) return;
-
-    this.adapterSelect.removeEventListener('change', this.rememberAdapter);
-    this.adapterSelect.removeEventListener('input', this.rememberAdapter);
-  },
-  _bindProfileSelect() {
-    const nextSelect = this.el.querySelector('select[name="agent[runtime_profile_id]"]');
-    if (nextSelect === this.profileSelect) return;
-
-    this._unbindProfileSelect();
-    this.profileSelect = nextSelect;
-
-    if (this.profileSelect) {
-      this.profileSelect.addEventListener('change', this.rememberProfile);
-      this.profileSelect.addEventListener('input', this.rememberProfile);
-    }
-  },
-  _unbindProfileSelect() {
-    if (!this.profileSelect || !this.rememberProfile) return;
-
-    this.profileSelect.removeEventListener('change', this.rememberProfile);
-    this.profileSelect.removeEventListener('input', this.rememberProfile);
-  },
-  _restorePendingAdapter() {
-    if (!this.adapterSelect || !this.pendingAdapter) return;
-
-    const hasOption = Array.from(this.adapterSelect.options).some(
-      (option) => option.value === this.pendingAdapter
-    );
-
-    if (hasOption && this.adapterSelect.value !== this.pendingAdapter) {
-      this.adapterSelect.value = this.pendingAdapter;
-    }
-  },
-  rememberAdapter() {
-    this.pendingAdapter = this.adapterSelect?.value || null;
-    this.sync();
-  },
-  rememberProfile(event) {
-    event?.stopPropagation?.();
-    this.pendingPanelFields.delete('native:agent[native][endpoint]');
-    this.pendingPanelFields.delete('native:agent[native][model]');
-
-    const option = this.profileSelect?.selectedOptions?.[0];
-    const adapter = option?.dataset?.adapter;
-    // A named profile sets its adapter's fields; stale Custom edits must not be restored over them.
-    if (adapter && adapter !== 'native') {
-      Array.from(this.pendingPanelFields.keys())
-        .filter((key) => key.startsWith(`${adapter}:`))
-        .forEach((key) => this.pendingPanelFields.delete(key));
-    }
-
-    this.pendingPanelFields.delete('native:agent[native][summarize_at]');
-
-    // A select fires both input and change; push the selection once.
-    if (this.profileSelect && event?.type !== 'input') {
-      this.pushEvent('select_runtime_profile', {
-        profile_id: this.profileSelect.value || 'custom'
-      });
-    }
-
-    if (!adapter) {
-      this.sync();
-      return;
-    }
-
-    this.pendingAdapter = adapter;
-
-    if (this.adapterSelect && this.adapterSelect.value !== adapter) {
-      this.adapterSelect.value = adapter;
-    }
-
-    this.sync();
-  },
-  clearPendingRuntimePreset(event) {
-    if (!event.target?.closest?.('[data-runtime-preset]')) return;
-
-    this.pendingAdapter = null;
-    this.pendingPanelFields.clear();
-  },
-  rememberPanelField(event) {
-    const target = event.target;
-    if (!target || !target.name) return;
-    if (target.type === 'hidden') return;
-
-    const panel = target.closest('[data-adapter-panel]');
-    if (!panel || panel.hidden || panel.classList.contains('hidden')) return;
-
-    const adapter = panel.dataset.adapterPanel;
-    if (!adapter) return;
-    if (adapter === 'native' && target.name === 'agent[native][preset]') {
-      ['thinking', 'summarize_at', 'helpers', 'max_steps'].forEach((field) =>
-        this.pendingPanelFields.delete(`native:agent[native][${field}]`)
-      );
-    }
-
-    if (target.type === 'checkbox') {
-      this.pendingPanelFields.set(`${adapter}:${target.name}:${target.value}`, target.checked);
-    } else {
-      this.pendingPanelFields.set(`${adapter}:${target.name}`, target.value);
-    }
-    this.sync();
-  },
-  _restorePendingPanelFields() {
-    const adapter = this.pendingAdapter || this.adapterSelect?.value || 'claude_code';
-    const panel = this.el.querySelector(`[data-adapter-panel="${adapter}"]`);
-    if (!panel) return;
-
-    panel.querySelectorAll('input[name], select[name], textarea[name]').forEach((control) => {
-      if (control.type === 'hidden') return;
-
-      if (control.type === 'checkbox') {
-        const checkKey = `${adapter}:${control.name}:${control.value}`;
-        if (this.pendingPanelFields.has(checkKey)) control.checked = this.pendingPanelFields.get(checkKey);
-        return;
-      }
-
-      const key = `${adapter}:${control.name}`;
-      if (!this.pendingPanelFields.has(key)) return;
-
-      const value = this.pendingPanelFields.get(key);
-      if (control.type === 'radio') {
-        control.checked = control.value === value;
-        return;
-      }
-
-      if (control.tagName === 'SELECT') {
-        const hasOption = Array.from(control.options).some((option) => option.value === value);
-        if (hasOption) control.value = value;
-        return;
-      }
-
-      control.value = value;
-    });
-  },
-  _syncProviderModelSelect(panel) {
-    const providerSelect = panel.querySelector('select[name="agent[provider]"]');
-    const modelSelect = panel.querySelector('select[name="agent[model]"]');
-    if (!providerSelect || !modelSelect) return;
-
-    const provider = providerSelect.value || '';
-    const options = Array.from(modelSelect.options);
-    const scopedOptions = options.filter((option) => option.dataset.provider !== undefined);
-    if (scopedOptions.length === 0) return;
-
-    let firstVisible = null;
-    let currentStillVisible = false;
-
-    scopedOptions.forEach((option) => {
-      const visible = option.dataset.provider === provider;
-      option.hidden = !visible;
-      option.disabled = !visible;
-
-      if (visible) {
-        firstVisible = firstVisible || option;
-        if (option.value === modelSelect.value) currentStillVisible = true;
-      }
-    });
-
-    if (!currentStillVisible && firstVisible) {
-      modelSelect.value = firstVisible.value;
-      this.pendingPanelFields.set(
-        `${panel.dataset.adapterPanel}:${modelSelect.name}`,
-        firstVisible.value
-      );
-    }
-  },
-  sync() {
-    const adapter = this.pendingAdapter || this.adapterSelect?.value || 'claude_code';
-
-    this.el.querySelectorAll('[data-adapter-panel]').forEach((panel) => {
-      const visible = panel.dataset.adapterPanel === adapter;
-      panel.hidden = !visible;
-      panel.classList.toggle('hidden', !visible);
-      if (visible) this._syncProviderModelSelect(panel);
-      panel.querySelectorAll('input, select, textarea, button').forEach((control) => {
-        control.disabled = !visible || control.hasAttribute('data-keep-disabled');
-      });
-    });
-  }
-};
-
 // "New task" (rail, phone top bar, deep-page tools) — open the quick-create modal.
 document.addEventListener('click', (e) => {
   const trig = e.target.closest('[data-quick-create-trigger]');
@@ -1309,6 +1080,30 @@ function focusOwnAnswer(e) {
 }
 document.addEventListener('change', focusOwnAnswer);
 document.addEventListener('click', focusOwnAnswer);
+
+// Agent Setup and Hire (CymphoWeb.SetupControls): a stepper's −/+ buttons
+// ([data-su-step]) step the number input inside the same .su-stp within its
+// min/max/step, and a context-window mark ([data-su-set]) writes its value into
+// the input whose id is data-su-for. The bubbling input event
+// lets the form's phx-change see the new value.
+function setupControlClick(e) {
+  const btn = e.target.closest?.('[data-su-step], [data-su-set]');
+  if (!btn) return;
+  let input;
+  if (btn.hasAttribute('data-su-step')) {
+    input = btn.closest('.su-stp')?.querySelector('input');
+    if (!input || input.disabled) return;
+    if (btn.dataset.suStep === '-1') input.stepDown(); else input.stepUp();
+  } else {
+    const ref = btn.dataset.suFor;
+    input = ref && document.getElementById(ref);
+    if (!input || input.disabled) return;
+    input.value = btn.dataset.suSet;
+  }
+  e.preventDefault();
+  input.dispatchEvent(new Event('input', {bubbles: true}));
+}
+document.addEventListener('click', setupControlClick);
 
 // The dashboard prompt bar has a standalone command-palette button outside
 // the user-menu hook, so it needs the same delegated behavior here.
@@ -2593,6 +2388,22 @@ const MonitorInterval = {
   }
 };
 
+// A token list's text input (CymphoWeb.SetupControls.tokens): Enter adds the
+// typed text as a token on the server instead of submitting the form.
+// Cmd/Ctrl+Enter is left to the page's save shortcut.
+const SetupTokenInput = {
+  mounted() {
+    this.el.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || e.isComposing || e.metaKey || e.ctrlKey) return;
+      e.preventDefault();
+      const value = this.el.value.trim();
+      if (!value) return;
+      this.pushEvent('tok_add', {field: this.el.dataset.field, value});
+      this.el.value = '';
+    });
+  }
+};
+
 // Boot
 const csrfToken = document.querySelector("meta[name='csrf-token']")?.getAttribute("content");
 const liveSocket = new LiveSocket("/live", Socket, {
@@ -2605,14 +2416,14 @@ const liveSocket = new LiveSocket("/live", Socket, {
     Combobox,
     TeamRailToggle,
     ColorSwatchPicker,
-    AdapterConfigFields,
     DatePicker,
     IssueGateCleanup,
     InfiniteScroll,
     CopyToClipboard,
     CompanyImportTransfer,
     ServerOpen,
-    MonitorInterval
+    MonitorInterval,
+    SetupTokenInput
   }
 });
 

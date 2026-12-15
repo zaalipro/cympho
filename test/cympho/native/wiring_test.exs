@@ -119,7 +119,7 @@ defmodule Cympho.Native.WiringTest do
 
     assert NativeAdapter.validate_config(%{"provider" => "openai_compatible", "model" => "m"}) ==
              {:error,
-              "Native agent requires a model and provider endpoint in its runtime profile."}
+              "Native agent needs a model, and an endpoint for OpenAI-compatible, in How it runs."}
 
     assert NativeAdapter.validate_config(%{
              "provider" => "openai_compatible",
@@ -233,12 +233,6 @@ defmodule Cympho.Native.WiringTest do
     assert default.slot_label == "3 in-process slots"
     refute to_string(default.hint) =~ "remote"
 
-    assert RuntimeProfiles.native?("native-claude-opus")
-    assert RuntimeProfiles.coerce_for_adapter("claude-cz", "native") == "native-claude-sonnet"
-
-    assert RuntimeProfiles.coerce_for_adapter("native-claude-opus", "codex") ==
-             RuntimeProfiles.custom_id()
-
     assert RuntimeProfiles.get("native-claude-haiku").config["pricing"]["claude-haiku-5-5"][
              "cached_input_usd_per_mtok"
            ] == "0.05"
@@ -335,7 +329,7 @@ defmodule Cympho.Native.WiringTest do
              {:provider_failure, :rate_limited,
               "The Native agent stopped after repeated provider failures. Last error: HTTP 429."}
            ) ==
-             "Provider rate limited: The provider rejected the run because a rate limit was exceeded. Wait for the provider limit window to reset or switch this agent to another runtime profile."
+             "Provider rate limited: The provider rejected the run because a rate limit was exceeded. Wait for the provider limit window to reset or change this agent's setup in How it runs."
 
     assert Error.comment({:http_error, 401, "The provider rejected the Native agent's API key."}) ==
              "Provider authentication failed: The provider rejected the configured credential. Verify the API key, base URL, model, and provider account access."

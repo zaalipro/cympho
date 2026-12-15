@@ -184,47 +184,6 @@ defmodule Cympho.Native.Options do
     |> Map.put(:preset, options.preset)
   end
 
-  @spec effective_profile(map(), map() | nil, map() | nil, boolean()) :: %{
-          optional(String.t()) => term()
-        }
-  def effective_profile(profile_config, saved_config, native_params, profile_changed?) do
-    if profile_config["provider"] == "openai_compatible" do
-      Enum.reduce(["endpoint", "model"], profile_config, fn key, acc ->
-        typed = trimmed(native_params && native_params[key])
-        saved = if profile_changed?, do: nil, else: trimmed(saved_config && saved_config[key])
-
-        case typed || saved do
-          nil -> Map.delete(acc, key)
-          value -> Map.put(acc, key, value)
-        end
-      end)
-    else
-      profile_config
-    end
-  end
-
-  defp trimmed(value) when is_binary(value) do
-    case String.trim(value) do
-      "" -> nil
-      trimmed -> trimmed
-    end
-  end
-
-  defp trimmed(_value), do: nil
-
-  @spec put_config(map(), String.t(), t(), map()) :: map()
-  def put_config(config, "native", options, effective_profile) do
-    config = Map.put(config, "native", to_config(options))
-
-    if effective_profile["provider"] == "openai_compatible" do
-      Map.merge(config, Map.take(effective_profile, ["endpoint", "model"]))
-    else
-      config
-    end
-  end
-
-  def put_config(config, _adapter, _options, _effective_profile), do: config
-
   @spec summarize_max(map()) :: pos_integer()
   def summarize_max(config) do
     max = min(1_000_000, config["context_window"] || 1_000_000)

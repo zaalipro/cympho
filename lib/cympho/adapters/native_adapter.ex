@@ -11,7 +11,7 @@ defmodule Cympho.Adapters.NativeAdapter do
   alias Cympho.Adapters.LocalSandbox
   alias Cympho.Native.{Defaults, Loop, Options, Provider}
 
-  @model_message "Native agent requires a model and provider endpoint in its runtime profile."
+  @model_message "Native agent needs a model, and an endpoint for OpenAI-compatible, in How it runs."
   @https_message "Native agent requires an HTTPS endpoint."
   @bubblewrap_message "Native agent needs bubblewrap when Commands are enabled. Install bubblewrap or disable Commands."
 

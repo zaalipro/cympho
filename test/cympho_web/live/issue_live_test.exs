@@ -1680,7 +1680,9 @@ defmodule CymphoWeb.IssueLiveTest do
       assert html =~ "CEO"
       assert html =~ "Review mode"
       assert html =~ "Claude Code · 2 local CLI slots"
-      assert html =~ "Claude-compatible via cz"
+      assert html =~ ~r/>\s*Runs on\s*<\/dt>/
+      refute html =~ ~r/>\s*Profile\s*<\/dt>/
+      assert html =~ "Claude Code · cheap-ceo-model"
       assert html =~ "cz"
       assert html =~ "cheap-ceo-model"
       assert html =~ "ANTHROPIC_API_KEY"

@@ -125,6 +125,21 @@ defmodule Cympho.RuntimePreflightTest do
     end
   end
 
+  test "a missing Claude Code command links to How it runs" do
+    agent = %{
+      id: Ecto.UUID.generate(),
+      adapter: :claude_code,
+      config: %{"command" => "/nonexistent/cympho-no-such-claude"},
+      runtime_config: %{"env" => %{"ANTHROPIC_API_KEY" => "test-key"}}
+    }
+
+    preflight = RuntimePreflight.for_agent(agent, autonomy_enabled?: false)
+    item = Enum.find(preflight.items, &(&1.label == "Runtime command"))
+
+    assert item.target_label == "Open How it runs"
+    assert item.target_path == "/agents/#{agent.id}?tab=configuration#agent-runtime-profile"
+  end
+
   test "treats a found Claude wrapper command as review-mode ready without exposing secrets" do
     agent = %{
       adapter: :claude_code,
@@ -705,7 +720,7 @@ defmodule Cympho.RuntimePreflightTest do
     assert preflight.first_action.target_path ==
              "/agents/#{agent.id}?tab=configuration#agent-runtime-profile"
 
-    assert preflight.first_action.target_label == "Open runtime profile"
+    assert preflight.first_action.target_label == "Open How it runs"
 
     assert Enum.any?(
              preflight.items,
@@ -1317,5 +1332,37 @@ defmodule Cympho.RuntimePreflightTest do
     Definition of done:
     - Ready for review after evidence and verification are attached.
     """
+  end
+
+  test "Native provider and model links point at the Native model field" do
+    agent = %{id: Ecto.UUID.generate(), company_id: nil, config: %{"provider" => "bogus"}}
+    items = RuntimePreflight.native_readiness_items(%{agent: agent})
+    path = "/agents/#{agent.id}?tab=configuration#agent-native-model"
+
+    assert %{target_path: ^path} = Enum.find(items, &(&1.label == "Provider"))
+
+    assert %{target_path: ^path, target_label: "Choose model"} =
+             Enum.find(items, &(&1.label == "Native model"))
+  end
+
+  test "readiness shows display names, not raw ids" do
+    agent = %{
+      id: Ecto.UUID.generate(),
+      company_id: nil,
+      config: %{"provider" => "openai_compatible"}
+    }
+
+    items = RuntimePreflight.native_readiness_items(%{agent: agent})
+    assert %{detail: "OpenAI-compatible"} = Enum.find(items, &(&1.label == "Provider"))
+
+    for {adapter, preset, title} <- [
+          {:process, "antigravity", "Antigravity"},
+          {:process, nil, "Custom command"},
+          {:cursor, nil, "Grok Build"}
+        ] do
+      agent = %{adapter: adapter, config: %{"process_preset" => preset}}
+      items = RuntimePreflight.for_agent(agent, autonomy_enabled?: false).items
+      assert %{detail: ^title} = Enum.find(items, &(&1.label == "Selected adapter"))
+    end
   end
 end

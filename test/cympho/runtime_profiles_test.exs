@@ -17,7 +17,6 @@ defmodule Cympho.RuntimeProfilesTest do
       assert profile.adapter == "codex"
       assert profile.config["provider"] == "openai-codex"
       assert profile.config["model"] == "gpt-5.5"
-      assert RuntimeProfiles.summary_value(profile) == "Model gpt-5.5"
     end
 
     test "exposes non-secret DashScope Qwen defaults" do
@@ -32,7 +31,6 @@ defmodule Cympho.RuntimeProfilesTest do
       assert profile.description =~ "Add DASHSCOPE_API_KEY"
       assert profile.description =~ "accepted aliases"
       refute Map.has_key?(profile.config, "api_key")
-      assert RuntimeProfiles.summary_value(profile) == "Model qwen3.7-plus"
     end
 
     test "exposes non-secret low-cost DashScope Qwen flash defaults" do
@@ -48,7 +46,6 @@ defmodule Cympho.RuntimeProfilesTest do
       assert profile.description =~ "cheap CEO smoke tests"
       assert profile.description =~ "Add DASHSCOPE_API_KEY"
       refute Map.has_key?(profile.config, "api_key")
-      assert RuntimeProfiles.summary_value(profile) == "Model qwen3.6-flash"
     end
 
     test "exposes non-secret DashScope international Qwen defaults" do
@@ -61,7 +58,6 @@ defmodule Cympho.RuntimeProfilesTest do
                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
 
       refute Map.has_key?(profile.config, "api_key")
-      assert RuntimeProfiles.summary_value(profile) == "Model qwen3.7-plus"
     end
 
     test "exposes non-secret LLMotions defaults" do
@@ -73,7 +69,6 @@ defmodule Cympho.RuntimeProfilesTest do
       assert profile.config["endpoint"] == "https://cli.llmotions.com/v1"
       assert profile.description =~ "LLMOTIONS_API_KEY"
       refute Map.has_key?(profile.config, "api_key")
-      assert RuntimeProfiles.summary_value(profile) == "Model gemma-4-31b"
 
       assert RuntimeProfiles.get!("openai-chat-llmotions-gemini-flash-low").config["model"] ==
                "gemini-3.5-flash-low"
@@ -91,7 +86,7 @@ defmodule Cympho.RuntimeProfilesTest do
       assert RuntimeProfiles.from_agent(agent) == "claude-cm"
     end
 
-    test "resolves explicit fallback profile chains before catalog defaults" do
+    test "resolves an explicit fallback list, dropping unknown and custom ids" do
       agent = %{
         runtime_config: %{
           "profile_id" => "codex-gpt-5.5",
@@ -103,23 +98,20 @@ defmodule Cympho.RuntimeProfilesTest do
       assert RuntimeProfiles.fallback_profile_ids(agent) == ["openai-chat-qwen-dashscope-flash"]
     end
 
-    test "provides bounded catalog fallback chains" do
-      assert RuntimeProfiles.fallback_profile_ids("codex-gpt-5.5") == [
-               "codex-mini",
-               "process-codex"
-             ]
+    test "honours a list under config.fallback_profiles when earlier keys are missing" do
+      agent = %{
+        runtime_config: %{"profile_id" => "codex-gpt-5.5"},
+        config: %{"fallback_profiles" => ["openai-chat-qwen-dashscope-flash"]}
+      }
 
-      assert RuntimeProfiles.fallback_profile_ids("openai-chat-llmotions-gemma") == [
-               "openai-chat-llmotions-gemini-flash-low",
-               "openai-chat-qwen-dashscope-flash"
-             ]
-
-      assert RuntimeProfiles.fallback_profile_ids("custom") == []
+      assert RuntimeProfiles.fallback_profile_ids(agent) == ["openai-chat-qwen-dashscope-flash"]
     end
 
-    test "profile adapter overrides stale adapter form values" do
-      assert RuntimeProfiles.adapter_for("openclaw-zai", "claude_code") == "openclaw"
-      assert RuntimeProfiles.adapter_for("custom", "codex") == "codex"
+    test "has no default fallback chain for any profile" do
+      for %{id: id} <- RuntimeProfiles.all() do
+        agent = %{runtime_config: %{"profile_id" => id}, config: %{"runtime_profile_id" => id}}
+        assert RuntimeProfiles.fallback_profile_ids(agent) == []
+      end
     end
 
     test "process runtime options expose researched CLI presets" do
@@ -151,43 +143,7 @@ defmodule Cympho.RuntimeProfilesTest do
              ]
     end
 
-    test "quick presets map to profiles and safe concurrency" do
-      assert %{profile_id: "codex-mini", max_concurrent_jobs: 1} =
-               RuntimeProfiles.quick_preset("low_ram")
-
-      assert %{profile_id: "openai-chat-qwen-dashscope-flash", max_concurrent_jobs: 1} =
-               RuntimeProfiles.quick_preset("qwen_dashscope_flash")
-
-      assert RuntimeProfiles.max_concurrent_jobs_for_profile("openai-chat-qwen-dashscope-flash") ==
-               1
-
-      assert %{profile_id: "openai-chat-qwen-dashscope", max_concurrent_jobs: 1} =
-               RuntimeProfiles.quick_preset("qwen_dashscope")
-
-      assert RuntimeProfiles.max_concurrent_jobs_for_profile("openai-chat-qwen-dashscope") == 1
-
-      assert %{profile_id: "openai-chat-qwen-dashscope-intl", max_concurrent_jobs: 1} =
-               RuntimeProfiles.quick_preset("qwen_dashscope_intl")
-
-      assert RuntimeProfiles.max_concurrent_jobs_for_profile("openai-chat-qwen-dashscope-intl") ==
-               1
-
-      assert %{profile_id: "openai-chat-llmotions-gemma", max_concurrent_jobs: 1} =
-               RuntimeProfiles.quick_preset("llmotions_gemma")
-
-      assert RuntimeProfiles.max_concurrent_jobs_for_profile("openai-chat-llmotions-gemma") == 1
-
-      assert %{profile_id: "openai-chat-llmotions-gemini-flash-low", max_concurrent_jobs: 1} =
-               RuntimeProfiles.quick_preset("llmotions_gemini_flash_low")
-
-      assert %{
-               profile_id: "openai-chat-llmotions-gemini-flash",
-               max_concurrent_jobs: 1
-             } = RuntimeProfiles.quick_preset("llmotions_gemini_flash")
-
-      assert %{profile_id: "process-codex", max_concurrent_jobs: 1} =
-               RuntimeProfiles.quick_preset("provider_test")
-
+    test "process-codex profile keeps its Codex template" do
       assert RuntimeProfiles.get!("process-codex").config["model"] == "gpt-5.4-mini"
 
       assert RuntimeProfiles.get!("process-codex").config["args"] ==
@@ -202,9 +158,121 @@ defmodule Cympho.RuntimeProfilesTest do
                ]
 
       assert RuntimeProfiles.get!("process-codex").config["timeout_sec"] == 1200
-
-      assert is_nil(RuntimeProfiles.quick_preset("missing"))
-      assert RuntimeProfiles.max_concurrent_jobs_for_profile("custom", 3) == 3
     end
   end
+
+  describe "backup_profile/1" do
+    @routing_keys ~w(model endpoint base_url command provider process_preset args cwd
+      context_window model_arg_template prompt_arg_template prompt_stdin model_env_key url
+      method headers agent_runtime harness_id mode force headless)
+
+    test "is nil without a backup, with a blank or unknown adapter, or without runtime_config" do
+      assert RuntimeProfiles.backup_profile(%{config: %{}, runtime_config: %{}}) == nil
+      assert RuntimeProfiles.backup_profile(%{config: %{}, runtime_config: nil}) == nil
+      assert RuntimeProfiles.backup_profile(backup_agent(nil)) == nil
+      assert RuntimeProfiles.backup_profile(backup_agent(%{"adapter" => ""})) == nil
+      assert RuntimeProfiles.backup_profile(backup_agent(%{"adapter" => "process"})) == nil
+    end
+
+    test "routes Codex to base_url and resets every other routing key" do
+      profile =
+        RuntimeProfiles.backup_profile(
+          backup_agent(%{
+            "adapter" => "codex",
+            "model" => "gpt-5.4-mini",
+            "endpoint" => "https://gateway.example.com/v1",
+            "command" => "ignored",
+            "provider" => "ignored"
+          })
+        )
+
+      assert %{id: "backup", name: "Codex · gpt-5.4-mini", adapter: "codex"} = profile
+      assert profile.runtime_config == %{"env" => %{}}
+      assert Enum.sort(Map.keys(profile.config)) == Enum.sort(@routing_keys)
+
+      assert Map.reject(profile.config, fn {_key, value} -> is_nil(value) end) == %{
+               "model" => "gpt-5.4-mini",
+               "base_url" => "https://gateway.example.com/v1"
+             }
+    end
+
+    test "puts Claude Code's model and base URL in env, never in config" do
+      profile =
+        RuntimeProfiles.backup_profile(
+          backup_agent(%{
+            "adapter" => "claude_code",
+            "model" => "claude-haiku-4-5",
+            "endpoint" => "https://claude-gateway.example.com",
+            "command" => "cz"
+          })
+        )
+
+      assert profile.name == "Claude Code · claude-haiku-4-5"
+      assert profile.adapter == "claude_code"
+      assert profile.config["command"] == "cz"
+      assert profile.config["model"] == nil
+      assert profile.config["base_url"] == nil
+
+      assert profile.runtime_config == %{
+               "env" => %{
+                 "ANTHROPIC_MODEL" => "claude-haiku-4-5",
+                 "ANTHROPIC_BASE_URL" => "https://claude-gateway.example.com"
+               }
+             }
+    end
+
+    test "omits blank Claude Code values instead of sending empty env" do
+      profile =
+        RuntimeProfiles.backup_profile(
+          backup_agent(%{"adapter" => "claude_code", "model" => " ", "endpoint" => ""})
+        )
+
+      assert profile.name == "Claude Code"
+      assert profile.runtime_config == %{"env" => %{}}
+      assert profile.config["command"] == nil
+    end
+
+    test "carries the Native provider, endpoint and model" do
+      profile =
+        RuntimeProfiles.backup_profile(
+          backup_agent(%{
+            "adapter" => "native",
+            "provider" => "openai_compatible",
+            "endpoint" => "https://llm.example.com/v1",
+            "model" => "qwen3.7-plus"
+          })
+        )
+
+      assert profile.name == "Native agent · qwen3.7-plus"
+
+      assert Map.reject(profile.config, fn {_key, value} -> is_nil(value) end) == %{
+               "provider" => "openai_compatible",
+               "endpoint" => "https://llm.example.com/v1",
+               "model" => "qwen3.7-plus"
+             }
+
+      assert Map.has_key?(profile.config, "context_window")
+    end
+
+    test "routes OpenAI Chat by endpoint and model" do
+      profile =
+        RuntimeProfiles.backup_profile(
+          backup_agent(%{
+            "adapter" => "openai_chat",
+            "endpoint" => "https://chat.example.com/v1",
+            "model" => "qwen3.6-flash"
+          })
+        )
+
+      assert profile.name == "OpenAI Chat · qwen3.6-flash"
+
+      assert Map.reject(profile.config, fn {_key, value} -> is_nil(value) end) == %{
+               "endpoint" => "https://chat.example.com/v1",
+               "model" => "qwen3.6-flash"
+             }
+    end
+  end
+
+  defp backup_agent(backup),
+    do: %{config: %{}, runtime_config: %{"profile_id" => "codex-gpt-5.5", "backup" => backup}}
 end

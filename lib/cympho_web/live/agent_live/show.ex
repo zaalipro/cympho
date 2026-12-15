@@ -3,12 +3,13 @@ defmodule CymphoWeb.AgentLive.Show do
 
   alias Cympho.Agents
   alias Cympho.Agents.Agent
+  alias Cympho.Agents.HarnessSetup
   alias Cympho.Agents.InstructionFiles
   alias Cympho.Agents.RuntimeEnv
+  alias Cympho.Adapters.CodexAdapter
   alias Cympho.Adapters.Error, as: AdapterError
   alias Cympho.Adapters.LocalSandbox
   alias Cympho.Adapters.Registry, as: AdapterRegistry
-  alias Cympho.Adapters.RuntimeOptions
   alias Cympho.AgentInstructionStudio
   alias Cympho.AgentInstructionTuner
   alias Cympho.AgentHeartbeat
@@ -17,10 +18,9 @@ defmodule CymphoWeb.AgentLive.Show do
   alias Cympho.HeartbeatEngine
   alias Cympho.Issues
   alias Cympho.IssueThreadInteractions
-  alias Cympho.Native.Options
+  alias Cympho.Native.{Defaults, Options}
   alias Cympho.Orchestrator.Dispatcher
   alias Cympho.OwnerAttention
-  alias Cympho.RuntimeCapacity
   alias Cympho.RuntimePreflight
   alias Cympho.RuntimeProfiles
   alias Cympho.Secrets
@@ -34,7 +34,21 @@ defmodule CymphoWeb.AgentLive.Show do
   alias CymphoWeb.UserAuth
 
   import CymphoWeb.Format, only: [format_datetime: 1]
-  import CymphoWeb.NativeAgentComponents, only: [native_panel: 1]
+
+  import CymphoWeb.HarnessSetupComponents,
+    only: [
+      harness_switcher: 1,
+      harness_cards: 1,
+      env_card: 1,
+      permissions_card: 1,
+      identity_card: 1,
+      links_card: 1,
+      advanced_more: 1,
+      ink_summary: 1,
+      ink_memory: 1,
+      ink_diff: 1,
+      ink_ready: 1
+    ]
 
   @valid_tabs ~w(dashboard instructions skills configuration runs)
   @entry_file "AGENTS.md"
@@ -110,123 +124,25 @@ defmodule CymphoWeb.AgentLive.Show do
   # ── Configuration tab — edit form ──────────────────────────────────────
 
   def handle_event("config_validate", %{"agent" => agent_params} = params, socket) do
-    env_rows = env_rows_from_params(params, socket.assigns.env_rows)
-    permissions = permissions_from_params(params, socket.assigns.permissions)
-
-    selected_profile_id =
-      agent_params
-      |> selected_profile_from_params(socket.assigns.agent)
-      |> RuntimeProfiles.coerce_for_adapter(agent_params["adapter"])
-
-    env_rows = env_rows_with_profile_defaults(selected_profile_id, env_rows)
-
-    selected_adapter =
-      selected_adapter_from_params(agent_params, socket.assigns.agent, selected_profile_id)
-
-    runtime = runtime_form_from_params(agent_params, socket.assigns.agent, selected_profile_id)
-    native_options = Options.from_params(agent_params["native"], socket.assigns.native_options)
-
-    native_profile =
-      native_profile_for(socket.assigns.agent, selected_profile_id, agent_params["native"])
-
-    native_options = clamp_summarize(native_options, native_profile)
-
-    model = billing_model(selected_adapter, runtime, native_profile)
-    billing = billing_params(agent_params, model)
-
-    full_params =
-      agent_params
-      |> Map.put("adapter", selected_adapter)
-      |> Map.put(
-        "config",
-        socket.assigns.agent
-        |> build_adapter_config(selected_adapter, runtime, selected_profile_id)
-        |> Options.put_config(selected_adapter, native_options, native_profile)
-      )
-      |> Map.put(
-        "runtime_config",
-        build_runtime_config(
-          socket.assigns.agent,
-          env_rows,
-          selected_profile_id,
-          billing,
-          model
-        )
-      )
-      |> Map.put("permissions", permissions)
-
-    changeset =
-      socket.assigns.agent
-      |> Agents.change_agent(normalize_agent_params(full_params))
-      |> Map.put(:action, :validate)
-
     {:noreply,
      socket
-     |> assign(:env_rows, env_rows)
-     |> assign(:env_vars, env_map_from_rows(env_rows))
-     |> assign(:permissions, permissions)
-     |> assign(:selected_adapter, selected_adapter)
-     |> assign_runtime_profile(selected_profile_id)
-     |> assign_runtime_form(runtime)
-     |> assign(:billing, billing_form(socket.assigns.agent, model, billing))
-     |> assign(:native_options, native_options)
-     |> assign(:native_profile, native_profile)
-     |> assign(:adapter_health_check_result, nil)
-     |> assign(:instruction_patch_feedback, nil)
-     |> assign(:form, to_form(changeset))
+     |> apply_setup_params(agent_params, params)
      |> assign(:setup_edited?, true)}
   end
 
+  # Order kept from before the redesign: format faults (billing included) →
+  # Agents.update_agent → permissions → config revision.
   def handle_event("config_save", %{"agent" => agent_params} = params, socket) do
-    env_rows = env_rows_from_params(params, socket.assigns.env_rows)
-    permissions = permissions_from_params(params, socket.assigns.permissions)
-
-    selected_profile_id =
-      agent_params
-      |> selected_profile_from_params(socket.assigns.agent)
-      |> RuntimeProfiles.coerce_for_adapter(agent_params["adapter"])
-
-    env_rows = env_rows_with_profile_defaults(selected_profile_id, env_rows)
-
-    selected_adapter =
-      selected_adapter_from_params(agent_params, socket.assigns.agent, selected_profile_id)
-
-    runtime = runtime_form_from_params(agent_params, socket.assigns.agent, selected_profile_id)
-    native_options = Options.from_params(agent_params["native"], socket.assigns.native_options)
-
-    native_profile =
-      native_profile_for(socket.assigns.agent, selected_profile_id, agent_params["native"])
-
-    native_options = clamp_summarize(native_options, native_profile)
-
-    model = billing_model(selected_adapter, runtime, native_profile)
-    billing = billing_params(agent_params, model)
-
-    full_params =
-      agent_params
-      |> Map.put("adapter", selected_adapter)
-      |> Map.put(
-        "config",
-        socket.assigns.agent
-        |> build_adapter_config(selected_adapter, runtime, selected_profile_id)
-        |> Options.put_config(selected_adapter, native_options, native_profile)
-      )
-      |> Map.put(
-        "runtime_config",
-        build_runtime_config(
-          socket.assigns.agent,
-          env_rows,
-          selected_profile_id,
-          billing,
-          model
-        )
-      )
-      |> Map.put("permissions", permissions)
+    socket = apply_setup_params(socket, agent_params, params)
+    %{agent: agent, draft: draft, permissions: permissions} = socket.assigns
 
     save_result =
-      case billing_error(billing) do
-        nil -> Agents.update_agent(socket.assigns.agent, normalize_agent_params(full_params))
-        message -> {:error, {:billing, message}}
+      case HarnessSetup.to_attrs(agent, draft) do
+        {:ok, attrs} ->
+          Agents.update_agent(agent, Map.merge(identity_params(agent_params), attrs))
+
+        {:error, errors} ->
+          {:error, {:setup, errors}}
       end
 
     case save_result do
@@ -245,7 +161,8 @@ defmodule CymphoWeb.AgentLive.Show do
             {:noreply,
              socket
              |> put_flash(:error, "Could not save permissions.")
-             |> assign(:form, to_form(changeset))}
+             |> assign(:form, to_form(changeset))
+             |> assign(:setup_edited?, true)}
         end
 
       {:error, :pending_board_approval, approval_id} ->
@@ -254,32 +171,22 @@ defmodule CymphoWeb.AgentLive.Show do
          |> put_flash(
            :info,
            "Change requires board approval. Request submitted (##{String.slice(approval_id, 0, 8)})."
-         )}
+         )
+         |> assign(:setup_edited?, true)}
 
-      {:error, {:billing, message}} ->
+      {:error, {:setup, errors}} ->
         {:noreply,
          socket
-         |> put_flash(:error, message)
-         |> assign(:billing, billing_form(socket.assigns.agent, model, billing))
-         |> assign(:native_options, native_options)
-         |> assign(:native_profile, native_profile)}
+         |> put_flash(:error, errors |> Map.values() |> Enum.uniq() |> Enum.join(" "))
+         |> assign(:save_refusal, save_refusal(draft, errors))
+         |> assign(:setup_edited?, true)}
 
       {:error, changeset} ->
         {:noreply,
          socket
          |> put_flash(:error, "Could not save configuration.")
-         |> assign(:env_rows, env_rows)
-         |> assign(:env_vars, env_map_from_rows(env_rows))
-         |> assign(:permissions, permissions)
-         |> assign(:selected_adapter, selected_adapter)
-         |> assign_runtime_profile(selected_profile_id)
-         |> assign_runtime_form(runtime)
-         |> assign(:billing, billing_form(socket.assigns.agent, model, billing))
-         |> assign(:native_options, native_options)
-         |> assign(:native_profile, native_profile)
-         |> assign(:adapter_health_check_result, nil)
-         |> assign(:instruction_patch_feedback, nil)
-         |> assign(:form, to_form(Map.put(changeset, :action, :update)))}
+         |> assign(:form, to_form(Map.put(changeset, :action, :update)))
+         |> assign(:setup_edited?, true)}
     end
   end
 
@@ -289,10 +196,9 @@ defmodule CymphoWeb.AgentLive.Show do
     instructions =
       current_form_value(socket, :instructions, socket.assigns.agent.instructions || "")
 
-    selected_adapter =
-      socket.assigns[:selected_adapter] || selected_adapter_from_agent(socket.assigns.agent)
-
-    runtime = runtime_form_from_assigns(socket.assigns)
+    %{draft: draft, agent: agent} = socket.assigns
+    selected_adapter = studio_adapter(draft, agent)
+    runtime = HarnessSetup.readiness_input(draft)
     studio = instruction_studio(role, instructions, selected_adapter, runtime)
 
     case Enum.find(studio.patches, &(&1.id == patch_id)) do
@@ -306,7 +212,7 @@ defmodule CymphoWeb.AgentLive.Show do
         params =
           socket
           |> current_agent_form_params(%{"instructions" => updated_instructions})
-          |> normalize_agent_params()
+          |> identity_params()
 
         changeset =
           socket.assigns.agent
@@ -335,8 +241,7 @@ defmodule CymphoWeb.AgentLive.Show do
     instructions =
       current_form_value(socket, :instructions, socket.assigns.agent.instructions || "")
 
-    selected_adapter =
-      socket.assigns[:selected_adapter] || selected_adapter_from_agent(socket.assigns.agent)
+    selected_adapter = studio_adapter(socket.assigns.draft, socket.assigns.agent)
 
     plan =
       socket.assigns.agent
@@ -349,7 +254,7 @@ defmodule CymphoWeb.AgentLive.Show do
       params =
         socket
         |> current_agent_form_params(%{"instructions" => plan.instructions})
-        |> normalize_agent_params()
+        |> identity_params()
 
       changeset =
         socket.assigns.agent
@@ -409,27 +314,21 @@ defmodule CymphoWeb.AgentLive.Show do
   end
 
   def handle_event("add_env_row", _params, socket) do
-    rows = socket.assigns.env_rows ++ [%{key: "", value: ""}]
-
     {:noreply,
      socket
-     |> assign(:env_rows, rows)
-     |> assign(:env_vars, env_map_from_rows(rows))
+     |> assign(:env_rows, socket.assigns.env_rows ++ [%{key: "", value: ""}])
      |> assign(:adapter_health_check_result, nil)
      |> assign(:setup_edited?, true)}
   end
 
   def handle_event("remove_env_row", %{"index" => index}, socket) do
-    idx = String.to_integer(index)
-    rows = List.delete_at(socket.assigns.env_rows, idx)
-    rows = if rows == [], do: [%{key: "", value: ""}], else: rows
+    rows = List.delete_at(socket.assigns.env_rows, String.to_integer(index))
+    draft = HarnessSetup.put_params(socket.assigns.draft, %{"env" => env_map_from_rows(rows)})
 
     {:noreply,
      socket
      |> assign(:env_rows, rows)
-     |> assign(:env_vars, env_map_from_rows(rows))
-     |> assign(:adapter_health_check_result, nil)
-     |> assign(:setup_edited?, true)}
+     |> assign_draft(draft)}
   end
 
   def handle_event("toggle_permission", %{"key" => key}, socket) do
@@ -439,101 +338,63 @@ defmodule CymphoWeb.AgentLive.Show do
   end
 
   def handle_event("reset_native_options", _params, socket) do
-    {:noreply,
-     socket
-     |> assign(:native_options, Options.reset_to_preset(socket.assigns.native_options))
-     |> assign(:setup_edited?, true)}
+    draft = Map.update!(socket.assigns.draft, "native", &Options.reset_to_preset/1)
+    {:noreply, assign_draft(socket, draft)}
   end
 
-  def handle_event("select_runtime_profile", %{"profile_id" => profile_id}, socket) do
-    profile_id = RuntimeProfiles.normalize_id(profile_id)
-
-    selected_adapter =
-      RuntimeProfiles.adapter_for(
-        profile_id,
-        socket.assigns[:selected_adapter] || selected_adapter_from_agent(socket.assigns.agent)
-      )
-
-    runtime =
-      if RuntimeProfiles.custom?(profile_id) do
-        runtime_form_from_assigns(socket.assigns)
-      else
-        runtime_form_fallback(socket.assigns.agent, selected_adapter, profile_id)
-      end
-
-    native_profile =
-      native_profile_for(socket.assigns.agent, profile_id, nil)
-
-    {:noreply,
-     socket
-     |> assign(:selected_adapter, selected_adapter)
-     |> assign_runtime_profile(profile_id)
-     |> assign_env_rows_for_profile(profile_id)
-     |> assign_runtime_form(runtime)
-     |> refresh_billing(billing_model(selected_adapter, runtime, native_profile))
-     |> assign(:native_profile, native_profile)
-     |> assign(:native_options, clamp_summarize(socket.assigns.native_options, native_profile))
-     |> assign(:adapter_health_check_result, nil)
-     |> assign(:setup_edited?, true)}
+  def handle_event("pick_harness", %{"harness" => harness}, socket) do
+    {:noreply, assign_draft(socket, HarnessSetup.put_harness(socket.assigns.draft, harness))}
   end
 
-  def handle_event("apply_runtime_preset", %{"preset" => preset_id}, socket) do
-    case RuntimeProfiles.quick_preset(preset_id) do
-      nil ->
-        {:noreply, put_flash(socket, :error, "Unknown runtime preset.")}
+  def handle_event("toggle_more_harnesses", _params, socket),
+    do: {:noreply, assign(socket, :more_open, !socket.assigns.more_open)}
 
-      preset ->
-        profile_id = RuntimeProfiles.normalize_id(preset.profile_id)
+  def handle_event("discard_setup", _params, socket), do: {:noreply, assign_setup_form(socket)}
 
-        selected_adapter =
-          RuntimeProfiles.adapter_for(
-            profile_id,
-            socket.assigns[:selected_adapter] || selected_adapter_from_agent(socket.assigns.agent)
-          )
-          |> normalize_adapter()
+  # Header and context rows, and argument tokens, change on the server: their
+  # inputs post only the rows and tokens that are left.
+  def handle_event("kv_add", %{"field" => field}, socket),
+    do: {:noreply, update_harness_field(socket, field, :rows, &(&1 ++ [["", ""]]))}
 
-        runtime = runtime_form_fallback(socket.assigns.agent, selected_adapter, profile_id)
+  def handle_event("kv_remove", %{"field" => field, "index" => index}, socket) do
+    {:noreply,
+     update_harness_field(socket, field, :rows, &List.delete_at(&1, String.to_integer(index)))}
+  end
 
-        changeset =
-          socket.assigns.agent
-          |> Agents.change_agent(%{
-            "adapter" => selected_adapter,
-            "max_concurrent_jobs" => preset.max_concurrent_jobs
-          })
-          |> Map.put(:action, :validate)
-
-        {:noreply,
-         socket
-         |> put_flash(:info, "#{preset.name} preset applied. Save to persist it.")
-         |> assign(:selected_adapter, selected_adapter)
-         |> assign_runtime_profile(profile_id)
-         |> assign_env_rows_for_profile(profile_id)
-         |> assign_runtime_form(runtime)
-         |> refresh_billing(runtime.model)
-         |> assign(:adapter_health_check_result, nil)
-         |> assign(:form, to_form(changeset))
-         |> assign(:setup_edited?, true)}
+  def handle_event("tok_add", %{"field" => field, "value" => value}, socket) do
+    case String.trim(to_string(value)) do
+      "" -> {:noreply, socket}
+      token -> {:noreply, update_harness_field(socket, field, :list, &(&1 ++ [token]))}
     end
   end
 
-  def handle_event("test_adapter", _params, socket) do
-    selected_adapter =
-      socket.assigns[:selected_adapter] || selected_adapter_from_agent(socket.assigns.agent)
-
-    runtime = runtime_form_from_assigns(socket.assigns)
-    profile_id = socket.assigns[:selected_runtime_profile_id] || RuntimeProfiles.custom_id()
-
-    config =
-      socket.assigns.agent
-      |> build_adapter_config(selected_adapter, runtime, profile_id)
-      |> preflight_config(
-        selected_adapter,
-        socket.assigns[:env_vars] || %{},
-        socket.assigns[:secret_keys] || []
-      )
-
+  def handle_event("tok_remove", %{"field" => field, "index" => index}, socket) do
     {:noreply,
-     assign(socket, :adapter_health_check_result, adapter_health_check(selected_adapter, config))}
+     update_harness_field(socket, field, :list, &List.delete_at(&1, String.to_integer(index)))}
+  end
+
+  # Tests the config the save would write, without saving it.
+  def handle_event("test_adapter", _params, socket) do
+    %{agent: agent, draft: draft} = socket.assigns
+
+    result =
+      case HarnessSetup.to_attrs(agent, draft) do
+        {:ok, attrs} ->
+          env = attrs["runtime_config"]["env"] || %{}
+
+          config =
+            preflight_config(attrs["config"], attrs["adapter"], env, socket.assigns.secret_keys)
+
+          adapter_health_check(attrs["adapter"], config)
+
+        {:error, _errors} ->
+          health_check_result(studio_adapter(draft, agent), %{
+            status: :unhealthy,
+            message: "Fix the fields marked in red, then test again."
+          })
+      end
+
+    {:noreply, assign(socket, :adapter_health_check_result, result)}
   end
 
   # ── Instructions tab — multi-file ─────────────────────────────────────
@@ -823,54 +684,119 @@ defmodule CymphoWeb.AgentLive.Show do
 
   defp assign_agent_keeping_edits(socket, agent), do: assign_agent(socket, agent)
 
-  # The Setup form as the saved agent has it; `setup_edited?` turns true on the
-  # first unsaved edit.
+  # The Setup form as the saved agent has it (the HarnessSetup draft, identity
+  # and permissions); `setup_edited?` turns true on the first unsaved edit.
   defp assign_setup_form(%{assigns: %{agent: agent}} = socket) do
-    native_profile = native_profile_for(agent, RuntimeProfiles.from_agent(agent), nil)
+    draft = HarnessSetup.from_agent(agent)
 
     socket
     |> assign(:setup_edited?, false)
-    |> assign(:env_vars, RuntimeEnv.from_agent(agent))
-    |> assign(:env_rows, env_rows_from(agent))
-    |> assign(:selected_adapter, selected_adapter_from_agent(agent))
-    |> assign_runtime_profile(RuntimeProfiles.from_agent(agent))
-    |> assign_runtime_form(runtime_form_from_agent(agent))
-    |> assign(
-      :billing,
-      billing_form(
-        agent,
-        billing_model(
-          selected_adapter_from_agent(agent),
-          runtime_form_from_agent(agent),
-          native_profile
-        ),
-        %{}
-      )
-    )
-    |> assign(:native_options, Options.from_config(agent.config))
-    |> assign(:native_profile, native_profile)
+    |> assign(:saved_draft, draft)
+    |> assign(:draft, draft)
+    |> assign(:setup_errors, HarnessSetup.errors(draft))
+    |> assign(:save_refusal, [])
+    |> assign(:spending_limit_items, RuntimePreflight.spending_limit_items(agent))
+    |> assign(:env_rows, Enum.map(Enum.sort(draft["env"]), fn {k, v} -> %{key: k, value: v} end))
+    |> assign(:more_open, false)
+    |> assign(:native_defaults, Defaults.effective(socket.assigns[:current_company]))
     |> assign(:adapter_health_check_result, nil)
     |> assign(:instruction_patch_feedback, nil)
     |> assign(:permissions, normalise_permissions(agent.permissions))
     |> assign(:form, to_form(Agents.change_agent(agent)))
   end
 
-  # The effective Native profile: the profile config plus the typed compatible
-  # endpoint and model. Saved values fill in only for the agent's saved profile.
-  defp native_profile_for(agent, profile_id, native_params) do
-    Options.effective_profile(
-      RuntimeProfiles.get!(profile_id).config || %{},
-      agent.config,
-      native_params,
-      profile_id != RuntimeProfiles.from_agent(agent)
+  # One form change: env rows become the draft's `env` map (put_params keeps a
+  # stored secret that posts back blank), identity goes to the agent form.
+  defp apply_setup_params(socket, agent_params, params) do
+    env_rows = env_rows_from_params(params, socket.assigns.env_rows)
+    agent_params = Map.put(agent_params, "env", env_map_from_rows(env_rows))
+    draft = HarnessSetup.put_params(socket.assigns.draft, agent_params)
+
+    changeset =
+      socket.assigns.agent
+      |> Agents.change_agent(identity_params(agent_params))
+      |> Map.put(:action, :validate)
+
+    socket
+    |> assign_draft(draft)
+    |> assign(:env_rows, shown_env_rows(env_rows, draft["env"]))
+    |> assign(:permissions, permissions_from_params(params, socket.assigns.permissions))
+    |> assign(:form, to_form(changeset))
+    |> assign(:instruction_patch_feedback, nil)
+  end
+
+  defp assign_draft(socket, draft) do
+    assign(socket,
+      draft: draft,
+      setup_errors: HarnessSetup.errors(draft),
+      save_refusal: [],
+      spending_limit_items: draft_spending_limit_items(socket.assigns.agent, draft),
+      setup_edited?: true,
+      adapter_health_check_result: nil
     )
   end
 
-  defp clamp_summarize(options, native_profile),
-    do: %{options | summarize_at: Options.summarize_limit(options, native_profile)}
+  # The spending-limit item for the draft: the agent with the draft applied in
+  # memory, not saved. A draft with format faults has no runtime to check yet.
+  defp draft_spending_limit_items(agent, draft) do
+    case HarnessSetup.to_attrs(agent, draft) do
+      {:ok, attrs} ->
+        agent
+        |> Agents.change_agent(attrs)
+        |> Ecto.Changeset.apply_changes()
+        |> RuntimePreflight.spending_limit_items()
 
-  defp billing_model("native", _runtime, native_profile), do: native_profile["model"]
-  defp billing_model(_adapter, runtime, _native_profile), do: runtime.model
+      {:error, _errors} ->
+        []
+    end
+  end
+
+  # The ink's "Not saved" line: each refused field's label, the id it links to and the reason.
+  defp save_refusal(draft, errors) do
+    harness = draft["harness"]
+    labels = Map.new(HarnessSetup.fields(harness), fn {field, label, _kind} -> {field, label} end)
+
+    for {key, message} <- errors do
+      case key do
+        "h." <> field ->
+          {labels[field] || field, "agent-#{dashed(harness)}-#{dashed(field)}", message}
+
+        "backup" <> _ ->
+          {"Backup runtime", "agent-backup", message}
+
+        "rates" ->
+          {"Billing", "agent-billing", message}
+
+        _env ->
+          {"Environment and keys", "agent-env-vars", message}
+      end
+    end
+  end
+
+  defp dashed(text), do: String.replace(text, "_", "-")
+
+  defp update_harness_field(%{assigns: %{draft: draft}} = socket, field, kind, fun) do
+    harness = draft["harness"]
+
+    if Enum.any?(HarnessSetup.fields(harness), &match?({^field, _label, ^kind}, &1)) do
+      assign_draft(socket, update_in(draft, ["h", harness, field], &fun.(List.wrap(&1))))
+    else
+      socket
+    end
+  end
+
+  # Secret values render and post back empty; the row keeps showing the
+  # draft's kept value, so the card can say it is saved.
+  defp shown_env_rows(rows, env) do
+    Enum.map(rows, fn %{key: key, value: value} = row ->
+      if value == "" and HarnessSetup.secret_name?(key),
+        do: %{row | value: Map.get(env, String.trim(key), "")},
+        else: row
+    end)
+  end
+
+  defp studio_adapter(draft, agent),
+    do: HarnessSetup.readiness_input(draft).adapter || selected_adapter_from_agent(agent)
 
   defp native_budget_id(agent) do
     case Cympho.Budgets.get_active_agent_budget(agent.company_id, agent.id) do
@@ -914,7 +840,6 @@ defmodule CymphoWeb.AgentLive.Show do
     |> assign_new(:heartbeat_feedback, fn -> nil end)
     |> assign(:secret_count, secret_count)
     |> assign(:secret_keys, secret_keys)
-    |> assign(:spending_limit_items, RuntimePreflight.spending_limit_items(agent))
     |> assign(:config_revisions, config_revisions)
     |> assign(:latest_config_revision, List.first(config_revisions))
     |> assign(:latest_prompt_tuning_revision, latest_prompt_tuning_revision)
@@ -956,7 +881,8 @@ defmodule CymphoWeb.AgentLive.Show do
 
     running? = match?([%{status: "running"} | _], runs)
     runs_issue = shared_issue(runs)
-    runtime = runtime_form_from_agent(agent)
+    # The saved agent's runtime (the Setup draft may hold unsaved edits).
+    runtime = agent |> HarnessSetup.from_agent() |> HarnessSetup.readiness_input()
 
     assign(socket,
       next: overview_next(agent, items, socket),
@@ -972,7 +898,7 @@ defmodule CymphoWeb.AgentLive.Show do
       spend_30d: Finances.spend_for_scope(company_id, "agent", agent.id, "monthly"),
       spend_1d: Finances.spend_for_scope(company_id, "agent", agent.id, "daily"),
       price: price_line(agent, runtime.model),
-      key_name: key_name(agent, runtime, socket.assigns.env_vars),
+      key_name: key_name(agent, runtime, RuntimeEnv.from_agent(agent)),
       overview_runs:
         Enum.map(
           runs,
@@ -1115,9 +1041,7 @@ defmodule CymphoWeb.AgentLive.Show do
   defp credential_keys("openclaw", _runtime), do: ["OPENCLAW_API_KEY"]
   defp credential_keys("agrenting", _runtime), do: ["AGRENTING_API_KEY"]
 
-  defp credential_keys("openai_chat", runtime),
-    do:
-      openai_chat_credential_keys(%{endpoint: runtime.openai_chat_endpoint, model: runtime.model})
+  defp credential_keys("openai_chat", runtime), do: openai_chat_credential_keys(runtime)
 
   defp credential_keys(_adapter, _runtime), do: []
 
@@ -1226,27 +1150,10 @@ defmodule CymphoWeb.AgentLive.Show do
 
   # ── Configuration form helpers ────────────────────────────────────────
 
-  defp normalize_agent_params(params) do
-    params
-    |> Map.update("adapter", "claude_code", &normalize_adapter/1)
-    |> Map.drop([
-      "model",
-      "provider",
-      "runtime_command",
-      "process_preset",
-      "process_args",
-      "runtime_cwd",
-      "openai_chat_endpoint",
-      "openclaw_endpoint",
-      "openclaw_runtime",
-      "openclaw_harness_id",
-      "runtime_profile_id",
-      "billing_mode",
-      "pricing",
-      "native"
-    ])
-    |> normalize_parent_id()
-  end
+  # The agent-form fields of a Setup change; the draft carries the runtime.
+  @identity_fields ~w(name title role parent_id instructions)
+
+  defp identity_params(params), do: params |> Map.take(@identity_fields) |> normalize_parent_id()
 
   defp normalize_parent_id(params) do
     case Map.get(params, "parent_id") do
@@ -1263,9 +1170,6 @@ defmodule CymphoWeb.AgentLive.Show do
       "title" => current_form_value(socket, :title, agent.title),
       "role" => current_form_value(socket, :role, agent.role),
       "parent_id" => current_form_value(socket, :parent_id, agent.parent_id),
-      "adapter" => socket.assigns[:selected_adapter] || selected_adapter_from_agent(agent),
-      "max_concurrent_jobs" =>
-        current_form_value(socket, :max_concurrent_jobs, agent.max_concurrent_jobs),
       "instructions" => current_form_value(socket, :instructions, agent.instructions || "")
     }
     |> Map.merge(overrides)
@@ -1327,18 +1231,6 @@ defmodule CymphoWeb.AgentLive.Show do
     end
   end
 
-  defp env_rows_from(%Agent{} = agent) do
-    case RuntimeEnv.from_agent(agent) do
-      env when map_size(env) == 0 ->
-        [%{key: "", value: ""}]
-
-      env ->
-        env
-        |> Enum.sort_by(fn {k, _} -> k end)
-        |> Enum.map(fn {k, v} -> %{key: k, value: v} end)
-    end
-  end
-
   defp env_rows_from_params(params, fallback) do
     case params do
       %{"env_keys" => keys, "env_values" => values}
@@ -1366,175 +1258,12 @@ defmodule CymphoWeb.AgentLive.Show do
   defp safe_to_int(s) when is_binary(s), do: String.to_integer(s)
   defp safe_to_int(s) when is_integer(s), do: s
 
-  defp assign_env_rows_for_profile(socket, profile_id) do
-    env_rows = env_rows_with_profile_defaults(profile_id, socket.assigns.env_rows)
-
-    socket
-    |> assign(:env_rows, env_rows)
-    |> assign(:env_vars, env_map_from_rows(env_rows))
-  end
-
-  defp env_rows_with_profile_defaults(profile_id, rows) do
-    profile_env =
-      profile_id
-      |> RuntimeProfiles.runtime_config()
-      |> Map.get("env", %{})
-
-    rows = normalize_env_rows(rows)
-
-    case profile_env do
-      env when is_map(env) and map_size(env) > 0 ->
-        present_keys =
-          rows
-          |> Enum.map(&String.trim(to_string(&1.key || "")))
-          |> Enum.reject(&(&1 == ""))
-          |> MapSet.new()
-
-        profile_rows =
-          env
-          |> Enum.reject(fn {key, _value} -> MapSet.member?(present_keys, key) end)
-          |> Enum.sort_by(fn {key, _value} -> key end)
-          |> Enum.map(fn {key, value} -> %{key: key, value: value} end)
-
-        profile_rows ++ rows
-
-      _ ->
-        rows
-    end
-  end
-
   defp normalize_env_rows(rows) do
     case List.wrap(rows) do
       [] -> [%{key: "", value: ""}]
       rows -> rows
     end
   end
-
-  defp build_runtime_config(
-         %Agent{runtime_config: existing} = agent,
-         rows,
-         profile_id,
-         billing,
-         model
-       ) do
-    profile_runtime_config = RuntimeProfiles.runtime_config(profile_id)
-    profile_env = Map.get(profile_runtime_config, "env", %{})
-
-    env =
-      rows
-      |> Enum.reject(fn %{key: k} -> String.trim(k) == "" end)
-      |> Enum.reduce(%{}, fn %{key: k, value: v}, acc -> Map.put(acc, String.trim(k), v) end)
-
-    (existing || %{})
-    # model/command now live in the adapter config the form just saved;
-    # leaving stale copies here would override that edit at runtime
-    # (Runtime.agent_config/1 merges runtime_config last).
-    |> Map.drop(["model", "command", "native"])
-    # A Native profile's provider and endpoint live in config; stale overrides
-    # here would win at dispatch.
-    |> Map.drop(if RuntimeProfiles.native?(profile_id), do: ["provider", "endpoint"], else: [])
-    |> Map.merge(profile_runtime_config)
-    |> Map.put("env", Map.merge(profile_env, env))
-    |> Map.put("profile_id", RuntimeProfiles.normalize_id(profile_id))
-    |> put_billing_mode(agent, billing["billing_mode"])
-    |> put_model_pricing(model, billing["pricing"])
-  end
-
-  # ── Billing fieldset ──
-  # Billing lives in runtime_config, which saves keep (config is rebuilt from
-  # the runtime profile). Rates are USD per million tokens for one model.
-
-  @rate_keys ~w(input_usd_per_mtok output_usd_per_mtok cached_input_usd_per_mtok)
-
-  # Rates count only for the model they were entered against, so a model or
-  # profile change in the same edit cannot carry them to another model.
-  defp billing_params(params, model) do
-    pricing =
-      case params["pricing"] do
-        %{"model" => ^model} = rates when is_binary(model) and model != "" ->
-          Map.new(@rate_keys, &{&1, rates |> Map.get(&1, "") |> to_string() |> String.trim()})
-
-        _ ->
-          nil
-      end
-
-    %{"billing_mode" => params["billing_mode"], "pricing" => pricing}
-  end
-
-  defp billing_error(%{"pricing" => %{} = rates}) do
-    entered = Enum.reject(rates, fn {_key, value} -> value == "" end)
-
-    cond do
-      entered == [] ->
-        nil
-
-      not Enum.all?(entered, fn {_key, value} -> Pricing.valid_rate?(value) end) ->
-        "Billing rates must be zero or positive USD amounts per million tokens."
-
-      rates["input_usd_per_mtok"] == "" or rates["output_usd_per_mtok"] == "" ->
-        "Billing needs both an input and an output rate."
-
-      true ->
-        nil
-    end
-  end
-
-  defp billing_error(_billing), do: nil
-
-  defp billing_form(%Agent{config: config, runtime_config: runtime_config}, model, billing) do
-    effective = Map.merge(config || %{}, runtime_config || %{})
-    rates = model_pricing((runtime_config || %{})["pricing"], model)
-
-    %{
-      "billing_mode" =>
-        billing["billing_mode"] ||
-          if(effective["billing_mode"] == "flat_rate", do: "flat_rate", else: "metered"),
-      # The form submits the rates with this model, so they cannot be saved
-      # under another one.
-      "model" => model,
-      "pricing" =>
-        billing["pricing"] || Map.new(@rate_keys, &{&1, to_string(Map.get(rates, &1) || "")})
-    }
-  end
-
-  # A profile or preset change can switch the model: then show the agent's
-  # rates for the new model, keeping the selected billing mode.
-  defp refresh_billing(socket, model) do
-    billing = socket.assigns.billing
-
-    billing =
-      if billing["model"] == model, do: billing, else: Map.take(billing, ["billing_mode"])
-
-    assign(socket, :billing, billing_form(socket.assigns.agent, model, billing))
-  end
-
-  # Written only when it changes the outcome, so saving an untouched agent
-  # changes nothing; "metered" overrides a flat_rate kept in config.
-  defp put_billing_mode(runtime_config, _agent, "flat_rate"),
-    do: Map.put(runtime_config, "billing_mode", "flat_rate")
-
-  defp put_billing_mode(runtime_config, %Agent{} = agent, "metered") do
-    if Map.merge(agent.config || %{}, agent.runtime_config || %{})["billing_mode"] == "flat_rate",
-      do: Map.put(runtime_config, "billing_mode", "metered"),
-      else: runtime_config
-  end
-
-  defp put_billing_mode(runtime_config, _agent, _mode), do: runtime_config
-
-  # All rates blank clears the agent's own rates for the model.
-  defp put_model_pricing(runtime_config, model, %{} = rates) do
-    rates = rates |> Enum.reject(fn {_key, value} -> value == "" end) |> Map.new()
-    pricing = model_pricing_map(runtime_config["pricing"])
-
-    pricing =
-      if rates == %{}, do: Map.delete(pricing, model), else: Map.put(pricing, model, rates)
-
-    if pricing == %{},
-      do: Map.delete(runtime_config, "pricing"),
-      else: Map.put(runtime_config, "pricing", pricing)
-  end
-
-  defp put_model_pricing(runtime_config, _model, _rates), do: runtime_config
 
   defp model_pricing(pricing, model) do
     case model_pricing_map(pricing)[model] do
@@ -1546,17 +1275,6 @@ defmodule CymphoWeb.AgentLive.Show do
   defp model_pricing_map(%{} = pricing), do: pricing
   defp model_pricing_map(_pricing), do: %{}
 
-  def billing_rate_fields do
-    [
-      {"input_usd_per_mtok", "Input"},
-      {"output_usd_per_mtok", "Output"},
-      {"cached_input_usd_per_mtok", "Cached input"}
-    ]
-  end
-
-  def billing_rate_placeholder(%Agent{config: config}, model, key),
-    do: (config || %{})["pricing"] |> model_pricing(model) |> Map.get(key) |> to_string()
-
   defp env_map_from_rows(rows) do
     rows
     |> List.wrap()
@@ -1565,79 +1283,6 @@ defmodule CymphoWeb.AgentLive.Show do
       Map.put(acc, String.trim(to_string(key)), to_string(value || ""))
     end)
   end
-
-  defp build_adapter_config(agent, adapter, runtime, profile_id) do
-    agent
-    |> adapter_config_base(profile_id)
-    |> do_build_adapter_config(adapter, runtime)
-  end
-
-  defp adapter_config_base(%Agent{config: existing}, profile_id) do
-    existing = existing || %{}
-
-    if RuntimeProfiles.custom?(profile_id) do
-      existing
-    else
-      # Billing set outside the form survives the profile rebuild. Rates merge
-      # per model, so the profile's own rates are kept beside the agent's.
-      profile = RuntimeProfiles.config(profile_id)
-      base = Map.merge(profile, Map.take(existing, ["billing_mode"]))
-      pricing = Map.merge(map_or_empty(profile["pricing"]), map_or_empty(existing["pricing"]))
-
-      if pricing == %{}, do: base, else: Map.put(base, "pricing", pricing)
-    end
-  end
-
-  defp map_or_empty(value) when is_map(value), do: value
-  defp map_or_empty(_value), do: %{}
-
-  defp do_build_adapter_config(config, "codex", runtime) do
-    config
-    |> Map.put("provider", "openai-codex")
-    |> put_clean("model", runtime.model)
-  end
-
-  defp do_build_adapter_config(config, "claude_code", runtime) do
-    config
-    |> put_clean("command", runtime.command)
-  end
-
-  defp do_build_adapter_config(config, "cursor", runtime) do
-    config
-    |> put_clean("command", runtime.command)
-    |> put_clean("model", runtime.model)
-  end
-
-  defp do_build_adapter_config(config, "openclaw", runtime) do
-    config
-    |> put_clean("provider", runtime.provider)
-    |> put_clean("model", runtime.model)
-    |> put_clean("endpoint", runtime.openclaw_endpoint)
-    |> put_clean("agent_runtime", runtime.openclaw_runtime)
-    |> put_clean("harness_id", runtime.openclaw_harness_id)
-  end
-
-  defp do_build_adapter_config(config, "openai_chat", runtime) do
-    config
-    |> put_clean("model", runtime.model)
-    |> put_clean("endpoint", runtime.openai_chat_endpoint)
-  end
-
-  defp do_build_adapter_config(config, "process", runtime) do
-    preset_defaults = RuntimeOptions.process_defaults(runtime.process_preset)
-    config = if runtime[:clear_cwd?], do: Map.delete(config, "cwd"), else: config
-
-    config
-    |> Map.merge(preset_defaults)
-    |> put_clean("process_preset", runtime.process_preset)
-    |> put_clean("provider", runtime.provider)
-    |> put_clean("model", runtime.model)
-    |> put_clean("command", runtime.command)
-    |> put_clean("args", args_from_text(runtime.process_args))
-    |> put_clean("cwd", runtime.cwd)
-  end
-
-  defp do_build_adapter_config(config, _adapter, _runtime), do: config
 
   defp preflight_config(config, adapter, env_vars, secret_keys) do
     config
@@ -1730,258 +1375,10 @@ defmodule CymphoWeb.AgentLive.Show do
       })
   end
 
-  defp put_clean(map, _key, value) when value in [nil, "", []], do: map
-  defp put_clean(map, key, value), do: Map.put(map, key, value)
-
-  defp selected_adapter_from_params(params, agent, profile_id) do
-    fallback =
-      params
-      |> Map.get("adapter")
-      |> case do
-        nil -> selected_adapter_from_agent(agent)
-        adapter -> normalize_adapter(adapter)
-      end
-
-    profile_id
-    |> RuntimeProfiles.adapter_for(fallback)
-    |> normalize_adapter()
-  end
-
-  defp selected_profile_from_params(params, agent) do
-    params
-    |> Map.get("runtime_profile_id")
-    |> case do
-      nil -> RuntimeProfiles.from_agent(agent)
-      profile_id -> RuntimeProfiles.normalize_id(profile_id)
-    end
-  end
-
   defp selected_adapter_from_agent(%Agent{adapter: nil}), do: "claude_code"
 
   defp selected_adapter_from_agent(%Agent{adapter: adapter}),
     do: adapter |> to_string() |> normalize_adapter()
-
-  defp assign_runtime_form(socket, runtime) do
-    socket
-    |> assign(:runtime_model, runtime.model)
-    |> assign(:runtime_provider, runtime.provider)
-    |> assign(:runtime_command, runtime.command)
-    |> assign(:process_preset, runtime.process_preset)
-    |> assign(:process_args, runtime.process_args)
-    |> assign(:runtime_cwd, runtime.cwd)
-    |> assign(:openai_chat_endpoint, runtime.openai_chat_endpoint)
-    |> assign(:openclaw_endpoint, runtime.openclaw_endpoint)
-    |> assign(:openclaw_runtime, runtime.openclaw_runtime)
-    |> assign(:openclaw_harness_id, runtime.openclaw_harness_id)
-  end
-
-  defp assign_runtime_profile(socket, profile_id) do
-    profile_id = RuntimeProfiles.normalize_id(profile_id)
-
-    socket
-    |> assign(:runtime_profiles, RuntimeProfiles.all())
-    |> assign(:selected_runtime_profile_id, profile_id)
-    |> assign(:runtime_profile, RuntimeProfiles.get!(profile_id))
-  end
-
-  defp runtime_form_from_params(params, %Agent{} = agent, profile_id) do
-    selected_adapter = selected_adapter_from_params(params, agent, profile_id)
-    fallback = runtime_form_fallback(agent, selected_adapter, profile_id)
-
-    if RuntimeProfiles.custom?(profile_id) do
-      process_preset = param_string(params, "process_preset", fallback.process_preset)
-      preset_defaults = RuntimeOptions.process_defaults(process_preset)
-
-      provider =
-        params
-        |> param_string("provider", fallback.provider)
-        |> default_process_value(selected_adapter, fallback.provider, preset_defaults["provider"])
-        |> default_runtime_provider(selected_adapter)
-
-      command =
-        params
-        |> param_string("runtime_command", fallback.command)
-        |> default_process_value(selected_adapter, fallback.command, preset_defaults["command"])
-
-      cwd = param_string(params, "runtime_cwd", fallback.cwd)
-
-      %{
-        model: param_string(params, "model", fallback.model),
-        provider: provider,
-        command: command,
-        process_preset: process_preset,
-        process_args: param_string(params, "process_args", fallback.process_args),
-        cwd: cwd,
-        clear_cwd?: is_binary(params["runtime_cwd"]) and cwd == "",
-        openai_chat_endpoint:
-          param_string(params, "openai_chat_endpoint", fallback.openai_chat_endpoint),
-        openclaw_endpoint: param_string(params, "openclaw_endpoint", fallback.openclaw_endpoint),
-        openclaw_runtime: param_string(params, "openclaw_runtime", fallback.openclaw_runtime),
-        openclaw_harness_id:
-          param_string(params, "openclaw_harness_id", fallback.openclaw_harness_id)
-      }
-      |> maybe_default_runtime_model(selected_adapter, provider, process_preset)
-    else
-      fallback
-    end
-  end
-
-  defp runtime_form_fallback(agent, selected_adapter, profile_id) do
-    if RuntimeProfiles.custom?(profile_id) do
-      runtime_form_from_agent(agent)
-    else
-      RuntimeProfiles.config(profile_id)
-      |> runtime_form_from_config(selected_adapter)
-    end
-  end
-
-  defp runtime_form_from_assigns(assigns) do
-    %{
-      model: assigns[:runtime_model] || "",
-      provider: assigns[:runtime_provider] || "",
-      command: assigns[:runtime_command] || "",
-      process_preset: assigns[:process_preset] || RuntimeOptions.process_default_preset(),
-      process_args: assigns[:process_args] || "",
-      cwd: assigns[:runtime_cwd] || "",
-      openai_chat_endpoint: assigns[:openai_chat_endpoint] || "",
-      openclaw_endpoint: assigns[:openclaw_endpoint] || "",
-      openclaw_runtime: assigns[:openclaw_runtime] || "subagent",
-      openclaw_harness_id: assigns[:openclaw_harness_id] || ""
-    }
-  end
-
-  defp runtime_form_from_agent(%Agent{
-         config: config,
-         runtime_config: runtime_config,
-         adapter: adapter
-       }) do
-    # Mirror Cympho.Runtime.agent_config/1, where runtime_config overrides
-    # config at execution time (onboarding writes model/command there). The
-    # form must show the merged view or it displays a model the agent
-    # doesn't actually run.
-    config = Map.merge(config || %{}, adapter_overrides_from_runtime(runtime_config))
-    adapter = adapter |> to_string() |> normalize_adapter()
-    runtime_form_from_config(config, adapter)
-  end
-
-  defp adapter_overrides_from_runtime(runtime_config) do
-    Map.take(runtime_config || %{}, ["model", "command"])
-  end
-
-  defp runtime_form_from_config(config, adapter) do
-    config = config || %{}
-    provider = config["provider"] || default_provider(adapter)
-    process_preset = config["process_preset"] || RuntimeOptions.process_default_preset()
-
-    %{
-      model: config["model"] || default_model(adapter, provider),
-      provider: provider,
-      command: config["command"] || default_command(adapter, process_preset),
-      process_preset: process_preset,
-      process_args: args_to_text(config["args"]),
-      cwd: config["cwd"] || "",
-      openai_chat_endpoint: if(adapter == "openai_chat", do: config["endpoint"] || "", else: ""),
-      openclaw_endpoint: if(adapter == "openclaw", do: config["endpoint"] || "", else: ""),
-      openclaw_runtime: config["agent_runtime"] || "subagent",
-      openclaw_harness_id: config["harness_id"] || ""
-    }
-  end
-
-  defp maybe_default_runtime_model(%{model: model} = runtime, "codex", _provider, _preset)
-       when is_binary(model) and model != "",
-       do: runtime
-
-  defp maybe_default_runtime_model(runtime, adapter, provider, process_preset) do
-    valid_models =
-      adapter
-      |> runtime_model_options(provider, process_preset)
-      |> Enum.map(fn {_label, value} -> value end)
-
-    if runtime.model in [nil, ""] or
-         (valid_models != [] and runtime.model not in valid_models) do
-      %{runtime | model: default_model(adapter, provider, process_preset)}
-    else
-      runtime
-    end
-  end
-
-  defp runtime_model_options("codex", _provider, _preset),
-    do: Cympho.Adapters.CodexAdapter.model_options()
-
-  defp runtime_model_options("cursor", _provider, _preset),
-    do: RuntimeOptions.cursor_model_options()
-
-  defp runtime_model_options("openclaw", provider, _preset),
-    do: RuntimeOptions.openclaw_model_options(provider)
-
-  defp runtime_model_options("openai_chat", _provider, _preset), do: []
-
-  defp runtime_model_options("process", provider, _preset),
-    do: RuntimeOptions.process_model_options(provider)
-
-  defp runtime_model_options(_adapter, _provider, _preset), do: []
-
-  defp default_provider("openclaw"), do: RuntimeOptions.openclaw_default_provider()
-  defp default_provider("process"), do: ""
-  defp default_provider("codex"), do: "openai-codex"
-  defp default_provider(_), do: ""
-
-  defp default_runtime_provider(provider, "openclaw") when provider in [nil, ""],
-    do: RuntimeOptions.openclaw_default_provider()
-
-  defp default_runtime_provider(provider, _adapter), do: provider || ""
-
-  defp default_process_value(value, "process", stale_value, preset_value)
-       when value in [nil, "", stale_value],
-       do: preset_value || value || ""
-
-  defp default_process_value(value, _adapter, _stale_value, _preset_value), do: value || ""
-
-  defp default_model("codex", _provider), do: Cympho.Adapters.CodexAdapter.default_model()
-  defp default_model("cursor", _provider), do: RuntimeOptions.cursor_default_model()
-  defp default_model("openai_chat", _provider), do: "qwen3.7-plus"
-  defp default_model("openclaw", provider), do: RuntimeOptions.openclaw_default_model(provider)
-  defp default_model("process", provider), do: default_model("process", provider, nil)
-  defp default_model(_, _provider), do: ""
-
-  defp default_model("process", provider, _preset) do
-    provider
-    |> RuntimeOptions.process_model_options()
-    |> List.first()
-    |> case do
-      {_label, value} -> value
-      nil -> ""
-    end
-  end
-
-  defp default_model(adapter, provider, _preset), do: default_model(adapter, provider)
-
-  defp default_command("cursor", _preset), do: "agent"
-
-  defp default_command("process", preset),
-    do: RuntimeOptions.process_defaults(preset)["command"] || ""
-
-  defp default_command(_, _preset), do: ""
-
-  defp param_string(params, key, fallback) do
-    case Map.get(params, key) do
-      value when is_binary(value) -> String.trim(value)
-      _ -> fallback || ""
-    end
-  end
-
-  defp args_from_text(nil), do: []
-  defp args_from_text(""), do: []
-
-  defp args_from_text(text) when is_binary(text) do
-    text
-    |> String.split("\n", trim: true)
-    |> Enum.map(&String.trim/1)
-    |> Enum.reject(&(&1 == ""))
-  end
-
-  defp args_to_text(args) when is_list(args), do: Enum.join(args, "\n")
-  defp args_to_text(_), do: ""
 
   defp permissions_from_params(%{"permissions" => params}, fallback) when is_map(params) do
     permissions =
@@ -2032,41 +1429,6 @@ defmodule CymphoWeb.AgentLive.Show do
   defp normalize_adapter(value), do: value
 
   # ── View helpers ──────────────────────────────────────────────────────
-
-  def role_options do
-    Agent.role_options()
-    |> Enum.map(fn role -> {role_label(role), to_string(role)} end)
-  end
-
-  def adapter_options do
-    Agents.adapter_options()
-    |> Enum.map(fn adapter -> {adapter_label_human(adapter), to_string(adapter)} end)
-  end
-
-  def runtime_profile_options, do: RuntimeProfiles.options()
-
-  def codex_model_options(current_model \\ nil) do
-    options = Cympho.Adapters.CodexAdapter.model_options()
-    current_model = current_model |> to_string() |> String.trim()
-
-    if current_model != "" and
-         Enum.all?(options, fn {_label, value} -> value != current_model end) do
-      options ++ [{"#{current_model} (custom)", current_model}]
-    else
-      options
-    end
-  end
-
-  def cursor_model_options, do: RuntimeOptions.cursor_model_options()
-  def openclaw_provider_options, do: RuntimeOptions.openclaw_provider_options()
-  def openclaw_provider_model_options, do: RuntimeOptions.openclaw_provider_model_options()
-  def openclaw_model_options(provider), do: RuntimeOptions.openclaw_model_options(provider)
-  def process_preset_options, do: RuntimeOptions.process_preset_options()
-  def process_provider_options, do: RuntimeOptions.process_provider_options()
-  def process_provider_model_options, do: RuntimeOptions.process_provider_model_options()
-  def process_model_options(provider), do: RuntimeOptions.process_model_options(provider)
-  def runtime_profile_summary(profile), do: RuntimeProfiles.summary_value(profile)
-  def quick_runtime_presets, do: RuntimeProfiles.quick_presets()
 
   def render_markdown(text), do: Markdown.to_html(text)
 
@@ -2381,17 +1743,6 @@ defmodule CymphoWeb.AgentLive.Show do
   defp health_check_status_label(:unavailable), do: "Blocked"
   defp health_check_status_label(_), do: "Unknown"
 
-  defp health_check_badge_class(:healthy),
-    do: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
-
-  defp health_check_badge_class(:degraded),
-    do: "border-amber-500/25 bg-amber-500/10 text-amber-300"
-
-  defp health_check_badge_class(:unavailable),
-    do: "border-brand/25 bg-brand/10 text-brand"
-
-  defp health_check_badge_class(_), do: "border-border bg-surface text-text-tertiary"
-
   defp adapter_error_category_label(:missing_binary), do: "Missing command"
   defp adapter_error_category_label(:missing_credentials), do: "Missing credentials"
   defp adapter_error_category_label(:auth_failed), do: "Auth failed"
@@ -2694,25 +2045,6 @@ defmodule CymphoWeb.AgentLive.Show do
   defp agent_command_action_class(_),
     do: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
 
-  defp runtime_capacity(adapter, max_jobs, runs) do
-    running_runs =
-      runs
-      |> List.wrap()
-      |> Enum.count(&(&1.status in ["running", "queued", "pending"]))
-
-    RuntimeCapacity.agent(%{adapter: adapter, max_concurrent_jobs: max_jobs}, running_runs)
-  end
-
-  defp capacity_badge_class(:safe), do: "border-green-500/25 bg-green-500/10 text-green-400"
-  defp capacity_badge_class(:watch), do: "border-yellow-500/25 bg-yellow-500/10 text-yellow-300"
-  defp capacity_badge_class(:high), do: "border-brand/25 bg-brand/10 text-brand"
-  defp capacity_badge_class(_), do: "border-border bg-surface text-text-tertiary"
-
-  defp capacity_dot_class(:safe), do: "bg-green-400"
-  defp capacity_dot_class(:watch), do: "bg-yellow-300"
-  defp capacity_dot_class(:high), do: "bg-brand"
-  defp capacity_dot_class(_), do: "bg-text-quaternary"
-
   def adapter_label(nil), do: "No adapter"
   def adapter_label(""), do: "No adapter"
   def adapter_label(adapter), do: adapter_label_human(adapter)
@@ -2729,21 +2061,103 @@ defmodule CymphoWeb.AgentLive.Show do
 
   def adapter_runtime_label(_agent), do: nil
 
-  def runtime_command_label(command, agent) when command in [nil, ""],
-    do: adapter_runtime_label(agent)
+  # ── Setup tab: readiness, the ink and its change list ──────────────────
 
-  def runtime_command_label(command, _agent), do: command
+  # Readiness of a draft (Setup's ink, and the Overview with the saved draft).
+  defp setup_readiness(draft, agent, secret_count, secret_keys, spending_limit_items) do
+    runtime =
+      draft
+      |> HarnessSetup.readiness_input()
+      |> Map.merge(%{
+        agent: agent,
+        env_vars: draft["env"] || %{},
+        secret_count: secret_count,
+        secret_keys: secret_keys,
+        spending_limit_items: spending_limit_items
+      })
+
+    adapter_readiness(runtime.adapter || selected_adapter_from_agent(agent), runtime)
+  end
+
+  defp ink_status(%{status: status, label: label}) when status in [:ready, :review_mode],
+    do: {:ok, label}
+
+  defp ink_status(%{status: :missing_config, label: label}), do: {:warn, label}
+  defp ink_status(%{label: label}), do: {:err, label}
+
+  defp setup_heading(%{"harness" => nil}, agent), do: adapter_label(agent.adapter)
+
+  defp setup_heading(%{"harness" => harness}, _agent),
+    do: Enum.find_value(HarnessSetup.catalog(), &(&1.id == harness && &1.title))
+
+  defp setup_notes(%{"harness" => same}, %{"harness" => same}, _agent), do: []
+
+  defp setup_notes(_saved, draft, agent),
+    do: ["Its next run starts on #{setup_heading(draft, agent)}."]
+
+  defp active_runs(runs),
+    do: Enum.count(List.wrap(runs), &(&1.status in ["running", "queued", "pending"]))
+
+  # One line per unsaved change: the draft's, then identity and permissions.
+  defp setup_changes(saved, draft, agent, form, permissions, reports_to) do
+    HarnessSetup.changes(saved, draft) ++
+      identity_changes(agent, form, reports_to) ++ permission_changes(agent, permissions)
+  end
+
+  defp identity_changes(agent, form, reports_to) do
+    manager = fn id ->
+      id = to_string(id || "")
+
+      Enum.find_value(reports_to, "No manager", fn {label, value} ->
+        (id != "" and value == id) && label
+      end)
+    end
+
+    instructions = to_string(agent.instructions || "")
+
+    [
+      {"Name", agent.name, form[:name].value},
+      {"Title", agent.title, form[:title].value},
+      {"Role", role_label(agent.role),
+       role_label(Agent.normalize_role(form[:role].value) || agent.role)},
+      {"Reports to", manager.(agent.parent_id), manager.(form[:parent_id].value)},
+      {"Custom instructions", instructions, to_string(form[:instructions].value || instructions)}
+    ]
+    |> Enum.reject(fn {_label, from, to} -> to_string(from || "") == to_string(to || "") end)
+    |> Enum.map(fn
+      {"Custom instructions" = label, _from, _to} -> %{label: label, from: "saved", to: "edited"}
+      {label, from, to} -> %{label: label, from: dash(from), to: dash(to)}
+    end)
+  end
+
+  defp permission_changes(agent, permissions) do
+    saved = normalise_permissions(agent.permissions)
+
+    for {key, label} <- [
+          {"can_create_agents", "Create new agents"},
+          {"can_assign_tasks", "Assign tasks"},
+          {"can_approve", "Approve work"}
+        ],
+        !!saved[key] != !!permissions[key],
+        do: %{label: label, from: on_off(saved[key]), to: on_off(permissions[key])}
+  end
+
+  defp dash(value) when value in [nil, ""], do: "—"
+  defp dash(value), do: to_string(value)
+
+  defp on_off(true), do: "on"
+  defp on_off(_value), do: "off"
 
   defp adapter_readiness(adapter, runtime) do
     adapter = normalize_adapter(adapter)
     autonomy_enabled? = Cympho.Orchestrator.Dispatcher.enabled?()
 
-    # Spending limit items come from the saved agent (assign_agent/2), the
-    # runtime the dispatch gate checks.
+    # Spending limit items come from the draft applied to the agent in memory
+    # (assign_draft/2): the runtime the dispatch gate will check once saved.
     spending_items = runtime.spending_limit_items
 
     items =
-      [selected_adapter_item(adapter)] ++
+      [selected_adapter_item(adapter, Map.get(runtime, :process_preset))] ++
         readiness_items(adapter, runtime) ++
         spending_items ++
         [execution_mode_item(autonomy_enabled?)]
@@ -2806,8 +2220,9 @@ defmodule CymphoWeb.AgentLive.Show do
     "#{adapter_label_human(adapter)} needs #{count} thing#{if count == 1, do: "", else: "s"} fixed before it can run on its own."
   end
 
-  defp selected_adapter_item(adapter) do
-    readiness_item(:ok, "Selected adapter", adapter_label_human(adapter))
+  defp selected_adapter_item(adapter, process_preset) do
+    label = HarnessSetup.harness_title(adapter, process_preset) || adapter_label_human(adapter)
+    readiness_item(:ok, "Selected adapter", label)
   end
 
   defp execution_mode_item(true) do
@@ -2825,14 +2240,17 @@ defmodule CymphoWeb.AgentLive.Show do
   end
 
   defp readiness_items("claude_code", runtime) do
-    command = first_present([runtime.command, adapter_runtime_label(runtime.agent), "claude"])
+    # A draft with a harness is the whole runtime: a blank command runs the
+    # server default, not the saved agent's command.
+    agent = if runtime.adapter, do: %Agent{adapter: :claude_code}, else: runtime.agent
+    command = first_present([runtime.command, adapter_runtime_label(agent), "claude"])
 
     [
       command_item("Runtime command", command,
         shell?: true,
         sandbox: {"claude_code", command_source(runtime)},
         target_id: "agent-runtime-profile",
-        target_label: "Change profile"
+        target_label: "Open How it runs"
       ),
       claude_credentials_item(command, runtime),
       claude_model_item(runtime),
@@ -2844,17 +2262,18 @@ defmodule CymphoWeb.AgentLive.Show do
     [
       command_item("CLI command", "codex",
         target_id: "agent-runtime-profile",
-        target_label: "Change profile"
+        target_label: "Open How it runs"
       ),
-      model_item("Codex model", runtime.model,
-        target_id: "agent-codex-model",
-        target_label: "Choose model"
-      ),
+      codex_model_item(runtime.model),
       credentials_item(runtime, ["OPENAI_API_KEY", "CODEX_API_KEY"], "OpenAI/Codex key",
         target_id: "agent-env-vars",
         target_label: "Add env var"
       ),
-      readiness_item(:ok, "Invocation", "Runs as codex --model #{runtime.model}.")
+      readiness_item(
+        :ok,
+        "Invocation",
+        "Runs as codex --model #{runtime.model || CodexAdapter.default_model()}."
+      )
     ]
   end
 
@@ -2925,6 +2344,17 @@ defmodule CymphoWeb.AgentLive.Show do
     ] ++ openai_chat_request_url_items(runtime.endpoint)
   end
 
+  defp readiness_items("process", %{process_preset: "antigravity"} = runtime) do
+    [
+      command_item("Command", runtime.command,
+        sandbox: {"process", :agent},
+        target_id: "agent-antigravity-command",
+        target_label: "Edit command"
+      ),
+      readiness_item(:ok, "Model", "agy picks its own model.")
+    ]
+  end
+
   defp readiness_items("process", runtime) do
     [
       command_item("Command", runtime.command,
@@ -2974,10 +2404,23 @@ defmodule CymphoWeb.AgentLive.Show do
         "Adapter contract",
         "This adapter does not yet expose runtime readiness checks.",
         target_id: "agent-runtime-profile",
-        target_label: "Change profile"
+        target_label: "Open How it runs"
       )
     ]
   end
+
+  # A blank Codex model is allowed: the adapter then runs its default (spec 02, Q2).
+  defp codex_model_item(model) when model in [nil, ""] do
+    readiness_item(
+      :attention,
+      "Codex model",
+      "Type a model; blank runs the adapter default #{CodexAdapter.default_model()}.",
+      target_id: "agent-codex-model",
+      target_label: "Choose model"
+    )
+  end
+
+  defp codex_model_item(model), do: readiness_item(:ok, "Codex model", model)
 
   defp claude_credentials_item(command, runtime) do
     cond do
@@ -3164,9 +2607,10 @@ defmodule CymphoWeb.AgentLive.Show do
 
   defp command_source(runtime) do
     configured? =
-      Enum.any?([runtime.agent.runtime_config, runtime.agent.config], fn config ->
-        (config["command"] || config[:command]) not in [nil, ""]
-      end)
+      is_nil(runtime.adapter) and
+        Enum.any?([runtime.agent.runtime_config, runtime.agent.config], fn config ->
+          (config["command"] || config[:command]) not in [nil, ""]
+        end)
 
     if runtime.command not in [nil, ""] or configured?, do: :agent, else: :server
   end
@@ -3195,11 +2639,6 @@ defmodule CymphoWeb.AgentLive.Show do
   end
 
   defp readiness_badge_class(:spending_limit), do: readiness_badge_class(:command_not_found)
-
-  defp readiness_dot_class(:ok), do: "h-2 w-2 rounded-full bg-emerald-400"
-  defp readiness_dot_class(:info), do: "h-2 w-2 rounded-full bg-sky-400"
-  defp readiness_dot_class(:attention), do: "h-2 w-2 rounded-full bg-amber-400"
-  defp readiness_dot_class(:blocked), do: "h-2 w-2 rounded-full bg-brand"
 
   defp instruction_studio(role, instructions, adapter, runtime) do
     AgentInstructionStudio.analyze(role, instructions,
@@ -3476,32 +2915,4 @@ defmodule CymphoWeb.AgentLive.Show do
   def is_paused?(%Agent{status: :paused}), do: true
   def is_paused?(%Agent{governance_status: "paused"}), do: true
   def is_paused?(_), do: false
-
-  attr :label, :string, required: true
-  attr :help, :string, default: nil
-  attr :name, :string, required: true
-  attr :checked, :boolean, default: false
-
-  def permission_row(assigns) do
-    ~H"""
-    <label
-      class="flex cursor-pointer items-center justify-between gap-4 px-5 py-4 hover:bg-surface-hover/40"
-      title={@help}
-    >
-      <div class="min-w-0 flex-1">
-        <p class="text-sm font-510 text-text-primary">
-          {@label}<span :if={@help} class="sr-only"> — {@help}</span>
-        </p>
-      </div>
-      <div class="relative pt-0.5">
-        <input type="hidden" name={@name} value="false" />
-        <input type="checkbox" name={@name} value="true" checked={@checked} class="peer sr-only" />
-        <span class="block h-5 w-9 rounded-full border border-border bg-surface peer-checked:border-brand peer-checked:bg-brand transition-colors">
-        </span>
-        <span class="absolute left-0.5 top-1 h-3.5 w-3.5 rounded-full bg-text-quaternary peer-checked:left-[18px] peer-checked:bg-on-primary transition-all">
-        </span>
-      </div>
-    </label>
-    """
-  end
 end

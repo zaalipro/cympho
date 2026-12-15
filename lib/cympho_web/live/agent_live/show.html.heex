@@ -20,9 +20,10 @@
               {@agent.parent.name}
             </.link>
           <% end %>
-          <span aria-hidden="true"> · </span><span class="nw">Runs on {@runtime_label}<span :if={
+          <%!-- One line from 640 px up; on phones it wraps and a long model name breaks. --%>
+          <span aria-hidden="true"> · </span><span class="sm:whitespace-nowrap">Runs on {@runtime_label}<span :if={
             @overview_model not in [nil, ""]
-          }><span aria-hidden="true"> · </span><span class="mono">{@overview_model}</span></span></span>
+          }><span aria-hidden="true"> · </span><span class="mono break-words">{@overview_model}</span></span></span>
         </p>
       </div>
       <div class="row2">
@@ -187,24 +188,7 @@
       <div class="ruler" aria-hidden="true"></div>
       <div class="gl-sec">
         <% readiness =
-          adapter_readiness(@selected_adapter, %{
-            agent: @agent,
-            command: @runtime_command,
-            endpoint:
-              if(@selected_adapter == "openai_chat",
-                do: @openai_chat_endpoint,
-                else: @openclaw_endpoint
-              ),
-            env_vars: @env_vars,
-            model: @runtime_model,
-            process_preset: @process_preset,
-            provider: @runtime_provider,
-            secret_count: @secret_count,
-            secret_keys: @secret_keys,
-            spending_limit_items: @spending_limit_items,
-            native_profile: assigns[:native_profile],
-            native_options: assigns[:native_options]
-          }) %>
+          setup_readiness(@draft, @agent, @secret_count, @secret_keys, @spending_limit_items) %>
         <% fix = readiness_fix(readiness, @agent, @from) %>
         <h2 class="gl-h">How it runs</h2>
         <.kv_list :if={@price || @key_name} tight>
@@ -276,28 +260,14 @@
   <%!-- Advanced: the operator panels, unchanged below the r3 blocks (plan §0.2). --%>
   <div :if={@current_tab == "dashboard"} class="ui-advanced-only space-y-5">
     <% dashboard_readiness =
-      adapter_readiness(@selected_adapter, %{
-        agent: @agent,
-        command: @runtime_command,
-        endpoint:
-          if(@selected_adapter == "openai_chat",
-            do: @openai_chat_endpoint,
-            else: @openclaw_endpoint
-          ),
-        env_vars: @env_vars,
-        model: @runtime_model,
-        process_preset: @process_preset,
-        provider: @runtime_provider,
-        secret_count: @secret_count,
-        secret_keys: @secret_keys,
-        spending_limit_items: @spending_limit_items
-      }) %>
+      setup_readiness(@draft, @agent, @secret_count, @secret_keys, @spending_limit_items) %>
     <% dashboard_studio =
-      instruction_studio(@agent.role, @agent.instructions || "", @selected_adapter, %{
-        command: @runtime_command,
-        model: @runtime_model,
-        provider: @runtime_provider
-      }) %>
+      instruction_studio(
+        @agent.role,
+        @agent.instructions || "",
+        studio_adapter(@draft, @agent),
+        HarnessSetup.readiness_input(@draft)
+      ) %>
     <% agent_command =
       agent_command_summary(
         @agent,
@@ -953,56 +923,53 @@
     </.panel>
   </div>
 
-  <%!-- ── Configuration tab ─────────────────────────────────────── --%>
-  <div
-    :if={@current_tab == "configuration"}
-    id={"agent-config-fields-#{@agent.id}"}
-    data-testid="agent-configuration-panel"
-    phx-hook="AdapterConfigFields"
-  >
-    <% selected_adapter = @selected_adapter || "claude_code" %>
-    <.simple_form
+  <%!-- ── Setup tab: How it runs (spec 02, Direction A) ─────────── --%>
+  <div :if={@current_tab == "configuration"} data-testid="agent-configuration-panel">
+    <% readiness =
+      setup_readiness(@draft, @agent, @secret_count, @secret_keys, @spending_limit_items) %>
+    <% changes =
+      setup_changes(@saved_draft, @draft, @agent, @form, @permissions, @reports_to_options) %>
+    <h2 class="h2" id="agent-setup-h">How it runs</h2>
+    <p class="gl-sub">Pick the harness first. Everything below belongs to that harness.</p>
+    <.harness_switcher selected={@draft["harness"]} more_open={@more_open} />
+
+    <.form_pair
+      id="agent-setup-form"
       for={@form}
       phx-change="config_validate"
       phx-submit="config_save"
-      class="space-y-6"
+      heading={setup_heading(@draft, @agent)}
+      verb="save"
     >
-      <%!-- Identity --%>
-      <%!-- Simple mode keeps this form but only the two panels an owner
-             actually decides: who the agent is, and how it runs. The rest of
-             the form still renders (one form, one submit) but is gated. --%>
-      <.panel class="ember-glass p-5">
-        <h3 class="mb-4 font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand/90">
-          <span class="ui-advanced-only">Identity</span>
-          <span class="ui-simple-only">Basics</span>
-        </h3>
-        <div class="grid gap-5 sm:grid-cols-2">
-          <.input field={@form[:name]} label="Name" required />
-          <.input field={@form[:title]} label="Title" placeholder="e.g. Software Engineer" />
-          <.input
-            field={@form[:role]}
-            type="select"
-            label="Role"
-            required
-            options={role_options()}
-          />
-          <.input
-            field={@form[:parent_id]}
-            type="select"
-            label="Reports to"
-            options={@reports_to_options}
-          />
-        </div>
-      </.panel>
+      <.harness_cards
+        draft={@draft}
+        errors={@setup_errors}
+        page={:setup}
+        secret_keys={@secret_keys}
+        native_defaults={@native_defaults}
+        running={active_runs(@recent_runs)}
+        legacy_fallback={RuntimeProfiles.fallback_profile_ids(@agent)}
+      />
+      <.env_card
+        draft={@draft}
+        rows={@env_rows}
+        secret_keys={@secret_keys}
+        errors={@setup_errors}
+      />
+      <.permissions_card permissions={@permissions} />
+      <.identity_card form={@form} reports_to={@reports_to_options} saved_role={@agent.role} />
+      <.links_card draft={@draft} budget_id={native_budget_id(@agent)} />
 
+      <%!-- Kept unchanged as the last Advanced card (spec 02, Q1). --%>
       <% form_role = @form[:role].value || @agent.role %>
       <% form_instructions = @form[:instructions].value || @agent.instructions || "" %>
       <% instruction_studio =
-        instruction_studio(form_role, form_instructions, selected_adapter, %{
-          command: @runtime_command,
-          model: @runtime_model,
-          provider: @runtime_provider
-        }) %>
+        instruction_studio(
+          form_role,
+          form_instructions,
+          studio_adapter(@draft, @agent),
+          HarnessSetup.readiness_input(@draft)
+        ) %>
       <% prompt_contract = instruction_studio.prompt_contract %>
       <% instruction_guardrails =
         instruction_save_guardrails(instruction_studio, @latest_config_revision) %>
@@ -1170,6 +1137,7 @@
             <textarea
               id={@form[:instructions].id}
               name={@form[:instructions].name}
+              aria-label="Custom instructions"
               rows="14"
               spellcheck="true"
               class="mt-3 w-full rounded-lg border border-border bg-canvas px-3 py-3 text-sm leading-6 text-text-primary placeholder-text-quaternary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
@@ -1561,826 +1529,55 @@
         </div>
       </.panel>
 
-      <%!-- Adapter --%>
-      <.panel class="p-5">
-        <h3 class="mb-4 font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand/90">
-          <span class="ui-advanced-only">Runtime Profile</span>
-          <span class="ui-simple-only">How it runs</span>
-        </h3>
-        <div class="mb-5 grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(260px,360px)]">
-          <div class="space-y-1.5">
-            <% profile_help =
-              "A profile sets the adapter, command, model and provider for you. Pick Custom when you want to set them yourself." %>
-            <label
-              for="agent-runtime-profile"
-              class="block text-xs font-510 text-text-secondary"
-              title={profile_help}
-            >
-              Profile<span class="sr-only"> — {profile_help}</span>
-            </label>
-            <select
-              id="agent-runtime-profile"
-              name="agent[runtime_profile_id]"
-              class="h-10 w-full rounded-lg border border-border bg-surface px-3 text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            >
-              <option
-                :for={profile <- @runtime_profiles}
-                value={profile.id}
-                data-adapter={profile.adapter || ""}
-                selected={profile.id == @selected_runtime_profile_id}
-              >
-                {profile.name}
-              </option>
-            </select>
-          </div>
+      <.advanced_more
+        draft={@draft}
+        page={:setup}
+        secret_keys={@secret_keys}
+        extra_cards={["Agent Instruction Studio"]}
+      />
 
-          <div class="rounded-lg border border-border bg-surface px-3 py-3">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="rounded-full border border-brand/30 bg-brand/10 px-2 py-0.5 text-[11px] font-510 text-brand">
-                {@runtime_profile.posture}
-              </span>
-              <span
-                :if={@runtime_profile.adapter}
-                class="rounded-full border border-border bg-canvas px-2 py-0.5 text-[11px] font-510 text-text-tertiary"
-              >
-                {adapter_label(@runtime_profile.adapter)}
-              </span>
-            </div>
-            <p class="mt-2 text-sm font-510 text-text-primary">{@runtime_profile.name}</p>
-            <p class="mt-1 text-xs leading-5 text-text-quaternary">
-              {@runtime_profile.description}
+      <:effect>
+        <.ink_summary draft={@draft} status={ink_status(readiness)} secret_keys={@secret_keys} />
+        <.ink_memory draft={@draft} />
+        <.ink_diff changes={changes} notes={setup_notes(@saved_draft, @draft, @agent)} />
+        <.ink_ready items={readiness.items}>
+          <p>{readiness.summary}</p>
+          <div :if={@adapter_health_check_result} role="status">
+            <p>
+              <b>{@adapter_health_check_result.label}</b>
+              · {@adapter_health_check_result.adapter}: {@adapter_health_check_result.message}
             </p>
-            <p class="mt-2 font-mono text-xs text-text-secondary">
-              {runtime_profile_summary(@runtime_profile)}
+            <p :if={@adapter_health_check_result.error}>
+              <b>{adapter_error_category_label(@adapter_health_check_result.error.category)}</b>
+              · {@adapter_health_check_result.error.title}. {@adapter_health_check_result.error.hint}
             </p>
           </div>
-        </div>
-
-        <div class="mb-5 rounded-lg border border-border bg-surface px-3 py-3">
-          <% preset_help =
-            "Each one sets a profile and a job count. Save when it looks right." %>
-          <h4
-            class="font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand/90"
-            title={preset_help}
-          >
-            Quick presets<span class="sr-only"> — {preset_help}</span>
-          </h4>
-          <div class="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
-            <button
-              :for={preset <- quick_runtime_presets()}
-              type="button"
-              phx-click="apply_runtime_preset"
-              phx-value-preset={preset.id}
-              data-runtime-preset={preset.id}
-              title={preset.description}
-              class="rounded-lg border border-border bg-panel px-3 py-2 text-left transition-colors hover:border-brand/40 hover:bg-surface-hover"
-            >
-              <%!-- The preset name plus its profile and slot count is what
-                     you pick on; the paragraph explaining each one rides on
-                     hover. --%>
-              <span class="block text-sm font-590 text-text-primary">
-                {preset.name}<span class="sr-only"> — {preset.description}</span>
-              </span>
-              <span class="mt-1 block font-mono text-[11px] text-text-tertiary">
-                {preset.profile_id} · {preset.max_concurrent_jobs} slot{if preset.max_concurrent_jobs ==
-                                                                             1,
-                                                                           do: "",
-                                                                           else: "s"}
-              </span>
-            </button>
-          </div>
-        </div>
-
-        <%!-- Raw adapter control and concurrency are advanced: in simple mode
-               the profile picker and the quick presets above already set them,
-               and these inputs stay in the DOM so one submit saves everything. --%>
-        <div class="ui-advanced-only mb-4 flex items-center justify-between gap-3 border-t border-border pt-4">
-          <% adapter_help = "The profile picks this for you unless you chose Custom." %>
-          <h4
-            class="font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand/90"
-            title={adapter_help}
-          >
-            Adapter<span class="sr-only"> — {adapter_help}</span>
-          </h4>
-        </div>
-        <div class="ui-advanced-only grid gap-5 sm:grid-cols-2">
-          <.input
-            field={@form[:adapter]}
-            type="select"
-            label="Adapter type"
-            required
-            value={selected_adapter}
-            options={adapter_options()}
-          />
-          <div class="space-y-1.5">
-            <label class="block text-xs font-510 text-text-secondary">
-              Max concurrent jobs
-            </label>
-            <div class="flex h-10 items-center gap-3 rounded-lg border border-border bg-surface px-3">
-              <input
-                type="range"
-                name="agent[max_concurrent_jobs]"
-                min="1"
-                max="10"
-                value={@form[:max_concurrent_jobs].value || 3}
-                class="h-2 w-full cursor-pointer appearance-none rounded-lg bg-surface-hover accent-brand"
-              />
-              <span class="w-8 text-center text-sm font-590 text-brand">
-                {@form[:max_concurrent_jobs].value || 3}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <% readiness =
-          adapter_readiness(selected_adapter, %{
-            agent: @agent,
-            command: @runtime_command,
-            endpoint:
-              if(selected_adapter == "openai_chat",
-                do: @openai_chat_endpoint,
-                else: @openclaw_endpoint
-              ),
-            env_vars: @env_vars,
-            model: @runtime_model,
-            process_preset: @process_preset,
-            provider: @runtime_provider,
-            secret_count: @secret_count,
-            secret_keys: @secret_keys,
-            spending_limit_items: @spending_limit_items,
-            native_profile: assigns[:native_profile],
-            native_options: assigns[:native_options]
-          }) %>
-        <div class="ui-advanced-only mt-5 border-t border-border pt-4">
-          <div class="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <% preflight_help =
-                "Checks the fields, the local command and the credentials without starting the agent or calling a provider." %>
-              <h4
-                class="font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand/90"
-                title={preflight_help}
-              >
-                Agent preflight<span class="sr-only"> — {preflight_help}</span>
-              </h4>
-              <p class="mt-1 text-xs text-text-quaternary">{readiness.summary}</p>
-            </div>
-            <div class="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                phx-click="test_adapter"
-                class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-510 text-text-secondary hover:bg-surface-hover hover:text-text-primary"
-              >
-                <span class="hero-bolt-mini h-3.5 w-3.5"></span> Test adapter
-              </button>
-              <span class={readiness_badge_class(readiness.status)}>
-                {readiness.label}
-              </span>
-            </div>
-          </div>
-          <div class="mt-3 grid gap-2 lg:grid-cols-3">
-            <div
-              :for={item <- readiness.items}
-              class="rounded-md border border-border bg-surface px-3 py-2"
-            >
-              <div class="flex items-center gap-2">
-                <span class={readiness_dot_class(item.status)}></span>
-                <p class="text-xs font-510 text-text-secondary">{item.label}</p>
-              </div>
-              <p class="mt-1 text-xs text-text-quaternary">{item.detail}</p>
-              <div
-                :if={Map.get(item, :target_id) || Map.get(item, :target_path)}
-                class="mt-2 flex flex-wrap items-center gap-2"
-              >
-                <a
-                  :if={Map.get(item, :target_id)}
-                  href={"##{Map.get(item, :target_id)}"}
-                  class="inline-flex items-center rounded-md border border-border bg-panel px-2 py-1 text-[11px] font-510 text-text-secondary hover:border-brand/40 hover:bg-surface-hover hover:text-text-primary"
-                >
-                  {Map.get(item, :target_label) || "Fix"}
-                </a>
-                <a
-                  :if={Map.get(item, :target_path)}
-                  href={Map.get(item, :target_path)}
-                  class="inline-flex items-center rounded-md border border-border bg-panel px-2 py-1 text-[11px] font-510 text-text-secondary hover:border-brand/40 hover:bg-surface-hover hover:text-text-primary"
-                >
-                  {Map.get(item, :target_label) || "Open"}
-                </a>
-              </div>
-            </div>
-          </div>
-          <div
-            :if={@adapter_health_check_result}
-            class="mt-3 rounded-lg border border-border bg-surface px-3 py-3"
-          >
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <p class="font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand/90">
-                  Adapter preflight
-                </p>
-                <p class="mt-1 text-sm font-510 text-text-primary">
-                  {@adapter_health_check_result.adapter}
-                </p>
-              </div>
-              <span class={"rounded-full border px-2.5 py-1 text-xs font-510 #{health_check_badge_class(@adapter_health_check_result.status)}"}>
-                {@adapter_health_check_result.label}
-              </span>
-            </div>
-            <p class="mt-2 text-xs leading-5 text-text-tertiary">
-              {@adapter_health_check_result.message}
-            </p>
-            <div
-              :if={@adapter_health_check_result.error}
-              class="mt-3 rounded-md border border-border bg-canvas px-3 py-2"
-            >
-              <div class="flex flex-wrap items-center gap-2">
-                <span class={"rounded-full border px-2 py-0.5 text-[10px] font-510 #{adapter_error_badge_class(@adapter_health_check_result.error.category)}"}>
-                  {adapter_error_category_label(@adapter_health_check_result.error.category)}
-                </span>
-                <span class="text-xs font-590 text-text-primary">
-                  {@adapter_health_check_result.error.title}
-                </span>
-              </div>
-              <p class="mt-1 text-xs leading-5 text-text-quaternary">
-                {@adapter_health_check_result.error.hint}
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <% capacity =
-          runtime_capacity(
-            selected_adapter,
-            @form[:max_concurrent_jobs].value || 3,
-            @recent_runs
-          ) %>
-        <div class="ui-advanced-only mt-4 rounded-lg border border-border bg-surface px-3 py-3">
-          <div class="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h4 class="font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand/90">
-                Runtime capacity
-              </h4>
-              <p class="mt-1 text-xs text-text-quaternary">{capacity.summary}</p>
-            </div>
-            <span class={"inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-510 #{capacity_badge_class(capacity.level)}"}>
-              <span class={"h-1.5 w-1.5 rounded-full #{capacity_dot_class(capacity.level)}"}>
-              </span>
-              {capacity.label}
+        </.ink_ready>
+      </:effect>
+      <:secondary>
+        <%!-- A refused Save says why next to the button, inside the foot that pins
+               to the bottom at narrow widths; the field may be far up the page. --%>
+        <div
+          :if={@save_refusal != []}
+          class="su-refused"
+          role="alert"
+          data-testid="agent-setup-refused"
+        >
+          <.ink_note>
+            Not saved:
+            <span :for={{label, id, message} <- @save_refusal}>
+              <a class="underline" href={"##{id}"}>{label}</a>: {message}
             </span>
-          </div>
-          <div class="mt-3 grid gap-2 sm:grid-cols-3">
-            <div class="rounded-md border border-border bg-canvas px-3 py-2">
-              <p class="text-[11px] uppercase tracking-[0.08em] text-text-quaternary">
-                Runtime type
-              </p>
-              <p class="mt-1 text-xs font-510 text-text-secondary">{capacity.runtime_type}</p>
-            </div>
-            <div class="rounded-md border border-border bg-canvas px-3 py-2">
-              <p class="text-[11px] uppercase tracking-[0.08em] text-text-quaternary">
-                Slots
-              </p>
-              <p class="mt-1 text-xs font-510 text-text-secondary">{capacity.slot_label}</p>
-            </div>
-            <div class="rounded-md border border-border bg-canvas px-3 py-2">
-              <p class="text-[11px] uppercase tracking-[0.08em] text-text-quaternary">
-                Active runs
-              </p>
-              <p class="mt-1 text-xs font-510 text-text-secondary">{capacity.running_runs}</p>
-            </div>
-          </div>
-          <p class="mt-3 text-xs leading-5 text-text-quaternary">{capacity.hint}</p>
+          </.ink_note>
         </div>
-
-        <div
-          data-adapter-panel="claude_code"
-          hidden={selected_adapter != "claude_code"}
-          class="ui-advanced-only mt-4 rounded-lg border border-border bg-surface px-3 py-3"
-        >
-          <p class="text-[11px] font-510 uppercase tracking-[0.08em] text-text-quaternary">
-            Runtime command
-          </p>
-          <p class="mt-1 font-mono text-xs text-text-secondary">
-            {runtime_command_label(@runtime_command, @agent)}
-          </p>
-          <p class="mt-1 text-xs text-text-quaternary">
-            Claude-compatible wrappers use environment variables for provider and model routing.
-          </p>
-        </div>
-        <div
-          data-adapter-panel="codex"
-          hidden={selected_adapter != "codex"}
-          class="ui-advanced-only mt-4 grid gap-3 rounded-lg border border-border bg-surface px-3 py-3 sm:grid-cols-[minmax(0,1fr)_auto]"
-        >
-          <div class="space-y-1.5">
-            <label for="agent-codex-model" class="block text-xs font-510 text-text-secondary">
-              Codex model
-            </label>
-            <select
-              id="agent-codex-model"
-              name="agent[model]"
-              class="h-10 w-full rounded-lg border border-border bg-panel px-3 text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            >
-              <option
-                :for={{label, value} <- codex_model_options(@runtime_model)}
-                value={value}
-                selected={value == @runtime_model}
-              >
-                {label}
-              </option>
-            </select>
-            <p class="text-xs text-text-quaternary">
-              Passed to Codex CLI as <code>--model</code>. Command is fixed to <code>codex</code>.
-            </p>
-          </div>
-          <div class="rounded-lg border border-border bg-canvas px-3 py-2 text-xs">
-            <p class="font-mono text-text-secondary">codex --model {@runtime_model}</p>
-            <p class="mt-1 text-text-quaternary">Stored in agent config.</p>
-          </div>
-        </div>
-        <div
-          data-adapter-panel="cursor"
-          hidden={selected_adapter != "cursor"}
-          class="ui-advanced-only mt-4 grid gap-3 rounded-lg border border-border bg-surface px-3 py-3 sm:grid-cols-2"
-        >
-          <div class="space-y-1.5">
-            <label for="agent-cursor-command" class="block text-xs font-510 text-text-secondary">
-              Cursor command
-            </label>
-            <input
-              id="agent-cursor-command"
-              name="agent[runtime_command]"
-              value={@runtime_command || "agent"}
-              placeholder="agent"
-              class="h-10 w-full rounded-lg border border-border bg-panel px-3 font-mono text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            />
-            <p class="text-xs text-text-quaternary">
-              Uses Cursor CLI print mode. <code>agent</code>
-              is preferred; <code>cursor-agent</code>
-              remains compatible.
-            </p>
-          </div>
-          <div class="space-y-1.5">
-            <label for="agent-cursor-model" class="block text-xs font-510 text-text-secondary">
-              Cursor model
-            </label>
-            <select
-              id="agent-cursor-model"
-              name="agent[model]"
-              class="h-10 w-full rounded-lg border border-border bg-panel px-3 text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            >
-              <option
-                :for={{label, value} <- cursor_model_options()}
-                value={value}
-                selected={value == @runtime_model}
-              >
-                {label}
-              </option>
-            </select>
-            <p class="text-xs text-text-quaternary">
-              Cursor can list installed-account models with <code>agent models</code>.
-            </p>
-          </div>
-        </div>
-        <div
-          data-adapter-panel="openai_chat"
-          hidden={selected_adapter != "openai_chat"}
-          class="ui-advanced-only mt-4 grid gap-3 rounded-lg border border-border bg-surface px-3 py-3 sm:grid-cols-2"
-        >
-          <div class="space-y-1.5">
-            <label
-              for="agent-openai-chat-model"
-              class="block text-xs font-510 text-text-secondary"
-            >
-              Chat model
-            </label>
-            <input
-              id="agent-openai-chat-model"
-              name="agent[model]"
-              value={@runtime_model}
-              placeholder="qwen3.7-plus"
-              class="h-10 w-full rounded-lg border border-border bg-panel px-3 font-mono text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            />
-          </div>
-          <div class="space-y-1.5">
-            <label
-              for="agent-openai-chat-endpoint"
-              class="block text-xs font-510 text-text-secondary"
-            >
-              Chat completions URL
-            </label>
-            <input
-              id="agent-openai-chat-endpoint"
-              name="agent[openai_chat_endpoint]"
-              value={@openai_chat_endpoint}
-              placeholder="https://example.com/v1/chat/completions"
-              class="h-10 w-full rounded-lg border border-border bg-panel px-3 font-mono text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            />
-          </div>
-          <p class="text-xs leading-5 text-text-quaternary sm:col-span-2">
-            Calls an OpenAI-compatible provider directly. Credentials come from <code>OPENAI_API_KEY</code>, <code>DASHSCOPE_API_KEY</code>, or the compatible
-            <code>ANTHROPIC_API_KEY</code>
-            secret.
-          </p>
-        </div>
-        <div
-          data-adapter-panel="openclaw"
-          hidden={selected_adapter != "openclaw"}
-          class="ui-advanced-only mt-4 grid gap-3 rounded-lg border border-border bg-surface px-3 py-3 lg:grid-cols-2"
-        >
-          <div class="space-y-1.5">
-            <label
-              for="agent-openclaw-provider"
-              class="block text-xs font-510 text-text-secondary"
-            >
-              Model provider
-            </label>
-            <select
-              id="agent-openclaw-provider"
-              name="agent[provider]"
-              class="h-10 w-full rounded-lg border border-border bg-panel px-3 text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            >
-              <option
-                :for={{label, value} <- openclaw_provider_options()}
-                value={value}
-                selected={value == @runtime_provider}
-              >
-                {label}
-              </option>
-            </select>
-          </div>
-          <div class="space-y-1.5">
-            <label for="agent-openclaw-model" class="block text-xs font-510 text-text-secondary">
-              Provider model
-            </label>
-            <select
-              id="agent-openclaw-model"
-              name="agent[model]"
-              class="h-10 w-full rounded-lg border border-border bg-panel px-3 text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            >
-              <option
-                :for={{provider, label, value} <- openclaw_provider_model_options()}
-                value={value}
-                data-provider={provider}
-                hidden={provider != @runtime_provider}
-                disabled={provider != @runtime_provider}
-                selected={provider == @runtime_provider and value == @runtime_model}
-              >
-                {label}
-              </option>
-            </select>
-          </div>
-          <div class="space-y-1.5">
-            <label
-              for="agent-openclaw-endpoint"
-              class="block text-xs font-510 text-text-secondary"
-            >
-              Gateway endpoint
-            </label>
-            <input
-              id="agent-openclaw-endpoint"
-              name="agent[openclaw_endpoint]"
-              value={@openclaw_endpoint}
-              placeholder="http://localhost:18789"
-              class="h-10 w-full rounded-lg border border-border bg-panel px-3 font-mono text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            />
-          </div>
-          <div class="grid gap-3 sm:grid-cols-2">
-            <div class="space-y-1.5">
-              <label
-                for="agent-openclaw-runtime"
-                class="block text-xs font-510 text-text-secondary"
-              >
-                Runtime
-              </label>
-              <select
-                id="agent-openclaw-runtime"
-                name="agent[openclaw_runtime]"
-                class="h-10 w-full rounded-lg border border-border bg-panel px-3 text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-              >
-                <option value="subagent" selected={@openclaw_runtime == "subagent"}>
-                  Subagent
-                </option>
-                <option value="acp" selected={@openclaw_runtime == "acp"}>ACP harness</option>
-              </select>
-            </div>
-            <div class="space-y-1.5">
-              <label
-                for="agent-openclaw-harness"
-                class="block text-xs font-510 text-text-secondary"
-              >
-                Harness id
-              </label>
-              <input
-                id="agent-openclaw-harness"
-                name="agent[openclaw_harness_id]"
-                value={@openclaw_harness_id}
-                placeholder="codex"
-                class="h-10 w-full rounded-lg border border-border bg-panel px-3 font-mono text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-              />
-            </div>
-          </div>
-        </div>
-        <div
-          data-adapter-panel="process"
-          hidden={selected_adapter != "process"}
-          class="ui-advanced-only mt-4 grid gap-3 rounded-lg border border-border bg-surface px-3 py-3 lg:grid-cols-2"
-        >
-          <div class="space-y-1.5">
-            <label for="agent-process-preset" class="block text-xs font-510 text-text-secondary">
-              Process preset
-            </label>
-            <select
-              id="agent-process-preset"
-              name="agent[process_preset]"
-              class="h-10 w-full rounded-lg border border-border bg-panel px-3 text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            >
-              <option
-                :for={{label, value} <- process_preset_options()}
-                value={value}
-                selected={value == @process_preset}
-              >
-                {label}
-              </option>
-            </select>
-          </div>
-          <div class="space-y-1.5">
-            <label
-              for="agent-process-provider"
-              class="block text-xs font-510 text-text-secondary"
-            >
-              Provider family
-            </label>
-            <select
-              id="agent-process-provider"
-              name="agent[provider]"
-              class="h-10 w-full rounded-lg border border-border bg-panel px-3 text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            >
-              <option
-                :for={{label, value} <- process_provider_options()}
-                value={value}
-                selected={value == @runtime_provider}
-              >
-                {label}
-              </option>
-            </select>
-          </div>
-          <div class="space-y-1.5">
-            <label for="agent-process-model" class="block text-xs font-510 text-text-secondary">
-              Model
-            </label>
-            <select
-              id="agent-process-model"
-              name="agent[model]"
-              class="h-10 w-full rounded-lg border border-border bg-panel px-3 text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            >
-              <option
-                :for={{provider, label, value} <- process_provider_model_options()}
-                value={value}
-                data-provider={provider}
-                hidden={provider != @runtime_provider}
-                disabled={provider != @runtime_provider}
-                selected={provider == @runtime_provider and value == @runtime_model}
-              >
-                {label}
-              </option>
-            </select>
-          </div>
-          <div class="space-y-1.5">
-            <label
-              for="agent-process-command"
-              class="block text-xs font-510 text-text-secondary"
-            >
-              Command
-            </label>
-            <input
-              id="agent-process-command"
-              name="agent[runtime_command]"
-              value={@runtime_command}
-              placeholder="codex"
-              class="h-10 w-full rounded-lg border border-border bg-panel px-3 font-mono text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            />
-          </div>
-          <div class="space-y-1.5">
-            <label for="agent-process-cwd" class="block text-xs font-510 text-text-secondary">
-              Working directory
-            </label>
-            <input
-              id="agent-process-cwd"
-              name="agent[runtime_cwd]"
-              value={@runtime_cwd}
-              placeholder="/workspace/project"
-              class="h-10 w-full rounded-lg border border-border bg-panel px-3 font-mono text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            />
-          </div>
-          <div class="space-y-1.5">
-            <label for="agent-process-args" class="block text-xs font-510 text-text-secondary">
-              Extra args
-            </label>
-            <textarea
-              id="agent-process-args"
-              name="agent[process_args]"
-              rows="3"
-              placeholder="--force\n--output-format json"
-              class="w-full rounded-lg border border-border bg-panel px-3 py-2 font-mono text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            ><%= @process_args %></textarea>
-            <p class="text-xs text-text-quaternary">
-              One argument per line. Presets add the model mapping automatically.
-            </p>
-          </div>
-        </div>
-        <.native_panel
-          options={@native_options}
-          provider={@native_profile["provider"]}
-          model={@native_profile["model"]}
-          endpoint={@native_profile["endpoint"]}
-          profile_id={@selected_runtime_profile_id}
-          profile_select?={false}
-          hidden={selected_adapter != "native"}
-          agent_id={@agent.id}
-          key_name={Cympho.Native.Provider.first_company_key(@agent.company_id, @native_profile)}
-          missing_key={
-            List.first(
-              Cympho.Native.Provider.key_names(
-                @native_profile["provider"],
-                @native_profile["endpoint"],
-                @native_profile["model"]
-              )
-            )
-          }
-          budget_id={native_budget_id(@agent)}
-          show_reset={true}
-          reset_label={Options.preset_label(@native_options.preset)}
-          max_summarize={Options.summarize_max(@native_profile)}
-        />
-      </.panel>
-
-      <%!-- Billing: how a USD hard stop counts this agent's runs. Shown in
-             simple mode too, because a refused runtime points the owner here. --%>
-      <.panel id="agent-billing" class="p-5">
-        <% billing_help =
-          "Runtimes that report only token counts need rates for their model before a USD hard stop lets them run." %>
-        <h3
-          class="mb-4 font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand/90"
-          title={billing_help}
-        >
-          Billing<span class="sr-only"> — {billing_help}</span>
-        </h3>
-        <div class="grid gap-5 sm:grid-cols-2">
-          <div class="space-y-1.5">
-            <label for="agent-billing-mode" class="block text-xs font-510 text-text-secondary">
-              Billing mode
-            </label>
-            <select
-              id="agent-billing-mode"
-              name="agent[billing_mode]"
-              class="h-10 w-full rounded-lg border border-border bg-surface px-3 text-sm text-text-primary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            >
-              <option value="metered" selected={@billing["billing_mode"] != "flat_rate"}>
-                Metered
-              </option>
-              <option value="flat_rate" selected={@billing["billing_mode"] == "flat_rate"}>
-                Flat rate (subscription)
-              </option>
-            </select>
-            <p class="text-xs text-text-quaternary">
-              Flat rate counts this runtime's tokens at zero cost. It does not cover fallback profiles.
-            </p>
-          </div>
-        </div>
-
-        <p :if={@billing["model"] in [nil, ""]} class="mt-4 text-xs text-text-tertiary">
-          Set a model first
-        </p>
-        <div :if={@billing["model"] not in [nil, ""]} class="mt-4 space-y-3">
-          <input type="hidden" name="agent[pricing][model]" value={@billing["model"]} />
-          <div class="grid gap-5 sm:grid-cols-3">
-            <div :for={{key, label} <- billing_rate_fields()} class="space-y-1.5">
-              <label
-                for={"agent-billing-#{key}"}
-                class="block text-xs font-510 text-text-secondary"
-              >
-                {label}
-              </label>
-              <input
-                id={"agent-billing-#{key}"}
-                type="text"
-                inputmode="decimal"
-                name={"agent[pricing][#{key}]"}
-                value={@billing["pricing"][key]}
-                placeholder={billing_rate_placeholder(@agent, @billing["model"], key)}
-                spellcheck="false"
-                class="w-full rounded-lg border border-border bg-surface px-3 py-2 font-mono text-sm text-text-primary placeholder-text-quaternary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-              />
-            </div>
-          </div>
-          <p class="text-xs text-text-quaternary">
-            USD per million tokens for {@billing["model"]}. Leave blank to use the profile's rates, shown as placeholders.
-          </p>
-        </div>
-      </.panel>
-
-      <%!-- Environment Variables --%>
-      <.panel id="agent-env-vars" class="ui-advanced-only overflow-hidden">
-        <div class="flex items-center justify-between border-b border-border px-5 py-3">
-          <% env_help =
-            "Passed through to the adapter when it runs. A secret with the same name wins." %>
-          <h3
-            class="font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand/90"
-            title={env_help}
-          >
-            Environment Variables<span class="sr-only"> — {env_help}</span>
-          </h3>
-          <button
-            type="button"
-            phx-click="add_env_row"
-            class="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-510 text-text-secondary hover:bg-surface-hover hover:text-text-primary"
-          >
-            + Add
-          </button>
-        </div>
-
-        <div class="space-y-2 p-5">
-          <div
-            :if={@secret_count > 0}
-            class="rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200"
-          >
-            {@secret_count} encrypted secret{if @secret_count == 1, do: "", else: "s"} available
-            for this agent. Secret values are injected at runtime and are not shown here.
-          </div>
-
-          <div :for={{row, idx} <- Enum.with_index(@env_rows)} class="flex items-center gap-2">
-            <input
-              type="text"
-              name={"env_keys[#{idx}]"}
-              value={row.key}
-              placeholder="KEY"
-              spellcheck="false"
-              class="w-1/3 rounded-lg border border-border bg-surface px-3 py-2 font-mono text-xs text-text-primary placeholder-text-quaternary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            />
-            <input
-              type="text"
-              name={"env_values[#{idx}]"}
-              value={row.value}
-              placeholder="value"
-              spellcheck="false"
-              class="flex-1 rounded-lg border border-border bg-surface px-3 py-2 font-mono text-xs text-text-primary placeholder-text-quaternary focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-            />
-            <button
-              type="button"
-              phx-click="remove_env_row"
-              phx-value-index={idx}
-              class="shrink-0 rounded-lg border border-border bg-surface p-2 text-text-quaternary hover:bg-red-500/10 hover:text-red-300"
-              aria-label="Remove environment variable"
-              title="Remove environment variable"
-            >
-              <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M6 18L18 6M6 6l12 12"
-                />
-              </svg>
-            </button>
-          </div>
-        </div>
-      </.panel>
-
-      <%!-- Permissions --%>
-      <.panel class="ui-advanced-only overflow-hidden">
-        <div class="border-b border-border px-5 py-3">
-          <h3 class="font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand/90">
-            Permissions
-          </h3>
-        </div>
-
-        <div class="divide-y divide-border">
-          <.permission_row
-            label="Can create new agents"
-            help="Lets this agent hire or spawn other agents."
-            name="permissions[can_create_agents]"
-            checked={!!@permissions["can_create_agents"]}
-          />
-          <.permission_row
-            label="Can assign tasks"
-            help="Allows assigning issues to other agents."
-            name="permissions[can_assign_tasks]"
-            checked={!!@permissions["can_assign_tasks"]}
-          />
-          <.permission_row
-            label="Can approve work"
-            help="Required for approve_issue and request_changes governance actions."
-            name="permissions[can_approve]"
-            checked={!!@permissions["can_approve"]}
-          />
-        </div>
-      </.panel>
-
-      <:actions>
-        <div class="flex items-center justify-end gap-2 border-t border-border pt-5">
-          <.button type="submit" variant="primary">Save changes</.button>
-        </div>
-      </:actions>
-    </.simple_form>
+        <.ghost_pill phx-click="discard_setup" disabled={changes == []}>Discard</.ghost_pill>
+      </:secondary>
+      <:primary>
+        <%!-- No phx-disable-with: its text swap drops the pill's arrow nub. LiveView
+               disables the button while saving, and .ink .pw[disabled] shows that. --%>
+        <.primary_pill type="submit">Save changes</.primary_pill>
+      </:primary>
+    </.form_pair>
   </div>
 
   <%!-- ── Runs tab ──────────────────────────────────────────────── --%>

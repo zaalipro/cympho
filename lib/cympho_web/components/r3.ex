@@ -46,7 +46,38 @@ defmodule CymphoWeb.Components.R3 do
 <symbol id="i-term" viewBox="0 0 20 20"><rect x="3" y="4.25" width="14" height="11.5" rx="2.5"/><path d="m6.6 8.4 1.9 1.7-1.9 1.7M10.6 11.9h3"/></symbol>
 <symbol id="i-chev-right" viewBox="0 0 20 20"><path d="m8 5 5 5-5 5"/></symbol>
 <symbol id="i-x" viewBox="0 0 20 20"><path d="m5.75 5.75 8.5 8.5M14.25 5.75l-8.5 8.5"/></symbol>
-<symbol id="i-more" viewBox="0 0 20 20"><path d="M5 10h.01M10 10h.01M15 10h.01" stroke-width="2.5"/></symbol>|
+<symbol id="i-more" viewBox="0 0 20 20"><path d="M5 10h.01M10 10h.01M15 10h.01" stroke-width="2.5"/></symbol>
+<symbol id="i-minus" viewBox="0 0 20 20"><path d="M4.75 10h10.5"/></symbol>
+<symbol id="i-ok" viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.75"/><path d="m7.4 10.1 1.8 1.8 3.5-3.7"/></symbol>
+<symbol id="i-info" viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.75"/><path d="M10 9.25v4"/><path d="M10 6.75h.01" stroke-width="2"/></symbol>
+<symbol id="i-bolt" viewBox="0 0 20 20"><path d="M11.25 2.75 4.75 11h5l-1 6.25L15.25 9h-5z"/></symbol>
+<symbol id="i-orbit" viewBox="0 0 20 20"><circle cx="10" cy="10" r="2"/><ellipse cx="10" cy="10" rx="7.5" ry="3.3" transform="rotate(-30 10 10)"/></symbol>
+<symbol id="i-spark" viewBox="0 0 20 20"><path d="M10 3.25 11.6 8.4l5.15 1.6-5.15 1.6L10 16.75 8.4 11.6 3.25 10 8.4 8.4z"/></symbol>
+<symbol id="i-layers" viewBox="0 0 20 20"><path d="M10 3.5 3.5 7 10 10.5 16.5 7z"/><path d="m3.5 10.25 6.5 3.5 6.5-3.5"/><path d="m3.5 13.5 6.5 3.5 6.5-3.5"/></symbol>
+<symbol id="i-tool" viewBox="0 0 20 20"><path d="M13.25 3.5a3.5 3.5 0 0 0-3.3 4.65L3.9 14.2a1.5 1.5 0 0 0 2.12 2.12l6.05-6.05a3.5 3.5 0 0 0 4.43-4.42l-2 2-1.85-.35-.35-1.85z"/></symbol>
+<symbol id="i-gauge" viewBox="0 0 20 20"><path d="M3.75 14a6.25 6.25 0 1 1 12.5 0"/><path d="m10 14 3-4"/><path d="M10 14h.01" stroke-width="2.4"/></symbol>
+<symbol id="i-coin" viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.75"/><path d="M12.1 7.9c-.4-.8-1.2-1.15-2.1-1.15-1.2 0-2.1.65-2.1 1.6s.9 1.35 2.1 1.6 2.1.65 2.1 1.6-.9 1.7-2.1 1.7c-.9 0-1.75-.4-2.1-1.2M10 5.5v1.25M10 13.25v1.25"/></symbol>
+<symbol id="i-key" viewBox="0 0 20 20"><circle cx="7" cy="12.75" r="3.25"/><path d="m9.4 10.35 6.35-6.35M13.5 6.25l2 2"/></symbol>
+<symbol id="i-env" viewBox="0 0 20 20"><path d="M7 4.25C5.5 4.25 5.5 5.75 5.5 7s-.75 2.5-1.75 3c1 .5 1.75 1.75 1.75 3s0 2.75 1.5 2.75M13 4.25c1.5 0 1.5 1.5 1.5 2.75s.75 2.5 1.75 3c-1 .5-1.75 1.75-1.75 3s0 2.75-1.5 2.75"/></symbol>
+<symbol id="i-id" viewBox="0 0 20 20"><rect x="3" y="4.5" width="14" height="11" rx="2.5"/><circle cx="7.75" cy="9.25" r="1.75"/><path d="M5.25 13.25c.45-1.2 1.4-1.85 2.5-1.85s2.05.65 2.5 1.85M12 8.5h2.5M12 11.25h2.5"/></symbol>
+<symbol id="i-doc" viewBox="0 0 20 20"><path d="M5.5 3.25h5.75l3.25 3.25v10.25h-9z"/><path d="M11.25 3.25V6.5h3.25M7.75 10h4.5M7.75 12.75h3"/></symbol>
+<symbol id="i-star" viewBox="0 0 20 20"><path d="m10 3.5 1.95 4.05 4.45.55-3.25 3.05.85 4.4L10 13.4l-4 2.15.85-4.4L3.6 8.1l4.45-.55z"/></symbol>
+<symbol id="i-file" viewBox="0 0 20 20"><path d="M5.5 3.25h5.75l3.25 3.25v10.25h-9z"/><path d="M11.25 3.25V6.5h3.25"/></symbol>
+<symbol id="i-globe" viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.75"/><path d="M3.25 10h13.5M10 3.25c2.1 2.2 2.1 11.3 0 13.5M10 3.25c-2.1 2.2-2.1 11.3 0 13.5"/></symbol>
+<symbol id="i-plug" viewBox="0 0 20 20"><path d="M7.25 3.25v3.5M12.75 3.25v3.5M5.25 6.75h9.5v2.5a4.75 4.75 0 0 1-9.5 0z"/><path d="M10 14v2.75"/></symbol>
+<symbol id="i-cursor" viewBox="0 0 20 20"><path d="m5 3.75 10.25 5.5-4.5 1.25-1.75 4.5z"/><path d="m10.75 10.5 4 4"/></symbol>
+<symbol id="i-hub" viewBox="0 0 20 20"><circle cx="10" cy="10" r="2"/><circle cx="4.5" cy="5" r="1.5"/><circle cx="15.5" cy="5" r="1.5"/><circle cx="10" cy="16.25" r="1.5"/><path d="m5.75 6.1 2.85 2.6M14.25 6.1l-2.85 2.6M10 12v2.75"/></symbol>
+<symbol id="i-chat" viewBox="0 0 20 20"><path d="M4 5.25a1.5 1.5 0 0 1 1.5-1.5h9a1.5 1.5 0 0 1 1.5 1.5v6.5a1.5 1.5 0 0 1-1.5 1.5H9l-3.5 3v-3h0A1.5 1.5 0 0 1 4 11.75z"/></symbol>
+<symbol id="i-cmd" viewBox="0 0 20 20"><path d="m4.5 6 4 4-4 4M10.5 14.5h5"/></symbol>
+<symbol id="i-send" viewBox="0 0 20 20"><path d="M3.5 10h8.5M8.75 6.5 12.25 10l-3.5 3.5"/><rect x="13.5" y="4.75" width="3" height="10.5" rx="1.5"/></symbol>
+<symbol id="i-store" viewBox="0 0 20 20"><path d="M3.75 7.5 5 3.75h10l1.25 3.75"/><path d="M3.75 7.5h12.5v1a2.1 2.1 0 0 1-4.15 0 2.1 2.1 0 0 1-4.2 0 2.1 2.1 0 0 1-4.15 0z"/><path d="M5 10.25v6h10v-6"/></symbol>
+<symbol id="i-lock" viewBox="0 0 20 20"><rect x="5" y="9" width="10" height="7.5" rx="2"/><path d="M7 9V6.75a3 3 0 0 1 6 0V9"/></symbol>
+<symbol id="i-play" viewBox="0 0 20 20"><path d="M7 5v10l8-5z"/></symbol>
+<symbol id="i-sliders" viewBox="0 0 20 20"><path d="M4 6h7M15 6h1M4 14h1M9 14h7"/><circle cx="13" cy="6" r="2"/><circle cx="7" cy="14" r="2"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 20 20"><path d="M4.5 9.5a5.5 5.5 0 0 1 10.1-3.1M15.5 10.5a5.5 5.5 0 0 1-10.1 3.1"/><path d="M14.75 3.5v3h-3M5.25 16.5v-3h3"/></symbol>
+<symbol id="i-flask" viewBox="0 0 20 20"><path d="M8 3.5h4M8.75 3.5v4.25L4.6 14.6a1.3 1.3 0 0 0 1.1 1.9h8.6a1.3 1.3 0 0 0 1.1-1.9l-4.15-6.85V3.5"/><path d="M6.4 12.25h7.2"/></symbol>
+<symbol id="i-ext" viewBox="0 0 20 20"><path d="M7 13 13.25 6.75M8 6.75h5.25V12"/></symbol>
+<symbol id="i-grid" viewBox="0 0 20 20"><rect x="3.5" y="3.5" width="5" height="5" rx="1.4"/><rect x="11.5" y="3.5" width="5" height="5" rx="1.4"/><rect x="3.5" y="11.5" width="5" height="5" rx="1.4"/><rect x="11.5" y="11.5" width="5" height="5" rx="1.4"/></symbol>|
 
   # File glyphs are inlined, not <use>d: their token colours come from .cy-r3 selectors,
   # which cannot reach a <use> shadow tree (build.py F_DOC / F_CODE).

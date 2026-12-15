@@ -9,7 +9,7 @@ defmodule CymphoWeb.NativeSetupLiveTest do
   alias Cympho.{Agents, Finances, Issues, Runtime, RuntimePreflight, RuntimeProfiles, Secrets}
   alias Cympho.Native.Options
 
-  @panel "[data-adapter-panel=native]"
+  @form "#agent-setup-form"
   @llmotions "https://cli.llmotions.com/v1/chat/completions"
   @https "Native agent requires an HTTPS endpoint."
   @bubblewrap "Native agent needs bubblewrap when Commands are enabled."
@@ -38,14 +38,17 @@ defmodule CymphoWeb.NativeSetupLiveTest do
 
   defp setup_page(conn, agent), do: live(conn, "/agents/#{agent.id}?tab=configuration")
 
-  defp doc(view), do: view |> render() |> Floki.parse_document!()
+  defp doc(html) when is_binary(html), do: Floki.parse_document!(html)
+  defp doc(view), do: view |> render() |> doc()
 
   defp value(doc, selector), do: Floki.attribute(doc, selector, "value")
+  defp text(doc, selector), do: doc |> Floki.find(selector) |> Floki.text()
 
-  defp href?(doc, href), do: Floki.find(doc, ~s(#{@panel} a[href="#{href}"])) != []
+  defp error_flash(view),
+    do: Phoenix.Flash.get(:sys.get_state(view.pid).socket.assigns.flash, :error)
 
-  describe "panel and save" do
-    test "the Setup panel shows the saved options and saves the draft", %{
+  describe "cards and save" do
+    test "the Setup cards show the saved options and save the draft", %{
       conn: conn,
       current_company: company
     } do
@@ -71,23 +74,22 @@ defmodule CymphoWeb.NativeSetupLiveTest do
       {:ok, view, _html} = setup_page(conn, agent)
       d = doc(view)
 
-      assert Floki.find(d, @panel) != []
-      assert value(d, ~s(#{@panel} input[name="agent[native][helpers]"])) == ["1"]
+      assert value(d, ~s(input[name="agent[native][helpers]"])) == ["1"]
+      assert value(d, "#agent-native-model") == ["claude-sonnet-5-5"]
+      assert value(d, "#agent-native-context-window") == ["1000000"]
       assert Floki.find(d, "#native-runtime-profile") == []
-      assert Floki.text(Floki.find(d, @panel)) =~ "Reset to Low cost"
-      assert href?(d, "/budgets/#{budget.id}")
-      assert href?(d, "/agents/#{agent.id}?tab=instructions")
-      assert href?(d, "/agents/#{agent.id}?tab=skills")
+      assert text(d, "#agent-model") =~ "Reset to Low cost"
+      assert [_] = Floki.find(d, ~s(#agent-links a[href="/budgets/#{budget.id}"]))
+      assert [_] = Floki.find(d, ~s(#agent-links button[phx-value-tab="instructions"]))
+      assert [_] = Floki.find(d, ~s(#agent-links button[phx-value-tab="skills"]))
+      assert text(d, ".ink .su-mem") =~ "≈4"
 
-      render_submit(view, "config_save", %{
-        "agent" => %{
-          "adapter" => "native",
-          "runtime_profile_id" => "native-claude-sonnet",
-          "native" => %{"preset" => "low_cost", "helpers" => "2"}
-        }
-      })
+      view |> form(@form, %{"agent" => %{"native" => %{"helpers" => "2"}}}) |> render_submit()
 
-      assert Agents.get_agent!(agent.id).config["native"]["helpers"] == 2
+      saved = Agents.get_agent!(agent.id)
+      assert saved.config["native"]["helpers"] == 2
+      assert saved.config["model"] == "claude-sonnet-5-5"
+      refute Map.has_key?(saved.runtime_config, "profile_id")
     end
 
     test "an unchanged save keeps the compatible endpoint and model", %{
@@ -98,23 +100,71 @@ defmodule CymphoWeb.NativeSetupLiveTest do
         native_agent(
           company,
           "native-compatible-custom",
-          %{"endpoint" => @llmotions, "model" => "my-model"}
+          %{"endpoint" => @llmotions, "model" => "my-model", "context_window" => 128_000}
         )
 
       {:ok, view, _html} = setup_page(conn, agent)
       d = doc(view)
-      assert value(d, ~s(input[name="agent[native][endpoint]"])) == [@llmotions]
-      assert value(d, ~s(input[name="agent[native][model]"])) == ["my-model"]
+      assert value(d, "#agent-native-endpoint") == [@llmotions]
+      assert value(d, "#agent-native-model") == ["my-model"]
 
-      view |> form("form[phx-submit='config_save']", %{}) |> render_submit()
+      view |> form(@form) |> render_submit()
 
       saved = Agents.get_agent!(agent.id)
       assert saved.config["endpoint"] == @llmotions
       assert saved.config["model"] == "my-model"
+      assert saved.config["context_window"] == 128_000
+    end
+
+    test "a context window out of bounds refuses the save (R10)", %{
+      conn: conn,
+      current_company: company
+    } do
+      agent = native_agent(company, "native-claude-sonnet", %{})
+      {:ok, view, _html} = setup_page(conn, agent)
+
+      for {window, message} <- [
+            {"", "Type the window in tokens."},
+            {"40000", "At least 50,000 tokens"},
+            {"3000000", "At most 2,000,000 tokens."}
+          ] do
+        html =
+          view
+          |> form(@form, %{"agent" => %{"h" => %{"context_window" => window}}})
+          |> render_submit()
+
+        assert error_flash(view) =~ message
+        assert text(doc(html), "#agent-memory") =~ message
+      end
+
+      saved = Agents.get_agent!(agent.id)
+      assert saved.config == agent.config
+      assert saved.runtime_config == agent.runtime_config
+    end
+
+    test "the compatible and Google providers decide thinking (R11)", %{
+      conn: conn,
+      current_company: company
+    } do
+      agent = native_agent(company, "native-claude-sonnet", %{})
+      {:ok, view, _html} = setup_page(conn, agent)
+
+      assert [_ | _] = Floki.find(doc(view), ~s(input[name="agent[native][thinking]"]))
+
+      for provider <- ["openai_compatible", "google"] do
+        d =
+          view
+          |> form(@form, %{"agent" => %{"h" => %{"provider" => provider}}})
+          |> render_change()
+          |> doc()
+
+        assert Floki.find(d, ~s(input[name="agent[native][thinking]"])) == []
+        assert text(d, "#agent-model") =~ "This provider controls thinking."
+      end
     end
   end
 
-  describe "compatible profile, billing and the hard stop" do
+  describe "compatible provider, billing and the hard stop" do
     test "rates for the typed model are saved and let a hard stop admit the run", %{
       conn: conn,
       current_company: company
@@ -158,48 +208,53 @@ defmodule CymphoWeb.NativeSetupLiveTest do
 
       d =
         view
-        |> render_hook("select_runtime_profile", %{"profile_id" => "native-compatible-custom"})
-        |> Floki.parse_document!()
+        |> form(@form, %{"agent" => %{"h" => %{"provider" => "openai_compatible"}}})
+        |> render_change()
+        |> doc()
 
-      assert Floki.find(d, ~s(#{@panel} input[name="agent[native][endpoint]"])) != []
-      assert Floki.find(d, ~s(#{@panel} input[name="agent[native][model]"])) != []
-      assert Floki.text(Floki.find(d, "#agent-billing")) =~ "Set a model first"
+      assert [_] = Floki.find(d, "#agent-native-endpoint")
+      assert [_] = Floki.find(d, "#agent-native-model")
 
-      params = %{
-        "adapter" => "native",
-        "runtime_profile_id" => "native-compatible-custom",
-        "native" => %{"endpoint" => @llmotions, "model" => "my-model", "tools" => ["", "files"]}
+      typed = %{
+        "provider" => "openai_compatible",
+        "endpoint" => @llmotions,
+        "model" => "my-model"
       }
 
       d =
         view
-        |> render_change("config_validate", %{"agent" => params})
-        |> Floki.parse_document!()
+        |> form(@form, %{"agent" => %{"h" => typed}})
+        |> render_change()
+        |> doc()
 
-      assert value(d, ~s(#agent-billing input[name="agent[pricing][model]"])) == ["my-model"]
+      # The typed model starts unpriced: no rates are carried from Sonnet.
+      assert text(d, "#agent-billing") =~ "my-model"
+      assert value(d, ~s(#agent-billing input[name="agent[pricing][input_usd_per_mtok]"])) == [""]
+      assert text(d, ".ink .su-ikv") =~ "Unknown"
 
-      # Change an option, then Reset: the typed endpoint, model and billing field survive.
-      render_change(view, "config_validate", %{
-        "agent" => put_in(params, ["native", "helpers"], "3")
-      })
+      # Change an option, then Reset: the typed endpoint and model survive.
+      view
+      |> form(@form, %{"agent" => %{"native" => %{"helpers" => "3"}}})
+      |> render_change()
 
-      d = view |> render_click("reset_native_options", %{}) |> Floki.parse_document!()
-      assert value(d, ~s(input[name="agent[native][endpoint]"])) == [@llmotions]
-      assert value(d, ~s(input[name="agent[native][model]"])) == ["my-model"]
-      assert value(d, ~s(#agent-billing input[name="agent[pricing][model]"])) == ["my-model"]
+      d = view |> render_click("reset_native_options", %{}) |> doc()
+      assert value(d, "#agent-native-endpoint") == [@llmotions]
+      assert value(d, "#agent-native-model") == ["my-model"]
 
-      # The first save after switching profiles carries the rates.
-      render_submit(view, "config_save", %{
-        "agent" =>
-          Map.put(params, "pricing", %{
-            "model" => "my-model",
+      view
+      |> form(@form, %{
+        "agent" => %{
+          "pricing" => %{
             "input_usd_per_mtok" => "1.00",
             "output_usd_per_mtok" => "2.00",
             "cached_input_usd_per_mtok" => ""
-          })
+          }
+        }
       })
+      |> render_submit()
 
       priced = Agents.get_agent!(agent.id)
+      assert priced.config["provider"] == "openai_compatible"
       assert priced.config["endpoint"] == @llmotions
       assert priced.config["model"] == "my-model"
 
@@ -225,11 +280,7 @@ defmodule CymphoWeb.NativeSetupLiveTest do
           %{"native" => %{"tools" => ["files", "commands"]}}
         )
 
-      params = %{
-        "adapter" => "native",
-        "runtime_profile_id" => "native-claude-sonnet",
-        "native" => %{"tools" => ["", "files"]}
-      }
+      params = %{"agent" => %{"native" => %{"tools" => ["", "files"]}}}
 
       # A host without bubblewrap.
       with_mock Cympho.Adapters.LocalSandbox, [:passthrough],
@@ -237,11 +288,11 @@ defmodule CymphoWeb.NativeSetupLiveTest do
         {:ok, view, html} = setup_page(conn, agent)
         assert html =~ @bubblewrap
 
-        html = render_change(view, "config_validate", %{"agent" => params})
+        html = render_change(view, "config_validate", params)
         refute html =~ @bubblewrap
         assert html =~ "Commands run in the issue workspace."
 
-        render_submit(view, "config_save", %{"agent" => params})
+        render_submit(view, "config_save", params)
       end
 
       saved = Agents.get_agent!(agent.id)

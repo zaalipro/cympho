@@ -1,16 +1,18 @@
 defmodule CymphoWeb.T1Review.Astra3PricingDroppedOnSaveTest do
   # Finding astra-3: provide an executable owner recovery path for
   # unpriceable agents. An out-of-band pricing repair (the only recovery the
-  # suite uses, Agents.update_agent/2) is lost on the next profile save.
+  # suite uses, Agents.update_agent/2) must survive the next Setup save.
   use CymphoWeb.LiveCase, async: false
+
+  import Phoenix.LiveViewTest
 
   alias Cympho.{Agents, RuntimeProfiles}
 
   @moduletag membership_role: "admin"
 
   # Owner rates that differ from the built-in process-codex rates, plus a
-  # model the profile does not price, so a save that rebuilt config from the
-  # profile alone could not reproduce them.
+  # model the agent does not run, so a save that rebuilt config alone could
+  # not reproduce them.
   @pricing %{
     "gpt-5.4-mini" => %{
       "input_usd_per_mtok" => "0.60",
@@ -23,11 +25,7 @@ defmodule CymphoWeb.T1Review.Astra3PricingDroppedOnSaveTest do
     }
   }
 
-  test "saving the configuration tab keeps the agent's pricing and billing mode", %{
-    conn: conn
-  } do
-    assert RuntimeProfiles.config("process-codex")["pricing"] != @pricing
-
+  test "saving the Setup tab keeps the agent's pricing and billing mode", %{conn: conn} do
     {:ok, agent} =
       Agents.create_agent(
         scoped_attrs(%{
@@ -46,24 +44,20 @@ defmodule CymphoWeb.T1Review.Astra3PricingDroppedOnSaveTest do
 
     {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
-    # The owner changes only the concurrency and saves, keeping the profile.
+    # The owner changes only the concurrency and saves.
     view
-    |> form("form[phx-submit='config_save']", %{
-      "agent" => %{
-        "name" => agent.name,
-        "title" => "",
-        "role" => "engineer",
-        "parent_id" => "",
-        "runtime_profile_id" => "process-codex",
-        "adapter" => "process",
-        "max_concurrent_jobs" => "2"
-      }
-    })
+    |> form("#agent-setup-form", %{"agent" => %{"max_concurrent_jobs" => "2"}})
     |> render_submit()
 
     {:ok, updated} = Agents.get_agent(agent.id)
     assert updated.max_concurrent_jobs == 2
-    assert updated.config["pricing"] == @pricing
-    assert updated.config["billing_mode"] == "flat_rate"
+
+    # The running model's rates move to runtime_config (spec 02, 3.5); the
+    # other model's rates stay where they were.
+    assert updated.runtime_config["pricing"] == Map.take(@pricing, ["gpt-5.4-mini"])
+    assert updated.config["pricing"] == Map.take(@pricing, ["gpt-5.5"])
+
+    effective = Map.merge(updated.config, updated.runtime_config)
+    assert effective["billing_mode"] == "flat_rate"
   end
 end

@@ -9,6 +9,7 @@ defmodule Cympho.RuntimePreflight do
 
   alias Cympho.Agents
   alias Cympho.Agents.Agent
+  alias Cympho.Agents.HarnessSetup
   alias Cympho.Agents.RuntimeEnv
   alias Cympho.Adapters.LocalSandbox
   alias Cympho.Adapters.ModelCompatibility
@@ -65,7 +66,7 @@ defmodule Cympho.RuntimePreflight do
     }
 
     items =
-      [selected_adapter_item(adapter)] ++
+      [selected_adapter_item(adapter, runtime.process_preset)] ++
         readiness_items(adapter, runtime) ++
         model_compatibility_items(adapter, runtime) ++
         spending_limit_items(agent, Keyword.get(opts, :issue)) ++
@@ -328,8 +329,9 @@ defmodule Cympho.RuntimePreflight do
 
   defp list_agent_secrets(_agent_id), do: []
 
-  defp selected_adapter_item(adapter) do
-    item(:ok, "Selected adapter", adapter_label(adapter))
+  defp selected_adapter_item(adapter, process_preset) do
+    label = HarnessSetup.harness_title(adapter, process_preset) || adapter_label(adapter)
+    item(:ok, "Selected adapter", label)
   end
 
   defp execution_mode_item(true),
@@ -361,7 +363,7 @@ defmodule Cympho.RuntimePreflight do
         "Repo-capable runtime",
         "#{adapter_label(adapter)} is not configured for repo-delivery capability. Assign this issue to Codex, Claude Code, Cursor, a coding Process preset, Agrenting push delivery, or another remote coding runtime before expecting file changes, tests, branches, or PRs.",
         target_path: agent_config_path(%{agent: agent}, "agent-runtime-profile"),
-        target_label: "Open runtime profile"
+        target_label: "Open How it runs"
       )
     end
   end
@@ -509,7 +511,7 @@ defmodule Cympho.RuntimePreflight do
         shell?: true,
         sandbox: {"claude_code", command_source(runtime.agent)},
         target_path: agent_config_path(runtime, "agent-runtime-profile"),
-        target_label: "Change profile"
+        target_label: "Open How it runs"
       ),
       claude_credentials_item(command, runtime),
       claude_model_item(runtime),
@@ -521,7 +523,7 @@ defmodule Cympho.RuntimePreflight do
     [
       command_item("CLI command", "codex",
         target_path: agent_config_path(runtime, "agent-runtime-profile"),
-        target_label: "Change profile"
+        target_label: "Open How it runs"
       ),
       model_item("Codex model", runtime.model,
         target_path: agent_config_path(runtime, "agent-codex-model"),
@@ -631,7 +633,7 @@ defmodule Cympho.RuntimePreflight do
     provider = config["provider"]
 
     if provider in Cympho.Native.Provider.providers() do
-      item(:ok, "Provider", provider)
+      item(:ok, "Provider", HarnessSetup.provider_label(provider))
     else
       shown = if is_binary(provider) and String.trim(provider) != "", do: provider, else: "none"
 
@@ -639,17 +641,20 @@ defmodule Cympho.RuntimePreflight do
         :blocked,
         "Provider",
         "Native agent supports anthropic, openai, openai_compatible, and google providers; this runtime has #{shown}.",
-        target_path: agent_config_path(runtime, "agent-runtime-profile"),
-        target_label: "Change profile"
+        target_path: agent_config_path(runtime, "agent-native-model"),
+        target_label: "Open How it runs"
       )
     end
   end
 
-  defp native_model_item(%{native_config: config}) do
+  defp native_model_item(%{native_config: config} = runtime) do
     if present?(config["model"]) do
       item(:ok, "Native model", config["model"])
     else
-      item(:attention, "Native model", "Choose a model in How it runs.")
+      item(:attention, "Native model", "Choose a model in How it runs.",
+        target_path: agent_config_path(runtime, "agent-native-model"),
+        target_label: "Choose model"
+      )
     end
   end
 

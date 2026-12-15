@@ -598,13 +598,15 @@ defmodule CymphoWeb.AgentLiveTest do
         refute has_element?(view, "[data-testid='agent-simple-tab-fallback']")
       end
 
-      # Setup: identity and runtime profile survive; the dense panels are gated.
+      # Setup: identity and How it runs survive; the dense panels are gated.
       {:ok, view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
       assert has_element?(view, "[data-testid='agent-configuration-panel']")
       refute has_element?(view, "[data-testid='agent-configuration-panel'].ui-advanced-only")
-      assert html =~ "Basics"
+      assert has_element?(view, "#agent-identity")
+      refute has_element?(view, "#agent-identity.ui-advanced-only")
       assert html =~ "How it runs"
+      assert has_element?(view, "#agent-permissions.ui-advanced-only")
       assert has_element?(view, "#agent-instruction-studio.ui-advanced-only")
       assert has_element?(view, "#agent-env-vars.ui-advanced-only")
 
@@ -967,14 +969,16 @@ defmodule CymphoWeb.AgentLiveTest do
           name: "Editable Agent",
           role: :engineer,
           status: :idle,
+          adapter: :codex,
           max_concurrent_jobs: 3
         })
 
-      {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+      {:ok, view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
       assert html =~ "Max concurrent jobs"
-      assert html =~ "range"
-      assert html =~ "Runtime capacity"
-      assert html =~ "Runtime Profile"
+      assert has_element?(view, ~s(#agent-max-concurrent-jobs[type="range"][value="3"]))
+      # The capacity box moved into the slider's hint (spec 02, 2.3 Run limits).
+      assert has_element?(view, "#agent-run-limits", "3 local CLI slots")
+      refute html =~ "Runtime Profile"
     end
 
     test "configuration form shows the runtime_config model that actually runs", %{conn: conn} do
@@ -990,10 +994,9 @@ defmodule CymphoWeb.AgentLiveTest do
           runtime_config: %{"model" => "gpt-5.5", "autonomous" => true}
         })
 
-      {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+      {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
-      assert html =~ ~r/<option[^>]+value="gpt-5.5"[^>]+selected/
-      refute html =~ ~r/<option[^>]+value="o4-mini"[^>]+selected/
+      assert has_element?(view, ~s(#agent-codex-model[value="gpt-5.5"]))
     end
 
     test "configuration form preserves a saved custom Codex model", %{conn: conn} do
@@ -1006,224 +1009,25 @@ defmodule CymphoWeb.AgentLiveTest do
           config: %{"model" => "gpt-5.6-terra"}
         })
 
-      {:ok, view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+      {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
-      assert html =~ ~r/<option[^>]+value="gpt-5.6-terra"[^>]+selected/
-      assert html =~ "gpt-5.6-terra (custom)"
+      # The model is typed, so a model outside any list stays as saved.
+      assert has_element?(view, ~s(#agent-codex-model[value="gpt-5.6-terra"]))
 
       html =
         view
-        |> form("form[phx-change='config_validate']", %{
-          "agent" => %{
-            "name" => agent.name,
-            "title" => "",
-            "role" => "engineer",
-            "parent_id" => "",
-            "adapter" => "codex",
-            "model" => "gpt-5.6-terra",
-            "max_concurrent_jobs" => "3"
-          }
-        })
+        |> form("#agent-setup-form", %{"agent" => %{"h" => %{"model" => "gpt-5.6-terra"}}})
         |> render_change()
 
       assert html =~ "codex --model gpt-5.6-terra"
-      assert html =~ ~r/<option[^>]+value="gpt-5.6-terra"[^>]+selected/
+      assert has_element?(view, ~s(#agent-codex-model[value="gpt-5.6-terra"]))
 
       view
-      |> form("form[phx-submit='config_save']", %{
-        "agent" => %{
-          "name" => agent.name,
-          "title" => "",
-          "role" => "engineer",
-          "parent_id" => "",
-          "adapter" => "codex",
-          "model" => "gpt-5.6-terra",
-          "max_concurrent_jobs" => "3"
-        }
-      })
+      |> form("#agent-setup-form", %{"agent" => %{"h" => %{"model" => "gpt-5.6-terra"}}})
       |> render_submit()
 
       {:ok, updated} = Agents.get_agent(agent.id)
       assert updated.config["model"] == "gpt-5.6-terra"
-    end
-
-    test "runtime profile selector applies adapter and model before save", %{conn: conn} do
-      {:ok, agent} =
-        create_agent(%{
-          name: "Profile Preview Agent",
-          role: :engineer,
-          status: :idle,
-          adapter: :claude_code
-        })
-
-      {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
-
-      view |> element("button[phx-click='add_env_row']") |> render_click()
-      view |> element("button[phx-click='add_env_row']") |> render_click()
-
-      html =
-        view
-        |> form("form[phx-submit='config_save']", %{
-          "agent" => %{
-            "name" => agent.name,
-            "title" => "",
-            "role" => "engineer",
-            "parent_id" => "",
-            "runtime_profile_id" => "codex-gpt-5.5",
-            "adapter" => "claude_code",
-            "max_concurrent_jobs" => "3"
-          }
-        })
-        |> render_change()
-
-      assert html =~ "Codex GPT-5.5"
-      assert html =~ "codex --model gpt-5.5"
-      assert html =~ ~r/<option value="codex" selected/
-      assert html =~ ~r/<option[^>]+value="codex-gpt-5.5"[^>]+selected/
-      refute html =~ ~r/data-adapter-panel="codex"[^>]*hidden/
-    end
-
-    test "runtime profile selector previews Qwen chat config before save", %{conn: conn} do
-      {:ok, agent} =
-        create_agent(%{
-          name: "Qwen Preview Agent",
-          role: :ceo,
-          status: :idle,
-          adapter: :claude_code
-        })
-
-      {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
-
-      html =
-        view
-        |> form("form[phx-submit='config_save']", %{
-          "agent" => %{
-            "name" => agent.name,
-            "title" => "",
-            "role" => "ceo",
-            "parent_id" => "",
-            "runtime_profile_id" => "openai-chat-qwen-dashscope",
-            "adapter" => "claude_code",
-            "max_concurrent_jobs" => "1"
-          }
-        })
-        |> render_change()
-
-      assert html =~ "OpenAI Chat Qwen DashScope"
-      assert html =~ "OpenAI Chat"
-      assert html =~ "qwen3.7-plus"
-
-      assert html =~
-               "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    end
-
-    test "runtime profile selector previews low-cost Qwen flash config before save", %{
-      conn: conn
-    } do
-      {:ok, agent} =
-        create_agent(%{
-          name: "Qwen Flash Preview Agent",
-          role: :ceo,
-          status: :idle,
-          adapter: :claude_code
-        })
-
-      {:ok, view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
-
-      assert html =~ "OpenAI Chat Qwen DashScope Flash"
-
-      html =
-        view
-        |> form("form[phx-submit='config_save']", %{
-          "agent" => %{
-            "name" => agent.name,
-            "title" => "",
-            "role" => "ceo",
-            "parent_id" => "",
-            "runtime_profile_id" => "openai-chat-qwen-dashscope-flash",
-            "adapter" => "claude_code",
-            "max_concurrent_jobs" => "1"
-          }
-        })
-        |> render_change()
-
-      assert html =~ "OpenAI Chat Qwen DashScope Flash"
-      assert html =~ "Low-cost gateway"
-      assert html =~ "OpenAI Chat"
-      assert html =~ "qwen3.6-flash"
-
-      assert html =~
-               "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    end
-
-    test "runtime profile selector previews Qwen international chat config before save", %{
-      conn: conn
-    } do
-      {:ok, agent} =
-        create_agent(%{
-          name: "Qwen Intl Preview Agent",
-          role: :ceo,
-          status: :idle,
-          adapter: :claude_code
-        })
-
-      {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
-
-      html =
-        view
-        |> form("form[phx-submit='config_save']", %{
-          "agent" => %{
-            "name" => agent.name,
-            "title" => "",
-            "role" => "ceo",
-            "parent_id" => "",
-            "runtime_profile_id" => "openai-chat-qwen-dashscope-intl",
-            "adapter" => "claude_code",
-            "max_concurrent_jobs" => "1"
-          }
-        })
-        |> render_change()
-
-      assert html =~ "OpenAI Chat Qwen DashScope Intl"
-      assert html =~ "OpenAI Chat"
-      assert html =~ "qwen3.7-plus"
-
-      assert html =~
-               "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
-    end
-
-    test "saving runtime profile persists profile id and concrete adapter config", %{
-      conn: conn
-    } do
-      {:ok, agent} =
-        create_agent(%{
-          name: "Profile Save Agent",
-          role: :engineer,
-          status: :idle,
-          adapter: :codex,
-          config: %{"model" => "gpt-5.5"}
-        })
-
-      {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
-
-      view
-      |> form("form[phx-submit='config_save']", %{
-        "agent" => %{
-          "name" => agent.name,
-          "title" => "",
-          "role" => "engineer",
-          "parent_id" => "",
-          "runtime_profile_id" => "claude-cm",
-          "adapter" => "codex",
-          "max_concurrent_jobs" => "3"
-        }
-      })
-      |> render_submit()
-
-      {:ok, updated} = Agents.get_agent(agent.id)
-      assert updated.adapter == :claude_code
-      assert updated.config["command"] == "cm"
-      assert updated.runtime_config["profile_id"] == "claude-cm"
     end
 
     test "permission toggles persist on configuration save", %{conn: conn} do
@@ -1244,140 +1048,22 @@ defmodule CymphoWeb.AgentLiveTest do
           "title" => "",
           "role" => "product_manager",
           "parent_id" => "",
-          "runtime_profile_id" => "claude-cm",
-          "adapter" => "claude_code",
           "max_concurrent_jobs" => "1"
         },
         "env_keys" => %{"_unused_0" => "", "0" => ""},
         "env_values" => %{"_unused_0" => "", "0" => ""},
         "permissions" => %{
           "_unused_can_assign_tasks" => "",
+          "can_create_agents" => "false",
           "can_assign_tasks" => "true"
         }
       })
 
       {:ok, updated} = Agents.get_agent(agent.id)
       assert updated.permissions["can_assign_tasks"] == true
+      assert updated.permissions["can_create_agents"] == false
       refute Map.has_key?(updated.permissions, "_unused_can_assign_tasks")
-    end
-
-    test "saving Qwen DashScope profile persists non-secret chat config", %{conn: conn} do
-      {:ok, agent} =
-        create_agent(%{
-          name: "Qwen Profile Agent",
-          role: :ceo,
-          status: :idle,
-          adapter: :claude_code,
-          config: %{"command" => "claude"}
-        })
-
-      {:ok, view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
-
-      assert html =~ "OpenAI Chat Qwen DashScope"
-
-      view
-      |> form("form[phx-submit='config_save']", %{
-        "agent" => %{
-          "name" => agent.name,
-          "title" => "",
-          "role" => "ceo",
-          "parent_id" => "",
-          "runtime_profile_id" => "openai-chat-qwen-dashscope",
-          "adapter" => "claude_code",
-          "max_concurrent_jobs" => "1"
-        }
-      })
-      |> render_submit()
-
-      {:ok, updated} = Agents.get_agent(agent.id)
-      assert updated.adapter == :openai_chat
-      assert updated.config["model"] == "qwen3.7-plus"
-
-      assert updated.config["endpoint"] ==
-               "https://dashscope.aliyuncs.com/compatible-mode/v1"
-
-      assert updated.runtime_config["profile_id"] == "openai-chat-qwen-dashscope"
-      refute inspect(updated.config) =~ "API_KEY"
-    end
-
-    test "saving low-cost Qwen flash profile persists non-secret chat config", %{conn: conn} do
-      {:ok, agent} =
-        create_agent(%{
-          name: "Qwen Flash Profile Agent",
-          role: :ceo,
-          status: :idle,
-          adapter: :claude_code,
-          config: %{"command" => "claude"}
-        })
-
-      {:ok, view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
-
-      assert html =~ "OpenAI Chat Qwen DashScope Flash"
-
-      view
-      |> form("form[phx-submit='config_save']", %{
-        "agent" => %{
-          "name" => agent.name,
-          "title" => "",
-          "role" => "ceo",
-          "parent_id" => "",
-          "runtime_profile_id" => "openai-chat-qwen-dashscope-flash",
-          "adapter" => "claude_code",
-          "max_concurrent_jobs" => "1"
-        }
-      })
-      |> render_submit()
-
-      {:ok, updated} = Agents.get_agent(agent.id)
-      assert updated.adapter == :openai_chat
-      assert updated.config["model"] == "qwen3.6-flash"
-
-      assert updated.config["endpoint"] ==
-               "https://dashscope.aliyuncs.com/compatible-mode/v1"
-
-      assert updated.runtime_config["profile_id"] == "openai-chat-qwen-dashscope-flash"
-      refute inspect(updated.config) =~ "API_KEY"
-    end
-
-    test "saving Qwen DashScope international profile persists non-secret chat config", %{
-      conn: conn
-    } do
-      {:ok, agent} =
-        create_agent(%{
-          name: "Qwen Intl Profile Agent",
-          role: :ceo,
-          status: :idle,
-          adapter: :claude_code,
-          config: %{"command" => "claude"}
-        })
-
-      {:ok, view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
-
-      assert html =~ "OpenAI Chat Qwen DashScope Intl"
-
-      view
-      |> form("form[phx-submit='config_save']", %{
-        "agent" => %{
-          "name" => agent.name,
-          "title" => "",
-          "role" => "ceo",
-          "parent_id" => "",
-          "runtime_profile_id" => "openai-chat-qwen-dashscope-intl",
-          "adapter" => "claude_code",
-          "max_concurrent_jobs" => "1"
-        }
-      })
-      |> render_submit()
-
-      {:ok, updated} = Agents.get_agent(agent.id)
-      assert updated.adapter == :openai_chat
-      assert updated.config["model"] == "qwen3.7-plus"
-
-      assert updated.config["endpoint"] ==
-               "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
-
-      assert updated.runtime_config["profile_id"] == "openai-chat-qwen-dashscope-intl"
-      refute inspect(updated.config) =~ "API_KEY"
+      assert updated.max_concurrent_jobs == 1
     end
 
     test "runtime capacity updates when adapter and concurrency change", %{conn: conn} do
@@ -1391,22 +1077,15 @@ defmodule CymphoWeb.AgentLiveTest do
         })
 
       {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+      assert has_element?(view, "#agent-run-limits", "gateway slot")
+
+      render_click(view, "pick_harness", %{"harness" => "codex"})
 
       html =
         view
-        |> form("form[phx-submit='config_save']", %{
-          "agent" => %{
-            "name" => agent.name,
-            "title" => "",
-            "role" => "engineer",
-            "parent_id" => "",
-            "adapter" => "codex",
-            "max_concurrent_jobs" => "6"
-          }
-        })
+        |> form("#agent-setup-form", %{"agent" => %{"max_concurrent_jobs" => "6"}})
         |> render_change()
 
-      assert html =~ "Runtime capacity"
       assert html =~ "High pressure"
       assert html =~ "6 local CLI slots"
       assert html =~ "Lower max jobs"
@@ -1421,7 +1100,7 @@ defmodule CymphoWeb.AgentLiveTest do
         })
 
       {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
-      assert html =~ "Adapter"
+      assert html =~ "How it runs"
     end
 
     test "configuration tab previews prompt contract health and snippets", %{conn: conn} do
@@ -1486,11 +1165,7 @@ defmodule CymphoWeb.AgentLiveTest do
             "name" => "Prompt Health Agent",
             "title" => "",
             "role" => "cto",
-            "parent_id" => "",
-            "adapter" => "claude_code",
-            "runtime_profile_id" => "custom",
-            "runtime_command" => "claude",
-            "max_concurrent_jobs" => "3"
+            "parent_id" => ""
           }
         })
         |> render_change()
@@ -1593,8 +1268,7 @@ defmodule CymphoWeb.AgentLiveTest do
           "title" => "",
           "role" => "engineer",
           "parent_id" => "",
-          "adapter" => "codex",
-          "model" => "gpt-5.5",
+          "h" => %{"model" => "gpt-5.5"},
           "instructions" =>
             "After every meaningful action, comment with [delivery] What happened, files changed, verification, and next decision. Open a PR with a task list.",
           "max_concurrent_jobs" => "3"
@@ -1720,8 +1394,7 @@ defmodule CymphoWeb.AgentLiveTest do
             "title" => "",
             "role" => "engineer",
             "parent_id" => "",
-            "adapter" => "codex",
-            "model" => "gpt-5.5",
+            "h" => %{"model" => "gpt-5.5"},
             "instructions" => "Do good work.",
             "max_concurrent_jobs" => "3"
           }
@@ -1842,7 +1515,7 @@ defmodule CymphoWeb.AgentLiveTest do
         assert html =~ "#{command} was found on this machine."
 
         assert render_change(view, "config_validate", %{
-                 "agent" => %{"runtime_command" => command}
+                 "agent" => %{"h" => %{"command" => command}}
                }) =~
                  missing
 
@@ -1857,8 +1530,9 @@ defmodule CymphoWeb.AgentLiveTest do
         {:ok, view, html} = live(conn, "/agents/#{configured.id}?tab=configuration")
         assert html =~ missing
 
-        assert render_change(view, "config_validate", %{"agent" => %{"runtime_command" => ""}}) =~
-                 missing
+        # A cleared command saves as no override: the server default runs.
+        assert render_change(view, "config_validate", %{"agent" => %{"h" => %{"command" => ""}}}) =~
+                 "#{command} was found on this machine."
       end
     end
 
@@ -1876,14 +1550,15 @@ defmodule CymphoWeb.AgentLiveTest do
 
       assert html =~ "Codex model"
       assert html =~ "codex --model gpt-5.5"
-      assert html =~ "Agent preflight"
+      assert html =~ "Readiness"
       assert html =~ "OpenAI/Codex key"
       assert html =~ "Add OPENAI_API_KEY"
       assert html =~ "Add env var"
       assert html =~ ~s(href="#agent-env-vars")
-      assert html =~ ~r/<option value="codex" selected/
-      assert html =~ ~r/data-adapter-panel="claude_code"[^>]*hidden/
-      refute html =~ ~r/data-adapter-panel="codex"[^>]*hidden/
+      # Only the selected harness's cards render (no hidden adapter panels).
+      assert html =~ ~s(id="agent-codex-model")
+      refute html =~ ~s(id="agent-claude-code-command")
+      refute html =~ "data-adapter-panel"
     end
 
     test "adapter readiness reflects configured runtime env", %{conn: conn} do
@@ -1899,12 +1574,14 @@ defmodule CymphoWeb.AgentLiveTest do
 
       {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
-      assert html =~ "Agent preflight"
+      assert html =~ "Readiness"
       assert html =~ "Review mode only"
       assert html =~ "Open service gates"
       assert html =~ ~s(href="/operations#runtime-services")
       assert html =~ "Credential source is configured"
       assert html =~ "codex --model gpt-5.5"
+      # The ink and the Model card count the env key too.
+      refute html =~ "OPENAI_API_KEY missing"
     end
 
     test "adapter readiness ignores unrelated scoped secrets", %{conn: conn} do
@@ -1932,7 +1609,7 @@ defmodule CymphoWeb.AgentLiveTest do
 
       {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
-      assert html =~ "Agent preflight"
+      assert html =~ "Readiness"
       assert html =~ "Agrenting API key"
       assert html =~ "Add AGRENTING_API_KEY"
       assert html =~ "Open secrets"
@@ -1953,23 +1630,13 @@ defmodule CymphoWeb.AgentLiveTest do
       {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
       html =
-        view
-        |> form("form[phx-submit='config_save']", %{
-          "agent" => %{
-            "name" => agent.name,
-            "title" => "",
-            "role" => "engineer",
-            "parent_id" => "",
-            "adapter" => "codex",
-            "model" => "gpt-5.5",
-            "max_concurrent_jobs" => "3"
-          },
+        render_change(view, "config_validate", %{
+          "agent" => %{"name" => agent.name},
           "env_keys" => %{"0" => "OPENAI_API_KEY"},
           "env_values" => %{"0" => "test-key"}
         })
-        |> render_change()
 
-      assert html =~ "Agent preflight"
+      assert html =~ "Readiness"
       assert html =~ "Review mode only"
       assert html =~ "Credential source is configured"
     end
@@ -1993,7 +1660,7 @@ defmodule CymphoWeb.AgentLiveTest do
 
       {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
-      assert html =~ "Agent preflight"
+      assert html =~ "Readiness"
       assert html =~ "Provider model"
       assert html =~ "qwen3.7-plus"
       assert html =~ "Gateway endpoint"
@@ -2028,7 +1695,7 @@ defmodule CymphoWeb.AgentLiveTest do
 
       {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
-      assert html =~ "Agent preflight"
+      assert html =~ "Readiness"
       assert html =~ "Chat model"
       assert html =~ "qwen3.7-plus"
       assert html =~ "Configured endpoint"
@@ -2061,39 +1728,13 @@ defmodule CymphoWeb.AgentLiveTest do
 
       {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
 
-      assert html =~ "Agent preflight"
+      assert html =~ "Readiness"
       assert html =~ "Chat completion key"
       assert html =~ "Add DASHSCOPE_API_KEY or OPENAI_API_KEY or ANTHROPIC_API_KEY"
       assert html =~ "Add secret"
       assert html =~ "key=DASHSCOPE_API_KEY"
       assert html =~ "scope=company"
       refute html =~ "Credential source is configured"
-    end
-
-    test "quick runtime preset previews profile and concurrency before save", %{conn: conn} do
-      {:ok, agent} =
-        create_agent(%{
-          name: "Preset Agent",
-          role: :engineer,
-          status: :idle,
-          adapter: :claude_code,
-          max_concurrent_jobs: 6
-        })
-
-      {:ok, view, html} = live(conn, "/agents/#{agent.id}?tab=configuration")
-
-      assert html =~ "Quick presets"
-      assert html =~ "Low RAM"
-
-      html =
-        view
-        |> element("button[phx-value-preset='low_ram']")
-        |> render_click()
-
-      assert html =~ "Codex mini"
-      assert html =~ "codex --model gpt-5.4-mini"
-      assert html =~ ~r/<option[^>]+value="codex-mini"[^>]+selected/
-      assert html =~ ~s(value="1")
     end
 
     test "adapter test runs a cheap preflight and normalizes failures", %{conn: conn} do
@@ -2113,17 +1754,17 @@ defmodule CymphoWeb.AgentLiveTest do
         |> element("button", "Test adapter")
         |> render_click()
 
-      assert html =~ "Agent preflight"
+      assert html =~ "Readiness"
       assert html =~ "Command not found"
       assert html =~ "Edit command"
       assert html =~ ~s(href="#agent-process-command")
-      assert html =~ "Adapter preflight"
+      assert has_element?(view, "#agent-process-command")
       assert html =~ "Process"
       assert html =~ "Needs attention"
       assert html =~ "Missing command"
     end
 
-    test "changing adapter to Codex reveals the model selector before save", %{conn: conn} do
+    test "changing adapter to Codex reveals the model field before save", %{conn: conn} do
       {:ok, agent} =
         create_agent(%{
           name: "Switchable Agent",
@@ -2133,43 +1774,20 @@ defmodule CymphoWeb.AgentLiveTest do
         })
 
       {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+      refute has_element?(view, "#agent-codex-model")
 
-      html =
-        view
-        |> form("form[phx-submit='config_save']", %{
-          "agent" => %{
-            "name" => agent.name,
-            "title" => "",
-            "role" => "engineer",
-            "parent_id" => "",
-            "adapter" => "codex",
-            "max_concurrent_jobs" => "3"
-          }
-        })
-        |> render_change()
+      html = render_click(view, "pick_harness", %{"harness" => "codex"})
 
-      assert html =~ "Codex model"
+      assert has_element?(view, ~s(#agent-codex-model[type="text"]))
       assert html =~ "codex --model o4-mini"
-      assert html =~ ~r/<option value="codex" selected/
-      assert html =~ ~r/data-adapter-panel="claude_code"[^>]*hidden/
-      refute html =~ ~r/data-adapter-panel="codex"[^>]*hidden/
 
       html =
         view
-        |> form("form[phx-submit='config_save']", %{
-          "agent" => %{
-            "name" => agent.name,
-            "title" => "",
-            "role" => "engineer",
-            "parent_id" => "",
-            "adapter" => "codex",
-            "model" => "gpt-5.4-mini",
-            "max_concurrent_jobs" => "3"
-          }
-        })
+        |> form("#agent-setup-form", %{"agent" => %{"h" => %{"model" => "gpt-5.4-mini"}}})
         |> render_change()
 
       assert html =~ "codex --model gpt-5.4-mini"
+      assert Agents.get_agent!(agent.id).adapter == :claude_code
     end
 
     test "saving Codex model writes adapter config", %{conn: conn} do
@@ -2182,32 +1800,10 @@ defmodule CymphoWeb.AgentLiveTest do
         })
 
       {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+      render_click(view, "pick_harness", %{"harness" => "codex"})
 
       view
-      |> form("form[phx-submit='config_save']", %{
-        "agent" => %{
-          "name" => agent.name,
-          "title" => "",
-          "role" => "engineer",
-          "parent_id" => "",
-          "adapter" => "codex",
-          "max_concurrent_jobs" => "3"
-        }
-      })
-      |> render_change()
-
-      view
-      |> form("form[phx-submit='config_save']", %{
-        "agent" => %{
-          "name" => agent.name,
-          "title" => "",
-          "role" => "engineer",
-          "parent_id" => "",
-          "adapter" => "codex",
-          "model" => "gpt-5.4",
-          "max_concurrent_jobs" => "3"
-        }
-      })
+      |> form("#agent-setup-form", %{"agent" => %{"h" => %{"model" => "gpt-5.4"}}})
       |> render_submit()
 
       {:ok, updated} = Agents.get_agent(agent.id)
@@ -2225,19 +1821,14 @@ defmodule CymphoWeb.AgentLiveTest do
         })
 
       {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+      render_click(view, "pick_harness", %{"harness" => "cursor"})
+
+      assert has_element?(view, "#agent-cursor-command")
+      assert has_element?(view, "#agent-cursor-model")
 
       view
-      |> form("form[phx-submit='config_save']", %{
-        "agent" => %{
-          "name" => agent.name,
-          "title" => "",
-          "role" => "engineer",
-          "parent_id" => "",
-          "adapter" => "cursor",
-          "runtime_command" => "agent",
-          "model" => "composer-2",
-          "max_concurrent_jobs" => "3"
-        }
+      |> form("#agent-setup-form", %{
+        "agent" => %{"h" => %{"command" => "agent", "model" => "composer-2"}}
       })
       |> render_submit()
 
@@ -2257,44 +1848,28 @@ defmodule CymphoWeb.AgentLiveTest do
         })
 
       {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+      render_click(view, "pick_harness", %{"harness" => "openclaw"})
 
-      view
-      |> form("form[phx-change='config_validate']", %{
+      params = %{
         "agent" => %{
-          "name" => agent.name,
-          "title" => "",
-          "role" => "engineer",
-          "parent_id" => "",
-          "adapter" => "openclaw",
-          "provider" => "zai",
-          "max_concurrent_jobs" => "3"
+          "h" => %{
+            "provider" => "zai",
+            "model" => "zai/glm-4.7",
+            "endpoint" => "https://openclaw.example.com",
+            "agent_runtime" => "acp",
+            "harness_id" => "codex"
+          }
         }
-      })
-      |> render_change()
+      }
 
-      view
-      |> form("form[phx-submit='config_save']", %{
-        "agent" => %{
-          "name" => agent.name,
-          "title" => "",
-          "role" => "engineer",
-          "parent_id" => "",
-          "adapter" => "openclaw",
-          "provider" => "zai",
-          "model" => "zai/glm-4.7",
-          "openclaw_endpoint" => "http://localhost:18789",
-          "openclaw_runtime" => "acp",
-          "openclaw_harness_id" => "codex",
-          "max_concurrent_jobs" => "3"
-        }
-      })
-      |> render_submit()
+      view |> form("#agent-setup-form", params) |> render_change()
+      view |> form("#agent-setup-form", params) |> render_submit()
 
       {:ok, updated} = Agents.get_agent(agent.id)
       assert updated.adapter == :openclaw
       assert updated.config["provider"] == "zai"
       assert updated.config["model"] == "zai/glm-4.7"
-      assert updated.config["endpoint"] == "http://localhost:18789"
+      assert updated.config["endpoint"] == "https://openclaw.example.com"
       assert updated.config["agent_runtime"] == "acp"
       assert updated.config["harness_id"] == "codex"
     end
@@ -2309,23 +1884,18 @@ defmodule CymphoWeb.AgentLiveTest do
         })
 
       {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+      render_click(view, "pick_harness", %{"harness" => "process"})
 
       view
-      |> form("form[phx-submit='config_save']", %{
-        "agent" => %{
-          "name" => agent.name,
-          "title" => "",
-          "role" => "engineer",
-          "parent_id" => "",
-          "adapter" => "process",
-          "process_preset" => "codex",
-          "provider" => "openai",
-          "model" => "gpt-5.5",
-          "runtime_command" => "codex",
-          "runtime_cwd" => "/tmp",
-          "process_args" => "--force\n--output-format json",
-          "max_concurrent_jobs" => "3"
-        }
+      |> form("#agent-setup-form", %{"agent" => %{"h" => %{"template" => "codex"}}})
+      |> render_change()
+
+      render_hook(view, "tok_add", %{"field" => "args", "value" => "--force"})
+      render_hook(view, "tok_add", %{"field" => "args", "value" => "--output-format json"})
+
+      view
+      |> form("#agent-setup-form", %{
+        "agent" => %{"h" => %{"command" => "codex", "model" => "gpt-5.5", "cwd" => "/tmp"}}
       })
       |> render_submit()
 
@@ -2335,7 +1905,8 @@ defmodule CymphoWeb.AgentLiveTest do
       assert updated.config["command"] == "codex"
       assert updated.config["model"] == "gpt-5.5"
       assert updated.config["model_arg_template"] == ["--model", "{{model}}"]
-      assert updated.config["args"] == ["--force", "--output-format json"]
+      # The added tokens follow the Codex preset's own arguments.
+      assert Enum.take(updated.config["args"], -2) == ["--force", "--output-format json"]
       assert updated.config["cwd"] == "/tmp"
     end
 
@@ -2350,9 +1921,10 @@ defmodule CymphoWeb.AgentLiveTest do
         })
 
       {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
+      assert has_element?(view, ~s(#agent-process-cwd[value="/tmp"]))
 
       view
-      |> form("form[phx-submit='config_save']", %{"agent" => %{"runtime_cwd" => ""}})
+      |> form("#agent-setup-form", %{"agent" => %{"h" => %{"cwd" => ""}}})
       |> render_submit()
 
       refute Map.has_key?(Agents.get_agent!(agent.id).config, "cwd")
@@ -2412,9 +1984,13 @@ defmodule CymphoWeb.AgentLiveTest do
           description: "Company chat key"
         })
 
-      {:ok, _view, html} = live(conn, "/agents/new")
+      {:ok, view, html} = live(conn, "/agents/new")
 
-      assert html =~ ~s(value="openai_chat" selected)
+      assert has_element?(
+               view,
+               ~s(#agent-runtime-profile button[data-harness="openai_chat"][aria-pressed="true"])
+             )
+
       assert html =~ "Friendly defaults are ready"
       refute html =~ "Add ANTHROPIC_API_KEY before hiring"
     end
@@ -2422,7 +1998,7 @@ defmodule CymphoWeb.AgentLiveTest do
     test "shows adapter dropdown on new agent form", %{conn: conn} do
       {:ok, view, html} = live(conn, "/agents/new")
 
-      assert html =~ "Adapter"
+      assert has_element?(view, "[data-testid='new-agent-adapter-section'] .h2", "How it runs")
       # r3 (v7 H1): the numbered sections are band cards ("Who" first); the
       # actions live on the form pair's ink card, which stacks below the fields
       # under 1180 px, so the sticky bar, the aside checklist and role guide went.
@@ -2438,19 +2014,19 @@ defmodule CymphoWeb.AgentLiveTest do
                "Usually reports to"
              )
 
-      assert html =~ ~s(data-testid="new-agent-runtime-profile")
-      assert html =~ "Runtime profile"
+      # Spec 02 R7: no runtime profile picker; the harness switcher replaces it.
+      refute html =~ "Runtime profile"
+      assert has_element?(view, "#agent-runtime-profile button[data-harness='claude_code']")
       assert html =~ "Choose the agent"
       assert html =~ "role and reporting line"
       assert html =~ "Create an autonomous teammate with a role"
       assert has_element?(view, "[data-testid='new-agent-defaults-summary'].ui-simple-only")
-      assert has_element?(view, "[data-testid='new-agent-runtime-section'].ui-advanced-only")
       assert has_element?(view, "[data-testid='new-agent-adapter-section']")
       refute has_element?(view, "[data-testid='new-agent-adapter-section'].ui-advanced-only")
       assert has_element?(view, "[data-testid='new-agent-guide-section'].ui-advanced-only")
     end
 
-    test "new agent form previews and saves DashScope runtime profile", %{
+    test "a DashScope deep link prefills OpenAI Chat and hires without the profile id", %{
       conn: conn,
       current_company: company
     } do
@@ -2469,28 +2045,30 @@ defmodule CymphoWeb.AgentLiveTest do
           "/agents/new?role=ceo&name=Qwen%20CEO&runtime_profile_id=openai-chat-qwen-dashscope-flash"
         )
 
-      assert html =~ ~s(data-testid="new-agent-runtime-profile")
-      assert html =~ "OpenAI Chat Qwen DashScope Flash"
-      assert html =~ "OpenAI Chat"
-      assert html =~ "qwen3.6-flash"
-      assert html =~ "https://dashscope.aliyuncs.com/compatible-mode/v1"
-      assert html =~ "1 slot"
-      assert html =~ "Text/action only"
-      assert html =~ "Add required key"
-      assert html =~ "key=DASHSCOPE_API_KEY"
-      assert html =~ ~r/<option[^>]+value="openai-chat-qwen-dashscope-flash"[^>]+selected/
-      assert html =~ ~r/<option[^>]+value="openai_chat"[^>]+selected/
+      # Spec 02, 3.3: the profile id prefills the draft and is never shown.
+      refute html =~ "OpenAI Chat Qwen DashScope Flash"
+
+      assert has_element?(
+               view,
+               ~s(#agent-runtime-profile [data-harness="openai_chat"][aria-pressed="true"])
+             )
+
+      assert has_element?(view, ~s(#agent-openai-chat-model[value="qwen3.6-flash"]))
+
+      assert has_element?(
+               view,
+               ~s(#agent-openai-chat-endpoint[value="https://dashscope.aliyuncs.com/compatible-mode/v1"])
+             )
+
       assert html =~ "Friendly defaults are ready"
       assert has_element?(view, "[data-hire-readiness='ready']")
 
       view
-      |> form("form", %{
+      |> form("#new-agent-form", %{
         "agent" => %{
           "name" => "Qwen CEO",
           "role" => "ceo",
           "parent_id" => "",
-          "runtime_profile_id" => "openai-chat-qwen-dashscope-flash",
-          "adapter" => "claude_code",
           "instructions" => "Own CEO triage and handoffs."
         }
       })
@@ -2507,8 +2085,7 @@ defmodule CymphoWeb.AgentLiveTest do
       assert created.config["endpoint"] ==
                "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
-      assert created.runtime_config["profile_id"] == "openai-chat-qwen-dashscope-flash"
-      assert created.max_concurrent_jobs == 1
+      refute Map.has_key?(created.runtime_config, "profile_id")
       refute Map.has_key?(created.config, "api_key")
     end
 
@@ -2532,19 +2109,14 @@ defmodule CymphoWeb.AgentLiveTest do
       assert has_element?(view, "[data-testid='new-agent-hire-button'][disabled]")
       assert html =~ "return_to="
       assert html =~ "Add key"
-      # Advanced runtime section still renders for advanced mode
-      assert has_element?(view, "[data-testid='new-agent-runtime-section'].ui-advanced-only")
-      assert html =~ "Add required key"
 
       html =
         view
-        |> form("form", %{
+        |> form("#new-agent-form", %{
           "agent" => %{
             "name" => "Blocked CEO",
             "role" => "ceo",
             "parent_id" => "",
-            "runtime_profile_id" => "openai-chat-qwen-dashscope-flash",
-            "adapter" => "claude_code",
             "instructions" => "Should not be hired without a key."
           }
         })
@@ -2583,18 +2155,14 @@ defmodule CymphoWeb.AgentLiveTest do
       assert has_element?(view, "[data-hire-readiness='ready']")
       refute has_element?(view, "[data-testid='new-agent-hire-gate']")
       refute has_element?(view, "[data-testid='new-agent-hire-button'][disabled]")
-      # Advanced runtime remains available
-      assert has_element?(view, "[data-testid='new-agent-runtime-section'].ui-advanced-only")
 
       result =
         view
-        |> form("form", %{
+        |> form("#new-agent-form", %{
           "agent" => %{
             "name" => "Ready Engineer",
             "role" => "engineer",
             "parent_id" => "",
-            "runtime_profile_id" => "openai-chat-qwen-dashscope-flash",
-            "adapter" => "claude_code",
             "instructions" => "Ship with configured credentials."
           }
         })
@@ -2618,23 +2186,7 @@ defmodule CymphoWeb.AgentLiveTest do
       assert html =~ "Friendly defaults are ready"
       assert has_element?(view, "[data-hire-readiness='ready']")
       refute has_element?(view, "[data-testid='new-agent-hire-gate']")
-      assert has_element?(view, "[data-testid='new-agent-runtime-section'].ui-advanced-only")
-    end
-
-    test "new agent form marks process Codex profile as repo capable", %{
-      conn: conn
-    } do
-      {:ok, _view, html} =
-        live(conn, "/agents/new?role=engineer&runtime_profile_id=process-codex")
-
-      assert html =~ ~s(data-testid="new-agent-runtime-profile")
-      assert html =~ "Process Codex CLI"
-      assert html =~ "Process"
-      assert html =~ "Repo capable"
-      assert html =~ "codex"
-      assert html =~ "gpt-5.5"
-      assert html =~ ~r/<option[^>]+value="process-codex"[^>]+selected/
-      assert html =~ ~r/<option[^>]+value="process"[^>]+selected/
+      assert has_element?(view, ~s(#agent-claude-code-command[value="cz"]))
     end
 
     test "process Codex hire soft-fails without OpenAI/Codex key and exposes setup_path", %{
@@ -2660,13 +2212,11 @@ defmodule CymphoWeb.AgentLiveTest do
 
       html =
         view
-        |> form("form", %{
+        |> form("#new-agent-form", %{
           "agent" => %{
             "name" => "Process Codex Hire",
             "role" => "engineer",
             "parent_id" => "",
-            "runtime_profile_id" => "process-codex",
-            "adapter" => "process",
             "instructions" => "Should not hire without provider key."
           }
         })
@@ -2685,20 +2235,12 @@ defmodule CymphoWeb.AgentLiveTest do
       current_company: company
     } do
       {:ok, view, _html} = live(conn, "/agents/new?role=engineer&name=Process%20Claude%20Hire")
+      render_click(view, "pick_harness", %{"harness" => "process"})
 
       html =
         view
-        |> form("form", %{
-          "agent" => %{
-            "name" => "Process Claude Hire",
-            "role" => "engineer",
-            "parent_id" => "",
-            "runtime_profile_id" => "custom",
-            "adapter" => "process",
-            "process_preset" => "claude_code",
-            "runtime_command" => "claude",
-            "instructions" => "Should not hire without Anthropic key."
-          }
+        |> form("#new-agent-form", %{
+          "agent" => %{"h" => %{"template" => "claude_code", "command" => "claude"}}
         })
         |> render_change()
 
@@ -2710,15 +2252,11 @@ defmodule CymphoWeb.AgentLiveTest do
 
       html =
         view
-        |> form("form", %{
+        |> form("#new-agent-form", %{
           "agent" => %{
             "name" => "Process Claude Hire",
             "role" => "engineer",
             "parent_id" => "",
-            "runtime_profile_id" => "custom",
-            "adapter" => "process",
-            "process_preset" => "claude_code",
-            "runtime_command" => "claude",
             "instructions" => "Should not hire without Anthropic key."
           }
         })
@@ -2758,13 +2296,11 @@ defmodule CymphoWeb.AgentLiveTest do
 
       result =
         view
-        |> form("form", %{
+        |> form("#new-agent-form", %{
           "agent" => %{
             "name" => "Ready Process Codex",
             "role" => "engineer",
             "parent_id" => "",
-            "runtime_profile_id" => "process-codex",
-            "adapter" => "process",
             "instructions" => "Ship with process Codex credentials."
           }
         })
@@ -2780,41 +2316,6 @@ defmodule CymphoWeb.AgentLiveTest do
       assert created
       assert created.adapter == :process
       assert created.config["process_preset"] == "codex"
-    end
-
-    test "new agent form keeps default concurrency for custom runtime profile", %{
-      conn: conn,
-      current_company: company
-    } do
-      {:ok, view, html} = live(conn, "/agents/new?role=engineer&name=Custom%20Engineer")
-
-      assert html =~ ~s(data-testid="new-agent-runtime-profile")
-      assert html =~ ~r/<option[^>]+value="custom"[^>]+selected/
-      refute html =~ "1 slot"
-
-      view
-      |> form("form", %{
-        "agent" => %{
-          "name" => "Custom Engineer",
-          "role" => "engineer",
-          "parent_id" => "",
-          "runtime_profile_id" => "custom",
-          "adapter" => "process",
-          "process_preset" => "custom",
-          "runtime_command" => "echo",
-          "instructions" => "Work from the issue brief."
-        }
-      })
-      |> render_submit()
-
-      created =
-        company.id
-        |> Agents.list_agents_by_company()
-        |> Enum.find(&(&1.name == "Custom Engineer"))
-
-      assert created.adapter == :process
-      assert created.max_concurrent_jobs == 3
-      assert created.runtime_config["profile_id"] == "custom"
     end
 
     test "new agent form accepts role, name, and manager query params", %{conn: conn} do
@@ -2833,12 +2334,12 @@ defmodule CymphoWeb.AgentLiveTest do
           status: :todo
         })
 
-      {:ok, _view, html} =
+      {:ok, view, html} =
         live(conn, "/agents/new?role=marketing&name=Growth%20Marketer&parent_id=#{ceo.id}")
 
       assert html =~ ~s(value="Growth Marketer")
-      assert html =~ ~r/<option value="marketer" selected/
-      assert html =~ ~r/<option value="#{ceo.id}" selected/
+      assert has_element?(view, ~s(input[name="agent[role]"][value="marketer"][checked]))
+      assert has_element?(view, ~s(input[name="agent[parent_id]"][value="#{ceo.id}"][checked]))
       assert html =~ "Marketer focus"
       assert html =~ "Owner-readable memory"
       assert html =~ "target markets"
@@ -2897,7 +2398,7 @@ defmodule CymphoWeb.AgentLiveTest do
       {:ok, view, html} =
         live(
           conn,
-          "/agents/new?role=marketing&name=Growth%20Marketer&parent_id=#{ceo.id}&return_to=#{URI.encode_www_form(return_to)}"
+          "/agents/new?role=marketing&name=Growth%20Marketer&parent_id=#{ceo.id}&runtime_profile_id=openai-chat-qwen-dashscope-flash&return_to=#{URI.encode_www_form(return_to)}"
         )
 
       assert html =~ ~s(data-testid="hire-demand-context")
@@ -2906,13 +2407,11 @@ defmodule CymphoWeb.AgentLiveTest do
 
       result =
         view
-        |> form("form", %{
+        |> form("#new-agent-form", %{
           "agent" => %{
             "name" => "Growth Marketer",
             "role" => "marketer",
             "parent_id" => ceo.id,
-            "runtime_profile_id" => "openai-chat-qwen-dashscope-flash",
-            "adapter" => "claude_code",
             "instructions" => "Own growth execution."
           }
         })
@@ -2950,40 +2449,19 @@ defmodule CymphoWeb.AgentLiveTest do
       refute comment.body =~ "repo-capable owner"
     end
 
-    test "new agent form shows Codex model selector when Codex is selected", %{conn: conn} do
+    test "new agent form shows the Codex model field when Codex is selected", %{conn: conn} do
       {:ok, view, _html} = live(conn, "/agents/new")
+      refute has_element?(view, "#agent-codex-model")
 
-      html =
-        view
-        |> form("form", %{
-          "agent" => %{
-            "name" => "New Codex Agent",
-            "role" => "engineer",
-            "adapter" => "codex",
-            "parent_id" => "",
-            "instructions" => ""
-          }
-        })
-        |> render_change()
+      html = render_click(view, "pick_harness", %{"harness" => "codex"})
 
-      assert html =~ "Codex model"
-      assert html =~ "codex --model o4-mini"
+      assert has_element?(view, ~s(#agent-codex-model[type="text"]))
+      assert html =~ "Passed as --model"
 
-      html =
-        view
-        |> form("form", %{
-          "agent" => %{
-            "name" => "New Codex Agent",
-            "role" => "engineer",
-            "adapter" => "codex",
-            "model" => "gpt-5.5",
-            "parent_id" => "",
-            "instructions" => ""
-          }
-        })
-        |> render_change()
+      render_change(view, "validate", %{"agent" => %{"h" => %{"model" => "gpt-5.5"}}})
 
-      assert html =~ "codex --model gpt-5.5"
+      assert has_element?(view, ~s(#agent-codex-model[value="gpt-5.5"]))
+      assert has_element?(view, ".ink", "gpt-5.5")
     end
   end
 
@@ -3006,18 +2484,27 @@ defmodule CymphoWeb.AgentLiveTest do
              )
              |> length() == 1
 
-      assert Floki.find(
-               doc,
-               "#new-agent-config-fields[phx-hook=AdapterConfigFields] #new-agent-form"
-             )
-             |> length() == 1
+      # Only the selected harness renders, so the AdapterConfigFields hook is gone.
+      assert Floki.find(doc, "[phx-hook=AdapterConfigFields]") == []
 
       assert texts(doc, "#new-agent-form .fp-main .card-h .h2") == [
                "Who",
                "Defaults",
-               "How it runs",
                "Instructions"
              ]
+
+      # The harness switcher spans the page above the form, as on Setup.
+      assert Floki.find(doc, "#new-agent-form #agent-runtime-profile") == []
+
+      assert [_] =
+               Floki.find(
+                 doc,
+                 ~s([data-testid="new-agent-adapter-section"] #agent-runtime-profile)
+               )
+
+      # phx-disable-with swaps the button's text and drops the arrow nub.
+      assert Floki.attribute(doc, ~s([data-testid="new-agent-hire-button"]), "phx-disable-with") ==
+               []
 
       assert text(doc, "#new-agent-form .ink .ink-h") == "After you hire"
       # The aside checklist, role guide and sticky bar are gone; the ink card holds the actions.
@@ -3025,26 +2512,6 @@ defmodule CymphoWeb.AgentLiveTest do
       assert Floki.find(doc, ~s([data-testid="new-agent-role-guide"])) == []
       assert Floki.find(doc, ~s([data-testid="new-agent-form-actions"])) == []
       refute render(view) =~ "ember-"
-    end
-
-    test "Role and Reports to show the values the form submits", %{conn: conn} do
-      {:ok, view, _html} = live(conn, "/agents/new")
-
-      shown =
-        view
-        |> main_doc()
-        |> Floki.find(~s([data-testid="new-agent-identity-section"] [data-select-menu]))
-        |> Map.new(fn menu ->
-          [name] = Floki.attribute(menu, "select", "name")
-
-          {name,
-           {Floki.attribute(menu, "option[selected]", "value"),
-            text(menu, "[data-select-display]")}}
-        end)
-
-      # Without a manager picked, the trigger read "Select…" while "" (no manager) posted.
-      assert shown["agent[role]"] == {["engineer"], "Engineer"}
-      assert shown["agent[parent_id]"] == {[""], "— No manager —"}
     end
 
     test "without a provider key the primary is disabled and the ink card says how to fix it",
@@ -3698,17 +3165,17 @@ defmodule CymphoWeb.AgentLiveTest do
       assert setup_name(view) == ["Ada Byron"]
     end
 
-    test "an unsaved runtime profile choice stays through a live update", %{conn: conn, nw: nw} do
+    test "an unsaved harness choice stays through a live update", %{conn: conn, nw: nw} do
       ada = nw.agents["Ada"]
+      pressed = ~s(#agent-runtime-profile button[aria-pressed="true"][data-harness="native"])
       {:ok, view, _html} = live(conn, "/agents/#{ada.id}?tab=configuration")
-      before = :sys.get_state(view.pid).socket.assigns.selected_runtime_profile_id
-      refute before == "codex-mini"
+      refute has_element?(view, pressed)
 
-      render_click(view, "select_runtime_profile", %{"profile_id" => "codex-mini"})
+      render_click(view, "pick_harness", %{"harness" => "native"})
 
       {:ok, _} = Agents.pause_agent(ada, "Breaker")
       wait_until(fn -> assert r3_text(r3_doc(view), ".agent-h .sp") =~ "Paused" end)
-      assert :sys.get_state(view.pid).socket.assigns.selected_runtime_profile_id == "codex-mini"
+      assert has_element?(view, pressed)
     end
 
     test "an untouched Setup form follows the agent saved elsewhere", %{conn: conn, nw: nw} do
@@ -4095,7 +3562,7 @@ defmodule CymphoWeb.AgentLiveTest do
     end)
   end
 
-  describe "Native profile switching" do
+  describe "Native and harness switching" do
     @describetag membership_role: "admin"
 
     test "Reset first keeps a preselected Native profile", %{conn: conn} do
@@ -4109,26 +3576,28 @@ defmodule CymphoWeb.AgentLiveTest do
 
     test "the Codex card drops another adapter's model", %{conn: conn} do
       {:ok, view, _html} = live(conn, "/agents/new")
+      render_click(view, "pick_harness", %{"harness" => "openai_chat"})
 
-      render_change(view, "validate", %{
-        "agent" => %{
-          "adapter" => "openai_chat",
-          "runtime_profile_id" => "custom",
-          "model" => "qwen3.7-plus"
-        }
-      })
+      view
+      |> form("#new-agent-form", %{"agent" => %{"h" => %{"model" => "qwen3.7-plus"}}})
+      |> render_change()
 
+      assert has_element?(view, ~s(#agent-openai-chat-model[value="qwen3.7-plus"]))
       refute render_click(view, "pick_harness", %{"harness" => "codex"}) =~ "qwen3.7-plus"
     end
 
-    test "switching to the compatible profile does not reuse saved fields", %{conn: conn} do
+    test "switching to the compatible provider does not reuse saved fields", %{conn: conn} do
       {:ok, agent} =
         create_agent(%{
           name: "Native Switch Agent",
           role: :engineer,
           status: :idle,
           adapter: :native,
-          config: Cympho.RuntimeProfiles.config("native-claude-sonnet"),
+          config: %{
+            "provider" => "anthropic",
+            "model" => "claude-sonnet-5-5",
+            "context_window" => 1_000_000
+          },
           runtime_config: %{
             "profile_id" => "native-claude-sonnet",
             "provider" => "anthropic",
@@ -4137,13 +3606,14 @@ defmodule CymphoWeb.AgentLiveTest do
         })
 
       {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=configuration")
-      render_hook(view, "select_runtime_profile", %{"profile_id" => "native-compatible-custom"})
 
       params = %{
         "agent" => %{
-          "adapter" => "native",
-          "runtime_profile_id" => "native-compatible-custom",
-          "native" => %{"endpoint" => "http://typed.example/v1/chat/completions", "model" => ""}
+          "h" => %{
+            "provider" => "openai_compatible",
+            "endpoint" => "https://typed.example/v1/chat/completions",
+            "model" => ""
+          }
         }
       }
 
@@ -4151,10 +3621,12 @@ defmodule CymphoWeb.AgentLiveTest do
       render_submit(view, "config_save", params)
 
       updated = Agents.get_agent!(agent.id)
-      assert updated.config["endpoint"] == "http://typed.example/v1/chat/completions"
+      assert updated.config["provider"] == "openai_compatible"
+      assert updated.config["endpoint"] == "https://typed.example/v1/chat/completions"
       refute updated.config["model"] == "claude-sonnet-5-5"
       refute Map.has_key?(updated.runtime_config, "provider")
       refute Map.has_key?(updated.runtime_config, "endpoint")
+      refute Map.has_key?(updated.runtime_config, "profile_id")
     end
   end
 end

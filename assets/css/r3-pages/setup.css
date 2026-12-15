@@ -1,0 +1,322 @@
+/* r3 page CSS: Agent Setup and Hire "How it runs" (Direction A: harness switcher, bezel cards, bespoke controls, ink blocks). Tokens only.
+   Every selector starts with the page scope. Local properties are fractions or counts set inline by the server and default here:
+   --i (segmented: selected index), --n (segmented: option count), --p (fill, 0-1), --w (a width, 0-1: ink bar; slider zone above the cap), --k (card index for the entrance delay). */
+
+/* ---------- harness switcher ---------- */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hz{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) minmax(0,.92fr);gap:10px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hcard{position:relative;display:flex;flex-direction:column;gap:12px;min-width:0;padding:14px 14px 12px;border-radius:var(--r-tray);background:var(--card);box-shadow:inset 0 0 0 1px var(--hair),var(--sh-tile);text-align:left;color:var(--ink);cursor:pointer;transition:transform .5s var(--ease),box-shadow .35s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hcard:hover{transform:translateY(-2px)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hcard:active{transform:scale(.985);transition-duration:.15s}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hcard[aria-pressed="true"]{box-shadow:inset 0 0 0 1.5px var(--ink-hi),var(--sh-raise)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hcard[aria-expanded]{background:var(--well)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hcard[aria-expanded="true"] .su-gly{background:var(--count-bg);color:var(--count-ink);box-shadow:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-rd{position:absolute;top:14px;right:14px;width:18px;height:18px;border-radius:50%;box-shadow:inset 0 0 0 1.5px var(--tick);transition:box-shadow .35s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hcard[aria-pressed="true"] .su-rd{box-shadow:inset 0 0 0 5.5px var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-gly{width:34px;height:34px;flex:none;border-radius:10px;display:grid;place-items:center;background:var(--band);color:var(--ink-hi);box-shadow:inset 0 0 0 1px var(--hair);transition:background .35s var(--ease),color .35s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-hcard,.su-mcard,.su-tile)[aria-pressed="true"] .su-gly{background:var(--count-bg);color:var(--count-ink);box-shadow:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hn{display:block;font-size:14.5px;line-height:20px;font-weight:500;color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hd{display:block;margin-top:3px;font-size:12px;line-height:17px;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hm{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 6px;margin-top:auto;padding-top:10px;border-top:1px dashed var(--hair);font-size:11.5px;line-height:16px;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hm b{font:500 14px/20px var(--mono);color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-flag{position:absolute;top:-9px;right:16px;z-index:1;display:inline-flex;align-items:center;height:20px;padding:0 9px;border-radius:var(--r-pill);background:var(--accent);color:var(--on-accent);font-size:11px;font-weight:600;white-space:nowrap;box-shadow:var(--sh-chip)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-more{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;margin-top:10px;padding:6px;border-radius:var(--r-tray);background:var(--tray);box-shadow:inset 0 0 0 1px var(--hair)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-mcard{display:flex;flex-direction:column;gap:8px;min-width:0;padding:12px;border-radius:14px;text-align:left;color:var(--ink);cursor:pointer;transition:background .3s var(--ease),box-shadow .3s var(--ease),transform .3s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-mcard:hover{background:var(--hover)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-mcard:active{transform:scale(.98)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-mcard[aria-pressed="true"]{background:var(--card);box-shadow:var(--sh-raise),inset 0 0 0 1.5px var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-mcard .su-gly{width:30px;height:30px;border-radius:9px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-mcard .su-hn{font-size:13px;line-height:18px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-mcard .su-hd{margin-top:0;font-size:11.5px;line-height:15px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-mcard .su-hm{padding-top:6px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-mcard .su-hm b{font-size:12.5px;line-height:18px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-cls{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:6px;background:var(--band);color:var(--ink-2);font:500 10.5px/18px var(--mono);white-space:nowrap}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-cfg-h{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:14px 0 0;padding:2px 8px 0;font-size:13px;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-cfg-h b{font-weight:500;color:var(--ink-hi)}
+
+/* ---------- bezel cards, blocks and rows ---------- */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-bz{--k:0;min-width:0;border-radius:var(--r-tray);background:var(--card);box-shadow:inset 0 0 0 1px var(--hair),var(--sh-tile);animation:stagger-in .5s var(--ease-out-expo) backwards;animation-delay:calc(var(--k) * 50ms)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-bz-h{display:flex;align-items:center;gap:12px;padding:16px 18px 4px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-bz-h .su-gly{width:32px;height:32px;border-radius:9px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-bz-h h3{display:flex;align-items:center;font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.005em;color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-bz-h p{font-size:12.5px;line-height:17px;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-adv{display:inline-flex;align-items:center;height:16px;margin-left:6px;padding:0 5px;border-radius:5px;background:var(--tray);box-shadow:inset 0 0 0 1px var(--hair);color:var(--ink-2);font:500 9.5px/16px var(--mono);letter-spacing:.08em;text-transform:uppercase;vertical-align:1px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-blk{padding:6px 18px 10px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-blk+.su-blk{border-top:1px solid var(--hair);padding-top:10px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-blk-t{display:flex;align-items:center;margin:8px 0 0;font-size:11px;line-height:16px;font-weight:500;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-rw{display:grid;grid-template-columns:188px minmax(0,1fr);gap:8px 18px;align-items:start;padding:11px 0}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-rw-l{padding-top:9px;font-size:13px;line-height:18px;font-weight:500;color:var(--ink)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-rw-l small{display:block;margin-top:2px;font-size:12px;line-height:16px;font-weight:400;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-rw-c{min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:8px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hint{font-size:12px;line-height:17px;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hint b{font-weight:500;color:var(--ink)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-hint,.su-quiet,.su-vm,.su-ro) code{font-size:11.5px}
+
+/* ---------- read-only notes, values and key status ---------- */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-quiet{display:flex;align-items:flex-start;gap:10px;width:100%;padding:10px 12px;border-radius:12px;background:var(--well);box-shadow:inset 0 0 0 1px var(--hair);font-size:12.5px;line-height:18px;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-quiet .ico{margin-top:1px;flex:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-quiet b{font-weight:500;color:var(--ink)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-quiet.is-warn{background:var(--waiting-bg);box-shadow:inset 0 0 0 1px var(--waiting-line);color:var(--waiting)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-quiet.is-warn b{color:var(--waiting)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-quiet.is-err{background:var(--stopped-bg);box-shadow:inset 0 0 0 1px var(--stopped-line);color:var(--stopped)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ro{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;width:100%;min-height:40px;padding:8px 12px;border-radius:10px;border:1px dashed var(--tick);font-size:12.5px;color:var(--ink-2);overflow-wrap:anywhere}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ro code{color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-kc{display:inline-flex;align-items:center;gap:7px;min-height:30px;padding:4px 12px 4px 9px;border-radius:var(--r-pill);background:var(--well);box-shadow:inset 0 0 0 1px var(--line);font-size:12.5px;line-height:16px;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-kc :is(.mono,code){font-size:12px;color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-kc.is-ok .ico{color:var(--done)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-kc.is-miss{background:var(--waiting-bg);box-shadow:inset 0 0 0 1px var(--waiting-line);color:var(--waiting)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-kc.is-miss :is(.mono,code,.ico){color:var(--waiting)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-fx{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 16px;width:100%;margin:0;padding:10px 12px;border-radius:10px;background:var(--well);box-shadow:inset 0 0 0 1px var(--hair);font-size:12.5px;line-height:18px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-fx dt{color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-fx dd{min-width:0;margin:0;color:var(--ink);overflow-wrap:anywhere}
+
+/* ---------- radio and checkbox groups: native inputs, visually hidden, labels drawn ---------- */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-seg,.su-pick,.su-chips,.su-tiles,.su-pz) input:is([type=radio],[type=checkbox]){position:absolute;width:1px;height:1px;margin:0;opacity:0;pointer-events:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-seg,.su-pick,.su-chips,.su-tiles,.su-pz){margin:0;border:0;min-width:0}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-seg,.su-pick,.su-chips,.su-tiles,.su-pz) legend{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-seg,.su-pick,.su-pz,.su-chips,.su-tiles) label{position:relative;cursor:pointer}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-seg,.su-pick,.su-pz,.su-chips,.su-tiles) input:disabled+label{opacity:.62;cursor:not-allowed}
+
+/* segmented: the thumb sits under the selected label, from --i of --n */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-seg{--i:0;--n:2;position:relative;display:inline-grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);max-width:100%;padding:3px;border-radius:var(--r-pill);background:var(--tray);box-shadow:inset 0 0 0 1px var(--hair);isolation:isolate}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-seg::before{content:"";position:absolute;z-index:0;top:3px;bottom:3px;left:3px;width:calc((100% - 6px) / var(--n));border-radius:var(--r-pill);background:var(--lift);box-shadow:var(--sh-raise),inset 0 0 0 1px var(--lift-line);transform:translateX(calc(var(--i) * 100%));transition:transform .5s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-seg.is-miss::before{display:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-seg label{z-index:1;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-width:0;height:32px;padding:0 15px;border-radius:var(--r-pill);font-size:13px;font-weight:500;color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:color .3s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-seg label:hover{color:var(--ink)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-seg input:checked+label{color:var(--ink-hi)}
+
+/* option cards (provider, template) */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-pick{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;width:100%;padding:5px;border-radius:16px;background:var(--tray);box-shadow:inset 0 0 0 1px var(--hair)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-pick label{display:flex;flex-direction:column;gap:2px;min-width:0;padding:10px 12px;border-radius:12px;text-align:left;transition:background .3s var(--ease),box-shadow .3s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-pick label:hover{background:var(--hover)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-pick input:checked+label{background:var(--card);box-shadow:var(--sh-raise),inset 0 0 0 1.5px var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-pick b{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:13px;line-height:18px;font-weight:500;color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-pick label>span{font-size:11.5px;line-height:15px;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-pick,.su-chip) .dot{width:14px;height:14px;flex:none;border-radius:50%;box-shadow:inset 0 0 0 1.5px var(--tick);transition:box-shadow .3s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-pick input:checked+label .dot{box-shadow:inset 0 0 0 4.5px var(--ink-hi)}
+
+/* chips (role, reports to, OpenClaw provider, backup harness); the people variant adds an avatar */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-chips{display:flex;flex-wrap:wrap;gap:6px;width:100%}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-chip{display:inline-flex;align-items:center;gap:7px;min-height:32px;padding:0 13px 0 10px;border-radius:var(--r-pill);background:var(--btn-bg);box-shadow:inset 0 0 0 1px var(--btn-line);font-size:13px;line-height:18px;color:var(--ink);white-space:nowrap;transition:background .3s var(--ease),box-shadow .3s var(--ease),color .3s var(--ease),transform .2s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-chip:hover{background:var(--btn-hover);box-shadow:inset 0 0 0 1px var(--btn-line-hover)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-chip:active{transform:scale(.97)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) input:checked+.su-chip{background:var(--count-bg);box-shadow:none;color:var(--count-ink)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-chip .dot{width:12px;height:12px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) input:checked+.su-chip .dot{box-shadow:inset 0 0 0 4px var(--count-ink)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-chips.mono .su-chip{font-family:var(--mono);font-size:12.5px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-chip:has(.su-av){padding-left:4px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-av{width:24px;height:24px;flex:none;border-radius:50%;display:grid;place-items:center;background:var(--lift);box-shadow:inset 0 0 0 1px var(--av-line);font-size:10px;font-weight:600;letter-spacing:.02em;color:var(--ink);transition:background .3s var(--ease),color .3s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-av.is-miss{background:none;box-shadow:inset 0 0 0 1px var(--tick)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) input:checked+.su-chip .su-av{background:var(--count-ink);box-shadow:none;color:var(--count-bg)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) input:checked+.su-chip .su-av.is-miss{background:none;box-shadow:inset 0 0 0 1px var(--count-ink)}
+
+/* switch: a real checkbox with role=switch */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sw{position:relative;width:42px;height:24px;flex:none;margin:0;border-radius:var(--r-pill);background:var(--band);box-shadow:inset 0 0 0 1px var(--line);-webkit-appearance:none;appearance:none;cursor:pointer;transition:background .35s var(--ease),box-shadow .35s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sw::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:var(--ink-2);transform:scale(.78);transition:transform .45s var(--ease),background .35s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sw:checked{background:var(--count-bg);box-shadow:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sw:checked::after{background:var(--count-ink);transform:translateX(18px)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sw:focus-visible{box-shadow:0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sw:disabled{opacity:.5;cursor:not-allowed}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) label:has(>.su-sw){display:flex;align-items:center;gap:12px;min-height:40px;cursor:pointer}
+
+/* stepper: a number field between -/+ buttons (data-su-step) */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stp{display:inline-flex;align-items:center;flex:none;height:40px;border-radius:10px;background:var(--field-bg);box-shadow:inset 0 0 0 1px var(--line)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stp:focus-within{box-shadow:inset 0 0 0 1px var(--ink-2),0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stp>button{width:38px;height:40px;display:grid;place-items:center;border-radius:10px;color:var(--ink-2);transition:transform .2s var(--press),color .2s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stp>button:hover{color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stp>button:active{transform:scale(.86)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stp>button:disabled{opacity:.32;transform:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stp input{width:92px;height:100%;padding:0 4px;border:0;background:transparent;outline:none;text-align:center;font:500 13px/40px var(--mono);color:var(--ink-hi);-moz-appearance:textfield;appearance:textfield}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stp input::-webkit-inner-spin-button,.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stp input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stp input:focus-visible{box-shadow:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stp small{padding-right:6px;font-size:11px;color:var(--ink-2)}
+
+/* slider: a native range, fill from --p (0-1), value in a server <output> */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sld{--p:0;--w:0;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px 14px;width:100%}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sld input[type=range]{grid-area:1 / 1;width:calc((1 - var(--w)) * 100%);height:22px;margin:0;background:transparent;-webkit-appearance:none;appearance:none;cursor:pointer}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sld input[type=range]::-webkit-slider-runnable-track{height:8px;border-radius:4px;background:linear-gradient(90deg,var(--ink-hi) 0 calc(var(--p) * 100%),var(--band) calc(var(--p) * 100%) 100%);box-shadow:inset 0 0 0 1px var(--hair)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sld input[type=range]::-moz-range-track{height:8px;border-radius:4px;background:linear-gradient(90deg,var(--ink-hi) 0 calc(var(--p) * 100%),var(--band) calc(var(--p) * 100%) 100%);box-shadow:inset 0 0 0 1px var(--hair)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sld input[type=range]::-webkit-slider-thumb{width:22px;height:22px;margin-top:-7px;border:0;border-radius:50%;background:radial-gradient(circle,var(--ink-hi) 0 4px,var(--card) 4.5px);box-shadow:var(--sh-raise),inset 0 0 0 1px var(--lift-line);-webkit-appearance:none;appearance:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sld input[type=range]::-moz-range-thumb{width:22px;height:22px;border:0;border-radius:50%;background:radial-gradient(circle,var(--ink-hi) 0 4px,var(--card) 4.5px);box-shadow:var(--sh-raise),inset 0 0 0 1px var(--lift-line)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sld input[type=range]:focus-visible{box-shadow:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sld input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sld input[type=range]:focus-visible::-moz-range-thumb{box-shadow:0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sld output{min-width:64px;height:24px;padding:0 9px;border-radius:var(--r-pill);background:var(--count-bg);color:var(--count-ink);font:500 11.5px/24px var(--mono);text-align:center;white-space:nowrap}
+/* the hatched zone above the cap (Summarise at): the range stops at the cap (R9); --w is the share of the bar past it */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sld::before{content:"";grid-area:1 / 1;justify-self:end;width:calc(var(--w) * 100%);height:8px;border-radius:4px;background:repeating-linear-gradient(135deg,var(--tick) 0 1px,var(--band) 1px 6px)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sld datalist{grid-column:1;display:flex;justify-content:space-between}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sld option{padding:0;font:500 10.5px/14px var(--mono);color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-sld .su-hint{grid-column:1 / -1}
+
+/* context window: typed field + mark buttons (data-su-set) over a log-scaled fill bar (--p) */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-marks{--p:0;position:relative;display:flex;justify-content:space-between;gap:6px;width:100%;padding-top:12px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-marks::before{content:"";position:absolute;top:0;left:0;right:0;height:6px;border-radius:3px;background:linear-gradient(90deg,var(--accent) 0 calc(var(--p) * 100%),var(--band) calc(var(--p) * 100%) 100%);box-shadow:inset 0 0 0 1px var(--hair)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-marks button{display:inline-flex;align-items:center;height:28px;padding:0 10px;border-radius:var(--r-pill);background:var(--btn-bg);box-shadow:inset 0 0 0 1px var(--btn-line);font:500 11.5px/28px var(--mono);color:var(--ink-2);transition:background .2s var(--ease),color .2s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-marks button:hover{background:var(--btn-hover);color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-marks button.is-on{background:var(--count-bg);box-shadow:none;color:var(--count-ink)}
+
+/* ---------- text fields ---------- */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf{position:relative;display:flex;align-items:center;gap:8px;width:100%;height:40px;padding:0 12px;border-radius:10px;background:var(--field-bg);box-shadow:inset 0 0 0 1px var(--line);transition:box-shadow .2s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf:hover{box-shadow:inset 0 0 0 1px var(--btn-line-hover)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf:focus-within{box-shadow:inset 0 0 0 1px var(--ink-2),0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf :is(input,textarea){flex:1;min-width:0;width:100%;height:100%;padding:0;border:0;background:transparent;outline:none;font-size:13.5px;color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf :is(input,textarea):focus-visible{box-shadow:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf :is(input,textarea)::placeholder{color:var(--ink-2);opacity:.8}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf.mono :is(input,textarea){font-family:var(--mono);font-size:12.5px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf .ico{flex:none;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf.is-ok .ico{color:var(--done)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf.is-warn{box-shadow:inset 0 0 0 1px var(--waiting)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf.is-warn .ico{color:var(--waiting)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf.is-err{box-shadow:inset 0 0 0 1px var(--stopped)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf.is-err .ico{color:var(--stopped)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf:is(.is-warn,.is-err):focus-within{box-shadow:inset 0 0 0 1px var(--ink-2),0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf:has(textarea){height:auto;padding:10px 12px;align-items:stretch}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf textarea{min-height:92px;line-height:19px;resize:vertical}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf:has(input[type=number]){max-width:230px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-vm{display:flex;align-items:flex-start;gap:6px;margin:0;font-size:12px;line-height:17px;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-vm:empty{display:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-vm.is-err{color:var(--stopped)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-vm.is-warn{color:var(--waiting)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-vm.is-ok{color:var(--done)}
+
+/* ---------- key/value rows and tokens ---------- */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-kv{display:flex;flex-direction:column;align-items:flex-start;gap:6px;width:100%}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-kv-r{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr) 32px;gap:6px;align-items:center;width:100%}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-kv-r input{width:100%;min-width:0;height:36px;padding:0 12px;border:0;border-radius:10px;background:var(--field-bg);box-shadow:inset 0 0 0 1px var(--line);font:12.5px var(--mono);color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-kv-r input:focus-visible{outline:none;box-shadow:inset 0 0 0 1px var(--ink-2),0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-kv-r input[readonly]{background:var(--band);box-shadow:none;color:var(--ink)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-kv-r>button{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;color:var(--ink-2);transition:background .2s var(--ease),color .2s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-kv-r>button:hover{background:var(--hover);color:var(--stopped)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-kv-r.is-err input{box-shadow:inset 0 0 0 1px var(--stopped)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tok{display:flex;flex-wrap:wrap;align-items:center;gap:6px;width:100%;min-height:40px;padding:6px 8px;border-radius:10px;background:var(--field-bg);box-shadow:inset 0 0 0 1px var(--line);cursor:text}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tok:focus-within{box-shadow:inset 0 0 0 1px var(--ink-2),0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tk{display:inline-flex;align-items:center;gap:4px;height:26px;padding:0 3px 0 9px;border-radius:7px;background:var(--band);box-shadow:inset 0 0 0 1px var(--hair);font:12px var(--mono);color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tk button{width:20px;height:20px;border-radius:5px;display:grid;place-items:center;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tk button:hover{background:var(--hover);color:var(--stopped)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tok input:not([type=hidden]){flex:1;min-width:140px;height:26px;padding:0;border:0;background:transparent;outline:none;font:12.5px var(--mono);color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tok input:focus-visible{box-shadow:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tok input::placeholder{color:var(--ink-2);opacity:.8}
+
+/* ---------- tool tiles (checkbox labels) ---------- */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;width:100%}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tile{display:flex;flex-direction:column;gap:8px;min-width:0;padding:12px;border-radius:14px;background:var(--well);box-shadow:inset 0 0 0 1px var(--hair);text-align:left;transition:background .35s var(--ease),box-shadow .35s var(--ease),transform .25s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tile:hover{background:var(--hover)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tile:active{transform:scale(.98)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) input:checked+.su-tile{background:var(--card);box-shadow:inset 0 0 0 1px var(--line),var(--sh-tile)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) input:checked+.su-tile .su-gly{background:var(--count-bg);color:var(--count-ink);box-shadow:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tile .su-gly{width:30px;height:30px;border-radius:9px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tile-r{display:flex;align-items:center;justify-content:space-between}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tick{width:20px;height:20px;border-radius:50%;display:grid;place-items:center;box-shadow:inset 0 0 0 1.5px var(--tick);color:transparent;transition:background .3s var(--ease),color .3s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) input:checked+.su-tile .su-tick{background:var(--ink-hi);box-shadow:none;color:var(--card)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) input:disabled+.su-tile{background:none;box-shadow:none;outline:1px dashed var(--tick);outline-offset:-1px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tile b{font-size:13px;line-height:18px;font-weight:500;color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tile>span:not(.su-tile-r){font-size:12px;line-height:16px;color:var(--ink-2)}
+
+/* ---------- Native starting point (preset cards) ---------- */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-pz{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;width:100%;padding:5px;border-radius:16px;background:var(--tray);box-shadow:inset 0 0 0 1px var(--hair)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-pz>label{display:flex;flex-direction:column;gap:3px;min-width:0;padding:12px 14px;border-radius:12px;text-align:left;transition:background .35s var(--ease),box-shadow .35s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-pz>label:hover{background:var(--hover)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-pz input:checked+label{background:var(--card);box-shadow:var(--sh-raise),inset 0 0 0 1px var(--lift-line)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-pz b{font-size:13.5px;font-weight:500;color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-pz label span{font-size:12px;line-height:16px;color:var(--ink-2)}
+
+/* ---------- billing rates ---------- */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-rate{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;width:100%}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-rate label{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:12px;line-height:16px;font-weight:500;color:var(--ink-2)}
+
+/* ---------- Instructions and more (link cards), and "The rest lives in Advanced" ---------- */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-lks{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding:4px 14px 14px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-lk{display:flex;align-items:flex-start;gap:11px;min-width:0;padding:12px;border-radius:12px;background:var(--well);box-shadow:inset 0 0 0 1px var(--hair);color:var(--ink);text-align:left;transition:background .3s var(--ease),transform .3s var(--ease),box-shadow .3s var(--ease)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-lk:hover{background:var(--card);transform:translateY(-1px);box-shadow:inset 0 0 0 1px var(--line),var(--sh-tile)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-lk .su-gly{width:30px;height:30px;border-radius:9px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-lk b{display:block;font-size:13px;line-height:18px;font-weight:500;color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-lk span{display:block;font-size:12px;line-height:16px;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-lk em{display:block;margin-top:4px;font:normal 11px/15px var(--mono);color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-am{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px 16px;padding:16px 18px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-am h3{font-size:14px;line-height:20px;font-weight:500;color:var(--ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-am p{font-size:12.5px;line-height:18px;color:var(--ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-am p b{font-weight:500;color:var(--ink)}
+
+/* ---------- ink blocks: status, summary, memory, diff, readiness ---------- */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stt{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 9px;border-radius:var(--r-pill);background:var(--inv-row);box-shadow:inset 0 0 0 1px var(--inv-row-line);font-size:12px;letter-spacing:0;text-transform:none;color:var(--inv-ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stt::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--done)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stt.is-warn::before{background:var(--waiting)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-stt.is-err::before{background:var(--stopped)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ikv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px 14px;margin:0;font-size:12.5px;line-height:18px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ikv dt{color:var(--inv-ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ikv dd{display:flex;align-items:center;justify-content:flex-end;gap:5px;min-width:0;margin:0;text-align:right;font:12px/18px var(--mono);color:var(--inv-ink-hi);overflow-wrap:anywhere}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ikv .is-ok{color:var(--done)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ikv .is-miss{color:var(--waiting)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-mem,.su-diff,.su-ready){padding-top:14px;border-top:1px solid var(--inv-line)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-mem,.su-diff,.su-ready)>h4{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;font-size:11px;line-height:16px;font-weight:500;letter-spacing:.14em;text-transform:uppercase;color:var(--inv-ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-mem,.su-diff,.su-ready) p{margin-top:8px;font-size:12px;line-height:17px;color:var(--inv-ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-big{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-big b{font-size:40px;line-height:44px;font-weight:500;letter-spacing:-.04em;color:var(--inv-ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-big small{font-size:16px;color:var(--inv-ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-bars{display:grid;gap:8px;margin:12px 0 0;padding:0;list-style:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-bars li{--w:0;display:grid;grid-template-columns:84px minmax(0,1fr) 58px;align-items:center;gap:10px;font-size:12px;color:var(--inv-ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-bars li>i{display:block;height:6px;border-radius:3px;background:linear-gradient(90deg,var(--inv-ink-2) 0 calc(var(--w) * 100%),var(--inv-row) calc(var(--w) * 100%) 100%)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-bars li.is-on{color:var(--inv-ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-bars li.is-on>i{background:linear-gradient(90deg,var(--accent) 0 calc(var(--w) * 100%),var(--inv-row) calc(var(--w) * 100%) 100%)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-bars b{text-align:right;font:500 11.5px/16px var(--mono);color:var(--inv-ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-diff ul{display:flex;flex-direction:column;gap:4px;margin:0;padding:0;list-style:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-diff li{display:grid;gap:1px;padding:7px 10px;border-radius:10px;background:var(--inv-row);box-shadow:inset 0 0 0 1px var(--inv-row-line);font-size:12.5px;line-height:17px;color:var(--inv-ink)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-diff em{font:normal 11.5px/16px var(--mono);color:var(--inv-ink-2);overflow-wrap:anywhere}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-diff s{text-decoration-color:var(--inv-dash)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-diff em b{font-weight:500;color:var(--inv-ink-hi)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ready ul{margin:0;padding:0;list-style:none}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ready li{display:grid;grid-template-columns:16px minmax(0,1fr);gap:8px;padding:7px 0;border-top:1px solid var(--inv-line);font-size:12px;line-height:17px;color:var(--inv-ink-2);overflow-wrap:anywhere}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ready li:first-child{border-top:0}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ready li .ico{margin-top:1px;color:var(--inv-ink-2)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ready li.is-ok .ico{color:var(--done)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ready li.is-warn .ico{color:var(--waiting)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ready li.is-err .ico{color:var(--stopped)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-ready b{display:block;font-size:12.5px;font-weight:500;color:var(--inv-ink-hi)}
+
+/* ---------- a refused Save: the note sits in the foot, above Discard and Save ---------- */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-refused{flex-basis:100%}
+
+/* ---------- focus rings: last, so they win over the pressed and checked shadows (r3.css :focus-visible is weaker) ---------- */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-seg,.su-pick,.su-pz,.su-chips,.su-tiles) input:focus-visible+label,.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-hcard,.su-mcard,.su-marks button,.su-lk):focus-visible{box-shadow:0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+
+/* ---------- containers narrower than the desktop column ---------- */
+@media (max-width:1360px){
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hz{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hz>.su-hcard[aria-expanded]{grid-column:1 / -1;flex-direction:row;align-items:center;gap:14px;padding:12px 14px}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hz>.su-hcard[aria-expanded] .su-hm{margin:0;padding:0;border:0}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-more{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+
+/* ---------- 1180: the pair stacks (r3.css); the setup form's foot docks at the bottom of the column ---------- */
+@media (max-width:1180px){
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hz{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-lks{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .fpair:has(.su-bz){padding-bottom:88px}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .fpair:has(.su-bz)>.ink .ink-f{position:fixed;z-index:40;left:calc(50% + 108px);bottom:16px;width:min(620px,calc(100vw - 264px));transform:translateX(-50%);flex-wrap:nowrap;margin:0;padding:6px 6px 6px 20px;border-top:0;border-radius:var(--r-pill);background:linear-gradient(180deg,var(--inv-top),var(--inv-bot));box-shadow:var(--inv-sh)}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .fpair:has(.su-bz)>.ink .ink-f .su-refused{position:absolute;left:0;right:0;bottom:calc(100% + 8px);padding:10px 16px;border-radius:var(--r-card);background:linear-gradient(180deg,var(--inv-top),var(--inv-bot));box-shadow:var(--inv-sh)}
+}
+
+/* ---------- phone: one harness per row, rows stack, the foot sticks above the tab bar ---------- */
+@media (max-width:640px){
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hz{grid-template-columns:minmax(0,1fr);gap:8px}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hcard,.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hz>.su-hcard[aria-expanded]{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:2px 12px;padding:12px}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hcard .su-gly{grid-row:1 / span 2}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hcard .su-rd{top:calc(50% - 9px)}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hcard .su-hd{display:none}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-hcard .su-hm{margin:0;padding:0;border:0}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-more{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-bz-h{padding:14px 14px 4px}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-blk{padding:6px 14px 10px}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-rw{grid-template-columns:minmax(0,1fr);gap:8px}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-rw-l{padding-top:0}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-tiles,.su-pick,.su-lks){grid-template-columns:repeat(2,minmax(0,1fr))}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-pz,.su-rate){grid-template-columns:minmax(0,1fr)}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf{height:44px}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-chip{min-height:40px}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-marks button{padding:0 7px}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-seg label{height:38px}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-tf,.su-tok,.su-kv-r,.su-stp) input:not([type=hidden]),.cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-tf textarea{font-size:16px}
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) .fpair:has(.su-bz)>.ink .ink-f{left:8px;right:8px;bottom:calc(84px + env(safe-area-inset-bottom, 0px));width:auto;transform:none;padding:6px 6px 6px 8px}
+}
+@media (max-width:420px){
+  .cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-pick,.su-lks){grid-template-columns:minmax(0,1fr)}
+}
