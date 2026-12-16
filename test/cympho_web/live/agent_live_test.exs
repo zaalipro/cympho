@@ -558,7 +558,9 @@ defmodule CymphoWeb.AgentLiveTest do
       assert html =~ "Test Agent"
     end
 
-    test "keeps prompt-authoring tabs Advanced-only with a Simple fallback", %{conn: conn} do
+    test "shows Instructions and Skills in both modes, with a Back link and no fallback", %{
+      conn: conn
+    } do
       {:ok, agent} =
         create_agent(%{
           name: "Mode Aware Agent",
@@ -568,15 +570,20 @@ defmodule CymphoWeb.AgentLiveTest do
         })
 
       for tab <- ~w(instructions skills) do
-        {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=#{tab}")
+        {:ok, view, html} = live(conn, "/agents/#{agent.id}?tab=#{tab}")
 
+        # The header buttons stay Advanced tools; the panels render in Simple too.
         assert has_element?(view, "button.ui-advanced-only[phx-value-tab='#{tab}']")
-        assert has_element?(view, "[data-testid='agent-#{tab}-panel'].ui-advanced-only")
-        assert has_element?(view, "[data-testid='agent-simple-tab-fallback'].ui-simple-only")
+        assert has_element?(view, "[data-testid='agent-#{tab}-panel']")
+        refute has_element?(view, "[data-testid='agent-#{tab}-panel'].ui-advanced-only")
+        refute has_element?(view, "[data-testid='agent-simple-tab-fallback']")
+        refute html =~ "This part lives in Advanced"
 
+        # Opened by URL, the way back is Setup, as a patch that keeps unsaved edits.
         assert has_element?(
                  view,
-                 "[data-testid='agent-simple-tab-fallback'] button[phx-value-tab='dashboard']"
+                 ~s([data-testid="agent-#{tab}-panel"] a[data-phx-link="patch"][href="/agents/#{agent.id}?tab=configuration"]),
+                 "‹ Back to Setup"
                )
       end
     end
@@ -3087,27 +3094,45 @@ defmodule CymphoWeb.AgentLiveTest do
       base = "/agents/#{mira.id}"
       {:ok, _revision} = Agents.create_config_revision(mira, %{source: "prompt_tuning"})
       own = ~s(a[data-phx-link="redirect"][href^="#{base}?"])
+      patch = ~s(a[data-phx-link="patch"][href^="#{base}?"])
       {:ok, view, _html} = live(conn, base <> "?from=/")
 
-      # The overview's action (here Tune guide), the prompt canary's Open runs, Open guide
-      # and Open runtime.
-      assert view
-             |> r3_doc()
-             |> Floki.find(own)
-             |> Enum.map(&{r3_squish(Floki.text(&1)), hd(Floki.attribute(&1, "href"))}) == [
-               {"Tune guide", base <> "?tab=configuration&from=%2F#agent-instruction-studio"},
-               {"Open runs", base <> "?tab=runs&from=%2F"},
-               {"Open guide", base <> "?tab=configuration&from=%2F#agent-instruction-studio"},
-               {"Open runtime", base <> "?tab=configuration&from=%2F#agent-runtime-profile"}
+      links = fn selector ->
+        view
+        |> r3_doc()
+        |> Floki.find(selector)
+        |> Enum.map(&{r3_squish(Floki.text(&1)), hd(Floki.attribute(&1, "href"))})
+      end
+
+      # The overview's action (here Tune guide) navigates; the prompt canary's Open runs,
+      # Open guide and Open runtime stay on this page as patches, so Setup edits stay.
+      assert links.(own) == [
+               {"Tune guide", base <> "?tab=configuration&from=%2F#agent-instruction-studio"}
              ]
 
-      for label <- ["Tune guide", "Open runs", "Open guide", "Open runtime"] do
+      advanced = ["Open runs", "Open guide", "Open runtime"]
+
+      assert Enum.filter(links.(patch), fn {label, _} -> label in advanced end) ==
+               [
+                 {"Open runs", base <> "?tab=runs&from=%2F"},
+                 {"Open guide", base <> "?tab=configuration&from=%2F#agent-instruction-studio"},
+                 {"Open runtime", base <> "?tab=configuration&from=%2F#agent-runtime-profile"}
+               ]
+
+      {:ok, next, _html} =
+        view |> element(own, "Tune guide") |> render_click() |> follow_redirect(conn)
+
+      assert r3_text(r3_doc(next), ".ctx .ret") == "Back to Home"
+
+      for {label, to} <- [
+            {"Open runs", base <> "?tab=runs&from=%2F"},
+            {"Open guide", base <> "?tab=configuration&from=%2F"},
+            {"Open runtime", base <> "?tab=configuration&from=%2F"}
+          ] do
         {:ok, view, _html} = live(conn, base <> "?from=/")
-
-        {:ok, next, _html} =
-          view |> element(own, label) |> render_click() |> follow_redirect(conn)
-
-        assert r3_text(r3_doc(next), ".ctx .ret") == "Back to Home"
+        view |> element(patch, label) |> render_click()
+        assert_patch(view, to)
+        assert r3_text(r3_doc(view), ".ctx .ret") == "Back to Home"
       end
     end
 
@@ -3163,6 +3188,130 @@ defmodule CymphoWeb.AgentLiveTest do
 
       assert Repo.get!(Agent, ada.id).status == :paused
       assert setup_name(view) == ["Ada Byron"]
+    end
+
+    test "an unsaved Setup edit stays through tab switches and Back to Setup", %{
+      conn: conn,
+      nw: nw
+    } do
+      ada = nw.agents["Ada"]
+      base = "/agents/#{ada.id}"
+      {:ok, view, _html} = live(conn, base <> "?tab=configuration")
+
+      view
+      |> form("form[phx-submit='config_save']", %{"agent" => %{"name" => "Ada Byron"}})
+      |> render_change()
+
+      render_click(view, "set_tab", %{"tab" => "instructions"})
+      assert_patch(view, base <> "?tab=instructions")
+
+      view
+      |> element(~s([data-testid="agent-instructions-panel"] a[data-phx-link="patch"]))
+      |> render_click()
+
+      assert_patch(view, base <> "?tab=configuration")
+      assert setup_name(view) == ["Ada Byron"]
+
+      # The header's patches, and the browser's Back and Forward, run handle_params too.
+      for query <- ["", "?tab=runs", "?tab=skills", "?tab=configuration"] do
+        render_patch(view, base <> query)
+      end
+
+      assert setup_name(view) == ["Ada Byron"]
+    end
+
+    test "Instructions and Skills link back to the tab they were opened from", %{
+      conn: conn,
+      nw: nw
+    } do
+      ada = nw.agents["Ada"]
+      base = "/agents/#{ada.id}"
+
+      for {query, label} <- [
+            {"", "Overview"},
+            {"?tab=runs", "History"},
+            {"?tab=configuration", "Setup"}
+          ],
+          tab <- ~w(instructions skills) do
+        {:ok, view, _html} = live(conn, base <> query)
+        render_click(view, "set_tab", %{"tab" => tab})
+
+        back = ~s([data-testid="agent-#{tab}-panel"] a[data-phx-link="patch"])
+        assert Floki.attribute(r3_doc(view), back, "href") == [base <> query]
+        assert r3_text(r3_doc(view), back) == "‹ Back to #{label}"
+      end
+    end
+
+    test "saving AGENTS.md keeps the Setup edits, and Save changes keeps the file", %{
+      conn: conn,
+      nw: nw
+    } do
+      ada = nw.agents["Ada"]
+      {:ok, view, _html} = live(conn, "/agents/#{ada.id}?tab=configuration")
+
+      view
+      |> form("form[phx-submit='config_save']", %{"agent" => %{"name" => "Ada Byron"}})
+      |> render_change()
+
+      render_click(view, "set_tab", %{"tab" => "instructions"})
+      render_click(view, "save_file", %{"content" => "Ship small, tested changes."})
+      assert Repo.get!(Agent, ada.id).instructions == "Ship small, tested changes."
+
+      render_click(view, "set_tab", %{"tab" => "configuration"})
+      assert setup_name(view) == ["Ada Byron"]
+
+      view |> form("form[phx-submit='config_save']") |> render_submit()
+
+      saved = Repo.get!(Agent, ada.id)
+      assert saved.name == "Ada Byron"
+      assert saved.instructions == "Ship small, tested changes."
+    end
+
+    test "creating and deleting an instruction file keeps the Setup edits", %{
+      conn: conn,
+      nw: nw
+    } do
+      ada = nw.agents["Ada"]
+      {:ok, view, _html} = live(conn, "/agents/#{ada.id}?tab=configuration")
+
+      view
+      |> form("form[phx-submit='config_save']", %{"agent" => %{"name" => "Ada Byron"}})
+      |> render_change()
+
+      render_click(view, "set_tab", %{"tab" => "instructions"})
+      render_click(view, "new_file", %{"name" => "STYLE.md"})
+      render_click(view, "delete_file", %{"file" => "STYLE.md"})
+      render_click(view, "set_tab", %{"tab" => "configuration"})
+
+      assert setup_name(view) == ["Ada Byron"]
+    end
+
+    test "the leave guard is dirty only while Setup has unsaved changes", %{conn: conn, nw: nw} do
+      ada = nw.agents["Ada"]
+      {:ok, view, _html} = live(conn, "/agents/#{ada.id}?tab=configuration")
+      guard = ~s(#agent-leave-guard[phx-hook="LeaveGuard"])
+      dirty = fn -> Floki.attribute(r3_doc(view), guard, "data-dirty") end
+
+      assert dirty.() == ["false"]
+
+      setup_form =
+        form(view, "form[phx-submit='config_save']", %{"agent" => %{"name" => "Ada Byron"}})
+
+      render_change(setup_form)
+      assert dirty.() == ["true"]
+
+      # It sits outside the tabs, so it guards every tab of the page.
+      render_click(view, "set_tab", %{"tab" => "instructions"})
+      assert dirty.() == ["true"]
+      render_click(view, "set_tab", %{"tab" => "configuration"})
+
+      render_click(view, "discard_setup", %{})
+      assert dirty.() == ["false"]
+
+      render_change(setup_form)
+      assert dirty.() == ["true"]
+      render_submit(setup_form)
+      assert dirty.() == ["false"]
     end
 
     test "an unsaved harness choice stays through a live update", %{conn: conn, nw: nw} do

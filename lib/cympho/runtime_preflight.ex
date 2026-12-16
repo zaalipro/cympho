@@ -26,6 +26,8 @@ defmodule Cympho.RuntimePreflight do
   alias Cympho.Workspaces.ProjectWorkspace
 
   @repo_delivery_roles Agent.pr_delivery_roles()
+  # The env harnesses whose runs honour a named key (Runtime.apply_named_key/4).
+  @named_key_adapters ~w(claude_code codex openai_chat)
 
   @type item_status :: :ok | :info | :attention | :blocked
   @type status :: :ready | :review_mode | :attention | :blocked
@@ -60,6 +62,8 @@ defmodule Cympho.RuntimePreflight do
       secret_count: secret_count,
       secret_keys: secret_keys,
       return_to: Keyword.get(opts, :return_to),
+      api_key_secret:
+        if(adapter in @named_key_adapters, do: named_key(config_value(agent, "api_key_secret"))),
       provider: config_value(agent, "provider"),
       endpoint: endpoint,
       process_preset: config_value(agent, "process_preset")
@@ -101,12 +105,15 @@ defmodule Cympho.RuntimePreflight do
       (map_value(agent, :config) || %{})
       |> Map.merge(map_value(agent, :runtime_config) || %{})
 
-    # The effective profile deletes "model"/"endpoint" when it clears them,
-    # so a supplied profile must not let the saved values show through.
+    # The effective profile deletes "model"/"endpoint"/"api_key_secret" when it
+    # clears them, so a supplied profile must not let the saved values show through.
     config =
       case Map.get(runtime, :native_profile) do
-        %{} = profile -> saved |> Map.drop(["model", "endpoint"]) |> Map.merge(profile)
-        _ -> saved
+        %{} = profile ->
+          saved |> Map.drop(["model", "endpoint", "api_key_secret"]) |> Map.merge(profile)
+
+        _ ->
+          saved
       end
 
     config =
@@ -680,6 +687,15 @@ defmodule Cympho.RuntimePreflight do
     end
   end
 
+  # A pending new key Save refuses (a taken name): its error, though the name exists.
+  defp native_key_item(%{pending_fault: fault}) when is_binary(fault),
+    do: item(:attention, "Model API key", fault)
+
+  # A new key Setup or Hire saves with the change (the same name twice: equal).
+  defp native_key_item(%{native_config: %{"api_key_secret" => name}, pending_key: name})
+       when is_binary(name) and name != "",
+       do: item(:ok, "Model API key", "#{name} will be saved with this change.")
+
   defp native_key_item(%{native_config: config, agent: agent} = runtime) do
     case Cympho.Native.Provider.first_company_key(map_value(agent, :company_id), config) do
       key when is_binary(key) ->
@@ -687,13 +703,14 @@ defmodule Cympho.RuntimePreflight do
 
       nil ->
         key =
-          List.first(
-            Cympho.Native.Provider.key_names(
-              config["provider"],
-              config["endpoint"],
-              config["model"]
+          named_key(config["api_key_secret"]) ||
+            List.first(
+              Cympho.Native.Provider.key_names(
+                config["provider"],
+                config["endpoint"],
+                config["model"]
+              )
             )
-          )
 
         item(:attention, "Model API key", "Add #{key || "a provider key"} in Settings > Secrets.",
           target_path:
@@ -735,6 +752,11 @@ defmodule Cympho.RuntimePreflight do
         ["OPENAI_API_KEY", "DASHSCOPE_API_KEY", "ANTHROPIC_API_KEY", "LLMOTIONS_API_KEY"]
     end
   end
+
+  # A named key has no wrapper exemption: the run refuses without it.
+  defp claude_credentials_item(_command, %{api_key_secret: name} = runtime)
+       when is_binary(name) and name != "",
+       do: named_key_item(runtime, name, "Credentials")
 
   defp claude_credentials_item(command, runtime) do
     cond do
@@ -778,6 +800,10 @@ defmodule Cympho.RuntimePreflight do
   defp process_credentials_label("claude_code"), do: "Anthropic key"
   defp process_credentials_label(_preset), do: "Provider key"
 
+  defp credentials_item(%{api_key_secret: name} = runtime, _keys, label)
+       when is_binary(name) and name != "",
+       do: named_key_item(runtime, name, label)
+
   defp credentials_item(runtime, keys, label) do
     if credentials_present?(runtime, keys) do
       item(:ok, label, "Credential source is configured through secrets or env.")
@@ -793,6 +819,38 @@ defmodule Cympho.RuntimePreflight do
       )
     end
   end
+
+  @doc """
+  The readiness item for a key the agent names (`config["api_key_secret"]`).
+
+  The run reads a named key from Secrets only, so `runtime.secret_keys` must
+  hold it and an env row of that name does not count. A `runtime[:pending_key]`
+  equal to the name (a new key Setup or Hire saves with the change) counts too;
+  a `runtime[:pending_fault]` (the pending key's refusal) is shown instead.
+  """
+  @spec named_key_item(map(), String.t(), String.t()) :: map()
+  def named_key_item(runtime, name, label) do
+    cond do
+      fault = Map.get(runtime, :pending_fault) ->
+        item(:attention, label, fault)
+
+      name == Map.get(runtime, :pending_key) ->
+        item(:ok, label, "#{name} will be saved with this change.")
+
+      name in runtime.secret_keys ->
+        item(:ok, label, "#{name} in Secrets")
+
+      true ->
+        item(:attention, label, "Add #{name} in Settings > Secrets.",
+          target_path:
+            secret_setup_path(name, "#{label} for agent runtime", Map.get(runtime, :return_to)),
+          target_label: "Add secret"
+        )
+    end
+  end
+
+  defp named_key(name) when is_binary(name) and name != "", do: name
+  defp named_key(_name), do: nil
 
   defp credentials_present?(runtime, keys) do
     Enum.any?(keys, &(&1 in runtime.secret_keys)) ||

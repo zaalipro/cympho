@@ -1365,4 +1365,98 @@ defmodule Cympho.RuntimePreflightTest do
       assert %{detail: ^title} = Enum.find(items, &(&1.label == "Selected adapter"))
     end
   end
+
+  describe "a named key (config api_key_secret)" do
+    test "an env harness needs the named secret; env rows and a wrapper do not count" do
+      for {adapter, config, label} <- [
+            {:claude_code, %{"command" => "echo"}, "Credentials"},
+            {:codex, %{"model" => "gpt-5.4"}, "OpenAI/Codex key"},
+            {:openai_chat, %{"endpoint" => "https://api.openai.com/v1", "model" => "m"},
+             "Chat completion key"}
+          ] do
+        agent = %{
+          id: Ecto.UUID.generate(),
+          adapter: adapter,
+          config: Map.put(config, "api_key_secret", "TEAM_KEY_2"),
+          runtime_config: %{
+            "env" => %{
+              "TEAM_KEY_2" => "env-row-value",
+              "ANTHROPIC_API_KEY" => "env-row-value",
+              "OPENAI_API_KEY" => "env-row-value"
+            }
+          }
+        }
+
+        opts = [autonomy_enabled?: false, secret_keys: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]]
+        item = Enum.find(RuntimePreflight.for_agent(agent, opts).items, &(&1.label == label))
+        query = item.target_path |> URI.parse() |> Map.get(:query) |> URI.decode_query()
+
+        assert item.status == :attention
+        assert item.detail == "Add TEAM_KEY_2 in Settings > Secrets."
+        assert query["key"] == "TEAM_KEY_2"
+
+        opts = Keyword.put(opts, :secret_keys, ["TEAM_KEY_2"])
+        item = Enum.find(RuntimePreflight.for_agent(agent, opts).items, &(&1.label == label))
+
+        assert %{status: :ok, detail: "TEAM_KEY_2 in Secrets"} = item
+        refute inspect(item) =~ "env-row-value"
+      end
+    end
+
+    test "named_key_item/3 counts a pending key of the same name, not another one" do
+      runtime = %{secret_keys: [], pending_key: "TEAM_KEY_2"}
+
+      assert RuntimePreflight.named_key_item(runtime, "TEAM_KEY_2", "Credentials") ==
+               %{
+                 status: :ok,
+                 label: "Credentials",
+                 detail: "TEAM_KEY_2 will be saved with this change."
+               }
+
+      assert %{status: :attention, detail: "Add TEAM_KEY_3 in Settings > Secrets."} =
+               RuntimePreflight.named_key_item(runtime, "TEAM_KEY_3", "Credentials")
+    end
+
+    test "Native asks for the named key, accepts a pending one, and a cleared name does not show through" do
+      unique = System.unique_integer([:positive])
+
+      {:ok, company} =
+        Companies.create_company(%{name: "Named Key #{unique}", slug: "named-key-#{unique}"})
+
+      {:ok, _secret} =
+        Secrets.create_secret(%{
+          company_id: company.id,
+          scope: "company",
+          key: "ANTHROPIC_API_KEY",
+          value: "sk-default"
+        })
+
+      config = %{"provider" => "anthropic", "model" => "m", "api_key_secret" => "TEAM_KEY_2"}
+      agent = %{id: Ecto.UUID.generate(), company_id: company.id, config: config}
+      key_item = &Enum.find(&1, fn item -> item.label == "Model API key" end)
+
+      missing = key_item.(RuntimePreflight.native_readiness_items(%{agent: agent}))
+      assert missing.status == :attention
+      assert missing.detail == "Add TEAM_KEY_2 in Settings > Secrets."
+      assert URI.decode_query(URI.parse(missing.target_path).query)["key"] == "TEAM_KEY_2"
+
+      pending =
+        key_item.(
+          RuntimePreflight.native_readiness_items(%{agent: agent, pending_key: "TEAM_KEY_2"})
+        )
+
+      assert %{status: :ok, detail: "TEAM_KEY_2 will be saved with this change."} = pending
+
+      # A Setup draft that cleared the name omits it from the profile.
+      cleared =
+        key_item.(
+          RuntimePreflight.native_readiness_items(%{
+            agent: agent,
+            native_profile: %{"provider" => "anthropic", "model" => "m"}
+          })
+        )
+
+      assert %{status: :ok, detail: "ANTHROPIC_API_KEY in Secrets"} = cleared
+    end
+  end
 end

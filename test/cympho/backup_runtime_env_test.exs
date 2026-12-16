@@ -99,6 +99,39 @@ defmodule Cympho.BackupRuntimeEnvTest do
     assert config["endpoint"] == "https://api.openai.com/v1"
   end
 
+  test "the main agent's reasoning effort never reaches the backup; the primary keeps it" do
+    %{agent: agent} =
+      fixture(%{
+        adapter: :openai_chat,
+        config: %{
+          "endpoint" => "https://api.openai.com/v1",
+          "model" => "main-model",
+          "reasoning_effort" => "high"
+        },
+        runtime_config: %{
+          "env" => %{"OPENAI_API_KEY" => "company-openai-key"},
+          "backup" => %{
+            "adapter" => "openai_chat",
+            "endpoint" => "https://api.openai.com/v1",
+            "model" => "gpt-5.4-mini"
+          }
+        }
+      })
+
+    backup = RuntimeProfiles.backup_profile(agent)
+
+    assert {:ok, _module, config} =
+             Runtime.resolve_adapter_config(
+               agent,
+               backup_opts(:openai_chat, backup) ++ [validate_config?: false]
+             )
+
+    assert config["reasoning_effort"] == nil
+
+    assert {:ok, _module, %{"reasoning_effort" => "high"}} =
+             Runtime.resolve_adapter_config(agent, validate_config?: false)
+  end
+
   test "a default-command Claude Code backup refuses an OpenAI env model; a wrapper passes" do
     runtime_config = %{
       "env" => %{"ANTHROPIC_API_KEY" => "test-anthropic-key"},
@@ -167,7 +200,8 @@ defmodule Cympho.BackupRuntimeEnvTest do
           "env" => %{
             "ANTHROPIC_MODEL" => "claude-sonnet-main",
             "ANTHROPIC_BASE_URL" => "https://main.example",
-            "ANTHROPIC_API_KEY" => "test-anthropic-key"
+            "ANTHROPIC_API_KEY" => "test-anthropic-key",
+            "CLAUDE_CODE_EFFORT_LEVEL" => "high"
           },
           "backup" => %{"adapter" => "claude_code", "command" => "cm"}
         }
@@ -178,9 +212,11 @@ defmodule Cympho.BackupRuntimeEnvTest do
     assert {:ok, context} = Runtime.preflight(issue, agent, backup_opts(:claude_code, backup))
     refute Map.has_key?(context.env, "ANTHROPIC_BASE_URL")
     refute Map.has_key?(context.env, "ANTHROPIC_MODEL")
+    refute Map.has_key?(context.env, "CLAUDE_CODE_EFFORT_LEVEL")
 
     assert {:ok, primary} = Runtime.preflight(issue, agent, [])
     assert primary.env["ANTHROPIC_BASE_URL"] == "https://main.example"
+    assert primary.env["CLAUDE_CODE_EFFORT_LEVEL"] == "high"
   end
 
   # The options `Orchestrator.prepare_runtime/2` passes for a backup run.

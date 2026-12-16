@@ -83,6 +83,8 @@
 .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-seg label{z-index:1;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-width:0;height:32px;padding:0 15px;border-radius:var(--r-pill);font-size:13px;font-weight:500;color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:color .3s var(--ease)}
 .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-seg label:hover{color:var(--ink)}
 .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-seg input:checked+label{color:var(--ink-hi)}
+/* effort segs hold up to six levels and a two-word default: wrap a label rather than cut it */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(#agent-native-thinking,.su-seg[id$="-effort"]) label{padding:0 8px;white-space:normal;line-height:14px;text-align:center}
 
 /* option cards (provider, template) */
 .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-pick{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;width:100%;padding:5px;border-radius:16px;background:var(--tray);box-shadow:inset 0 0 0 1px var(--hair)}
@@ -100,6 +102,9 @@
 .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-chip:hover{background:var(--btn-hover);box-shadow:inset 0 0 0 1px var(--btn-line-hover)}
 .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-chip:active{transform:scale(.97)}
 .cy-r3 :is([data-page="agent"],[data-page="hire"]) input:checked+.su-chip{background:var(--count-bg);box-shadow:none;color:var(--count-ink)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) button.su-chip[aria-pressed="true"]{background:var(--count-bg);box-shadow:none;color:var(--count-ink)}
+/* "Same as" labels run long (names · host · model · key): wrap inside the row, never spill past it */
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) button.su-chip{max-width:100%;padding-top:7px;padding-bottom:7px;white-space:normal;overflow-wrap:anywhere;text-align:left}
 .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-chip .dot{width:12px;height:12px}
 .cy-r3 :is([data-page="agent"],[data-page="hire"]) input:checked+.su-chip .dot{box-shadow:inset 0 0 0 4px var(--count-ink)}
 .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-chips.mono .su-chip{font-family:var(--mono);font-size:12.5px}
@@ -276,7 +281,7 @@
 .cy-r3 :is([data-page="agent"],[data-page="hire"]) .su-refused{flex-basis:100%}
 
 /* ---------- focus rings: last, so they win over the pressed and checked shadows (r3.css :focus-visible is weaker) ---------- */
-.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-seg,.su-pick,.su-pz,.su-chips,.su-tiles) input:focus-visible+label,.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-hcard,.su-mcard,.su-marks button,.su-lk):focus-visible{box-shadow:0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-seg,.su-pick,.su-pz,.su-chips,.su-tiles) input:focus-visible+label,.cy-r3 :is([data-page="agent"],[data-page="hire"]) :is(.su-hcard,.su-mcard,.su-marks button,.su-lk,button.su-chip):focus-visible{box-shadow:0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
 
 /* ---------- containers narrower than the desktop column ---------- */
 @media (max-width:1360px){

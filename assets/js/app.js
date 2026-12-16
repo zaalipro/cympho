@@ -2404,6 +2404,44 @@ const SetupTokenInput = {
   }
 };
 
+// The agent page's guard (#agent-leave-guard): while Setup has unsaved changes
+// (data-dirty="true"), a link that leaves the page asks first, and reload, close
+// or a typed URL gets the browser's prompt. Patches and hash links stay on the
+// page and keep the edits. The click listener is a document capture one: LiveView's
+// link handlers sit on window and ignore defaultPrevented, so they must not see it.
+const LeaveGuard = {
+  mounted() {
+    this.leaving = false;
+    this.onClick = (e) => {
+      if (this.el.dataset.dirty !== 'true') return;
+      const a = e.target.closest && e.target.closest('a[href]');
+      if (!a) return;
+      const href = a.getAttribute('href') || '';
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button === 1) return;
+      if (a.getAttribute('target') === '_blank' || a.hasAttribute('download')) return;
+      if (a.hasAttribute('data-quick-create-trigger') || href.startsWith('#')) return;
+      if (a.getAttribute('data-phx-link') === 'patch') return;
+      if (confirm('Leave without saving your Setup changes?')) {
+        this.leaving = true;
+      } else {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    this.onBeforeUnload = (e) => {
+      if (this.el.dataset.dirty !== 'true' || this.leaving) return;
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    document.addEventListener('click', this.onClick, true);
+    window.addEventListener('beforeunload', this.onBeforeUnload);
+  },
+  destroyed() {
+    document.removeEventListener('click', this.onClick, true);
+    window.removeEventListener('beforeunload', this.onBeforeUnload);
+  }
+};
+
 // Boot
 const csrfToken = document.querySelector("meta[name='csrf-token']")?.getAttribute("content");
 const liveSocket = new LiveSocket("/live", Socket, {
@@ -2423,7 +2461,8 @@ const liveSocket = new LiveSocket("/live", Socket, {
     CompanyImportTransfer,
     ServerOpen,
     MonitorInterval,
-    SetupTokenInput
+    SetupTokenInput,
+    LeaveGuard
   }
 });
 

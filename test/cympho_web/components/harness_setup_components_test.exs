@@ -28,12 +28,61 @@ defmodule CymphoWeb.HarnessSetupComponentsTest do
       draft: draft,
       page: Keyword.get(opts, :page, :setup),
       errors: Keyword.get(opts, :errors, %{}),
-      secret_keys: Keyword.get(opts, :secret_keys, [])
+      secret_keys: Keyword.get(opts, :secret_keys, []),
+      native_keys: Keyword.get(opts, :native_keys),
+      new_key: Keyword.get(opts, :new_key),
+      connections: Keyword.get(opts, :connections, [])
     }
 
     doc(~H"""
-    <.harness_cards draft={@draft} page={@page} errors={@errors} secret_keys={@secret_keys} />
+    <.harness_cards
+      draft={@draft}
+      page={@page}
+      errors={@errors}
+      secret_keys={@secret_keys}
+      native_keys={@native_keys}
+      new_key={@new_key}
+      connections={@connections}
+    />
     """)
+  end
+
+  # The row whose label (its own text, not the sub line) is `label`.
+  defp row(html, label) do
+    [row] =
+      html
+      |> Floki.find(".su-rw")
+      |> Enum.filter(
+        &(&1 |> Floki.find(".su-rw-l") |> Floki.text(deep: false) |> String.trim() == label)
+      )
+
+    row
+  end
+
+  # The row's first hint line (a text field's prefix is a .su-hint span, not a line).
+  defp row_hint(html, label), do: html |> row(label) |> Floki.find("p.su-hint") |> hd() |> text()
+
+  defp seg_labels(html, id), do: html |> Floki.find("##{id} label") |> Enum.map(&text/1)
+
+  defp checked_value(html, name) do
+    html
+    |> Floki.find(~s(input[type=radio][name="#{name}"]))
+    |> Enum.filter(&(attr_of(&1, "checked") != nil))
+    |> Enum.map(&attr_of(&1, "value"))
+    |> case do
+      [value] -> value
+      other -> other
+    end
+  end
+
+  # API key chips as {value, label, checked?}.
+  defp key_chips(html) do
+    html
+    |> Floki.find(~s(input[type=radio][name="agent[h][api_key_secret]"]))
+    |> Enum.map(fn input ->
+      label = html |> Floki.find(~s(label[for="#{attr_of(input, "id")}"])) |> text()
+      {attr_of(input, "value"), label, attr_of(input, "checked") != nil}
+    end)
   end
 
   defp switcher(selected, more_open \\ false) do
@@ -110,10 +159,14 @@ defmodule CymphoWeb.HarnessSetupComponentsTest do
 
       assert attr_of(hd(top), "phx-click") == "pick_harness"
       assert attr_of(List.last(top), "phx-click") == "toggle_more_harnesses"
-      assert text(Floki.find(html, ".su-cfg-h")) == "Setting up Codex · Local CLI"
+
+      # Spec 03 R1: no "Setting up <harness>" line once a harness is picked.
+      assert Floki.find(html, ".su-cfg-h") == []
+      refute text(html) =~ "Setting up"
+      assert Floki.find(switcher("http"), ".su-cfg-h") == []
     end
 
-    test "R1: with no harness nothing is pressed" do
+    test "R1: with no harness nothing is pressed, and the pick hint shows" do
       html = switcher(nil)
 
       assert html
@@ -121,6 +174,9 @@ defmodule CymphoWeb.HarnessSetupComponentsTest do
              |> Enum.all?(&(attr_of(&1, "aria-pressed") == "false"))
 
       assert Floki.find(html, ".su-more") == []
+
+      assert text(Floki.find(html, ".su-cfg-h")) ==
+               "Pick a harness. Until you do, this agent keeps the runtime it has."
     end
 
     test "R2: every one of the 10 harness cards has the MB line of the 2.2 table" do
@@ -310,6 +366,21 @@ defmodule CymphoWeb.HarnessSetupComponentsTest do
       assert attr_of(on, "data-su-set") == "200000"
     end
 
+    test "R3: the window marks include 256k, which is on at 256000" do
+      html = cards(draft("native", %{"context_window" => "256000"}))
+      marks = Floki.find(html, ~s(.su-marks button[data-su-for="agent-native-context-window"]))
+
+      assert Enum.map(marks, &attr_of(&1, "data-su-set")) ==
+               ~w(64000 128000 200000 256000 400000 1000000 2000000)
+
+      assert Enum.map(marks, &text/1) == ~w(64k 128k 200k 256k 400k 1M 2M)
+      assert [on] = Enum.filter(marks, &("is-on" in classes(&1)))
+      assert text(on) == "256k"
+
+      # R4: a 256k window caps Summarise at 250k.
+      assert attr_of(hd(Floki.find(html, "input#agent-native-summarize-at")), "max") == "250000"
+    end
+
     test "R9: the Summarise slider stops at the window's cap" do
       html = cards(draft("native", %{"context_window" => "200000"}))
       assert [range] = Floki.find(html, "input#agent-native-summarize-at")
@@ -320,36 +391,149 @@ defmodule CymphoWeb.HarnessSetupComponentsTest do
       wide = cards(draft("native", %{"context_window" => "2000000"}))
       assert attr_of(hd(Floki.find(wide, "input#agent-native-summarize-at")), "max") == "1000000"
 
-      # A window the save refuses does not drag the slider below its minimum.
+      # A window the save refuses does not drag the slider below its minimum:
+      # it caps as no window does, at the 256k default's 250k (spec 03 D9).
       tiny = cards(draft("native", %{"context_window" => "30000"}))
-      assert attr_of(hd(Floki.find(tiny, "input#agent-native-summarize-at")), "max") == "1000000"
+      assert attr_of(hd(Floki.find(tiny, "input#agent-native-summarize-at")), "max") == "250000"
     end
 
-    test "R11: Claude Code and Codex show Effort as a quiet note with no input" do
+    test "R27: Native thinking is one seg per provider; Off only on Anthropic" do
+      html = cards(draft("native", %{"provider" => "anthropic"}))
+      radios = Floki.find(html, ~s(#agent-native-thinking input[type=radio]))
+      assert Enum.map(radios, &attr_of(&1, "value")) == ~w(auto off low medium high)
+      assert Enum.all?(radios, &(attr_of(&1, "name") == "agent[native][thinking]"))
+
+      assert seg_labels(html, "agent-native-thinking") == [
+               "Provider default",
+               "Off",
+               "Low",
+               "Medium",
+               "High"
+             ]
+
+      # Compatible and Google get the seg too, on Provider default, with no quiet note.
+      for provider <- ~w(openai_compatible google) do
+        html =
+          draft("native", %{"provider" => provider})
+          |> put_in(["native", :thinking], "auto")
+          |> cards()
+
+        radios = Floki.find(html, ~s(#agent-native-thinking input[type=radio]))
+        assert Enum.map(radios, &attr_of(&1, "value")) == ~w(auto low medium high), provider
+        assert checked_value(html, "agent[native][thinking]") == "auto", provider
+        refute text(html) =~ "controls thinking", provider
+        refute text(html) =~ "Provider decides", provider
+      end
+    end
+
+    test "R28: the Native thinking hint names what is sent" do
+      hint = fn provider, thinking ->
+        draft("native", %{"provider" => provider, "model" => "m"})
+        |> put_in(["native", :thinking], thinking)
+        |> cards()
+        |> row_hint("Thinking")
+      end
+
+      assert hint.("anthropic", "medium") ==
+               "Sent as thinking and output_config.effort. Best trade-off for multi-step coding."
+
+      assert hint.("openai", "high") ==
+               "Sent as reasoning.effort. Deep reasoning; slower and costs more."
+
+      assert hint.("openai_compatible", "low") ==
+               "Sent as reasoning_effort. Some services ignore it; one that rejects it fails the run."
+
+      assert hint.("google", "medium") ==
+               "Sent as generationConfig.thinkingConfig.thinkingLevel. Levels vary by model; Gemini 2.5 models take a budget and reject one."
+
+      assert hint.("google", "auto") ==
+               "Sent as generationConfig.thinkingConfig.thinkingLevel. Sends no level; the provider decides."
+
+      # The Off note for models that cannot turn thinking off stays.
+      off =
+        draft("native", %{"provider" => "anthropic", "model" => "claude-opus-5-5"})
+        |> put_in(["native", :thinking], "off")
+        |> cards()
+
+      assert row_hint(off, "Thinking") =~ "Off uses its lowest setting."
+    end
+
+    test "R27: Claude Code and Codex effort is a seg from CLI default to Max" do
       for harness <- ~w(claude_code codex) do
         html = cards(draft(harness))
+        id = "agent-#{String.replace(harness, "_", "-")}-effort"
 
-        assert [row] =
-                 html
-                 |> Floki.find("#agent-model .su-rw")
-                 |> Enum.filter(&(text(Floki.find(&1, ".su-rw-l")) == "Effort"))
+        radios = Floki.find(html, ~s(##{id} input[type=radio]))
 
-        assert Floki.find(row, ".su-quiet") != []
-        assert Floki.find(row, "input, textarea, button") == []
+        assert Enum.map(radios, &attr_of(&1, "value")) == [
+                 "",
+                 "low",
+                 "medium",
+                 "high",
+                 "xhigh",
+                 "max"
+               ]
+
+        assert Enum.all?(radios, &(attr_of(&1, "name") == "agent[h][effort]"))
+        assert seg_labels(html, id) == ["CLI default", "Low", "Medium", "High", "Xhigh", "Max"]
+        assert checked_value(html, "agent[h][effort]") == ""
+        assert Floki.find(html, "#agent-model .su-quiet") == [], harness
+
+        high = cards(draft(harness, %{"effort" => "high"}))
+        assert checked_value(high, "agent[h][effort]") == "high"
       end
+
+      assert row_hint(cards(draft("claude_code")), "Effort") ==
+               "Sent as CLAUDE_CODE_EFFORT_LEVEL. Sends no level; the provider decides."
+
+      assert row_hint(cards(draft("claude_code", %{"effort" => "max"})), "Effort") ==
+               "Sent as CLAUDE_CODE_EFFORT_LEVEL. A level the model lacks runs at the nearest lower one."
+
+      assert row_hint(cards(draft("codex", %{"effort" => "xhigh"})), "Effort") ==
+               ~s(Sent as -c model_reasoning_effort="<level>". A level the model doesn't offer can fail the run.)
     end
 
-    test "R11: a provider that controls thinking gets the quiet note and no thinking radio" do
-      for provider <- ~w(openai_compatible google) do
-        html = cards(draft("native", %{"provider" => provider}))
+    test "R28: the Claude Code gateway hint shows only with a Base URL" do
+      refute text(cards(draft("claude_code"))) =~ "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT"
 
-        assert Floki.find(html, ~s(input[name="agent[native][thinking]"])) == []
-        assert text(html) =~ "This provider controls thinking."
+      html = cards(draft("claude_code", %{"base_url" => "https://gw.example.com"}))
+
+      assert text(html) =~
+               "Through a gateway, add CLAUDE_CODE_ALWAYS_ENABLE_EFFORT=1 under Environment if the level does not arrive."
+    end
+
+    test "R27: OpenAI Chat has an Effort block outside Advanced" do
+      html = cards(draft("openai_chat"))
+
+      assert [blk] =
+               html
+               |> Floki.find("#agent-model .su-blk")
+               |> Enum.filter(&(text(Floki.find(&1, ".su-blk-t")) == "Effort"))
+
+      refute "ui-advanced-only" in classes(blk)
+
+      radios = Floki.find(blk, ~s(input[type=radio][name="agent[h][effort]"]))
+      assert Enum.map(radios, &attr_of(&1, "value")) == ["", "low", "medium", "high"]
+
+      assert seg_labels(html, "agent-openai-chat-effort") == [
+               "Provider default",
+               "Low",
+               "Medium",
+               "High"
+             ]
+
+      assert row_hint(cards(draft("openai_chat", %{"effort" => "low"})), "Effort") ==
+               "Sent as reasoning_effort. Some services ignore it; one that rejects it fails the run."
+    end
+
+    test "R30: an effort error shows under the seg; agy's Extra args name --effort" do
+      for harness <- ~w(claude_code codex openai_chat) do
+        html = cards(draft(harness), errors: %{"h.effort" => "Pick one of the levels shown."})
+        assert text(Floki.find(html, "#agent-model")) =~ "Pick one of the levels shown.", harness
       end
 
-      html = cards(draft("native", %{"provider" => "anthropic"}))
-      radios = Floki.find(html, ~s(input[type=radio][name="agent[native][thinking]"]))
-      assert Enum.map(radios, &attr_of(&1, "value")) == ~w(off low medium high)
+      assert row_hint(cards(draft("antigravity")), "Extra args") ==
+               "agy takes --effort (none to max)."
     end
 
     test "Native: the endpoint shows only for the compatible provider" do
@@ -556,6 +740,419 @@ defmodule CymphoWeb.HarnessSetupComponentsTest do
 
       assert Floki.find(html, ".su-bz") == []
       assert Floki.find(html, ~s(input[name="agent[harness]"])) == []
+    end
+  end
+
+  describe "API key row (spec 03 R7, R9, R10)" do
+    test "the four harnesses show chips under Model, Default first and pre-selected" do
+      cases = [
+        {"native", %{"provider" => "anthropic"}, [native_keys: ["ANTHROPIC_API_KEY"]],
+         "ANTHROPIC_API_KEY (default)"},
+        {"claude_code", %{}, [secret_keys: ["ANTHROPIC_API_KEY"]], "ANTHROPIC_API_KEY (default)"},
+        {"codex", %{}, [secret_keys: ["CODEX_API_KEY"]], "CODEX_API_KEY (default)"},
+        {"openai_chat", %{"endpoint" => "https://cli.llmotions.com/v1"},
+         [secret_keys: ["OPENAI_API_KEY", "LLMOTIONS_API_KEY"]], "LLMOTIONS_API_KEY (default)"}
+      ]
+
+      for {harness, h, opts, default} <- cases do
+        html = cards(draft(harness, h), opts)
+        row = row(html, "API key")
+
+        assert [{"", ^default, true} | _] = key_chips(html), harness
+        assert List.last(key_chips(html)) == {"+new", "+ New key", false}, harness
+        assert Floki.find(row, "fieldset.su-chips.mono") != [], harness
+        assert Floki.find(row, "a") == [], "#{harness}: no link leaves the page"
+        refute text(Floki.find(html, "#agent-model")) =~ "Settings › Secrets", harness
+
+        # The row sits right under Model.
+        labels =
+          html
+          |> Floki.find("#agent-model .su-rw-l")
+          |> Enum.map(&(&1 |> Floki.text(deep: false) |> String.trim()))
+
+        assert Enum.at(labels, Enum.find_index(labels, &(&1 == "Model")) + 1) == "API key",
+               harness
+      end
+
+      # OpenAI Chat: the other found names are choices.
+      html =
+        cards(draft("openai_chat", %{"endpoint" => "https://cli.llmotions.com/v1"}),
+          secret_keys: ["OPENAI_API_KEY", "LLMOTIONS_API_KEY"]
+        )
+
+      assert Enum.map(key_chips(html), &elem(&1, 0)) == ["", "OPENAI_API_KEY", "+new"]
+    end
+
+    test "nothing found: the first expected name is missing; Claude Code falls back to the CLI" do
+      assert [{"", "OPENAI_API_KEY (missing)", true} | _] = key_chips(cards(draft("codex")))
+
+      assert [{"", "CLI login or wrapper (default)", true} | _] =
+               key_chips(cards(draft("claude_code")))
+    end
+
+    test "choices are key-like names only, sorted, without the found default" do
+      html =
+        cards(draft("codex"),
+          secret_keys: ["ZED_API_KEY", "GITHUB_TOKEN", "OPENAI_API_KEY", "REPO_URL", "A_KEY"]
+        )
+
+      assert Enum.map(key_chips(html), &elem(&1, 0)) ==
+               ["", "A_KEY", "GITHUB_TOKEN", "ZED_API_KEY", "+new"]
+    end
+
+    test "Native counts only native_keys (company keys with a value)" do
+      html =
+        cards(draft("native", %{"provider" => "anthropic"}),
+          secret_keys: ["ANTHROPIC_API_KEY", "AGENT_API_KEY"],
+          native_keys: ["LLMOTIONS_API_KEY"]
+        )
+
+      assert Enum.map(key_chips(html), &elem(&1, 1)) ==
+               ["ANTHROPIC_API_KEY (missing)", "LLMOTIONS_API_KEY", "+ New key"]
+
+      # Without native_keys, secret_keys stand in.
+      html =
+        cards(draft("native", %{"provider" => "anthropic"}), secret_keys: ["ANTHROPIC_API_KEY"])
+
+      assert [{"", "ANTHROPIC_API_KEY (default)", true} | _] = key_chips(html)
+    end
+
+    test "a picked name is checked; one that has gone shows missing" do
+      html =
+        cards(draft("codex", %{"api_key_secret" => "TEAM_API_KEY"}),
+          secret_keys: ["TEAM_API_KEY", "OPENAI_API_KEY"]
+        )
+
+      assert {"TEAM_API_KEY", "TEAM_API_KEY", true} in key_chips(html)
+      assert {"", "OPENAI_API_KEY (default)", false} in key_chips(html)
+
+      gone = cards(draft("codex", %{"api_key_secret" => "GONE_API_KEY"}))
+      assert {"GONE_API_KEY", "GONE_API_KEY (missing)", true} in key_chips(gone)
+
+      # Pinning the name the default finds keeps both chips.
+      pinned =
+        cards(
+          draft("native", %{"provider" => "anthropic", "api_key_secret" => "ANTHROPIC_API_KEY"}),
+          native_keys: ["ANTHROPIC_API_KEY"]
+        )
+
+      assert Enum.map(key_chips(pinned), &{elem(&1, 0), elem(&1, 2)}) ==
+               [{"", false}, {"ANTHROPIC_API_KEY", true}, {"+new", false}]
+    end
+
+    test "a named key drives the summary and the env card's key lookup" do
+      draft = draft("claude_code", %{"api_key_secret" => "TEAM_API_KEY"})
+      assigns = %{draft: draft}
+
+      html =
+        doc(~H"""
+        <.ink_summary draft={@draft} secret_keys={[]} />
+        <.env_card draft={@draft} secret_keys={[]} />
+        """)
+
+      assert text(html) =~ "TEAM_API_KEY missing"
+
+      assert html |> Floki.find("#agent-env-vars .su-kc code") |> Enum.map(&text/1) == [
+               "TEAM_API_KEY"
+             ]
+
+      # A Claude Code agent without a name still shows no key (a wrapper brings its own).
+      assigns = %{draft: draft("claude_code")}
+      plain = doc(~H"<.ink_summary draft={@draft} secret_keys={[]} />")
+      refute "Key" in Enum.map(Floki.find(plain, ".su-ikv dt"), &text/1)
+    end
+
+    test "a named key counts only from Secrets, never an env row of that name (R14)" do
+      named =
+        draft("codex", %{"api_key_secret" => "TEAM_API_KEY"})
+        |> Map.put("env", %{"TEAM_API_KEY" => ""})
+
+      assigns = %{draft: named}
+
+      html =
+        doc(~H"""
+        <.ink_summary draft={@draft} secret_keys={[]} />
+        <.env_card draft={@draft} secret_keys={[]} />
+        """)
+
+      assert text(html) =~ "TEAM_API_KEY missing"
+      assert words(Floki.find(html, "#agent-env-vars .su-kc")) =~ "TEAM_API_KEY not in Secrets"
+
+      # In Secrets it is found; the automatic lookup still counts env rows.
+      assigns = %{draft: named, auto: Map.put(draft("codex"), "env", %{"OPENAI_API_KEY" => "k"})}
+
+      found =
+        doc(~H"""
+        <.ink_summary draft={@draft} secret_keys={["TEAM_API_KEY"]} />
+        <.env_card draft={@auto} secret_keys={[]} />
+        """)
+
+      refute text(found) =~ "missing"
+      assert words(Floki.find(found, "#agent-env-vars .su-kc")) =~ "OPENAI_API_KEY in Secrets"
+    end
+
+    test "a pending new key: its chip checked, a name and an always-empty password field" do
+      for ready? <- [false, true] do
+        new_key = %{name: "LLMOTIONS_API_KEY_2", ready?: ready?, error: nil}
+
+        html =
+          cards(
+            draft("native", %{
+              "provider" => "anthropic",
+              "api_key_secret" => "LLMOTIONS_API_KEY_2"
+            }),
+            native_keys: ["LLMOTIONS_API_KEY"],
+            new_key: new_key
+          )
+
+        assert Enum.map(key_chips(html), &elem(&1, 1)) == [
+                 "ANTHROPIC_API_KEY (missing)",
+                 "LLMOTIONS_API_KEY",
+                 "LLMOTIONS_API_KEY_2 (new)",
+                 "+ New key"
+               ]
+
+        assert {"LLMOTIONS_API_KEY_2", "LLMOTIONS_API_KEY_2 (new)", true} in key_chips(html)
+
+        assert [name] = Floki.find(html, ~s(input[type=text][name="agent[new_api_key][name]"]))
+        assert attr_of(name, "value") == "LLMOTIONS_API_KEY_2"
+
+        assert [key] = Floki.find(html, ~s(input[name="agent[new_api_key][value]"]))
+        assert attr_of(key, "type") == "password"
+        assert attr_of(key, "value") == ""
+        assert attr_of(key, "autocomplete") == "new-password"
+
+        assert attr_of(key, "placeholder") ==
+                 if(ready?, do: "Key ready (hidden)", else: "Paste the key")
+
+        assert text(html) =~ "LLMOTIONS_API_KEY_2 · key ready" == ready?
+
+        assert row_hint(html, "API key") ==
+                 "Saved to Settings › Secrets as LLMOTIONS_API_KEY_2 when you click Save changes. Cympho never shows it again."
+      end
+
+      hire =
+        cards(draft("codex", %{"api_key_secret" => "OPENAI_API_KEY"}),
+          page: :hire,
+          new_key: %{name: "OPENAI_API_KEY", ready?: false, error: nil}
+        )
+
+      assert row_hint(hire, "API key") =~ "when you click Hire."
+      assert Floki.find(cards(draft("codex")), ~s([name^="agent[new_api_key]"])) == []
+    end
+
+    test "name errors show under the name field, or under the chips" do
+      taken = "LLMOTIONS_API_KEY already exists. Pick it above, or choose another name."
+
+      html =
+        cards(draft("openai_chat", %{"api_key_secret" => "LLMOTIONS_API_KEY"}),
+          new_key: %{name: "LLMOTIONS_API_KEY", ready?: true, error: taken}
+        )
+
+      assert "is-err" in classes(tf_of(html, "agent-new-api-key-name"))
+      assert text(Floki.find(html, "#agent-new-api-key-name-m")) == taken
+
+      bad = "Use letters, digits and _ — e.g. LLMOTIONS_API_KEY_2."
+
+      html =
+        cards(draft("codex", %{"api_key_secret" => "bad name"}),
+          errors: %{"h.api_key_secret" => bad}
+        )
+
+      assert text(row(html, "API key")) =~ bad
+    end
+
+    test "a refused name keeps + New key checked and the saved key of that name a chip" do
+      taken = "R2_SMOKE_KEY already exists. Pick it above, or choose another name."
+
+      html =
+        cards(draft("native", %{"provider" => "anthropic", "api_key_secret" => "R2_SMOKE_KEY"}),
+          native_keys: ["R2_SMOKE_KEY"],
+          new_key: %{name: "R2_SMOKE_KEY", ready?: true, error: taken}
+        )
+
+      assert key_chips(html) == [
+               {"", "ANTHROPIC_API_KEY (missing)", false},
+               {"R2_SMOKE_KEY", "R2_SMOKE_KEY", false},
+               {"+new", "+ New key", true}
+             ]
+
+      assert text(Floki.find(html, "#agent-new-api-key-name-m")) == taken
+      refute text(row(html, "API key")) =~ "Saved to Settings"
+
+      # A badly formed name is no chip at all, not even a missing one.
+      bad = "Use letters, digits and _ — e.g. LLMOTIONS_API_KEY_2."
+
+      html =
+        cards(draft("codex", %{"api_key_secret" => "BAD-NAME"}),
+          errors: %{"h.api_key_secret" => bad},
+          new_key: %{name: "BAD-NAME", ready?: false, error: nil}
+        )
+
+      assert key_chips(html) == [
+               {"", "OPENAI_API_KEY (missing)", false},
+               {"+new", "+ New key", true}
+             ]
+
+      refute text(row(html, "API key")) =~ "Saved to Settings"
+    end
+
+    test "Native's summary and env card find a named key in native_keys only" do
+      draft = draft("native", %{"provider" => "anthropic", "api_key_secret" => "TEAM_API_KEY"})
+      assigns = %{draft: draft}
+
+      # An instance or agent secret, or a blank one, is not in native_keys: the run refuses it.
+      html =
+        doc(~H"""
+        <.ink_summary draft={@draft} secret_keys={["TEAM_API_KEY"]} native_keys={[]} />
+        <.env_card draft={@draft} secret_keys={["TEAM_API_KEY"]} native_keys={[]} />
+        """)
+
+      assert text(html) =~ "TEAM_API_KEY missing"
+      assert words(Floki.find(html, "#agent-env-vars .su-kc")) =~ "TEAM_API_KEY not in Secrets"
+
+      found =
+        doc(~H"""
+        <.ink_summary draft={@draft} secret_keys={[]} native_keys={["TEAM_API_KEY"]} />
+        <.env_card draft={@draft} secret_keys={[]} native_keys={["TEAM_API_KEY"]} />
+        """)
+
+      refute text(found) =~ "missing"
+      assert words(Floki.find(found, "#agent-env-vars .su-kc")) =~ "TEAM_API_KEY in Secrets"
+    end
+
+    test "OpenClaw and Agrenting keep their key chip; the others show no key row" do
+      openclaw = cards(draft("openclaw"))
+      assert Floki.find(openclaw, ~s([name="agent[h][api_key_secret]"])) == []
+      assert text(Floki.find(openclaw, "#agent-model .su-kc")) =~ "OPENCLAW_API_KEY"
+
+      agrenting = cards(draft("agrenting"))
+      assert text(Floki.find(agrenting, "#agent-model .su-kc")) =~ "AGRENTING_API_KEY"
+
+      for harness <- ~w(antigravity cursor process http) do
+        assert Floki.find(cards(draft(harness)), ~s([name="agent[h][api_key_secret]"])) == [],
+               harness
+      end
+    end
+  end
+
+  describe "Same as (spec 03 R22, R24)" do
+    @native_conn %{
+      id: "c1",
+      harness: "native",
+      fields: %{
+        "provider" => "openai_compatible",
+        "endpoint" => "https://cli.llmotions.com/v1/chat/completions",
+        "model" => "muse-1",
+        "context_window" => "400000",
+        "api_key_secret" => "LLMOTIONS_API_KEY"
+      },
+      agents: ["CEO", "CTO"],
+      label: "cli.llmotions.com · muse-1 · LLMOTIONS_API_KEY"
+    }
+
+    @other_conn %{
+      @native_conn
+      | id: "c2",
+        fields: %{@native_conn.fields | "model" => "muse-2"},
+        agents: ["Jun"],
+        label: "cli.llmotions.com · muse-2 · LLMOTIONS_API_KEY"
+    }
+
+    @codex_conn %{
+      id: "c3",
+      harness: "codex",
+      fields: %{"model" => "gpt-x", "base_url" => "", "api_key_secret" => ""},
+      agents: ["Ada"],
+      label: "gpt-x"
+    }
+
+    @conns [@native_conn, @other_conn, @codex_conn]
+
+    test "one button per connection of the card's harness, first in the Model card" do
+      html = cards(draft("native"), connections: @conns)
+      buttons = Floki.find(html, "#agent-model button.su-chip")
+
+      assert Enum.map(buttons, &attr_of(&1, "phx-value-id")) == ["c1", "c2"]
+      assert Enum.all?(buttons, &(attr_of(&1, "phx-click") == "use_connection"))
+      assert Enum.all?(buttons, &(attr_of(&1, "type") == "button"))
+
+      assert Enum.map(buttons, &text/1) == [
+               "CEO +1 · cli.llmotions.com · muse-1 · LLMOTIONS_API_KEY",
+               "Jun · cli.llmotions.com · muse-2 · LLMOTIONS_API_KEY"
+             ]
+
+      assert attr_of(hd(buttons), "title") == "CEO, CTO"
+
+      [first | _] = Floki.find(html, "#agent-model .su-rw")
+
+      assert first |> Floki.find(".su-rw-l") |> Floki.text(deep: false) |> String.trim() ==
+               "Same as"
+
+      codex = cards(draft("codex"), connections: @conns)
+
+      assert codex
+             |> Floki.find("#agent-model button.su-chip")
+             |> Enum.map(&attr_of(&1, "phx-value-id")) == ["c3"]
+    end
+
+    test "first row of the first block on each of the four harnesses" do
+      conns =
+        for harness <- ~w(native claude_code codex openai_chat),
+            do: %{@codex_conn | id: harness, harness: harness}
+
+      for harness <- ~w(native claude_code codex openai_chat) do
+        html = cards(draft(harness), connections: conns)
+        [blk | _] = Floki.find(html, "#agent-model .su-blk")
+        [first | _] = Floki.find(blk, ".su-rw")
+
+        assert first |> Floki.find(".su-rw-l") |> Floki.text(deep: false) |> String.trim() ==
+                 "Same as"
+
+        assert [button] = Floki.find(first, "button.su-chip")
+        assert attr_of(button, "phx-value-id") == harness
+      end
+    end
+
+    test "no row without connections for the harness" do
+      for conns <- [[], [@codex_conn]] do
+        html = cards(draft("native"), connections: conns)
+        assert Floki.find(html, ~s(button[phx-click="use_connection"])) == []
+        refute text(html) =~ "Same as"
+      end
+
+      assert Floki.find(cards(draft("openclaw"), connections: @conns), "button.su-chip") == []
+    end
+
+    test "the button matching the draft is pressed, whatever the window" do
+      h = Map.put(@native_conn.fields, "context_window", "256000")
+      html = cards(draft("native", h), connections: @conns)
+
+      assert html
+             |> Floki.find("#agent-model button.su-chip")
+             |> Enum.map(&attr_of(&1, "aria-pressed")) == ["true", "false"]
+
+      typed = cards(draft("native", %{h | "model" => "typed"}), connections: @conns)
+
+      assert typed
+             |> Floki.find("#agent-model button.su-chip")
+             |> Enum.all?(&(attr_of(&1, "aria-pressed") == "false"))
+    end
+
+    test "off OpenAI-compatible a stale endpoint left in the draft is ignored" do
+      anthropic = %{
+        @native_conn
+        | fields: %{@native_conn.fields | "provider" => "anthropic", "endpoint" => ""}
+      }
+
+      h =
+        Map.put(anthropic.fields, "endpoint", "https://cli.llmotions.com/v1/chat/completions")
+
+      html = cards(draft("native", h), connections: [anthropic])
+
+      assert html
+             |> Floki.find("#agent-model button.su-chip")
+             |> Enum.map(&attr_of(&1, "aria-pressed")) == ["true"]
     end
   end
 
@@ -992,6 +1589,14 @@ defmodule CymphoWeb.HarnessSetupComponentsTest do
                )
 
       assert [_] = Floki.find(html, ~s(button.su-lk[phx-click="set_tab"][phx-value-tab="skills"]))
+
+      # R20: the same words in Simple and Advanced.
+      assert html |> Floki.find("button.su-lk em") |> Enum.map(&text/1) ==
+               ["Open Instructions", "Open Skills"]
+
+      assert html |> Floki.find("button.su-lk em") |> Enum.all?(&(classes(&1) == []))
+      refute text(html) =~ "In Advanced"
+
       assert [_] = Floki.find(html, ~s(a.su-lk[href="/settings/adapters/native"]))
       assert [_] = Floki.find(html, ~s(a.su-lk[href="/settings/secrets"]))
 

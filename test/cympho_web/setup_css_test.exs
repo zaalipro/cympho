@@ -179,6 +179,11 @@ defmodule CymphoWeb.SetupCssTest do
     assert css() =~ ~r/input:disabled\+\.su-tile\{[^}]*dashed/
   end
 
+  test "a Same as button wraps its long label inside the row" do
+    assert css() =~
+             "button.su-chip{max-width:100%;padding-top:7px;padding-bottom:7px;white-space:normal;overflow-wrap:anywhere;text-align:left}"
+  end
+
   test "the marks spread across the fill bar" do
     assert css() =~ ~r/\.su-marks\{[^}]*justify-content:space-between/
     refute css() =~ ~r/\.su-marks\{[^}]*flex-wrap:wrap/

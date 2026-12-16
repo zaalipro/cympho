@@ -18,7 +18,7 @@ defmodule CymphoWeb.AgentLive.Show do
   alias Cympho.HeartbeatEngine
   alias Cympho.Issues
   alias Cympho.IssueThreadInteractions
-  alias Cympho.Native.{Defaults, Options}
+  alias Cympho.Native.{Defaults, Options, Provider}
   alias Cympho.Orchestrator.Dispatcher
   alias Cympho.OwnerAttention
   alias Cympho.RuntimePreflight
@@ -27,6 +27,7 @@ defmodule CymphoWeb.AgentLive.Show do
   alias Cympho.Skills
   alias Cympho.Wakes
   alias CymphoWeb.AgentLive.Parts
+  alias CymphoWeb.AgentLive.PendingKey
   alias CymphoWeb.Events
   alias CymphoWeb.Markdown
   alias CymphoWeb.NextStep
@@ -73,7 +74,8 @@ defmodule CymphoWeb.AgentLive.Show do
       assign(socket,
         runtime_enabled?: Dispatcher.enabled?(),
         overview_refresh: nil,
-        from: nil
+        from: nil,
+        back_tab: "configuration"
       )
 
     case get_scoped_agent(socket, id) do
@@ -98,7 +100,8 @@ defmodule CymphoWeb.AgentLive.Show do
           |> assign(:page_title, agent.name)
           |> assign(:current_tab, tab)
           |> assign(:from, UserAuth.safe_from(params["from"]))
-          |> assign_agent(agent)
+          # A tab switch keeps unsaved Setup edits; the first load has none.
+          |> assign_agent_keeping_edits(agent)
           |> maybe_select_file(file)
           |> maybe_select_run(run_id)
 
@@ -114,16 +117,25 @@ defmodule CymphoWeb.AgentLive.Show do
   @impl true
   def handle_event("set_tab", %{"tab" => tab}, socket) do
     tab = parse_tab(tab)
+    from_tab = socket.assigns.current_tab
+
+    # Instructions and Skills link back to the main tab they were opened from.
+    back_tab =
+      if tab in ~w(instructions skills) and from_tab in ~w(dashboard configuration runs),
+        do: from_tab,
+        else: socket.assigns.back_tab
 
     {:noreply,
      socket
-     |> assign(:current_tab, tab)
+     |> assign(current_tab: tab, back_tab: back_tab)
      |> push_patch(to: agent_path(socket.assigns.agent.id, socket.assigns.from, tab: tab))}
   end
 
   # ── Configuration tab — edit form ──────────────────────────────────────
 
   def handle_event("config_validate", %{"agent" => agent_params} = params, socket) do
+    {socket, agent_params} = take_new_key(socket, agent_params, params)
+
     {:noreply,
      socket
      |> apply_setup_params(agent_params, params)
@@ -133,13 +145,21 @@ defmodule CymphoWeb.AgentLive.Show do
   # Order kept from before the redesign: format faults (billing included) →
   # Agents.update_agent → permissions → config revision.
   def handle_event("config_save", %{"agent" => agent_params} = params, socket) do
+    {socket, agent_params} = take_new_key(socket, agent_params, params)
     socket = apply_setup_params(socket, agent_params, params)
-    %{agent: agent, draft: draft, permissions: permissions} = socket.assigns
+    %{agent: agent, draft: draft, permissions: permissions, new_key: new_key} = socket.assigns
 
     save_result =
       case HarnessSetup.to_attrs(agent, draft) do
         {:ok, attrs} ->
-          Agents.update_agent(agent, Map.merge(identity_params(agent_params), attrs))
+          # A pasted key becomes a company secret in the same transaction (spec 03 R11).
+          PendingKey.save(
+            new_key,
+            current_user_id(socket),
+            agent.company_id,
+            "API key for #{agent.name}, added from Setup",
+            fn -> Agents.update_agent(agent, Map.merge(identity_params(agent_params), attrs)) end
+          )
 
         {:error, errors} ->
           {:error, {:setup, errors}}
@@ -161,6 +181,7 @@ defmodule CymphoWeb.AgentLive.Show do
             {:noreply,
              socket
              |> put_flash(:error, "Could not save permissions.")
+             |> key_saved()
              |> assign(:form, to_form(changeset))
              |> assign(:setup_edited?, true)}
         end
@@ -172,6 +193,7 @@ defmodule CymphoWeb.AgentLive.Show do
            :info,
            "Change requires board approval. Request submitted (##{String.slice(approval_id, 0, 8)})."
          )
+         |> key_saved()
          |> assign(:setup_edited?, true)}
 
       {:error, {:setup, errors}} ->
@@ -179,6 +201,14 @@ defmodule CymphoWeb.AgentLive.Show do
          socket
          |> put_flash(:error, errors |> Map.values() |> Enum.uniq() |> Enum.join(" "))
          |> assign(:save_refusal, save_refusal(draft, errors))
+         |> assign(:setup_edited?, true)}
+
+      # R12: under the key field too; the next change recomputes the error.
+      {:error, {:new_key, message}} ->
+        {:noreply,
+         socket
+         |> put_flash(:error, message)
+         |> update(:new_key, &%{&1 | error: message})
          |> assign(:setup_edited?, true)}
 
       {:error, changeset} ->
@@ -342,8 +372,38 @@ defmodule CymphoWeb.AgentLive.Show do
     {:noreply, assign_draft(socket, draft)}
   end
 
+  # A harness's first visit takes the company's first connection for it (spec
+  # 03 R25); a switch drops a pending new key and the name it put in the old
+  # harness, which no secret holds (R17).
   def handle_event("pick_harness", %{"harness" => harness}, socket) do
-    {:noreply, assign_draft(socket, HarnessSetup.put_harness(socket.assigns.draft, harness))}
+    %{draft: draft, connections: connections, new_key: new_key} = socket.assigns
+    first_visit? = not Map.has_key?(draft["h"] || %{}, harness)
+    picked = HarnessSetup.put_harness(draft, harness)
+
+    picked =
+      if first_visit? and picked["harness"] == harness,
+        do: HarnessSetup.prefill_connection(picked, connections),
+        else: picked
+
+    {new_key, picked} =
+      if picked["harness"] == draft["harness"],
+        do: {new_key, picked},
+        else: {nil, forget_new_key_name(picked, draft["harness"], new_key)}
+
+    {:noreply, socket |> assign(:new_key, new_key) |> assign_draft(picked)}
+  end
+
+  # "Same as" (R24, R26): copies another agent's connection into the draft; an
+  # unknown id is ignored.
+  def handle_event("use_connection", %{"id" => id}, socket) do
+    case Enum.find(socket.assigns.connections, &(&1.id == id)) do
+      nil ->
+        {:noreply, socket}
+
+      connection ->
+        draft = HarnessSetup.put_connection(socket.assigns.draft, connection)
+        {:noreply, socket |> assign(:new_key, nil) |> assign_draft(draft)}
+    end
   end
 
   def handle_event("toggle_more_harnesses", _params, socket),
@@ -433,7 +493,7 @@ defmodule CymphoWeb.AgentLive.Show do
 
             socket =
               socket
-              |> assign_agent(agent)
+              |> assign_agent_keeping_edits(agent)
               |> maybe_select_file(name)
 
             {:noreply,
@@ -455,7 +515,7 @@ defmodule CymphoWeb.AgentLive.Show do
         {:noreply,
          socket
          |> put_flash(:info, "Deleted #{file}.")
-         |> assign_agent(agent)
+         |> assign_agent_keeping_edits(agent)
          |> maybe_select_file(@entry_file)}
 
       _ ->
@@ -475,7 +535,8 @@ defmodule CymphoWeb.AgentLive.Show do
         {:noreply,
          socket
          |> put_flash(:info, "Saved #{file}.")
-         |> assign_agent(agent)
+         |> assign_agent_keeping_edits(agent)
+         |> keep_entry_file_in_form(file, content)
          |> maybe_select_file(file)}
 
       _ ->
@@ -629,9 +690,9 @@ defmodule CymphoWeb.AgentLive.Show do
     {:noreply, assign_agent_keeping_edits(socket, updated_agent)}
   end
 
-  def handle_info({:agent_deleted, _deleted_id}, socket) do
-    {:noreply, push_navigate(socket, to: ~p"/agents")}
-  end
+  # Only this agent's deletion leaves the page; another's keeps it and its edits.
+  def handle_info({:agent_deleted, id}, %{assigns: %{agent: %{id: id}}} = socket),
+    do: {:noreply, push_navigate(socket, to: ~p"/agents")}
 
   # Runs and owner decisions change the Overview only; the Setup form is left alone.
   def handle_info(%Phoenix.Socket.Broadcast{event: "run_status"}, socket),
@@ -684,6 +745,24 @@ defmodule CymphoWeb.AgentLive.Show do
 
   defp assign_agent_keeping_edits(socket, agent), do: assign_agent(socket, agent)
 
+  # AGENTS.md is the Setup form's Custom instructions: with Setup edits kept, the
+  # form takes the saved file, so a later Save changes does not revert it.
+  defp keep_entry_file_in_form(%{assigns: %{setup_edited?: true}} = socket, @entry_file, content) do
+    params =
+      socket
+      |> current_agent_form_params(%{"instructions" => content})
+      |> identity_params()
+
+    changeset =
+      socket.assigns.agent
+      |> Agents.change_agent(params)
+      |> Map.put(:action, :validate)
+
+    assign(socket, :form, to_form(changeset))
+  end
+
+  defp keep_entry_file_in_form(socket, _file, _content), do: socket
+
   # The Setup form as the saved agent has it (the HarnessSetup draft, identity
   # and permissions); `setup_edited?` turns true on the first unsaved edit.
   defp assign_setup_form(%{assigns: %{agent: agent}} = socket) do
@@ -691,6 +770,15 @@ defmodule CymphoWeb.AgentLive.Show do
 
     socket
     |> assign(:setup_edited?, false)
+    |> assign(:new_key, nil)
+    |> assign(
+      :connections,
+      HarnessSetup.connections(
+        Agents.list_agents_by_company(agent.company_id),
+        agent.id,
+        shared_key_names(agent.company_id)
+      )
+    )
     |> assign(:saved_draft, draft)
     |> assign(:draft, draft)
     |> assign(:setup_errors, HarnessSetup.errors(draft))
@@ -704,6 +792,10 @@ defmodule CymphoWeb.AgentLive.Show do
     |> assign(:permissions, normalise_permissions(agent.permissions))
     |> assign(:form, to_form(Agents.change_agent(agent)))
   end
+
+  # The key names "Same as" may copy: another agent's own secrets are not readable here.
+  defp shared_key_names(company_id),
+    do: for(s <- Secrets.list_secrets(company_id), s.scope in ~w(company instance), do: s.key)
 
   # One form change: env rows become the draft's `env` map (put_params keeps a
   # stored secret that posts back blank), identity goes to the agent form.
@@ -724,6 +816,41 @@ defmodule CymphoWeb.AgentLive.Show do
     |> assign(:form, to_form(changeset))
     |> assign(:instruction_patch_feedback, nil)
   end
+
+  # Spec 03 R9-R13: the inline new key leaves the params before the draft sees
+  # them; the socket keeps only its sealed copy (PendingKey).
+  defp take_new_key(socket, agent_params, params) do
+    %{agent: agent, draft: draft, new_key: new_key} = socket.assigns
+    harness = agent_params["harness"] || draft["harness"]
+    h = Map.merge(get_in(draft, ["h", harness]) || %{}, agent_params["h"] || %{})
+
+    {agent_params, new_key} =
+      PendingKey.take(
+        agent_params,
+        params["_target"],
+        new_key,
+        agent.company_id,
+        HarnessSetup.default_key_names(harness, h)
+      )
+
+    {assign(socket, :new_key, new_key), agent_params}
+  end
+
+  # The save committed the new key although the agent's change did not land
+  # (board approval, permissions): it is a saved secret now, so reload the names.
+  defp key_saved(%{assigns: %{new_key: nil}} = socket), do: socket
+
+  defp key_saved(socket),
+    do: socket |> assign(:new_key, nil) |> assign_agent_record(socket.assigns.agent)
+
+  # The dropped key's name goes back to Default in the harness that held it.
+  defp forget_new_key_name(draft, harness, %{name: name}) do
+    if get_in(draft, ["h", harness, "api_key_secret"]) == name,
+      do: put_in(draft, ["h", harness, "api_key_secret"], ""),
+      else: draft
+  end
+
+  defp forget_new_key_name(draft, _harness, nil), do: draft
 
   defp assign_draft(socket, draft) do
     assign(socket,
@@ -840,6 +967,11 @@ defmodule CymphoWeb.AgentLive.Show do
     |> assign_new(:heartbeat_feedback, fn -> nil end)
     |> assign(:secret_count, secret_count)
     |> assign(:secret_keys, secret_keys)
+    # Native reads only company keys that hold a value (spec 03 D8).
+    |> assign(
+      :native_keys,
+      socket.assigns[:current_company] |> Provider.company_key_set() |> Enum.sort()
+    )
     |> assign(:config_revisions, config_revisions)
     |> assign(:latest_config_revision, List.first(config_revisions))
     |> assign(:latest_prompt_tuning_revision, latest_prompt_tuning_revision)
@@ -882,9 +1014,20 @@ defmodule CymphoWeb.AgentLive.Show do
     running? = match?([%{status: "running"} | _], runs)
     runs_issue = shared_issue(runs)
     # The saved agent's runtime (the Setup draft may hold unsaved edits).
-    runtime = agent |> HarnessSetup.from_agent() |> HarnessSetup.readiness_input()
+    saved = HarnessSetup.from_agent(agent)
+    runtime = HarnessSetup.readiness_input(saved)
 
     assign(socket,
+      overview_draft: saved,
+      overview_readiness:
+        setup_readiness(
+          saved,
+          agent,
+          socket.assigns.secret_count,
+          socket.assigns.secret_keys,
+          RuntimePreflight.spending_limit_items(agent),
+          nil
+        ),
       next: overview_next(agent, items, socket),
       # An agent page is not on UserAuth.safe_from/1's list, so links leave without ?from=.
       step_from: nil,
@@ -1025,7 +1168,19 @@ defmodule CymphoWeb.AgentLive.Show do
   defp reports_cost?(_adapter, _config), do: false
 
   # The credential the runtime reads, as a name: the first of the adapter's keys
-  # that the agent's secrets or its env provide.
+  # that the agent's secrets or its env provide. A named key (spec 03 R14) is
+  # the only one the run sends, and only from Secrets; Native reads only a
+  # company secret with a value (Native.Provider).
+  defp key_name(agent, %{adapter: "native", api_key_secret: name}, _env_vars)
+       when is_binary(name),
+       do:
+         if(Provider.company_key_present?(agent.company_id, %{"api_key_secret" => name}),
+           do: name
+         )
+
+  defp key_name(agent, %{api_key_secret: name}, _env_vars) when is_binary(name),
+    do: if(name in Secrets.key_names_for_agent(agent), do: name)
+
   defp key_name(agent, runtime, env_vars) do
     available = Secrets.key_names_for_agent(agent) ++ Map.keys(env_vars || %{})
 
@@ -1138,6 +1293,14 @@ defmodule CymphoWeb.AgentLive.Show do
 
   defp agent_path(agent_id, {path, _label}, query),
     do: ~p"/agents/#{agent_id}?#{query ++ [from: path]}"
+
+  # Instructions' and Skills' "‹ Back to …": the tab they were opened from.
+  defp back_query("dashboard"), do: []
+  defp back_query(tab), do: [tab: tab]
+
+  defp tab_label("dashboard"), do: "Overview"
+  defp tab_label("configuration"), do: "Setup"
+  defp tab_label("runs"), do: "History"
 
   defp file_list(%Agent{} = agent) do
     InstructionFiles.list_for_agent(agent)
@@ -2064,7 +2227,18 @@ defmodule CymphoWeb.AgentLive.Show do
   # ── Setup tab: readiness, the ink and its change list ──────────────────
 
   # Readiness of a draft (Setup's ink, and the Overview with the saved draft).
-  defp setup_readiness(draft, agent, secret_count, secret_keys, spending_limit_items) do
+  # `pending_key` (new_key_name/2) counts as present: Save creates it (spec 03 R10).
+  # `pending_fault` (the pending key's error) holds the named key item: the
+  # name may exist, yet Save refuses it.
+  defp setup_readiness(
+         draft,
+         agent,
+         secret_count,
+         secret_keys,
+         spending_limit_items,
+         pending_key,
+         pending_fault \\ nil
+       ) do
     runtime =
       draft
       |> HarnessSetup.readiness_input()
@@ -2073,7 +2247,9 @@ defmodule CymphoWeb.AgentLive.Show do
         env_vars: draft["env"] || %{},
         secret_count: secret_count,
         secret_keys: secret_keys,
-        spending_limit_items: spending_limit_items
+        spending_limit_items: spending_limit_items,
+        pending_key: pending_key,
+        pending_fault: pending_fault
       })
 
     adapter_readiness(runtime.adapter || selected_adapter_from_agent(agent), runtime)
@@ -2095,13 +2271,37 @@ defmodule CymphoWeb.AgentLive.Show do
   defp setup_notes(_saved, draft, agent),
     do: ["Its next run starts on #{setup_heading(draft, agent)}."]
 
+  # The pending key's name once Save can create it: a key is typed and the name
+  # is free and well formed (spec 03 R10, R12). A refused name is never promised.
+  defp new_key_name(%{error: nil} = new_key, errors),
+    do: if(errors["h.api_key_secret"], do: nil, else: PendingKey.ready_name(new_key))
+
+  defp new_key_name(_new_key, _errors), do: nil
+
+  defp new_key_notes(nil), do: []
+  defp new_key_notes(name), do: ["Saves a new company secret #{name}."]
+
   defp active_runs(runs),
     do: Enum.count(List.wrap(runs), &(&1.status in ["running", "queued", "pending"]))
 
   # One line per unsaved change: the draft's, then identity and permissions.
-  defp setup_changes(saved, draft, agent, form, permissions, reports_to) do
-    HarnessSetup.changes(saved, draft) ++
+  defp setup_changes(saved, draft, agent, form, permissions, reports_to, new_key) do
+    new_key_change(HarnessSetup.changes(saved, draft), saved, new_key) ++
       identity_changes(agent, form, reports_to) ++ permission_changes(agent, permissions)
+  end
+
+  # A pending new key is unsaved even when its name equals the saved one.
+  # A refused one (taken name) says it will not be saved.
+  defp new_key_change(changes, _saved, nil), do: changes
+
+  defp new_key_change(changes, saved, %{name: name, error: error}) do
+    from = get_in(saved, ["h", saved["harness"], "api_key_secret"])
+    to = "new key " <> name <> if(error, do: " (fix the name or key)", else: "")
+
+    if Enum.any?(changes, &(&1.label == "API key")),
+      do: Enum.map(changes, &if(&1.label == "API key", do: %{&1 | to: to}, else: &1)),
+      else:
+        changes ++ [%{label: "API key", from: if(from in [nil, ""], do: "—", else: from), to: to}]
   end
 
   defp identity_changes(agent, form, reports_to) do
@@ -2393,7 +2593,9 @@ defmodule CymphoWeb.AgentLive.Show do
     Cympho.RuntimePreflight.native_readiness_items(%{
       agent: runtime.agent,
       native_profile: Map.get(runtime, :native_profile),
-      native_options: Map.get(runtime, :native_options)
+      native_options: Map.get(runtime, :native_options),
+      pending_key: Map.get(runtime, :pending_key),
+      pending_fault: Map.get(runtime, :pending_fault)
     })
   end
 
@@ -2422,6 +2624,12 @@ defmodule CymphoWeb.AgentLive.Show do
 
   defp codex_model_item(model), do: readiness_item(:ok, "Codex model", model)
 
+  # A named key (spec 03 R15, A5) comes from Secrets only: no wrapper exemption,
+  # and an env row of that name does not count.
+  defp claude_credentials_item(_command, %{api_key_secret: name} = runtime)
+       when is_binary(name) and name != "",
+       do: RuntimePreflight.named_key_item(runtime, name, "Credentials")
+
   defp claude_credentials_item(command, runtime) do
     cond do
       credentials_present?(runtime, ["ANTHROPIC_API_KEY"]) ->
@@ -2444,6 +2652,10 @@ defmodule CymphoWeb.AgentLive.Show do
         )
     end
   end
+
+  defp credentials_item(%{api_key_secret: name} = runtime, _keys, label, _opts)
+       when is_binary(name) and name != "",
+       do: RuntimePreflight.named_key_item(runtime, name, label)
 
   defp credentials_item(runtime, keys, label, opts) do
     if credentials_present?(runtime, keys) do

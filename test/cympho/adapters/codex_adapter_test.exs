@@ -1006,6 +1006,41 @@ defmodule Cympho.Adapters.CodexAdapterTest do
     end
   end
 
+  test "passes a known reasoning effort as a -c override after the model" do
+    for {effort, expected} <- [
+          {"high", ["-c", ~s(model_reasoning_effort="high")]},
+          {"", []},
+          {"ultra", []}
+        ] do
+      with_fake_codex(~S(printf '%s\n' '{"result":"ARGV_CAPTURED"}'), true, fn dir ->
+        workspace = Path.join(dir, "work")
+        File.mkdir!(workspace)
+
+        session_id =
+          CodexAdapter.run(@issue, "agent-1", self(),
+            config: %{
+              "base_url" => "https://127.0.0.1:1/v1",
+              "api_key" => "test-only-provider-key",
+              "model" => "test-model",
+              "reasoning_effort" => effort,
+              "timeout" => 5_000
+            },
+            budgeted_prompt: "Capture argv.",
+            cwd: workspace
+          )
+
+        assert_receive {:turn_completed, ^session_id, %{"result" => "ARGV_CAPTURED"}}, 6_000
+
+        argv =
+          dir |> Path.join("bwrap.argv") |> File.read!() |> :binary.split(<<0>>, [:global])
+
+        tail = argv |> Enum.drop_while(&(&1 != "--model")) |> Enum.take(3 + length(expected))
+        assert tail == ["--model", "test-model"] ++ expected ++ ["--skip-git-repo-check"]
+        refute Enum.any?(argv, &String.contains?(&1, "model_reasoning_effort=\"ultra\""))
+      end)
+    end
+  end
+
   test "only binds the managed checkout for a sandboxed run with a runtime context" do
     issue = %{@issue | id: Ecto.UUID.generate()}
     cwd = managed_checkout!(issue.id)

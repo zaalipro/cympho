@@ -13,6 +13,7 @@ defmodule CymphoWeb.HireHowItRunsLiveTest do
 
   alias Cympho.Agents.Agent
   alias Cympho.Agents.HarnessSetup
+  alias Cympho.BoardApprovals.BoardApproval
   alias Cympho.Repo
   alias Cympho.Secrets
 
@@ -46,6 +47,72 @@ defmodule CymphoWeb.HireHowItRunsLiveTest do
 
   defp pressed(doc),
     do: attr(doc, ~s(#agent-runtime-profile [aria-pressed="true"]), "data-harness")
+
+  @key_value "sk-test-round2-VALUE"
+  @llmotions "https://cli.llmotions.com/v1/chat/completions"
+  @new_key_fields ~s([name^="agent[new_api_key]"])
+  @same_as ~s(button[phx-click="use_connection"])
+
+  # One form change that types the key, as the browser posts it (spec 03 R10).
+  defp paste(view, name, value) do
+    render_change(view, "validate", %{
+      "agent" => %{
+        "h" => %{"api_key_secret" => name},
+        "new_api_key" => %{"name" => name, "value" => value}
+      },
+      "_target" => ["agent", "new_api_key", "value"]
+    })
+  end
+
+  # Types another name over the pending one, then the key (the chip still posts the old name).
+  defp rename_and_paste(view, pending, name) do
+    render_change(view, "validate", %{
+      "agent" => %{
+        "h" => %{"api_key_secret" => pending},
+        "new_api_key" => %{"name" => name, "value" => @key_value}
+      },
+      "_target" => ["agent", "new_api_key", "value"]
+    })
+  end
+
+  defp agent!(company, name, adapter, config) do
+    {:ok, agent} =
+      Cympho.Agents.create_agent(%{
+        company_id: company.id,
+        name: name,
+        role: "engineer",
+        adapter: adapter,
+        config: config
+      })
+
+    agent
+  end
+
+  # Another agent's Native setup on the LLMotions gateway (spec 03 E).
+  defp llmotions_agent!(company, name \\ "CEO") do
+    agent!(company, name, "native", %{
+      "provider" => "openai_compatible",
+      "endpoint" => @llmotions,
+      "model" => "muse-ember-1.1",
+      "context_window" => 400_000,
+      "api_key_secret" => "LLMOTIONS_API_KEY"
+    })
+  end
+
+  # API key chips as {value, label, checked?}.
+  defp key_chips(doc) do
+    doc
+    |> Floki.find(~s(input[type=radio][name="agent[h][api_key_secret]"]))
+    |> Enum.map(fn input ->
+      [id] = Floki.attribute(input, "id")
+
+      {hd(Floki.attribute(input, "value")), text(doc, ~s(label[for="#{id}"])),
+       Floki.attribute(input, "checked") != []}
+    end)
+  end
+
+  defp company_secrets(company, key),
+    do: company.id |> Secrets.list_secrets() |> Enum.filter(&(&1.key == key))
 
   describe "switcher and cards" do
     test "the switcher, only the selected harness's cards, no select and typed models", %{
@@ -464,6 +531,524 @@ defmodule CymphoWeb.HireHowItRunsLiveTest do
 
       assert html =~ "The form changed while you clicked Hire."
       assert agent_named(company, "Stale") == nil
+    end
+  end
+
+  describe "API key under the model (spec 03 R9-R13, R17)" do
+    test "a pasted key turns readiness ready and is saved as a company secret with the hire", %{
+      conn: conn,
+      current_company: company
+    } do
+      {:ok, view, _html} = live(conn, "/agents/new")
+      pick(view, "native")
+      validate(view, %{"h" => %{"model" => "claude-sonnet-5-5"}})
+      doc = view |> validate(%{"h" => %{"api_key_secret" => "+new"}}) |> main_doc()
+
+      assert attr(doc, ~s(input[name="agent[new_api_key][name]"]), "value") == [
+               "ANTHROPIC_API_KEY"
+             ]
+
+      assert attr(doc, ~s(input[name="agent[new_api_key][value]"]), "value") == [""]
+      assert text(doc, "#agent-model") =~ "when you click Hire"
+
+      # No key typed yet: the gate asks for it here, with no link to Secrets (R12).
+      no_key = "Paste the key, or pick a saved one."
+      assert text(doc, @gate) == no_key
+      assert Floki.find(doc, @add_key) == []
+      assert Floki.find(doc, ~s(.ink a[href^="/settings/secrets"])) == []
+
+      html = submit(view, %{"name" => "Unkeyed", "role" => "engineer"})
+      assert text(main_doc(html), ".flash-line") =~ no_key
+      assert agent_named(company, "Unkeyed") == nil
+
+      html = paste(view, "ANTHROPIC_API_KEY", "  #{@key_value}  ")
+      refute html =~ @key_value
+      doc = main_doc(html)
+
+      assert text(doc, "#agent-model") =~ "ANTHROPIC_API_KEY · key ready"
+      assert attr(doc, ~s(input[name="agent[new_api_key][value]"]), "value") == [""]
+      assert Floki.find(doc, @gate) == []
+      assert attr(doc, @hire, "disabled") == []
+      assert ink_rows(doc)["Key"] == "ANTHROPIC_API_KEY"
+
+      # A later change posts the key field blank and keeps the sealed copy.
+      html =
+        validate(view, %{"name" => "Keyed", "h" => %{"api_key_secret" => "ANTHROPIC_API_KEY"}})
+
+      refute html =~ @key_value
+      assert Floki.find(main_doc(html), @gate) == []
+
+      submit(view, %{"name" => "Keyed Native", "role" => "engineer"})
+
+      agent = agent_named(company, "Keyed Native")
+      assert agent.adapter == :native
+      assert agent.config["api_key_secret"] == "ANTHROPIC_API_KEY"
+      refute inspect({agent.config, agent.runtime_config}) =~ @key_value
+
+      assert [secret] = company_secrets(company, "ANTHROPIC_API_KEY")
+      assert secret.scope == "company"
+      assert secret.description == "API key for Keyed Native, added from Hire"
+      assert Secrets.get_secret_value(secret.id) == {:ok, @key_value}
+    end
+
+    test "a name any secret holds is refused: no secret, no agent (R12, A1)", %{
+      conn: conn,
+      current_company: company
+    } do
+      other = agent!(company, "Other", "codex", %{})
+
+      {:ok, _} =
+        Secrets.create_secret(%{
+          company_id: company.id,
+          scope: "agent",
+          scope_id: other.id,
+          key: "TEAM_API_KEY",
+          value: "sk-other"
+        })
+
+      {:ok, view, _html} = live(conn, "/agents/new")
+      pick(view, "codex")
+      validate(view, %{"h" => %{"model" => "gpt-5.4-mini", "api_key_secret" => "+new"}})
+
+      html =
+        render_change(view, "validate", %{
+          "agent" => %{
+            "h" => %{"api_key_secret" => "OPENAI_API_KEY"},
+            "new_api_key" => %{"name" => "team_api_key", "value" => @key_value}
+          },
+          "_target" => ["agent", "new_api_key", "name"]
+        })
+
+      taken = "TEAM_API_KEY already exists. Pick it above, or choose another name."
+      assert text(main_doc(html), "#agent-model") =~ taken
+      refute html =~ @key_value
+
+      html = submit(view, %{"name" => "Taken", "role" => "engineer"})
+
+      assert text(main_doc(html), ".flash-line") =~ taken
+      refute html =~ @key_value
+      assert agent_named(company, "Taken") == nil
+      assert [%{scope: "agent"}] = company_secrets(company, "TEAM_API_KEY")
+    end
+
+    test "a picked name gates Hire until Secrets holds it: no env row, no wrapper pass (R15)", %{
+      conn: conn,
+      current_company: company
+    } do
+      {:ok, view, _html} = live(conn, "/agents/new?runtime_profile_id=claude-cz")
+      assert Floki.find(main_doc(view), @gate) == []
+
+      doc =
+        view
+        |> validate(%{
+          "h" => %{"api_key_secret" => "TEAM_API_KEY"},
+          "env_text" => "TEAM_API_KEY=x"
+        })
+        |> main_doc()
+
+      assert text(doc, @gate) =~ "Add TEAM_API_KEY before hiring."
+      assert {"TEAM_API_KEY", "TEAM_API_KEY (missing)", true} in key_chips(doc)
+
+      put_secret(company, "TEAM_API_KEY")
+      doc = view |> validate(%{"h" => %{"api_key_secret" => "TEAM_API_KEY"}}) |> main_doc()
+      assert Floki.find(doc, @gate) == []
+    end
+
+    test "a harness switch drops a pending key; a Hire sent before its fields drew is refused",
+         %{conn: conn, current_company: company} do
+      {:ok, view, _html} = live(conn, "/agents/new")
+      pick(view, "codex")
+      validate(view, %{"h" => %{"model" => "gpt-5.4-mini", "api_key_secret" => "+new"}})
+      paste(view, "OPENAI_API_KEY", @key_value)
+
+      # Mount drew rev 0, the pick rev 1, and the new key's fields rev 2.
+      html =
+        render_submit(view, "save", %{
+          "agent" => %{"name" => "Early", "role" => "engineer", "form_rev" => "1"}
+        })
+
+      assert html =~ "The form changed while you clicked Hire."
+      assert agent_named(company, "Early") == nil
+
+      # Picking the selected harness again is no switch: the key stays.
+      assert view |> pick("codex") |> main_doc() |> text("#agent-model") =~
+               "OPENAI_API_KEY · key ready"
+
+      doc = view |> pick("claude_code") |> main_doc()
+      assert Floki.find(doc, @new_key_fields) == []
+      assert :sys.get_state(view.pid).socket.assigns.new_key == nil
+
+      # Back on Codex the dropped name is gone too: Default is picked.
+      doc = view |> pick("codex") |> main_doc()
+      assert Floki.find(doc, @new_key_fields) == []
+      assert [{"", _default, true}, {"+new", "+ New key", false}] = key_chips(doc)
+      assert company_secrets(company, "OPENAI_API_KEY") == []
+    end
+
+    test "a taken or badly formed pending name never counts as present (R12)", %{
+      conn: conn,
+      current_company: company
+    } do
+      other = agent!(company, "Other", "codex", %{})
+
+      {:ok, _} =
+        Secrets.create_secret(%{
+          company_id: company.id,
+          scope: "agent",
+          scope_id: other.id,
+          key: "TEAM_API_KEY",
+          value: "sk-other"
+        })
+
+      {:ok, view, _html} = live(conn, "/agents/new")
+      pick(view, "native")
+      validate(view, %{"h" => %{"model" => "claude-sonnet-5-5", "api_key_secret" => "+new"}})
+
+      # A key typed under a name another secret holds (A1).
+      doc =
+        view
+        |> rename_and_paste("ANTHROPIC_API_KEY", "TEAM_API_KEY")
+        |> main_doc()
+
+      assert text(doc, "#agent-model") =~ "TEAM_API_KEY · key ready"
+      assert text(doc, @gate) =~ "TEAM_API_KEY already exists."
+      assert attr(doc, @hire, "disabled") != []
+      assert ink_rows(doc)["Key"] == "TEAM_API_KEY missing"
+
+      # A badly formed name, on a harness whose readiness has no field check of its own.
+      pick(view, "codex")
+      validate(view, %{"h" => %{"model" => "gpt-5.4-mini", "api_key_secret" => "+new"}})
+      doc = view |> rename_and_paste("OPENAI_API_KEY", "bad-name") |> main_doc()
+
+      assert text(doc, "#agent-model") =~ "BAD-NAME · key ready"
+      assert text(doc, @gate) == "Use letters, digits and _ — e.g. LLMOTIONS_API_KEY_2."
+      assert attr(doc, @hire, "disabled") != []
+      assert ink_rows(doc)["Key"] == "BAD-NAME missing"
+    end
+
+    test "a taken name leaves its saved chip pickable; picking it closes the fields", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "TEAM_API_KEY")
+      {:ok, view, _html} = live(conn, "/agents/new")
+      pick(view, "codex")
+      validate(view, %{"h" => %{"model" => "gpt-5.4-mini", "api_key_secret" => "+new"}})
+
+      doc =
+        view
+        |> render_change("validate", %{
+          "agent" => %{
+            "h" => %{"api_key_secret" => "OPENAI_API_KEY"},
+            "new_api_key" => %{"name" => "team_api_key", "value" => ""}
+          },
+          "_target" => ["agent", "new_api_key", "name"]
+        })
+        |> main_doc()
+
+      assert text(doc, "#agent-model") =~ "TEAM_API_KEY already exists."
+      refute text(doc, "#agent-model") =~ "when you click Hire"
+      # The gate matches the field: the existing secret does not open Hire.
+      assert text(doc, @gate) =~ "TEAM_API_KEY already exists."
+      assert attr(doc, @hire, "disabled") != []
+      assert Floki.find(doc, "[data-testid=new-agent-add-key]") == []
+      assert {"TEAM_API_KEY", "TEAM_API_KEY", false} in key_chips(doc)
+      assert {"+new", "+ New key", true} in key_chips(doc)
+
+      doc =
+        view
+        |> render_change("validate", %{
+          "agent" => %{
+            "h" => %{"api_key_secret" => "TEAM_API_KEY"},
+            "new_api_key" => %{"name" => "TEAM_API_KEY", "value" => ""}
+          },
+          "_target" => ["agent", "h", "api_key_secret"]
+        })
+        |> main_doc()
+
+      assert Floki.find(doc, @new_key_fields) == []
+      assert :sys.get_state(view.pid).socket.assigns.new_key == nil
+      assert {"TEAM_API_KEY", "TEAM_API_KEY", true} in key_chips(doc)
+      assert Floki.find(doc, @gate) == []
+      assert attr(doc, @hire, "disabled") == []
+    end
+
+    test "a key Secrets cannot store shows under the field and holds the gate (R12)", %{
+      conn: conn,
+      current_company: company
+    } do
+      # Well formed and free, but longer than a secret key may be (255).
+      long = String.duplicate("K", 256)
+      refused = "Could not save the key. Nothing was changed."
+
+      {:ok, view, _html} = live(conn, "/agents/new")
+      pick(view, "codex")
+      validate(view, %{"h" => %{"model" => "gpt-5.4-mini", "api_key_secret" => "+new"}})
+
+      assert view |> rename_and_paste("OPENAI_API_KEY", long) |> main_doc() |> Floki.find(@gate) ==
+               []
+
+      doc = view |> submit(%{"name" => "Long Key", "role" => "engineer"}) |> main_doc()
+
+      assert text(doc, ".flash-line") =~ refused
+      assert text(doc, "#agent-new-api-key-name-m") == refused
+      assert text(doc, @gate) == refused
+      assert attr(doc, @hire, "disabled") != []
+      assert agent_named(company, "Long Key") == nil
+      assert company_secrets(company, long) == []
+    end
+
+    test "the key row offers secret names only, never env rows (D8)", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "TEAM_API_KEY")
+      {:ok, view, _html} = live(conn, "/agents/new")
+      pick(view, "codex")
+
+      doc =
+        view
+        |> validate(%{"env_text" => "FOO_API_KEY=x\nOPENAI_API_KEY=y"})
+        |> main_doc()
+
+      values = Enum.map(key_chips(doc), &elem(&1, 0))
+      assert "TEAM_API_KEY" in values
+      refute "FOO_API_KEY" in values
+      # Default still finds an env row, as the run does.
+      assert {"", "OPENAI_API_KEY (default)", true} in key_chips(doc)
+    end
+
+    test "a hire the board must approve still saves the pasted key (R11)", %{
+      conn: conn,
+      current_company: company
+    } do
+      company
+      |> Ecto.Changeset.change(governance_config: %{"required_approvals" => ["agent_hire"]})
+      |> Repo.update!()
+
+      {:ok, view, _html} = live(conn, "/agents/new")
+      pick(view, "native")
+      validate(view, %{"h" => %{"model" => "claude-sonnet-5-5", "api_key_secret" => "+new"}})
+      paste(view, "ANTHROPIC_API_KEY", @key_value)
+
+      html = submit(view, %{"name" => "Voted Native", "role" => "engineer"})
+      refute html =~ @key_value
+      doc = main_doc(html)
+
+      assert agent_named(company, "Voted Native") == nil
+      approval = Repo.get_by!(BoardApproval, company_id: company.id)
+      refute inspect(approval.proposal_data) =~ @key_value
+
+      assert [secret] = company_secrets(company, "ANTHROPIC_API_KEY")
+      assert secret.description == "API key for Voted Native, added from Hire"
+
+      # The key is no longer pending; its name is now a saved choice.
+      assert :sys.get_state(view.pid).socket.assigns.new_key == nil
+      assert Floki.find(doc, @new_key_fields) == []
+      assert {"ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY", true} in key_chips(doc)
+    end
+  end
+
+  describe "Same as (spec 03 R22-R26)" do
+    test "picking Native fills the company's connection, pressed, and Hire saves it", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "LLMOTIONS_API_KEY")
+      llmotions_agent!(company)
+
+      {:ok, view, _html} = live(conn, "/agents/new")
+      doc = view |> pick("native") |> main_doc()
+
+      assert attr(doc, "#agent-native-endpoint", "value") == [@llmotions]
+      assert attr(doc, "#agent-native-model", "value") == ["muse-ember-1.1"]
+      # A copied window beats the 256k default (D17).
+      assert attr(doc, "#agent-native-context-window", "value") == ["400000"]
+
+      assert attr(doc, @same_as, "aria-pressed") == ["true"]
+
+      assert text(doc, @same_as) ==
+               "CEO · cli.llmotions.com · muse-ember-1.1 · LLMOTIONS_API_KEY"
+
+      assert Floki.find(doc, @gate) == []
+
+      submit(view, %{"name" => "Filled", "role" => "engineer"})
+
+      agent = agent_named(company, "Filled")
+      assert agent.adapter == :native
+      assert agent.config["provider"] == "openai_compatible"
+      assert agent.config["endpoint"] == @llmotions
+      assert agent.config["model"] == "muse-ember-1.1"
+      assert agent.config["context_window"] == 400_000
+      assert agent.config["api_key_secret"] == "LLMOTIONS_API_KEY"
+    end
+
+    test "another agent's own secret name is not copied", %{conn: conn, current_company: company} do
+      ceo = llmotions_agent!(company)
+
+      {:ok, _} =
+        Secrets.create_secret(%{
+          company_id: company.id,
+          scope: "agent",
+          scope_id: ceo.id,
+          key: "LLMOTIONS_API_KEY",
+          value: "sk-ceo"
+        })
+
+      {:ok, view, _html} = live(conn, "/agents/new")
+      doc = view |> pick("native") |> main_doc()
+
+      assert attr(doc, "#agent-native-model", "value") == ["muse-ember-1.1"]
+      assert text(doc, @same_as) == "CEO · cli.llmotions.com · muse-ember-1.1"
+      assert [{"", _default, true} | _] = key_chips(doc)
+    end
+
+    test "a deep link is not filled; a button replaces it and drops a pending key", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "LLMOTIONS_API_KEY")
+      llmotions_agent!(company)
+
+      {:ok, view, _html} = live(conn, "/agents/new?runtime_profile_id=native-claude-sonnet")
+      doc = main_doc(view)
+
+      assert attr(doc, "#agent-native-model", "value") == ["claude-sonnet-5-5"]
+      assert attr(doc, @same_as, "aria-pressed") == ["false"]
+      [id] = attr(doc, @same_as, "phx-value-id")
+
+      validate(view, %{"h" => %{"api_key_secret" => "+new"}})
+      paste(view, "ANTHROPIC_API_KEY", @key_value)
+
+      # An unknown id changes nothing.
+      doc = view |> render_click("use_connection", %{"id" => "nope"}) |> main_doc()
+      assert attr(doc, "#agent-native-model", "value") == ["claude-sonnet-5-5"]
+      assert Floki.find(doc, @new_key_fields) != []
+
+      doc = view |> render_click("use_connection", %{"id" => id}) |> main_doc()
+      assert attr(doc, "#agent-native-model", "value") == ["muse-ember-1.1"]
+      assert attr(doc, "#agent-native-endpoint", "value") == [@llmotions]
+      assert attr(doc, @same_as, "aria-pressed") == ["true"]
+      assert Floki.find(doc, @new_key_fields) == []
+      assert :sys.get_state(view.pid).socket.assigns.new_key == nil
+    end
+
+    test "a used connection redraws the form: a Hire sent before it is refused (R26)", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "LLMOTIONS_API_KEY")
+      llmotions_agent!(company)
+
+      # Mount drew rev 0; the button, with no key pending, draws rev 1.
+      {:ok, view, _html} = live(conn, "/agents/new?runtime_profile_id=native-claude-sonnet")
+      [id] = attr(main_doc(view), @same_as, "phx-value-id")
+      render_click(view, "use_connection", %{"id" => id})
+
+      html =
+        render_submit(view, "save", %{
+          "agent" => %{"name" => "Early Copy", "role" => "engineer", "form_rev" => "0"}
+        })
+
+      assert html =~ "The form changed while you clicked Hire."
+      assert agent_named(company, "Early Copy") == nil
+    end
+
+    test "Hire opens with the default harness filled from its connection (R25)", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "LLMOTIONS_API_KEY")
+
+      {:ok, _lead} =
+        Cympho.Agents.create_agent(%{
+          company_id: company.id,
+          name: "Lead",
+          role: "engineer",
+          adapter: "claude_code",
+          config: %{"api_key_secret" => "LLMOTIONS_API_KEY"},
+          runtime_config: %{
+            "env" => %{
+              "ANTHROPIC_MODEL" => "claude-sonnet-5-5",
+              "ANTHROPIC_BASE_URL" => "https://cli.llmotions.com"
+            }
+          }
+        })
+
+      {:ok, view, _html} = live(conn, "/agents/new")
+      doc = main_doc(view)
+
+      assert pressed(doc) == ["claude_code"]
+      assert attr(doc, "#agent-claude-code-model", "value") == ["claude-sonnet-5-5"]
+      assert attr(doc, "#agent-claude-code-base-url", "value") == ["https://cli.llmotions.com"]
+      assert attr(doc, @same_as, "aria-pressed") == ["true"]
+      assert {"LLMOTIONS_API_KEY", "LLMOTIONS_API_KEY", true} in key_chips(doc)
+    end
+
+    test "another company's setup never renders", %{conn: conn} do
+      unique = System.unique_integer([:positive])
+
+      {:ok, other} =
+        Cympho.Companies.create_company(%{name: "Other Co #{unique}", slug: "other-#{unique}"})
+
+      agent!(other, "Spy", "native", %{
+        "provider" => "openai_compatible",
+        "endpoint" => "https://other-co.example/v1/chat/completions",
+        "model" => "spy-model",
+        "api_key_secret" => "SPY_API_KEY"
+      })
+
+      {:ok, view, _html} = live(conn, "/agents/new")
+      html = pick(view, "native")
+
+      assert Floki.find(main_doc(html), @same_as) == []
+
+      for leak <- ["other-co.example", "spy-model", "SPY_API_KEY"] do
+        refute html =~ leak
+      end
+    end
+  end
+
+  describe "Effort (spec 03 R27)" do
+    test "Claude Code Max and Codex High are stored as each CLI reads them", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "ANTHROPIC_API_KEY")
+      put_secret(company, "OPENAI_API_KEY")
+
+      {:ok, view, _html} = live(conn, "/agents/new")
+      doc = main_doc(view)
+
+      assert texts(doc, "#agent-claude-code-effort label") ==
+               ["CLI default", "Low", "Medium", "High", "Xhigh", "Max"]
+
+      assert attr(doc, ~s(input[name="agent[h][effort]"][checked]), "value") == [""]
+
+      submit(view, %{
+        "name" => "Max Claude",
+        "role" => "engineer",
+        "h" => %{"model" => "claude-sonnet-5-5", "effort" => "max"}
+      })
+
+      assert agent_named(company, "Max Claude").runtime_config["env"] == %{
+               "ANTHROPIC_MODEL" => "claude-sonnet-5-5",
+               "CLAUDE_CODE_EFFORT_LEVEL" => "max"
+             }
+
+      {:ok, view, _html} = live(conn, "/agents/new")
+      pick(view, "codex")
+
+      submit(view, %{
+        "name" => "High Codex",
+        "role" => "engineer",
+        "h" => %{"model" => "gpt-5.4-mini", "effort" => "high"}
+      })
+
+      assert agent_named(company, "High Codex").config == %{
+               "model" => "gpt-5.4-mini",
+               "reasoning_effort" => "high"
+             }
     end
   end
 end

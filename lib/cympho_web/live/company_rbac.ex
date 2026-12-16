@@ -211,8 +211,8 @@ defmodule CymphoWeb.Live.CompanyRBAC do
       show_edit_form show_form show_pause_modal show_resume_modal show_revision_diff show_versions
       start_editing switch_tab toggle_agent_panel toggle_column toggle_company_stats
       toggle_instructions_preview toggle_more_harnesses toggle_swimlanes toggle_trace tok_add
-      tok_remove update_company_form use_comment_template use_launch_scaffold validate
-      validate_config validate_upload validate_work_product
+      tok_remove update_company_form use_comment_template use_connection use_launch_scaffold
+      validate validate_config validate_upload validate_work_product
     )
   end
 end

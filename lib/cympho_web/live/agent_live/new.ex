@@ -30,6 +30,7 @@ defmodule CymphoWeb.AgentLive.New do
   alias Cympho.OrgHealth
   alias Cympho.Orchestrator.Dispatcher
   alias Cympho.Secrets
+  alias CymphoWeb.AgentLive.PendingKey
   alias CymphoWeb.UserAuth
 
   @default_role "engineer"
@@ -42,7 +43,8 @@ defmodule CymphoWeb.AgentLive.New do
   def mount(params, _session, socket) do
     company = socket.assigns[:current_company]
     role = prefill_role(params)
-    {draft, prefill} = initial_draft(params, company)
+    connections = connections(company)
+    {draft, prefill} = initial_draft(params, company, connections)
 
     {:ok,
      socket
@@ -50,6 +52,8 @@ defmodule CymphoWeb.AgentLive.New do
      |> assign(:pending_approval_id, nil)
      |> assign(:form_rev, 0)
      |> assign(:more_open, false)
+     |> assign(:new_key, nil)
+     |> assign(:connections, connections)
      |> assign(:hire_context, hire_context(params, company, role))
      |> assign(:return_to, return_to(params))
      |> assign(:prefill, prefill)
@@ -62,25 +66,55 @@ defmodule CymphoWeb.AgentLive.New do
   end
 
   @impl true
-  def handle_event("validate", %{"agent" => agent_params}, socket) do
+  def handle_event("validate", %{"agent" => agent_params} = params, socket) do
+    {agent_params, socket} = take_new_key(socket, agent_params, params["_target"])
     {:noreply, socket |> apply_params(agent_params) |> refresh()}
   end
 
   def handle_event("pick_harness", %{"harness" => harness}, socket) do
     draft = socket.assigns.draft
     picked = HarnessSetup.put_harness(draft, harness)
+    switched? = picked["harness"] != draft["harness"]
 
-    # A harness's first visit takes the company's OpenAI Chat secrets, as at mount.
+    # A harness's first visit takes the company's OpenAI Chat secrets, as at
+    # mount, then its first connection (spec 03 R25).
     picked =
       if not Map.has_key?(draft["h"] || %{}, picked["harness"]),
-        do: overlay_company_openai_chat(picked, socket.assigns[:current_company]),
+        do:
+          picked
+          |> overlay_company_openai_chat(socket.assigns[:current_company])
+          |> HarnessSetup.prefill_connection(socket.assigns.connections),
         else: picked
+
+    # A switch drops the pending key (spec 03 R17) and the name it wrote, so a
+    # return to that harness shows Default, not a secret that was never saved.
+    {picked, new_key} =
+      if switched? and socket.assigns.new_key,
+        do: {put_in(picked, ["h", draft["harness"], "api_key_secret"], ""), nil},
+        else: {picked, socket.assigns.new_key}
 
     {:noreply,
      socket
      |> assign(:draft, picked)
-     |> bump_form_rev(picked["harness"] != draft["harness"])
+     |> assign_new_key(new_key)
+     |> bump_form_rev(switched?)
      |> refresh()}
+  end
+
+  # "Same as" (spec 03 R24, R26): copies another agent's setup; an unknown id does nothing.
+  def handle_event("use_connection", %{"id" => id}, socket) do
+    case Enum.find(socket.assigns.connections, &(&1.id == id)) do
+      nil ->
+        {:noreply, socket}
+
+      connection ->
+        {:noreply,
+         socket
+         |> assign(:draft, HarnessSetup.put_connection(socket.assigns.draft, connection))
+         |> assign_new_key(nil)
+         |> bump_form_rev(true)
+         |> refresh()}
+    end
   end
 
   def handle_event("toggle_more_harnesses", _params, socket) do
@@ -113,7 +147,7 @@ defmodule CymphoWeb.AgentLive.New do
     {:noreply, update_harness_field(socket, field, :list, &delete_at(&1, index))}
   end
 
-  def handle_event("save", %{"agent" => agent_params}, socket) do
+  def handle_event("save", %{"agent" => agent_params} = params, socket) do
     {rev, agent_params} = Map.pop(agent_params, "form_rev")
 
     if stale_form?(rev, socket) do
@@ -124,6 +158,7 @@ defmodule CymphoWeb.AgentLive.New do
          "The form changed while you clicked Hire. Check it and click Hire again."
        )}
     else
+      {agent_params, socket} = take_new_key(socket, agent_params, params["_target"])
       socket |> apply_params(agent_params) |> refresh() |> save_agent()
     end
   end
@@ -160,12 +195,23 @@ defmodule CymphoWeb.AgentLive.New do
       |> normalize_parent_id()
       |> maybe_put_company_id(socket.assigns[:current_company])
 
-    case Agents.create_agent(params) do
+    # A pasted key becomes a company secret in the same transaction (spec 03 R11).
+    saved =
+      PendingKey.save(
+        socket.assigns.new_key,
+        get_in(socket.assigns, [:current_user, :id]),
+        company_id(socket),
+        "API key for #{params["name"]}, added from Hire",
+        fn -> Agents.create_agent(params) end
+      )
+
+    case saved do
       {:ok, agent} ->
         socket = maybe_assign_waiting_role_work(socket, agent)
         {:noreply, push_navigate(socket, to: socket.assigns.return_to || ~p"/agents")}
 
       {:error, :pending_board_approval, approval_id} ->
+        # The key was saved with the request; the names reload with it.
         socket =
           socket
           |> put_flash(
@@ -174,13 +220,69 @@ defmodule CymphoWeb.AgentLive.New do
               "A request has been submitted and is pending review."
           )
           |> assign(:pending_approval_id, approval_id)
+          |> assign_new_key(nil)
+          |> refresh()
 
         {:noreply, socket}
+
+      # R12: under the key field too, and the gate waits on it; the next change recomputes it.
+      {:error, {:new_key, message}} ->
+        {:noreply,
+         socket
+         |> put_flash(:error, message)
+         |> assign(:new_key, %{socket.assigns.new_key | error: message})
+         |> refresh()}
 
       {:error, changeset} ->
         {:noreply, assign(socket, form: to_form(Map.put(changeset, :action, :insert)))}
     end
   end
+
+  # Takes the inline "+ New key" out of one form change (spec 03 R9-R13):
+  # only its sealed copy is kept, in `:new_key`.
+  defp take_new_key(socket, agent_params, target) do
+    draft = socket.assigns.draft
+    harness = draft["harness"]
+    default_names = HarnessSetup.default_key_names(harness, get_in(draft, ["h", harness]) || %{})
+
+    {agent_params, new_key} =
+      PendingKey.take(
+        agent_params,
+        target,
+        socket.assigns.new_key,
+        company_id(socket),
+        default_names
+      )
+
+    {agent_params, assign_new_key(socket, new_key)}
+  end
+
+  # The key row's Name and Key fields are drawn by the server, so a Hire sent
+  # before a pending name appears, changes or goes is refused (stale_form?/2).
+  defp assign_new_key(socket, new_key) do
+    socket
+    |> assign(:new_key, new_key)
+    |> bump_form_rev(key_name(socket.assigns.new_key) != key_name(new_key))
+  end
+
+  defp key_name(%{name: name}), do: name
+  defp key_name(nil), do: nil
+
+  defp company_id(socket) do
+    case socket.assigns[:current_company] do
+      %{id: id} -> id
+      _ -> nil
+    end
+  end
+
+  # "Same as" (spec 03 R22): the company's other agents' setups. A key name is
+  # copied only from company and instance secrets, which the new agent can read.
+  defp connections(%{id: company_id}) do
+    shared = for s <- Secrets.list_secrets(company_id), s.scope in ~w(company instance), do: s.key
+    company_id |> Agents.list_agents_by_company() |> HarnessSetup.connections(nil, shared)
+  end
+
+  defp connections(_company), do: []
 
   # One form change: the Who and Instructions fields go to the changeset,
   # env_text to the env box, and everything else to the "How it runs" draft.
@@ -221,19 +323,63 @@ defmodule CymphoWeb.AgentLive.New do
   # The draft's env is the env box; then everything derived from the draft.
   defp refresh(socket) do
     company = socket.assigns[:current_company]
+    new_key = socket.assigns.new_key
     draft = Map.put(socket.assigns.draft, "env", RuntimeEnv.parse_text(socket.assigns.env_text))
-    keys = available_keys(company, draft, socket.assigns.env_text)
+    secrets = secret_keys(company, draft)
     path = current_hire_form_path(socket.assigns.form, socket.assigns.prefill, draft)
 
     errors = HarnessSetup.errors(draft)
+    # A pasted key counts once Hire can save it (spec 03 R10).
+    ready_keys =
+      secrets
+      |> available_keys(draft)
+      |> MapSet.union(MapSet.new(List.wrap(saveable_key(new_key, errors))))
+
+    readiness =
+      company
+      |> hire_readiness(draft, errors, ready_keys, path)
+      |> ask_for_new_key(new_key, new_key_fault(new_key, errors))
 
     socket
     |> assign(:draft, draft)
     |> assign(:errors, errors)
-    |> assign(:secret_keys, keys |> MapSet.to_list() |> Enum.sort())
+    # The key row offers secret names only (D8); the cards add the env rows themselves.
+    |> assign(:secret_keys, secrets |> MapSet.to_list() |> Enum.sort())
     |> assign(:hire_form_path, path)
-    |> assign(:hire_readiness, hire_readiness(company, draft, errors, keys, path))
+    |> assign(:hire_readiness, readiness)
   end
+
+  # What stops Hire from saving the pending key (spec 03 R12): a bad or taken
+  # name, else no key typed. nil when there is no pending key, or it can be saved.
+  defp new_key_fault(nil, _errors), do: nil
+
+  defp new_key_fault(new_key, errors),
+    do:
+      errors["h.api_key_secret"] || new_key.error ||
+        if(PendingKey.ready_name(new_key) == nil, do: "Paste the key, or pick a saved one.")
+
+  # The pending name, once Hire can save it: a taken or badly formed name, or
+  # one with no key typed, never reads as present.
+  defp saveable_key(new_key, errors),
+    do: if(new_key_fault(new_key, errors) == nil, do: PendingKey.ready_name(new_key))
+
+  # A pending key the gate is waiting on is fixed on this page, so the gate
+  # says what is wrong with it and links nowhere (spec 03 R12).
+  defp ask_for_new_key(%{status: :needs_key, primary_key: name} = readiness, %{name: name}, fault)
+       when is_binary(fault),
+       do: %{readiness | status: :needs_config, summary: fault, setup_path: nil}
+
+  # A taken name reads as present (the secret exists), yet Hire refuses it.
+  defp ask_for_new_key(%{status: :ready} = readiness, %{}, fault) when is_binary(fault),
+    do: %{
+      readiness
+      | status: :needs_config,
+        label: "Needs a key",
+        summary: fault,
+        can_hire: false
+    }
+
+  defp ask_for_new_key(readiness, _new_key, _fault), do: readiness
 
   # A server-side change redraws fields the browser has not drawn yet, so a
   # Hire sent with the older form_rev is refused (stale_form?/2).
@@ -282,8 +428,9 @@ defmodule CymphoWeb.AgentLive.New do
   end
 
   # A deep link `?runtime_profile_id=` prefills that profile's values (the id is
-  # never stored). Otherwise the company default, with its OpenAI Chat secrets.
-  defp initial_draft(params, company) do
+  # never stored). Otherwise the company default, with its OpenAI Chat secrets,
+  # then its first connection (spec 03 R25).
+  defp initial_draft(params, company, connections) do
     id = params["runtime_profile_id"]
 
     case HarnessSetup.prefill_from_profile(id) do
@@ -293,6 +440,7 @@ defmodule CymphoWeb.AgentLive.New do
           |> default_adapter()
           |> HarnessSetup.blank()
           |> overlay_company_openai_chat(company)
+          |> HarnessSetup.prefill_connection(connections)
 
         {draft, nil}
 
@@ -807,34 +955,27 @@ defmodule CymphoWeb.AgentLive.New do
     }
   end
 
-  # Native reads its model key only from company Secrets; the others also see env lines.
-  defp available_keys(company, %{"harness" => "native"}, _env_text),
-    do: Provider.company_key_set(company)
+  # The secret names a run may read: Native reads its model key only from
+  # company Secrets.
+  defp secret_keys(company, %{"harness" => "native"}), do: Provider.company_key_set(company)
 
-  defp available_keys(company, _draft, env_text), do: available_credential_keys(company, env_text)
+  defp secret_keys(%{id: company_id}, _draft) when is_binary(company_id),
+    do: company_id |> Secrets.list_secrets() |> MapSet.new(& &1.key)
 
-  defp available_credential_keys(%{id: company_id}, env_text) when is_binary(company_id) do
-    secret_keys =
-      company_id
-      |> Secrets.list_secrets()
-      |> Enum.map(& &1.key)
-      |> MapSet.new()
+  defp secret_keys(_company, _draft), do: MapSet.new()
 
-    env_keys =
-      env_text
-      |> RuntimeEnv.parse_text()
-      |> Map.keys()
-      |> MapSet.new()
+  # The others also see env lines, except for a named key: it comes from
+  # Secrets only (spec 03 R14, R15).
+  defp available_keys(secrets, %{"harness" => "native"}), do: secrets
 
-    MapSet.union(secret_keys, env_keys)
+  defp available_keys(secrets, draft) do
+    if HarnessSetup.readiness_input(draft).api_key_secret,
+      do: secrets,
+      else: MapSet.union(secrets, MapSet.new(Map.keys(draft["env"])))
   end
 
-  defp available_credential_keys(_company, env_text) do
-    env_text
-    |> RuntimeEnv.parse_text()
-    |> Map.keys()
-    |> MapSet.new()
-  end
+  # A named key is the only one the run reads (spec 03 R14, R15).
+  defp required_provider_keys(%{api_key_secret: name}) when is_binary(name), do: [name]
 
   defp required_provider_keys(%{adapter: "openai_chat"} = input),
     do: Provider.key_names("openai_compatible", input.endpoint, input.model)

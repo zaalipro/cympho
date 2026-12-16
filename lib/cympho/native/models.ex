@@ -65,7 +65,8 @@ defmodule Cympho.Native.Models do
           receive_timeout: 600_000,
           stream: false,
           retry_count: 0,
-          req_config: Map.new(req)
+          req_config: Map.new(req),
+          reasoning_effort: level(run.options.thinking)
         })
 
       "google" ->
@@ -74,7 +75,8 @@ defmodule Cympho.Native.Models do
           api_key: api_key,
           receive_timeout: 600_000,
           stream: false,
-          req_config: Map.new(req)
+          req_config: Map.new(req),
+          thinking_config: google_thinking(run.options.thinking)
         })
     end
   end
@@ -93,12 +95,21 @@ defmodule Cympho.Native.Models do
     do: %{thinking: %{"type" => "between_tools"}, output_config: %{"effort" => "low"}}
 
   def anthropic_thinking(_model, "off"), do: %{thinking: %{"type" => "disabled"}}
+  def anthropic_thinking(_model, "auto"), do: %{}
 
   @spec openai_reasoning(String.t()) :: %{optional(:reasoning) => map()}
   def openai_reasoning("off"), do: %{}
+  def openai_reasoning("auto"), do: %{}
   def openai_reasoning("low"), do: %{reasoning: %{effort: :low}}
   def openai_reasoning("medium"), do: %{reasoning: %{effort: :medium}}
   def openai_reasoning("high"), do: %{reasoning: %{effort: :high}}
+
+  defp level(thinking) when thinking in ["low", "medium", "high"], do: thinking
+  defp level(_thinking), do: nil
+
+  defp google_thinking(thinking) do
+    if level = level(thinking), do: %{"thinkingLevel" => level}
+  end
 
   @spec off_note(String.t(), String.t()) :: String.t() | nil
   def off_note("anthropic", model) when model in ["claude-opus-5-5", "claude-sonnet-5-5"],
@@ -146,7 +157,4 @@ defmodule Cympho.Native.Models do
 
   def search_tools("google"), do: [NativeTool.new!(%{name: "google_search", configuration: %{}})]
   def search_tools(_provider), do: []
-
-  @spec provider_controls_thinking?(String.t()) :: boolean()
-  def provider_controls_thinking?(provider), do: provider in ["openai_compatible", "google"]
 end

@@ -154,6 +154,8 @@
       page={:hire}
       secret_keys={@secret_keys}
       native_defaults={@native_defaults}
+      new_key={PendingKey.view(@new_key)}
+      connections={@connections}
     />
     <.advanced_more draft={@draft} page={:hire} extra_cards={["Instructions"]} />
 
@@ -197,7 +199,7 @@
         <.ink_summary
           draft={@draft}
           status={ink_status(@hire_readiness)}
-          secret_keys={@secret_keys}
+          secret_keys={@secret_keys ++ List.wrap(saveable_key(@new_key, @errors))}
         />
         <.ink_memory draft={@draft} />
       <% end %>

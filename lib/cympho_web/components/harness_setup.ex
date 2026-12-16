@@ -13,8 +13,8 @@ defmodule CymphoWeb.HarnessSetupComponents do
   `agent[pricing][...]` and `agent[backup][...]`. Env rows post
   `env_keys[i]`/`env_values[i]`; the LiveView turns them into `agent[env]`.
 
-  Events the LiveView handles: `pick_harness` (`harness`),
-  `toggle_more_harnesses`, `reset_native_options`, `kv_add`/`kv_remove`
+  Events the LiveView handles: `pick_harness` (`harness`), `use_connection`
+  (`id`), `toggle_more_harnesses`, `reset_native_options`, `kv_add`/`kv_remove`
   (`field`: headers, context), `tok_add`/`tok_remove` (`field`: args,
   model_arg_template, prompt_arg_template), `add_env_row`/`remove_env_row`,
   `test_adapter` and `set_tab`.
@@ -67,6 +67,7 @@ defmodule CymphoWeb.HarnessSetupComponents do
     {64_000, "64k"},
     {128_000, "128k"},
     {200_000, "200k"},
+    {256_000, "256k"},
     {400_000, "400k"},
     {1_000_000, "1M"},
     {2_000_000, "2M"}
@@ -100,7 +101,8 @@ defmodule CymphoWeb.HarnessSetupComponents do
   The harness cards: Claude Code, Codex, Antigravity, Native agent and More
   harnesses, each with its MB line (2.2). The More row is open while
   `more_open` is set or one of its six harnesses is selected; the More card
-  then carries that harness's title. Ends with "Setting up <harness>".
+  then carries that harness's title. With none selected, ends with the
+  "Pick a harness" hint.
   """
   def harness_switcher(assigns) do
     {more, main} = Enum.split_with(HarnessSetup.catalog(), & &1.more)
@@ -176,14 +178,9 @@ defmodule CymphoWeb.HarnessSetupComponents do
           <.mb_line h={h} />
         </button>
       </div>
-      <p class="su-cfg-h">
-        <%= if @current do %>
-          <.r3_icon name={icon(@current.id)} class="ico s14" />
-          <span>Setting up <b>{@current.title}</b> · {@current.class}</span>
-        <% else %>
-          <.r3_icon name="i-info" class="ico s14" />
-          <span>Pick a harness. Until you do, this agent keeps the runtime it has.</span>
-        <% end %>
+      <p :if={!@current} class="su-cfg-h">
+        <.r3_icon name="i-info" class="ico s14" />
+        <span>Pick a harness. Until you do, this agent keeps the runtime it has.</span>
       </p>
     </div>
     """
@@ -209,10 +206,27 @@ defmodule CymphoWeb.HarnessSetupComponents do
   attr :running, :integer, default: 0, doc: "active runs, for the capacity hint"
   attr :legacy_fallback, :list, default: [], doc: "ids of a legacy explicit fallback list"
 
+  attr :native_keys, :list,
+    default: nil,
+    doc: "company key names with a value, the only ones Native reads; nil uses secret_keys"
+
+  attr :new_key, :map,
+    default: nil,
+    doc: "the pending new key, %{name, ready?, error} (never its value); nil when none"
+
+  attr :connections, :list,
+    default: [],
+    doc: "HarnessSetup.connections/3: other agents' setups for the Same as row"
+
   @doc """
   The hidden `agent[harness]` input, then the selected harness's cards
   (2.3): Model, Context and memory, Tools, Run limits (Adv), Backup runtime
   (Adv) and Billing. A draft without a harness renders no card (R21).
+
+  The Model card of Native, Claude Code, Codex and OpenAI Chat starts with
+  "Same as" (`use_connection`, `id`) when `connections` has that harness, and
+  holds the API key row (`agent[h][api_key_secret]`, plus
+  `agent[new_api_key][name|value]` while `new_key` is set).
   """
   def harness_cards(%{draft: %{"harness" => nil}} = assigns) do
     ~H"""
@@ -245,14 +259,27 @@ defmodule CymphoWeb.HarnessSetupComponents do
       h: get_in(draft, ["h", harness]) || %{},
       native: draft["native"] || Options.defaults(),
       native_defaults: assigns.native_defaults || Defaults.effective(nil),
+      key_pool: key_pool(harness, assigns),
       secret_keys: known_keys(draft, assigns.secret_keys)
     )
   end
+
+  # The secrets a named key may come from: Native reads company keys with a
+  # value only (`native_keys`; nil uses `secret_keys`).
+  defp key_pool("native", %{native_keys: keys}) when is_list(keys), do: keys
+  defp key_pool(_harness, assigns), do: assigns.secret_keys
 
   # A key counts when a company Secret holds it or, except on Native (its
   # model key comes only from Secrets), the draft's env sets it.
   defp known_keys(%{"harness" => "native"}, secret_keys), do: secret_keys
   defp known_keys(draft, secret_keys), do: secret_keys ++ Map.keys(draft["env"] || %{})
+
+  # The key the summary and the env card find: a named key comes from Secrets
+  # only (spec 03 R14), never the draft's env rows.
+  defp found_key(draft, h, names, secret_keys) do
+    pool = if present(h["api_key_secret"]), do: secret_keys, else: known_keys(draft, secret_keys)
+    Enum.find(names, &(&1 in pool))
+  end
 
   defp card_attrs(assigns),
     do:
@@ -264,7 +291,10 @@ defmodule CymphoWeb.HarnessSetupComponents do
         :harness,
         :h,
         :native,
-        :native_defaults
+        :native_defaults,
+        :key_pool,
+        :new_key,
+        :connections
       ])
 
   ## Model card
@@ -272,15 +302,16 @@ defmodule CymphoWeb.HarnessSetupComponents do
   defp model_card(%{harness: "native"} = assigns) do
     provider = assigns.h["provider"]
     window = window_int(assigns.h["context_window"])
+    {sent_as, level_text} = thinking_hint(assigns.native.thinking, provider, assigns.h["model"])
 
     assigns =
       assign(assigns,
         providers: @native_providers,
         compat: provider == "openai_compatible",
-        names: key_names("native", assigns.h),
         sends_to: native_target(assigns.h),
-        provider_thinks: Models.provider_controls_thinking?(provider),
-        thinking: Options.thinking_options(),
+        thinking: Enum.map(Options.thinking_levels(provider), &{&1, Options.thinking_label(&1)}),
+        sent_as: sent_as,
+        level_text: level_text,
         presets: Options.presets(),
         preset: Options.preset_label(assigns.native.preset),
         cap: cap_for(window),
@@ -296,6 +327,7 @@ defmodule CymphoWeb.HarnessSetupComponents do
       index={0}
     >
       <:block title="Model">
+        <.same_as_row connections={@connections} harness={@harness} h={@h} />
         <.row label="Provider" sub="Who serves the model">
           <.pick
             id="agent-native-provider"
@@ -327,9 +359,9 @@ defmodule CymphoWeb.HarnessSetupComponents do
             placeholder="model id"
             {state(@errors, "h.model", need(@h["model"], "Native agent requires a model."))}
           />
-          <.key_line names={@names} secret_keys={@secret_keys} />
           <:hint>Sends to <b>{@sends_to}</b></:hint>
         </.row>
+        <.api_key_row {card_attrs(assigns)} />
       </:block>
       <:block title="Effort">
         <.row label="Starting point" sub="Sets thinking, memory, helpers and steps">
@@ -364,21 +396,15 @@ defmodule CymphoWeb.HarnessSetupComponents do
           </.pill>
         </.row>
         <.row label="Thinking" sub="How long it reasons before acting">
-          <%= if @provider_thinks do %>
-            <.quiet>
-              <b>This provider controls thinking.</b> Cympho sends no thinking level to it.
-            </.quiet>
-          <% else %>
-            <.seg
-              id="agent-native-thinking"
-              name="agent[native][thinking]"
-              value={@native.thinking}
-              label="Thinking"
-              options={Enum.map(@thinking, &{&1.id, &1.label})}
-            />
-          <% end %>
-          <:hint :if={!@provider_thinks}>
-            {thinking_hint(@thinking, @native.thinking, @h["provider"], @h["model"])}
+          <.seg
+            id="agent-native-thinking"
+            name="agent[native][thinking]"
+            value={@native.thinking}
+            label="Thinking"
+            options={@thinking}
+          />
+          <:hint>
+            <.effort_hint level={@native.thinking} sent_as={@sent_as} text={@level_text} />
           </:hint>
         </.row>
       </:block>
@@ -398,6 +424,7 @@ defmodule CymphoWeb.HarnessSetupComponents do
       index={0}
     >
       <:block title="Command">
+        <.same_as_row connections={@connections} harness={@harness} h={@h} />
         <.row label="Command" sub="What Cympho starts" simple_only>
           <.ro value={@command} icon="i-term" />
           <:hint>Set on the server, or name a wrapper such as <code>cz</code> in Advanced.</:hint>
@@ -435,6 +462,7 @@ defmodule CymphoWeb.HarnessSetupComponents do
             flag.
           </:hint>
         </.row>
+        <.api_key_row {card_attrs(assigns)} />
         <.row label="Base URL" sub="Optional" adv>
           <.text_field
             id="agent-claude-code-base-url"
@@ -449,8 +477,20 @@ defmodule CymphoWeb.HarnessSetupComponents do
         </.row>
       </:block>
       <:block title="Effort">
-        <.row label="Effort">
-          <.quiet>Cympho passes no effort or thinking flag to Claude Code. The CLI decides.</.quiet>
+        <.row label="Effort" sub="How hard it reasons">
+          <.effort_seg harness={@harness} h={@h} default="CLI default" />
+          <.field_error message={@errors["h.effort"]} />
+          <:hint>
+            <.effort_hint
+              level={@h["effort"]}
+              sent_as={["CLAUDE_CODE_EFFORT_LEVEL"]}
+              text="A level the model lacks runs at the nearest lower one."
+            />
+          </:hint>
+          <:hint :if={present(@h["base_url"])}>
+            Through a gateway, add <code>CLAUDE_CODE_ALWAYS_ENABLE_EFFORT=1</code>
+            under Environment if the level does not arrive.
+          </:hint>
         </.row>
       </:block>
     </.bezel>
@@ -458,8 +498,6 @@ defmodule CymphoWeb.HarnessSetupComponents do
   end
 
   defp model_card(%{harness: "codex"} = assigns) do
-    assigns = assign(assigns, :names, key_names("codex", assigns.h))
-
     ~H"""
     <.bezel
       id="agent-model"
@@ -469,6 +507,7 @@ defmodule CymphoWeb.HarnessSetupComponents do
       index={0}
     >
       <:block title="Model">
+        <.same_as_row connections={@connections} harness={@harness} h={@h} />
         <.row label="Model" sub="Passed as --model">
           <.text_field
             id="agent-codex-model"
@@ -479,9 +518,9 @@ defmodule CymphoWeb.HarnessSetupComponents do
             placeholder="model id"
             {state(@errors, "h.model", need(@h["model"], "Type a model; blank runs the adapter default o4-mini."))}
           />
-          <.key_line names={@names} secret_keys={@secret_keys} />
           <:hint>Claude-family models are refused when it runs.</:hint>
         </.row>
+        <.api_key_row {card_attrs(assigns)} />
         <.row label="Base URL" sub="Optional, HTTPS" adv>
           <.text_field
             id="agent-codex-base-url"
@@ -498,8 +537,16 @@ defmodule CymphoWeb.HarnessSetupComponents do
         </.row>
       </:block>
       <:block title="Effort">
-        <.row label="Effort">
-          <.quiet>Cympho passes no effort setting to Codex.</.quiet>
+        <.row label="Effort" sub="How hard it reasons">
+          <.effort_seg harness={@harness} h={@h} default="CLI default" />
+          <.field_error message={@errors["h.effort"]} />
+          <:hint>
+            <.effort_hint
+              level={@h["effort"]}
+              sent_as={[~s(-c model_reasoning_effort="<level>")]}
+              text="A level the model doesn't offer can fail the run."
+            />
+          </:hint>
         </.row>
       </:block>
     </.bezel>
@@ -540,6 +587,7 @@ defmodule CymphoWeb.HarnessSetupComponents do
             label="Extra args"
             placeholder="Add an argument, then Enter"
           />
+          <:hint>agy takes <code>--effort</code> (none to max).</:hint>
         </.row>
         <.row label="Runs as" adv>
           <.ro value={runs_as("antigravity", @h)} icon="i-term" />
@@ -615,8 +663,6 @@ defmodule CymphoWeb.HarnessSetupComponents do
   end
 
   defp model_card(%{harness: "openai_chat"} = assigns) do
-    assigns = assign(assigns, :names, key_names("openai_chat", assigns.h))
-
     ~H"""
     <.bezel
       id="agent-model"
@@ -626,6 +672,7 @@ defmodule CymphoWeb.HarnessSetupComponents do
       index={0}
     >
       <:block title="Model">
+        <.same_as_row connections={@connections} harness={@harness} h={@h} />
         <.row label="Endpoint" sub="Chat completions URL">
           <.text_field
             id="agent-openai-chat-endpoint"
@@ -648,7 +695,20 @@ defmodule CymphoWeb.HarnessSetupComponents do
             placeholder="model id"
             {state(@errors, "h.model", need(@h["model"], "Required before it can run."))}
           />
-          <.key_line names={@names} secret_keys={@secret_keys} />
+        </.row>
+        <.api_key_row {card_attrs(assigns)} />
+      </:block>
+      <:block title="Effort">
+        <.row label="Effort" sub="How hard it reasons">
+          <.effort_seg harness={@harness} h={@h} default="Provider default" />
+          <.field_error message={@errors["h.effort"]} />
+          <:hint>
+            <.effort_hint
+              level={@h["effort"]}
+              sent_as={["reasoning_effort"]}
+              text="Some services ignore it; one that rejects it fails the run."
+            />
+          </:hint>
         </.row>
       </:block>
       <:block title="Sampling" adv>
@@ -1829,6 +1889,7 @@ defmodule CymphoWeb.HarnessSetupComponents do
   attr :draft, :map, required: true
   attr :rows, :list, default: nil, doc: "env rows `%{key, value}`; nil lists the draft's env"
   attr :secret_keys, :list, default: []
+  attr :native_keys, :list, default: nil, doc: "as given to harness_cards"
   attr :errors, :map, default: %{}
 
   @doc """
@@ -1845,11 +1906,13 @@ defmodule CymphoWeb.HarnessSetupComponents do
       assigns.rows ||
         (draft["env"] || %{}) |> Enum.sort() |> Enum.map(fn {k, v} -> %{key: k, value: v} end)
 
+    names = key_names(harness, h)
+
     assigns =
       assign(assigns,
         harness: harness,
-        names: key_names(harness, h),
-        found: Enum.find(key_names(harness, h), &(&1 in known_keys(draft, assigns.secret_keys))),
+        names: names,
+        found: found_key(draft, h, names, key_pool(harness, assigns)),
         env_rows: hide_secret_values(rows),
         env_saved: rows,
         locked: locked_rows(harness, h),
@@ -2158,13 +2221,12 @@ defmodule CymphoWeb.HarnessSetupComponents do
             <span>
               The role sets the working defaults. <code>AGENTS.md</code> holds what your company adds.
             </span>
-            <em class="ui-simple-only">In Advanced</em>
-            <em class="ui-advanced-only">Open Instructions</em>
+            <em>Open Instructions</em>
           </span>
         </button>
         <button type="button" class="su-lk" phx-click="set_tab" phx-value-tab="skills">
           <span class="su-gly"><.r3_icon name="i-star" class="ico" /></span>
-          <span><b>Skills</b><span>Reusable know-how it loads</span><em>Agent › Skills</em></span>
+          <span><b>Skills</b><span>Reusable know-how it loads</span><em>Open Skills</em></span>
         </button>
         <.link
           class="su-lk"
@@ -2312,13 +2374,14 @@ defmodule CymphoWeb.HarnessSetupComponents do
     doc: "{:ok | :warn | :err, word}, e.g. {:warn, \"Needs a key\"}"
 
   attr :secret_keys, :list, default: []
+  attr :native_keys, :list, default: nil, doc: "as given to harness_cards"
 
   @doc "The ink's top: status pill, the model line and a summary list (`.su-ikv`)."
   def ink_summary(assigns) do
     assigns =
       assign(assigns,
         model_line: model_line(assigns.draft),
-        rows: summary_rows(assigns.draft, assigns.secret_keys)
+        rows: summary_rows(assigns.draft, key_pool(assigns.draft["harness"], assigns))
       )
 
     ~H"""
@@ -2455,6 +2518,176 @@ defmodule CymphoWeb.HarnessSetupComponents do
     """
   end
 
+  # R7, R9, R10: which company secret Native, Claude Code, Codex and OpenAI
+  # Chat send, as chips: Default (the automatic lookup), the saved key names,
+  # the pending new name, then "+ New key". A pending key adds its name and a
+  # password field that always renders empty: the value never comes back.
+  defp api_key_row(assigns) do
+    h = assigns.h
+    expected = HarnessSetup.default_key_names(assigns.harness, h)
+    # Native reads company keys only; the others also count the draft's env rows.
+    pool = if assigns.harness == "native", do: assigns.key_pool, else: assigns.secret_keys
+    found = Enum.find(expected, &(&1 in pool))
+    picked = present(h["api_key_secret"])
+    pending = assigns.new_key && assigns.new_key.name
+    name_error = assigns.errors["h.api_key_secret"] || (assigns.new_key && assigns.new_key.error)
+    # A refused pending name (taken or badly formed) gets no "(new)" chip: "+ New
+    # key" stays checked, and a saved key of that name stays a chip that picks it.
+    new_chip = if name_error, do: nil, else: pending
+
+    default =
+      cond do
+        found -> "#{found} (default)"
+        assigns.harness == "claude_code" -> "CLI login or wrapper (default)"
+        true -> "#{List.first(expected, "No key")} (missing)"
+      end
+
+    saved =
+      assigns.key_pool
+      |> Enum.filter(&HarnessSetup.key_choice?/1)
+      |> Enum.concat(List.wrap(picked))
+      |> Enum.uniq()
+      |> Enum.reject(&(&1 in [new_chip, "+new"] or (&1 == found and &1 != picked)))
+      |> Enum.reject(&(&1 == pending and &1 not in assigns.key_pool))
+      |> Enum.sort()
+      |> Enum.map(&{&1, if(&1 in assigns.key_pool, do: &1, else: "#{&1} (missing)")})
+
+    assigns =
+      assign(assigns,
+        options:
+          [{"", default}] ++
+            saved ++
+            if(new_chip, do: [{new_chip, "#{new_chip} (new)"}], else: []) ++
+            [{"+new", "+ New key"}],
+        checked: if(pending && !new_chip, do: "+new", else: h["api_key_secret"] || ""),
+        name_state: if(name_error, do: %{status: :err, message: name_error}, else: %{})
+      )
+
+    ~H"""
+    <.row label="API key" sub="Which company secret it sends">
+      <.chips
+        id={fid(@harness, "api_key_secret")}
+        name="agent[h][api_key_secret]"
+        value={@checked}
+        label="API key"
+        options={@options}
+        mono
+      />
+      <%= if @new_key do %>
+        <.text_field
+          id="agent-new-api-key-name"
+          name="agent[new_api_key][name]"
+          value={@new_key.name}
+          label="New key name"
+          prefix="Name"
+          mono
+          placeholder="e.g. LLMOTIONS_API_KEY_2"
+          {@name_state}
+        />
+        <.text_field
+          id="agent-new-api-key-value"
+          name="agent[new_api_key][value]"
+          value=""
+          type="password"
+          label="Key"
+          prefix="Key"
+          mono
+          placeholder={if @new_key.ready?, do: "Key ready (hidden)", else: "Paste the key"}
+        />
+        <.key_chip :if={@new_key.ready?} status={:ok}>
+          <code>{@new_key.name}</code> · key ready
+        </.key_chip>
+      <% else %>
+        <.field_error message={@name_state[:message]} />
+      <% end %>
+      <:hint :if={@new_key && @name_state == %{}}>
+        Saved to Settings › Secrets as <code>{@new_key.name}</code>
+        when you click {if @page == :hire, do: "Hire", else: "Save changes"}. Cympho never shows it again.
+      </:hint>
+    </.row>
+    """
+  end
+
+  # R22, R24: one button per connection other agents of the company run on
+  # this harness (use_connection); the one matching the draft, window aside,
+  # is pressed.
+  defp same_as_row(assigns) do
+    assigns =
+      assign(assigns, :list, Enum.filter(assigns.connections, &(&1.harness == assigns.harness)))
+
+    ~H"""
+    <.row :if={@list != []} label="Same as" sub="A setup another agent uses">
+      <div class="su-chips" role="group" aria-label="Same as">
+        <button
+          :for={c <- @list}
+          type="button"
+          class="su-chip"
+          phx-click="use_connection"
+          phx-value-id={c.id}
+          aria-pressed={to_string(same_connection?(c, @h))}
+          title={Enum.join(c.agents, ", ")}
+        >
+          {users(c.agents)} · {c.label}
+        </button>
+      </div>
+    </.row>
+    """
+  end
+
+  defp same_connection?(connection, h) do
+    # Off openai_compatible a Native endpoint is never stored, so a stale one
+    # left in the draft does not count (as in HarnessSetup.connections/3).
+    h =
+      if connection.harness == "native" and h["provider"] != "openai_compatible",
+        do: Map.put(h, "endpoint", ""),
+        else: h
+
+    connection.fields
+    |> Map.delete("context_window")
+    |> Enum.all?(fn {field, value} -> present(h[field]) == present(value) end)
+  end
+
+  defp users([name]), do: name
+  defp users([name | rest]), do: "#{name} +#{length(rest)}"
+
+  # R27: the Effort seg of Claude Code, Codex and OpenAI Chat. Its first
+  # segment posts "" and stores nothing.
+  defp effort_seg(assigns) do
+    levels = Enum.map(HarnessSetup.effort_levels(assigns.harness), &{&1, String.capitalize(&1)})
+    assigns = assign(assigns, :options, [{"", assigns.default} | levels])
+
+    ~H"""
+    <.seg
+      id={fid(@harness, "effort")}
+      name="agent[h][effort]"
+      value={@h["effort"]}
+      label="Effort"
+      options={@options}
+    />
+    """
+  end
+
+  attr :level, :any, default: nil, doc: "the picked level; nil, \"\" and \"auto\" send none"
+  attr :sent_as, :list, required: true, doc: "the field names the level is sent as"
+  attr :text, :string, required: true, doc: "the line once a level is picked"
+
+  # R28: "Sent as <field>." then the default's line or the picked level's.
+  defp effort_hint(assigns) do
+    assigns =
+      assign(assigns,
+        line:
+          if(assigns.level in [nil, "", "auto"],
+            do: "Sends no level; the provider decides.",
+            else: assigns.text
+          )
+      )
+
+    ~H"""
+    Sent as
+    <code>{hd(@sent_as)}</code><span :for={name <- tl(@sent_as)}> and <code>{name}</code></span>. {@line}
+    """
+  end
+
   attr :message, :string, default: nil
 
   defp field_error(assigns) do
@@ -2507,6 +2740,11 @@ defmodule CymphoWeb.HarnessSetupComponents do
 
   defp stored_timeout(_h, _field), do: nil
 
+  # A named key (agent[h][api_key_secret]) is the only one looked up; Claude
+  # Code otherwise checks none here, since a wrapper brings its own login.
+  defp key_names(_harness, %{"api_key_secret" => name}) when is_binary(name) and name != "",
+    do: [name]
+
   defp key_names("native", h), do: Provider.key_names(h["provider"], h["endpoint"], h["model"])
   defp key_names("codex", _h), do: ["OPENAI_API_KEY", "CODEX_API_KEY"]
 
@@ -2540,14 +2778,29 @@ defmodule CymphoWeb.HarnessSetupComponents do
       "#{plural(p.helpers, "helper")} · #{p.max_steps} steps"
   end
 
-  defp thinking_hint(options, thinking, provider, model) do
-    sub = Enum.find_value(options, "", &(&1.id == thinking && &1.sub))
+  # R28: {what Native sends the level as, the line once a level is picked}.
+  # Anthropic and OpenAI keep the level's own line (and the Off note).
+  defp thinking_hint(level, provider, model) when provider in ["anthropic", "openai"] do
+    sub = Enum.find_value(Options.thinking_options(), "", &(&1.id == level && &1.sub))
+
+    sent_as =
+      if provider == "anthropic",
+        do: ~w(thinking output_config.effort),
+        else: ~w(reasoning.effort)
 
     case Models.off_note(provider, model) do
-      nil -> "#{sub}."
-      note -> "#{sub}. #{note}"
+      nil -> {sent_as, "#{sub}."}
+      note -> {sent_as, "#{sub}. #{note}"}
     end
   end
+
+  defp thinking_hint(_level, "google", _model),
+    do:
+      {["generationConfig.thinkingConfig.thinkingLevel"],
+       "Levels vary by model; Gemini 2.5 models take a budget and reject one."}
+
+  defp thinking_hint(_level, _provider, _model),
+    do: {["reasoning_effort"], "Some services ignore it; one that rejects it fails the run."}
 
   defp notebook_note("company"), do: "One notebook shared by every agent in the company."
   defp notebook_note("off"), do: "No notebook tool and no notes in the prompt."
@@ -2624,7 +2877,7 @@ defmodule CymphoWeb.HarnessSetupComponents do
     h = get_in(draft, ["h", harness]) || %{}
     native = draft["native"] || Options.defaults()
     names = key_names(harness, h)
-    found = Enum.find(names, &(&1 in known_keys(draft, secret_keys)))
+    found = found_key(draft, h, names, secret_keys)
 
     key =
       cond do
@@ -2644,11 +2897,7 @@ defmodule CymphoWeb.HarnessSetupComponents do
             {"Provider", provider_label(h["provider"]), nil},
             h["provider"] == "openai_compatible" && {"Endpoint", host(h["endpoint"]) || "—", nil},
             key,
-            {"Thinking",
-             if(Models.provider_controls_thinking?(h["provider"]),
-               do: "Provider decides",
-               else: native.thinking
-             ), nil},
+            {"Thinking", Options.thinking_label(native.thinking), nil},
             context_item(window, min(native.summarize_at, cap)),
             {"Tools", if(native.tools == [], do: "none", else: Enum.join(native.tools, ", ")),
              nil},
@@ -2656,7 +2905,7 @@ defmodule CymphoWeb.HarnessSetupComponents do
           ]
 
         "claude_code" ->
-          [{"Command", claude_command(h["command"]), nil}]
+          [{"Command", claude_command(h["command"]), nil}, key]
 
         "codex" ->
           [key]

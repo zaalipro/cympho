@@ -14,7 +14,17 @@ defmodule Cympho.Native.Options do
         }
 
   @tools ["files", "commands", "web"]
-  @thinking ["off", "low", "medium", "high"]
+  # "auto" sends no level (Provider default); Off is offered only on Anthropic.
+  @thinking ["auto", "off", "low", "medium", "high"]
+  @thinking_labels %{
+    "auto" => "Provider default",
+    "off" => "Off",
+    "low" => "Low",
+    "medium" => "Medium",
+    "high" => "High"
+  }
+  # No stored window: the page and the run both assume 256k (spec 03 D9).
+  @default_context_window 256_000
   @notebook ["agent", "company", "off"]
   @presets %{
     "recommended" => %{thinking: "medium", summarize_at: 170_000, helpers: 3, max_steps: 200},
@@ -36,7 +46,7 @@ defmodule Cympho.Native.Options do
 
   @messages %{
     preset: "Native option preset must be one of recommended, low_cost, max_quality.",
-    thinking: "Native option thinking must be one of off, low, medium, high.",
+    thinking: "Native option thinking must be one of auto, off, low, medium, high.",
     tools: "Native option tools may contain only files, commands, web.",
     summarize_at:
       "Native option summarize_at must be a multiple of 10000 between 50000 and 1000000.",
@@ -98,6 +108,18 @@ defmodule Cympho.Native.Options do
       %{id: "high", label: "High", sub: "Deep reasoning; slower and costs more"}
     ]
   end
+
+  @doc "The thinking levels the Setup control offers for a provider (R27)."
+  @spec thinking_levels(String.t() | nil) :: [String.t()]
+  def thinking_levels("anthropic"), do: @thinking
+  def thinking_levels(_provider), do: List.delete(@thinking, "off")
+
+  @doc "A thinking level's label: \"auto\" is \"Provider default\"."
+  @spec thinking_label(String.t()) :: String.t()
+  def thinking_label(level), do: Map.get(@thinking_labels, level, to_string(level))
+
+  @spec default_context_window() :: pos_integer()
+  def default_context_window, do: @default_context_window
 
   @spec from_config(map() | nil) :: t()
   def from_config(config) do
@@ -186,7 +208,7 @@ defmodule Cympho.Native.Options do
 
   @spec summarize_max(map()) :: pos_integer()
   def summarize_max(config) do
-    max = min(1_000_000, config["context_window"] || 1_000_000)
+    max = min(1_000_000, config["context_window"] || @default_context_window)
     div(max, 10_000) * 10_000
   end
 
@@ -199,7 +221,7 @@ defmodule Cympho.Native.Options do
 
     [
       {options.thinking != preset.thinking,
-       "Thinking: #{options.thinking} (preset: #{preset.thinking})"},
+       "Thinking: #{thinking_label(options.thinking)} (preset: #{thinking_label(preset.thinking)})"},
       {options.summarize_at != preset.summarize_at,
        "Summarise at: #{options.summarize_at} tokens (preset: #{preset.summarize_at})"},
       {options.helpers != preset.helpers,

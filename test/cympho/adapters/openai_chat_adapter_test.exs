@@ -489,6 +489,50 @@ defmodule Cympho.Adapters.OpenAIChatAdapterTest do
       end
     end
 
+    test "sends reasoning_effort only for low, medium or high" do
+      test_pid = self()
+
+      with_mock Finch,
+        build: fn :post, _url, _headers, body ->
+          send(test_pid, {:chat_payload, Jason.decode!(body)})
+          :request
+        end,
+        stream_while: fn :request, Cympho.Finch, init, fun, _options ->
+          body = Jason.encode!(%{"choices" => [%{"message" => %{"content" => "ok"}}]})
+          {:cont, acc} = fun.({:status, 200}, init)
+          {:cont, acc} = fun.({:data, body}, acc)
+          {:ok, acc}
+        end do
+        for {extra, expected} <- [
+              {%{"reasoning_effort" => "high"}, "high"},
+              {%{}, nil},
+              {%{"reasoning_effort" => "auto"}, nil},
+              {%{"reasoning_effort" => "ultra"}, nil}
+            ] do
+          session_id =
+            OpenAIChatAdapter.run(
+              %{id: "issue-effort", title: "Effort", description: "level"},
+              "agent-1",
+              self(),
+              config:
+                Map.merge(
+                  %{
+                    "endpoint" => "https://example.com/v1",
+                    "api_key" => "test-key",
+                    "timeout" => 10
+                  },
+                  extra
+                )
+            )
+
+          assert_receive {:chat_payload, payload}, 1_000
+          assert payload["reasoning_effort"] == expected
+          assert Map.has_key?(payload, "reasoning_effort") == (expected != nil)
+          assert_receive {:turn_completed, ^session_id, _}, 1_000
+        end
+      end
+    end
+
     test "reports Finch stream transport errors instead of crashing" do
       with_mock Finch,
         build: fn _, _, _, _ -> :request end,

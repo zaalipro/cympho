@@ -158,6 +158,13 @@ defmodule Cympho.Adapters.CodexAdapter do
 
   def prompt_runtime_context(context), do: context
 
+  @efforts ~w(low medium high xhigh max)
+
+  defp effort_args(level) when level in @efforts,
+    do: ["-c", ~s(model_reasoning_effort="#{level}")]
+
+  defp effort_args(_level), do: []
+
   defp run_codex(session_id, issue, prompt, config, opts, recipient_pid) do
     try do
       codex_bin = find_codex_binary()
@@ -184,9 +191,9 @@ defmodule Cympho.Adapters.CodexAdapter do
             provider_args(ProviderProxy.base_url(proxy)) ++
             shell_environment_args(opts, cwd) ++
             permission_args(isolated_issue_workspace?, read_only_work_mode?) ++
+            ["--model", to_string(model)] ++
+            effort_args(config[:reasoning_effort] || config["reasoning_effort"]) ++
             [
-              "--model",
-              to_string(model),
               "--skip-git-repo-check",
               "--color",
               "never",

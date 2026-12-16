@@ -7,7 +7,7 @@ defmodule CymphoWeb.AgentSetupLiveTest do
 
   import Phoenix.LiveViewTest
 
-  alias Cympho.{Agents, Repo, RuntimeProfiles}
+  alias Cympho.{Agents, Repo, RuntimeProfiles, Secrets}
   alias Cympho.Agents.HarnessSetup
   alias Cympho.Native.Options
 
@@ -479,6 +479,35 @@ defmodule CymphoWeb.AgentSetupLiveTest do
       assert html =~ "Codex is set up and ready to run."
     end
 
+    test "the Overview reads the saved agent, not unsaved Setup edits", %{conn: conn} do
+      bin = Path.join(System.tmp_dir!(), "setup-codex-#{System.unique_integer([:positive])}")
+      File.mkdir_p!(bin)
+      File.write!(Path.join(bin, "codex"), "#!/bin/sh\nexit 0\n")
+      File.chmod!(Path.join(bin, "codex"), 0o755)
+      path = System.get_env("PATH")
+      System.put_env("PATH", Enum.join([bin | List.wrap(path)], ":"))
+
+      on_exit(fn ->
+        File.rm_rf(bin)
+        if path, do: System.put_env("PATH", path), else: System.delete_env("PATH")
+      end)
+
+      agent = codex!(%{"model" => "gpt-5.4-mini"}, %{"env" => %{"OPENAI_API_KEY" => "k"}})
+      {:ok, view, _html} = setup_page(conn, agent)
+
+      # Unsaved: Native, whose Anthropic key no secret holds.
+      pick(view, "native")
+      html = render_click(view, "set_tab", %{"tab" => "dashboard"})
+
+      assert html =~ "Codex is set up and ready to run."
+      refute html =~ "Fix in Setup"
+      refute html =~ "ANTHROPIC_API_KEY"
+
+      # The edit is still kept for Setup.
+      d = view |> render_click("set_tab", %{"tab" => "configuration"}) |> doc()
+      assert [_] = Floki.find(d, "#agent-native-context-window")
+    end
+
     test "an Antigravity agent can reach Ready; every readiness link has a target", %{
       conn: conn
     } do
@@ -526,7 +555,7 @@ defmodule CymphoWeb.AgentSetupLiveTest do
 
     test "draft-only Setup events are read events" do
       for event <-
-            ~w(pick_harness toggle_more_harnesses discard_setup kv_add kv_remove tok_add tok_remove reset_native_options) do
+            ~w(pick_harness toggle_more_harnesses discard_setup kv_add kv_remove tok_add tok_remove reset_native_options use_connection) do
         assert CymphoWeb.Live.CompanyRBAC.event_access(event) == :read, event
       end
     end
@@ -577,6 +606,576 @@ defmodule CymphoWeb.AgentSetupLiveTest do
       assert updated.runtime_config["pricing"] == %{"qwen3.6-flash" => other}
       refute Map.has_key?(updated.config, "pricing")
       assert text(doc(html), ".ink .su-ikv") =~ "Unknown"
+    end
+  end
+
+  # ── Spec 03: the API key under the model, Same as, effort ─────────────
+
+  @value "sk-test-round2-VALUE"
+  @value_target ["agent", "new_api_key", "value"]
+  @llm "https://cli.llmotions.com/v1/chat/completions"
+
+  defp put_secret(company, key, value \\ "sk-saved") do
+    {:ok, secret} =
+      Secrets.create_secret(%{company_id: company.id, scope: "company", key: key, value: value})
+
+    secret
+  end
+
+  defp secret_value(company, key) do
+    with {:ok, secret} <- Secrets.get_secret_by_key(company.id, key, scope: "company"),
+         {:ok, value} <- Secrets.get_secret_value(secret.id),
+         do: value
+  end
+
+  # "+ New key", then the key typed into its field (the field is the change target).
+  defp paste_key(view, key_params \\ %{}) do
+    change(view, %{"agent" => %{"h" => %{"api_key_secret" => "+new"}}})
+
+    view
+    |> form(@form, %{"agent" => %{"new_api_key" => Map.put(key_params, "value", @value)}})
+    |> render_change(%{"_target" => @value_target})
+  end
+
+  defp ready_items(d, class), do: text(d, ".ink .su-ready li.#{class}")
+
+  defp same_as(view, title),
+    do: element(view, ~s(button[phx-click="use_connection"][title="#{title}"]))
+
+  describe "API key under the model (spec 03 C)" do
+    test "a pasted key is saved as a company secret named in the config, never shown (R9-R13)",
+         %{conn: conn, current_company: company} do
+      agent = native!()
+      {:ok, view, _html} = setup_page(conn, agent)
+
+      d = view |> paste_key(%{"name" => "round2_key"}) |> doc()
+
+      assert value(d, "#agent-new-api-key-name") == "ROUND2_KEY"
+      assert value(d, "#agent-new-api-key-value") == ""
+      assert text(d, "#agent-model") =~ "ROUND2_KEY · key ready"
+      assert text(d, ".ink .su-diff") =~ "Saves a new company secret ROUND2_KEY."
+      assert ready_items(d, "is-ok") =~ "ROUND2_KEY will be saved with this change."
+      refute render(view) =~ @value
+
+      html = save(view)
+
+      refute html =~ @value
+      refute render(view) =~ @value
+
+      refute inspect(Phoenix.Flash.get(:sys.get_state(view.pid).socket.assigns.flash, :info)) =~
+               @value
+
+      assert secret_value(company, "ROUND2_KEY") == @value
+
+      updated = saved(agent)
+      assert updated.config["api_key_secret"] == "ROUND2_KEY"
+      refute inspect({updated.config, updated.runtime_config}) =~ @value
+      refute inspect(Agents.list_config_revisions(agent.id)) =~ @value
+
+      # Saved: the pending key is gone and the name is an ordinary choice.
+      d = doc(view)
+      assert Floki.find(d, "#agent-new-api-key-value") == []
+      assert text(d, ".ink .su-diff") =~ "Everything is saved."
+    end
+
+    test "a taken name is refused with no secret and no config change (R12)", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "TAKEN_KEY")
+      agent = codex!()
+      {:ok, view, _html} = setup_page(conn, agent)
+
+      d = view |> paste_key(%{"name" => "TAKEN_KEY"}) |> doc()
+      assert text(d, "#agent-model") =~ "TAKEN_KEY already exists. Pick it above"
+      # A name Save refuses is never promised in the ink.
+      refute text(d, ".ink .su-diff") =~ "Saves a new company secret"
+      refute text(d, ".ink .su-ready") =~ "will be saved with this change"
+
+      save(view)
+
+      assert error_flash(view) ==
+               "TAKEN_KEY already exists. Pick it above, or choose another name."
+
+      assert secret_value(company, "TAKEN_KEY") == "sk-saved"
+      assert length(Secrets.list_secrets(company.id)) == 1
+      assert saved(agent).config == agent.config
+
+      # A malformed name is not promised either (the key stays sealed).
+      d =
+        view
+        |> form(@form, %{"agent" => %{"new_api_key" => %{"name" => "9 bad"}}})
+        |> render_change()
+        |> doc()
+
+      assert text(d, "#agent-model") =~ "Use letters, digits and _"
+      refute text(d, ".ink .su-diff") =~ "Saves a new company secret"
+    end
+
+    test "+ New key without a key typed is refused, nothing written (R12)", %{
+      conn: conn,
+      current_company: company
+    } do
+      agent = codex!()
+      {:ok, view, _html} = setup_page(conn, agent)
+
+      change(view, %{"agent" => %{"h" => %{"api_key_secret" => "+new"}}})
+      save(view)
+
+      assert error_flash(view) == "Paste the key, or pick a saved one."
+      # R12: under the field as well as in the flash.
+      assert text(doc(view), "#agent-model") =~ "Paste the key, or pick a saved one."
+      assert Secrets.list_secrets(company.id) == []
+      assert saved(agent).config == agent.config
+    end
+
+    @tag membership_role: "member"
+    test "a member without a board seat cannot save a key (R11)", %{
+      conn: conn,
+      current_company: company
+    } do
+      agent = codex!()
+      {:ok, view, _html} = setup_page(conn, agent)
+
+      paste_key(view)
+      save(view)
+
+      assert error_flash(view) == "Your company role does not allow that action."
+      assert Secrets.list_secrets(company.id) == []
+      assert saved(agent).config == agent.config
+    end
+
+    test "a taken name leaves its saved chip pickable; picking it or Discard closes the fields",
+         %{conn: conn, current_company: company} do
+      put_secret(company, "TEAM_API_KEY")
+      agent = codex!(%{"model" => "gpt-5.4-mini", "api_key_secret" => "TEAM_API_KEY"})
+      {:ok, view, _html} = setup_page(conn, agent)
+      checked = ~s(input[name="agent[h][api_key_secret]"][checked])
+      discard = ~s(.ink button.pd[phx-click="discard_setup"])
+
+      type_taken_name = fn ->
+        change(view, %{"agent" => %{"h" => %{"api_key_secret" => "+new"}}})
+
+        view
+        |> form(@form, %{"agent" => %{"new_api_key" => %{"name" => "team_api_key"}}})
+        |> render_change(%{"_target" => ["agent", "new_api_key", "name"]})
+        |> doc()
+      end
+
+      d = type_taken_name.()
+      assert text(d, "#agent-model") =~ "TEAM_API_KEY already exists. Pick it above"
+      assert Floki.attribute(d, checked, "value") == ["+new"]
+      assert [_] = Floki.find(d, ~s(input[name="agent[h][api_key_secret]"][value="TEAM_API_KEY"]))
+      refute text(d, "#agent-model") =~ "(new)"
+      refute text(d, "#agent-model") =~ "Saved to Settings"
+      # Nothing else changed, yet Discard is there to drop the new key.
+      assert [_] = Floki.find(d, discard)
+      assert Floki.find(d, discard <> "[disabled]") == []
+      assert Floki.attribute(d, "#agent-leave-guard", "data-dirty") == ["true"]
+      # The change row starts from the saved key and says Save refuses the new one.
+      assert text(d, ".ink .su-diff li s") == "TEAM_API_KEY"
+      assert text(d, ".ink .su-diff li b") == "new key TEAM_API_KEY (fix the name or key)"
+      # Readiness matches the field: the existing secret does not make it ready.
+      assert ready_items(d, "is-warn") =~ "TEAM_API_KEY already exists. Pick it above"
+      refute ready_items(d, "is-ok") =~ "TEAM_API_KEY in Secrets"
+
+      d =
+        view
+        |> form(@form, %{"agent" => %{"h" => %{"api_key_secret" => "TEAM_API_KEY"}}})
+        |> render_change(%{"_target" => ["agent", "h", "api_key_secret"]})
+        |> doc()
+
+      assert Floki.find(d, "#agent-new-api-key-name") == []
+      assert Floki.attribute(d, checked, "value") == ["TEAM_API_KEY"]
+      assert [_] = Floki.find(d, discard <> "[disabled]")
+      assert ready_items(d, "is-ok") =~ "TEAM_API_KEY in Secrets"
+
+      type_taken_name.()
+      d = view |> element(discard) |> render_click() |> doc()
+
+      assert Floki.find(d, "#agent-new-api-key-name") == []
+      assert Floki.attribute(d, checked, "value") == ["TEAM_API_KEY"]
+      assert Floki.attribute(d, "#agent-leave-guard", "data-dirty") == ["false"]
+      assert ready_items(d, "is-ok") =~ "TEAM_API_KEY in Secrets"
+      assert Secrets.list_secrets(company.id) |> length() == 1
+
+      # A different taken name still reads as a refused new key, not a switch.
+      put_secret(company, "OTHER")
+      change(view, %{"agent" => %{"h" => %{"api_key_secret" => "+new"}}})
+
+      d =
+        view
+        |> form(@form, %{"agent" => %{"new_api_key" => %{"name" => "OTHER"}}})
+        |> render_change(%{"_target" => ["agent", "new_api_key", "name"]})
+        |> doc()
+
+      assert text(d, ".ink .su-diff li s") == "TEAM_API_KEY"
+      assert text(d, ".ink .su-diff li b") == "new key OTHER (fix the name or key)"
+    end
+
+    test "a new key under the saved, missing name is an unsaved change", %{conn: conn} do
+      agent = codex!(%{"model" => "gpt-5.4-mini", "api_key_secret" => "TEAM_API_KEY"})
+      {:ok, view, _html} = setup_page(conn, agent)
+
+      d = view |> paste_key(%{"name" => "TEAM_API_KEY"}) |> doc()
+
+      assert Floki.attribute(d, "#agent-leave-guard", "data-dirty") == ["true"]
+      refute text(d, ".ink .su-diff") =~ "Everything is saved."
+      assert text(d, ".ink .su-diff") =~ "Saves a new company secret TEAM_API_KEY."
+    end
+
+    test "Native judges a named key as its run does: a company secret with a value", %{
+      conn: conn,
+      current_company: company
+    } do
+      {:ok, _} =
+        Secrets.create_secret(%{
+          company_id: company.id,
+          scope: "instance",
+          key: "TEAM_API_KEY",
+          value: "sk-instance"
+        })
+
+      agent = native!(%{"api_key_secret" => "TEAM_API_KEY"})
+
+      overview_terms =
+        &(&1 |> Floki.find(".gl-sec dl.kv dt") |> Enum.map(fn dt -> Floki.text(dt) end))
+
+      {:ok, view, _html} = live(conn, "/agents/#{agent.id}")
+      refute "Key" in overview_terms.(doc(view))
+
+      d = view |> render_click("set_tab", %{"tab" => "configuration"}) |> doc()
+      assert text(d, ".ink .su-ikv") =~ "TEAM_API_KEY missing"
+      assert text(d, "#agent-env-vars .su-kc") =~ "not in Secrets"
+
+      # A company secret with a value is found.
+      put_secret(company, "CO_API_KEY")
+      other = native!(%{"api_key_secret" => "CO_API_KEY"})
+      {:ok, view, _html} = live(conn, "/agents/#{other.id}")
+      assert "Key" in overview_terms.(doc(view))
+
+      d = view |> render_click("set_tab", %{"tab" => "configuration"}) |> doc()
+      refute text(d, ".ink .su-ikv") =~ "missing"
+    end
+
+    test "a pending key survives a tab switch, and Save still creates it (R18)", %{
+      conn: conn,
+      current_company: company
+    } do
+      agent = codex!()
+      {:ok, view, _html} = setup_page(conn, agent)
+      paste_key(view)
+
+      render_click(view, "set_tab", %{"tab" => "instructions"})
+      d = view |> render_click("set_tab", %{"tab" => "configuration"}) |> doc()
+
+      assert text(d, "#agent-model") =~ "OPENAI_API_KEY · key ready"
+
+      assert Floki.attribute(d, "#agent-new-api-key-value", "placeholder") == [
+               "Key ready (hidden)"
+             ]
+
+      save(view)
+
+      assert secret_value(company, "OPENAI_API_KEY") == @value
+      assert saved(agent).config["api_key_secret"] == "OPENAI_API_KEY"
+    end
+
+    test "a harness switch drops a pending key; the same harness keeps it (R17)", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = setup_page(conn, codex!())
+      paste_key(view)
+
+      assert view |> pick("codex") |> doc() |> text("#agent-model") =~ "key ready"
+
+      pick(view, "native")
+      d = view |> pick("codex") |> doc()
+
+      assert Floki.find(d, "#agent-new-api-key-value") == []
+      refute text(d, "#agent-model") =~ "key ready"
+
+      # The dropped key's name, which no secret holds, is not left picked.
+      assert Floki.attribute(d, ~s(input[name="agent[h][api_key_secret]"][checked]), "value") ==
+               [""]
+
+      refute text(d, ".ink .su-diff") =~ "API key"
+    end
+
+    test "a picked saved name is stored; Default removes it (R8)", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "LLMOTIONS_API_KEY")
+      agent = codex!()
+      {:ok, view, _html} = setup_page(conn, agent)
+
+      d =
+        change(view, %{"agent" => %{"h" => %{"api_key_secret" => "LLMOTIONS_API_KEY"}}}) |> doc()
+
+      assert text(d, ".ink .su-diff") =~ ~r/API key\s*—\s*→\s*LLMOTIONS_API_KEY/
+
+      save(view)
+      assert saved(agent).config["api_key_secret"] == "LLMOTIONS_API_KEY"
+
+      # The Overview names the key the run sends.
+      {:ok, _overview, html} = live(conn, "/agents/#{agent.id}")
+      assert text(doc(html), ".kv") =~ "LLMOTIONS_API_KEY"
+
+      save(view, %{"agent" => %{"h" => %{"api_key_secret" => ""}}})
+      refute Map.has_key?(saved(agent).config, "api_key_secret")
+    end
+
+    test "the Overview names a named key only when Secrets hold it, never an env row (R14)", %{
+      conn: conn
+    } do
+      agent =
+        codex!(%{"model" => "gpt-5.4-mini", "api_key_secret" => "ENV_ONLY_KEY"}, %{
+          "env" => %{"ENV_ONLY_KEY" => "sk-env"}
+        })
+
+      {:ok, _overview, html} = live(conn, "/agents/#{agent.id}")
+      refute text(doc(html), ".kv") =~ "ENV_ONLY_KEY"
+    end
+
+    test "a pending key on Codex reads ok in readiness (A5)", %{conn: conn} do
+      {:ok, view, _html} = setup_page(conn, codex!())
+
+      d = view |> paste_key() |> doc()
+
+      assert ready_items(d, "is-ok") =~ "OPENAI_API_KEY will be saved with this change."
+      refute ready_items(d, "is-warn") =~ "OpenAI/Codex key"
+    end
+
+    test "a Claude Code wrapper with a missing named key needs attention (A5)", %{conn: conn} do
+      agent =
+        agent!(%{
+          adapter: :claude_code,
+          config: %{"command" => "cz", "api_key_secret" => "MISSING_KEY"},
+          runtime_config: %{}
+        })
+
+      {:ok, view, _html} = setup_page(conn, agent)
+      d = doc(view)
+
+      assert ready_items(d, "is-warn") =~ "Add MISSING_KEY in Settings > Secrets."
+      refute text(d, ".ink .su-ready") =~ "can source provider credentials from a wrapper"
+    end
+  end
+
+  describe "the agent page keeps its edits (spec 03 A6)" do
+    test "only this agent's deletion leaves the page", %{conn: conn} do
+      agent = codex!()
+      other = codex!()
+      {:ok, view, _html} = setup_page(conn, agent)
+      change(view, %{"agent" => %{"name" => "Kept name"}})
+
+      send(view.pid, {:agent_deleted, other.id})
+      assert value(doc(view), "#agent-name") == "Kept name"
+
+      ref = Process.monitor(view.pid)
+      send(view.pid, {:agent_deleted, agent.id})
+
+      assert_receive {:DOWN, ^ref, :process, _pid,
+                      {:shutdown, {:live_redirect, %{to: "/agents"}}}}
+    end
+  end
+
+  describe "Same as (spec 03 E)" do
+    setup %{current_company: company} do
+      # Two agents on one connection, so it is the first (most agents).
+      a1 =
+        native!(%{
+          "provider" => "openai_compatible",
+          "endpoint" => @llm,
+          "model" => "muse-ember-1.1",
+          "api_key_secret" => "LLMOTIONS_API_KEY",
+          "context_window" => 128_000
+        })
+
+      a2 =
+        native!(%{
+          "provider" => "openai_compatible",
+          "endpoint" => @llm,
+          "model" => "muse-ember-1.1",
+          "api_key_secret" => "LLMOTIONS_API_KEY",
+          "context_window" => 128_000
+        })
+
+      other =
+        native!(%{
+          "provider" => "openai_compatible",
+          "endpoint" => "https://api.example.com/v1/chat/completions",
+          "model" => "other-model"
+        })
+
+      {:ok, company_b} =
+        Cympho.Companies.create_company(%{
+          name: "Company B #{System.unique_integer([:positive])}",
+          slug: "company-b-#{System.unique_integer([:positive])}"
+        })
+
+      {:ok, _foreign} =
+        Agents.create_agent(%{
+          company_id: company_b.id,
+          name: "Foreign",
+          role: :engineer,
+          status: :idle,
+          adapter: :native,
+          config: %{
+            "provider" => "openai_compatible",
+            "endpoint" => "https://company-b.example/v1/chat/completions",
+            "model" => "foreign-model"
+          }
+        })
+
+      put_secret(company, "LLMOTIONS_API_KEY")
+      %{a1: a1, a2: a2, other: other}
+    end
+
+    test "switching to Native fills from the first connection; Save keeps the level (R25, A7)",
+         %{conn: conn, a1: a1, a2: a2} do
+      agent = codex!()
+      {:ok, view, html} = setup_page(conn, agent)
+      refute html =~ "company-b.example"
+
+      d = view |> pick("native") |> doc()
+
+      assert value(d, "#agent-native-endpoint") == @llm
+      assert value(d, "#agent-native-model") == "muse-ember-1.1"
+      assert value(d, "#agent-native-context-window") == "128000"
+
+      assert [pressed] =
+               Floki.find(d, ~s(button[phx-click="use_connection"][aria-pressed="true"]))
+
+      assert Floki.attribute(pressed, "title") == [Enum.join([a2.name, a1.name], ", ")] or
+               Floki.attribute(pressed, "title") == [Enum.join([a1.name, a2.name], ", ")]
+
+      diff = text(d, ".ink .su-diff")
+      assert diff =~ "cli.llmotions.com"
+      assert diff =~ "muse-ember-1.1"
+      assert diff =~ "LLMOTIONS_API_KEY"
+      refute render(view) =~ "company-b.example"
+
+      save(view)
+
+      updated = saved(agent)
+      assert updated.adapter == :native
+      assert updated.config["provider"] == "openai_compatible"
+      assert updated.config["endpoint"] == @llm
+      assert updated.config["model"] == "muse-ember-1.1"
+      assert updated.config["api_key_secret"] == "LLMOTIONS_API_KEY"
+      assert updated.config["context_window"] == 128_000
+      assert updated.config["native"]["thinking"] == "medium"
+    end
+
+    test "another button replaces the fields and drops a pending key (R24, R26)", %{
+      conn: conn,
+      other: other
+    } do
+      agent = codex!()
+      {:ok, view, _html} = setup_page(conn, agent)
+      pick(view, "native")
+
+      d = view |> paste_key() |> doc()
+      assert text(d, "#agent-model") =~ "key ready"
+
+      d = view |> same_as(other.name) |> render_click() |> doc()
+
+      assert value(d, "#agent-native-endpoint") == "https://api.example.com/v1/chat/completions"
+      assert value(d, "#agent-native-model") == "other-model"
+      assert Floki.find(d, "#agent-new-api-key-value") == []
+      refute text(d, "#agent-model") =~ "key ready"
+
+      assert Floki.attribute(d, ~s(input[name="agent[h][api_key_secret]"][checked]), "value") ==
+               [""]
+
+      # An unknown id is ignored.
+      render_click(view, "use_connection", %{"id" => "c-unknown"})
+      assert value(doc(view), "#agent-native-model") == "other-model"
+    end
+
+    test "another agent's own secret name is never copied", %{
+      conn: conn,
+      current_company: company,
+      other: other
+    } do
+      {:ok, _} =
+        Secrets.create_secret(%{
+          company_id: company.id,
+          scope: "agent",
+          scope_id: other.id,
+          key: "OTHER_OWN_KEY",
+          value: "sk-other"
+        })
+
+      {:ok, other} =
+        Agents.update_agent(other, %{
+          config: Map.put(other.config, "api_key_secret", "OTHER_OWN_KEY")
+        })
+
+      {:ok, view, _html} = setup_page(conn, codex!())
+      pick(view, "native")
+
+      d = view |> same_as(other.name) |> render_click() |> doc()
+
+      assert value(d, "#agent-native-model") == "other-model"
+      refute render(view) =~ "OTHER_OWN_KEY"
+
+      assert Floki.attribute(d, ~s(input[name="agent[h][api_key_secret]"][checked]), "value") ==
+               [""]
+    end
+
+    test "a saved agent opened in Setup is never filled (R25)", %{conn: conn} do
+      # Blank connection fields, which a first visit would fill.
+      agent = native!(%{"provider" => "openai_compatible", "model" => nil})
+      {:ok, view, _html} = setup_page(conn, agent)
+      d = doc(view)
+
+      assert value(d, "#agent-native-model") == ""
+      assert value(d, "#agent-native-endpoint") == ""
+      assert Floki.find(d, ~s(button[phx-click="use_connection"][aria-pressed="true"])) == []
+      assert text(d, ".ink .su-diff") =~ "Everything is saved."
+    end
+
+    @tag membership_role: "viewer"
+    test "a viewer may use a connection (form only)", %{conn: conn, other: other} do
+      agent = native!()
+      {:ok, view, _html} = setup_page(conn, agent)
+
+      d = view |> same_as(other.name) |> render_click() |> doc()
+
+      assert error_flash(view) == nil
+      assert value(d, "#agent-native-model") == "other-model"
+    end
+  end
+
+  describe "effort (spec 03 F)" do
+    test "Codex High saves reasoning_effort (R27, R30)", %{conn: conn} do
+      agent = codex!()
+      {:ok, view, _html} = setup_page(conn, agent)
+
+      d = change(view, %{"agent" => %{"h" => %{"effort" => "high"}}}) |> doc()
+      assert text(d, ".ink .su-diff") =~ ~r/Effort\s*—\s*→\s*high/
+
+      save(view)
+      assert saved(agent).config["reasoning_effort"] == "high"
+    end
+
+    test "Claude Code Max saves the env var, which the env card does not list (R27)", %{
+      conn: conn
+    } do
+      agent = agent!(%{adapter: :claude_code, config: %{}, runtime_config: %{}})
+      {:ok, view, _html} = setup_page(conn, agent)
+
+      save(view, %{"agent" => %{"h" => %{"effort" => "max"}}})
+
+      assert saved(agent).runtime_config["env"]["CLAUDE_CODE_EFFORT_LEVEL"] == "max"
+
+      d = doc(view)
+      refute text(d, "#agent-env-vars") =~ "CLAUDE_CODE_EFFORT_LEVEL"
+
+      assert Floki.attribute(d, ~s(input[name="agent[h][effort]"][checked]), "value") == ["max"]
     end
   end
 end

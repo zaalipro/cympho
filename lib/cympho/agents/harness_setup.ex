@@ -24,18 +24,26 @@ defmodule Cympho.Agents.HarnessSetup do
   typed; timeouts are whole seconds as strings (Agrenting's poll interval may
   be "2.5"):
 
-    * native: provider, endpoint, model, context_window
-    * claude_code: command, model, base_url, resume, stall_sec, max_run_sec
-    * codex: model, base_url, timeout_sec
+    * native: provider, endpoint, model, api_key_secret, context_window
+    * claude_code: command, model, api_key_secret, effort, base_url, resume, stall_sec,
+      max_run_sec
+    * codex: model, api_key_secret, effort, base_url, timeout_sec
     * antigravity: command, args, cwd, timeout_sec
     * cursor: model, command, mode, force, headless, timeout_sec
-    * openai_chat: endpoint, model, temperature, max_tokens, system_prompt, timeout_sec
+    * openai_chat: endpoint, model, api_key_secret, effort, temperature, max_tokens,
+      system_prompt, timeout_sec
     * openclaw: provider, model, endpoint, agent_runtime, harness_id, context, timeout_sec
     * process: template, command, model, args, model_arg_template, prompt_arg_template,
       prompt_stdin, model_env_key, cwd, timeout_sec
     * http: url, method, headers, auth_token, payload_template, health_endpoint,
       health_timeout_sec, timeout_sec
     * agrenting: delivery_mode, base_url, timeout_sec, poll_sec
+
+  `api_key_secret` names the company secret that holds the key (blank = the
+  automatic lookup, `default_key_names/2`); never a key value. `effort` is
+  blank (CLI or provider default) or one of `effort_levels/1`: Claude Code
+  stores it as env `CLAUDE_CODE_EFFORT_LEVEL`, Codex and OpenAI Chat as
+  `config["reasoning_effort"]`. Native keeps its level in `native.thinking`.
 
   `args` and the two templates are lists of strings; `headers` and `context`
   are lists of `[name, value]` rows. Read-only extras that `put_params/2`
@@ -98,6 +106,13 @@ defmodule Cympho.Agents.HarnessSetup do
   alias Cympho.RuntimeProfiles
 
   @type draft :: %{optional(String.t()) => term()}
+  @type connection :: %{
+          id: String.t(),
+          harness: String.t(),
+          fields: %{String.t() => String.t()},
+          agents: [String.t()],
+          label: String.t()
+        }
 
   @bench "Cympho bench, 2026-12-13"
   @measured "per running agent (measured)"
@@ -242,6 +257,7 @@ defmodule Cympho.Agents.HarnessSetup do
     process_preset args cwd model_arg_template prompt_arg_template prompt_stdin model_env_key
     mode force headless
     temperature max_tokens system_prompt
+    api_key_secret reasoning_effort
     agent_runtime harness_id context
     url method headers auth_token payload_template health_endpoint health_timeout
     delivery_mode poll_interval_ms agrenting_url
@@ -253,11 +269,14 @@ defmodule Cympho.Agents.HarnessSetup do
       {"provider", "Provider", :text},
       {"endpoint", "Endpoint", :text},
       {"model", "Model", :text},
+      {"api_key_secret", "API key", :text},
       {"context_window", "Context window", :text}
     ],
     "claude_code" => [
       {"command", "Command", :text},
       {"model", "Model", :text},
+      {"api_key_secret", "API key", :text},
+      {"effort", "Effort", :text},
       {"base_url", "Base URL", :text},
       {"resume", "Resume session", :bool},
       {"stall_sec", "Stall timeout", :secs},
@@ -265,6 +284,8 @@ defmodule Cympho.Agents.HarnessSetup do
     ],
     "codex" => [
       {"model", "Model", :text},
+      {"api_key_secret", "API key", :text},
+      {"effort", "Effort", :text},
       {"base_url", "Base URL", :text},
       {"timeout_sec", "Stall timeout", :secs}
     ],
@@ -285,6 +306,8 @@ defmodule Cympho.Agents.HarnessSetup do
     "openai_chat" => [
       {"endpoint", "Endpoint", :text},
       {"model", "Model", :text},
+      {"api_key_secret", "API key", :text},
+      {"effort", "Effort", :text},
       {"temperature", "Temperature", :text},
       {"max_tokens", "Max tokens", :text},
       {"system_prompt", "System prompt", :long},
@@ -333,7 +356,23 @@ defmodule Cympho.Agents.HarnessSetup do
   @backup_adapters ~w(claude_code codex native openai_chat)
   @rate_keys ~w(input_usd_per_mtok output_usd_per_mtok cached_input_usd_per_mtok)
   @fallback_keys ~w(fallback_profile_ids fallback_profiles fallback_runtime_profile_ids)
-  @claude_env ~w(ANTHROPIC_MODEL ANTHROPIC_BASE_URL)
+  @claude_env ~w(ANTHROPIC_MODEL ANTHROPIC_BASE_URL CLAUDE_CODE_EFFORT_LEVEL)
+  # The harnesses that pair a model with a provider key Cympho supplies (spec 03 D6).
+  @named_key_harnesses ~w(native claude_code codex openai_chat)
+  # Levels each CLI or API documents (spec 03 R27); blank sends none.
+  @effort_levels %{
+    "claude_code" => ~w(low medium high xhigh max),
+    "codex" => ~w(low medium high xhigh max),
+    "openai_chat" => ~w(low medium high)
+  }
+  # What a "Same as" connection copies (spec 03 D17): names only, never values.
+  @connection_fields %{
+    "native" => ~w(provider endpoint model context_window api_key_secret),
+    "claude_code" => ~w(command model base_url api_key_secret),
+    "codex" => ~w(model base_url api_key_secret),
+    "openai_chat" => ~w(endpoint model api_key_secret)
+  }
+  @connection_cap 6
   @env_name ~r/^[A-Za-z_][A-Za-z0-9_]*$/
   # Same rule as ClaudeCodeAdapter.validate_command/1.
   @shell_chars ~r/[\s;|&$`<>(){}\n]/
@@ -491,6 +530,8 @@ defmodule Cympho.Agents.HarnessSetup do
         "env" => if(harness == "claude_code", do: Map.drop(env, @claude_env), else: env),
         "backup" => saved_backup(rc["backup"], pricing)
     }
+    |> clamp_draft()
+    |> fit_thinking()
   end
 
   @doc """
@@ -540,6 +581,7 @@ defmodule Cympho.Agents.HarnessSetup do
     |> put_harness_fields(harness, params["h"])
     |> put_harness(harness)
     |> put_native_params(params["native"])
+    |> fit_thinking()
     |> put_jobs(params["max_concurrent_jobs"])
     |> put_billing(params["billing_mode"])
     |> put_rates(params["pricing"], model)
@@ -630,6 +672,18 @@ defmodule Cympho.Agents.HarnessSetup do
   end
 
   defp put_native_params(draft, _params), do: draft
+
+  # Spec 03 R29: a level the Native provider does not offer (Off away from
+  # Anthropic) reads as Provider default; any other level is kept (D20).
+  defp fit_thinking(
+         %{"h" => %{"native" => %{} = h}, "native" => %{thinking: level} = native} = draft
+       ) do
+    if level in Options.thinking_levels(h["provider"]),
+      do: draft,
+      else: Map.put(draft, "native", %{native | thinking: "auto"})
+  end
+
+  defp fit_thinking(draft), do: draft
 
   # Summarise at never exceeds the typed context window (R9).
   defp clamp_summarize(native, draft) do
@@ -756,7 +810,8 @@ defmodule Cympho.Agents.HarnessSetup do
       "provider" => str(c["provider"]),
       "endpoint" => str(c["endpoint"]),
       "model" => str(c["model"]),
-      "context_window" => str(c["context_window"])
+      "api_key_secret" => str(c["api_key_secret"]),
+      "context_window" => str(c["context_window"] || Options.default_context_window())
     }
   end
 
@@ -764,6 +819,8 @@ defmodule Cympho.Agents.HarnessSetup do
     %{
       "command" => str(c["command"]),
       "model" => str(env["ANTHROPIC_MODEL"]),
+      "api_key_secret" => str(c["api_key_secret"]),
+      "effort" => str(env["CLAUDE_CODE_EFFORT_LEVEL"]),
       "base_url" => str(env["ANTHROPIC_BASE_URL"]),
       "resume" => c["resume"] in [true, "true"],
       "stall_sec" => ms_to_secs(c["stall_timeout"], @claude_stall_sec),
@@ -772,7 +829,12 @@ defmodule Cympho.Agents.HarnessSetup do
   end
 
   defp read("codex", c, _env) do
-    %{"model" => str(c["model"]), "base_url" => first(c, ["base_url", "endpoint"])}
+    %{
+      "model" => str(c["model"]),
+      "api_key_secret" => str(c["api_key_secret"]),
+      "effort" => str(c["reasoning_effort"]),
+      "base_url" => first(c, ["base_url", "endpoint"])
+    }
     |> read_timeout(c, timeout_default("codex", c))
   end
 
@@ -796,6 +858,8 @@ defmodule Cympho.Agents.HarnessSetup do
     %{
       "endpoint" => first(c, ["endpoint", "base_url"]),
       "model" => str(c["model"]),
+      "api_key_secret" => str(c["api_key_secret"]),
+      "effort" => str(c["reasoning_effort"]),
       "temperature" => str(c["temperature"] || schema_default("openai_chat", :temperature)),
       "max_tokens" => str(c["max_tokens"]),
       "system_prompt" => str(c["system_prompt"])
@@ -990,7 +1054,8 @@ defmodule Cympho.Agents.HarnessSetup do
   @doc """
   The keys `adapter_readiness/2` (Overview, Hire gate) reads, from the draft:
   `adapter command model provider endpoint process_preset native_profile
-  native_options`. Blank values are nil.
+  native_options api_key_secret`. Blank values are nil; `api_key_secret` is
+  set only for the four named-key harnesses (spec 03 D6).
   """
   @spec readiness_input(draft()) :: map()
   def readiness_input(%{"harness" => harness} = draft) do
@@ -1004,7 +1069,8 @@ defmodule Cympho.Agents.HarnessSetup do
       endpoint: nil,
       process_preset: nil,
       native_profile: nil,
-      native_options: draft["native"]
+      native_options: draft["native"],
+      api_key_secret: if(harness in @named_key_harnesses, do: present(h["api_key_secret"]))
     }
 
     case harness do
@@ -1053,7 +1119,8 @@ defmodule Cympho.Agents.HarnessSetup do
       "provider" => present(h["provider"]),
       "endpoint" => native_endpoint(h),
       "model" => present(h["model"]),
-      "context_window" => window_int(h["context_window"])
+      "context_window" => window_int(h["context_window"]),
+      "api_key_secret" => present(h["api_key_secret"])
     }
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new()
@@ -1061,6 +1128,196 @@ defmodule Cympho.Agents.HarnessSetup do
 
   defp native_endpoint(h),
     do: if(h["provider"] == "openai_compatible", do: present(h["endpoint"]))
+
+  # ── Keys, effort and connections (spec 03 C, E, F) ────────────────────
+
+  @doc "True for a name the API key row offers (spec 03 D8): secret-like or ending in `_KEY`."
+  @spec key_choice?(term()) :: boolean()
+  def key_choice?(name) when is_binary(name),
+    do: secret_name?(name) or String.ends_with?(String.upcase(name), "_KEY")
+
+  def key_choice?(_name), do: false
+
+  @doc """
+  The names the automatic key lookup tries, in order (the API key row's
+  Default, spec 03 R7): Native per provider and endpoint, Claude Code
+  `ANTHROPIC_API_KEY`, Codex `OPENAI_API_KEY` then `CODEX_API_KEY`, OpenAI
+  Chat per endpoint. `[]` for the other harnesses.
+  """
+  @spec default_key_names(String.t() | nil, map() | nil) :: [String.t()]
+  def default_key_names("native", h),
+    do: Provider.key_names(h["provider"], h["endpoint"], h["model"])
+
+  def default_key_names("claude_code", _h), do: ["ANTHROPIC_API_KEY"]
+  def default_key_names("codex", _h), do: ["OPENAI_API_KEY", "CODEX_API_KEY"]
+
+  def default_key_names("openai_chat", h),
+    do: Provider.key_names("openai_compatible", h["endpoint"], h["model"])
+
+  def default_key_names(_harness, _h), do: []
+
+  @doc "The levels a harness's Effort control offers after its default (spec 03 R27)."
+  @spec effort_levels(String.t() | nil) :: [String.t()]
+  def effort_levels(harness), do: Map.get(@effort_levels, harness, [])
+
+  @doc """
+  The "Same as" connections (spec 03 R22, R23): one per distinct setup that
+  other agents run on the four named-key harnesses, holding only
+  `@connection_fields` (every key present, "" when blank; key names, never
+  values). Left out: `exclude_id`, terminated agents, setups naming nothing,
+  and URLs with userinfo, a query or no host. Agents equal but for the
+  window are one connection with the latest-updated agent's window. Most
+  agents first, then the latest `updated_at`; at most 6 per harness.
+  `agents` are names, most recent first; `label` is the button text after
+  the names. An `api_key_secret` not in `shared_keys` (the company and
+  instance secret names; another agent's own secret is not readable) is
+  copied as "".
+  """
+  @spec connections([map()], String.t() | nil, [String.t()]) :: [connection()]
+  def connections(agents, exclude_id, shared_keys) do
+    agents
+    |> Enum.reject(fn agent ->
+      (exclude_id != nil and Map.get(agent, :id) == exclude_id) or
+        Map.get(agent, :governance_status) == "terminated"
+    end)
+    |> Enum.flat_map(&connection_entry(&1, shared_keys))
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Enum.map(&connection/1)
+    |> Enum.group_by(& &1.harness)
+    |> Enum.flat_map(fn {_harness, cs} ->
+      cs |> Enum.sort_by(&{length(&1.agents), &1.at}, :desc) |> Enum.take(@connection_cap)
+    end)
+    |> Enum.map(&Map.delete(&1, :at))
+  end
+
+  @doc """
+  Copies a connection into the draft (spec 03 R24): its fields replace the
+  draft's, blank ones too; the empty `native` re-clamps Summarise at.
+  """
+  @spec put_connection(draft(), connection()) :: draft()
+  def put_connection(draft, %{harness: harness, fields: fields}),
+    do: put_params(draft, %{"harness" => harness, "h" => fields, "native" => %{}})
+
+  @doc """
+  Spec 03 R25: fills the draft from its harness's first connection when
+  model, endpoint, base URL and command are all blank. The caller decides
+  that this is the harness's first visit.
+  """
+  @spec prefill_connection(draft(), [connection()]) :: draft()
+  def prefill_connection(draft, connections) do
+    h = current_h(draft)
+    blank? = Enum.all?(~w(model endpoint base_url command), &is_nil(present(h[&1])))
+
+    case blank? && Enum.find(connections, &(&1.harness == draft["harness"])) do
+      %{} = connection -> put_connection(draft, connection)
+      _ -> draft
+    end
+  end
+
+  defp connection_entry(agent, shared_keys) do
+    draft = from_agent(agent)
+    harness = draft["harness"]
+
+    if Map.has_key?(@connection_fields, harness) do
+      fields = harness |> connection_fields(current_h(draft)) |> shared_key(shared_keys)
+
+      if named?(harness, fields) and safe_urls?(fields) do
+        entry = %{
+          fields: fields,
+          name: str(Map.get(agent, :name)),
+          at: stamp(Map.get(agent, :updated_at))
+        }
+
+        [{{harness, Map.delete(fields, "context_window")}, entry}]
+      else
+        []
+      end
+    else
+      []
+    end
+  end
+
+  # A Native endpoint runs only on openai_compatible (harness_config/4).
+  defp connection_fields("native", h) do
+    fields = Map.new(@connection_fields["native"], &{&1, str(h[&1])})
+    if h["provider"] == "openai_compatible", do: fields, else: %{fields | "endpoint" => ""}
+  end
+
+  defp connection_fields(harness, h), do: Map.new(@connection_fields[harness], &{&1, str(h[&1])})
+
+  defp shared_key(%{"api_key_secret" => name} = fields, shared_keys),
+    do: if(name in shared_keys, do: fields, else: %{fields | "api_key_secret" => ""})
+
+  defp named?(harness, fields) do
+    Enum.any?(~w(model endpoint base_url), &present(fields[&1])) or
+      (harness == "claude_code" and present(fields["command"]) not in [nil, "claude"])
+  end
+
+  defp safe_urls?(fields) do
+    Enum.all?(~w(endpoint base_url), fn key ->
+      case present(fields[key]) do
+        nil ->
+          true
+
+        url ->
+          match?(
+            %URI{userinfo: nil, query: nil, host: host} when is_binary(host) and host != "",
+            URI.parse(url)
+          )
+      end
+    end)
+  end
+
+  defp stamp(%DateTime{} = at), do: DateTime.to_unix(at, :microsecond)
+  defp stamp(_at), do: 0
+
+  defp connection({{harness, _identity} = key, entries}) do
+    [latest | _] = entries = Enum.sort_by(entries, & &1.at, :desc)
+
+    %{
+      id: "c" <> to_string(:erlang.phash2(key)),
+      harness: harness,
+      fields: latest.fields,
+      agents: Enum.map(entries, & &1.name),
+      label: connection_label(harness, latest.fields),
+      at: latest.at
+    }
+  end
+
+  # "cli.llmotions.com · muse-ember-1.1 · LLMOTIONS_API_KEY": a wrapper command
+  # (Claude Code), the host (Native's provider label off openai_compatible),
+  # the model and the key name.
+  defp connection_label(harness, f) do
+    place =
+      cond do
+        harness == "native" and f["provider"] != "openai_compatible" ->
+          provider_label(f["provider"])
+
+        harness in ["native", "openai_chat"] ->
+          url_host(f["endpoint"])
+
+        true ->
+          url_host(f["base_url"])
+      end
+
+    command = if harness == "claude_code", do: present(f["command"])
+
+    [
+      if(command != "claude", do: command),
+      place,
+      present(f["model"]),
+      present(f["api_key_secret"])
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join(" · ")
+  end
+
+  defp url_host(url) do
+    case present(url) do
+      nil -> nil
+      url -> URI.parse(url).host
+    end
+  end
 
   # ── Changes ───────────────────────────────────────────────────────────
 
@@ -1155,7 +1412,7 @@ defmodule Cympho.Agents.HarnessSetup do
   defp native_changes(old, new) do
     [
       {"Starting point", &Options.preset_label/1, :preset},
-      {"Thinking", &to_string/1, :thinking},
+      {"Thinking", &Options.thinking_label/1, :thinking},
       {"Tools", &tools_label/1, :tools},
       {"Summarise at", &"#{&1} tokens", :summarize_at},
       {"Notebook", &to_string/1, :notebook},
@@ -1300,6 +1557,7 @@ defmodule Cympho.Agents.HarnessSetup do
       if(h["provider"] == "openai_compatible",
         do: url_error("h.endpoint", h["endpoint"], :https)
       ),
+      key_name_error(h),
       window_error(h["context_window"])
     ]
   end
@@ -1312,6 +1570,8 @@ defmodule Cympho.Agents.HarnessSetup do
         "model" => h["model"],
         "command" => claude_command(h["command"])
       }),
+      key_name_error(h),
+      effort_error("claude_code", h),
       # claude_code_adapter.ex validate_stall_timeout/1 refuses over 3_600_000 ms;
       # agent_runner.ex takes any positive max_run_ms.
       secs_error("h.stall_sec", h["stall_sec"], 1, 3600),
@@ -1323,6 +1583,8 @@ defmodule Cympho.Agents.HarnessSetup do
     [
       url_error("h.base_url", h["base_url"], :https),
       compat_error("h.model", "codex", %{"model" => h["model"], "base_url" => h["base_url"]}),
+      key_name_error(h),
+      effort_error("codex", h),
       timeout_error(h)
     ]
   end
@@ -1334,6 +1596,8 @@ defmodule Cympho.Agents.HarnessSetup do
     [
       url_error("h.endpoint", h["endpoint"], :public),
       compat_error("h.model", "openai_chat", %{"model" => h["model"], "endpoint" => h["endpoint"]}),
+      key_name_error(h),
+      effort_error("openai_chat", h),
       number_error("h.temperature", h["temperature"], 0, 2),
       secs_error("h.max_tokens", h["max_tokens"], 1, nil),
       timeout_error(h)
@@ -1382,6 +1646,24 @@ defmodule Cympho.Agents.HarnessSetup do
   end
 
   defp harness_errors(_harness, _h), do: []
+
+  defp key_name_error(h) do
+    case present(h["api_key_secret"]) do
+      nil ->
+        nil
+
+      name ->
+        if not Regex.match?(@env_name, name),
+          do: {"h.api_key_secret", "Use letters, digits and _ — e.g. LLMOTIONS_API_KEY_2."}
+    end
+  end
+
+  defp effort_error(harness, h) do
+    level = present(h["effort"])
+
+    if level && level not in effort_levels(harness),
+      do: {"h.effort", "Pick one of the levels shown."}
+  end
 
   # RuntimeTimeout adapters refuse more than their @max_timeout, 3,600,000 ms.
   defp timeout_error(h), do: secs_error("h.timeout_sec", h["timeout_sec"], 1, 3600)
@@ -1699,6 +1981,7 @@ defmodule Cympho.Agents.HarnessSetup do
       {"provider", h["provider"]},
       {"endpoint", if(compat?, do: h["endpoint"])},
       {"model", h["model"]},
+      {"api_key_secret", present(h["api_key_secret"])},
       {"context_window", window_int(h["context_window"])},
       {"native", Options.to_config(draft["native"])}
     ])
@@ -1707,6 +1990,7 @@ defmodule Cympho.Agents.HarnessSetup do
   defp harness_config(config, "claude_code", h, _draft) do
     put_values(config, [
       {"command", h["command"]},
+      {"api_key_secret", present(h["api_key_secret"])},
       {"resume", if(h["resume"] == true, do: true)},
       {"stall_timeout", ms_unless(h["stall_sec"], @claude_stall_sec)},
       {"max_run_ms", ms_unless(h["max_run_sec"], @claude_max_run_sec)}
@@ -1715,7 +1999,12 @@ defmodule Cympho.Agents.HarnessSetup do
 
   defp harness_config(config, "codex", h, _draft) do
     config
-    |> put_values([{"model", h["model"]}, {"base_url", h["base_url"]}])
+    |> put_values([
+      {"model", h["model"]},
+      {"api_key_secret", present(h["api_key_secret"])},
+      {"reasoning_effort", h["effort"]},
+      {"base_url", h["base_url"]}
+    ])
     |> put_timeout(h, timeout_default("codex", h))
   end
 
@@ -1750,6 +2039,8 @@ defmodule Cympho.Agents.HarnessSetup do
     |> put_values([
       {"endpoint", h["endpoint"]},
       {"model", h["model"]},
+      {"api_key_secret", present(h["api_key_secret"])},
+      {"reasoning_effort", h["effort"]},
       {"temperature",
        if(temperature != schema_default("openai_chat", :temperature), do: temperature)},
       {"max_tokens", int(h["max_tokens"])},
@@ -1943,7 +2234,8 @@ defmodule Cympho.Agents.HarnessSetup do
 
         put_values(env, [
           {"ANTHROPIC_MODEL", h["model"]},
-          {"ANTHROPIC_BASE_URL", h["base_url"]}
+          {"ANTHROPIC_BASE_URL", h["base_url"]},
+          {"CLAUDE_CODE_EFFORT_LEVEL", h["effort"]}
         ])
       else
         env

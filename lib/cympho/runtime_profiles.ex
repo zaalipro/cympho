@@ -17,7 +17,7 @@ defmodule Cympho.RuntimeProfiles do
   }
   @backup_routing_keys ~w(model endpoint base_url command provider process_preset args cwd
     context_window model_arg_template prompt_arg_template prompt_stdin model_env_key url method
-    headers agent_runtime harness_id mode force headless)
+    headers agent_runtime harness_id mode force headless reasoning_effort)
 
   # OpenAI standard-tier list price, developers.openai.com/api/docs/models/gpt-5.4-mini,
   # checked 2026-10-19; regional processing adds 10%.

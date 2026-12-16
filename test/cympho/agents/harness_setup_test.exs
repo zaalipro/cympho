@@ -1136,6 +1136,548 @@ defmodule Cympho.Agents.HarnessSetupTest do
     end
   end
 
+  describe "Native context window default (spec 03 R2, R4)" do
+    test "no stored window reads 256000 with no change line; a stored window is kept" do
+      bare = agent(:native, %{"provider" => "anthropic", "model" => "m"})
+      saved = HarnessSetup.from_agent(bare)
+
+      assert saved["h"]["native"]["context_window"] == "256000"
+      assert HarnessSetup.changes(saved, saved) == []
+
+      stored =
+        agent(:native, %{"provider" => "anthropic", "model" => "m", "context_window" => 400_000})
+
+      assert HarnessSetup.from_agent(stored)["h"]["native"]["context_window"] == "400000"
+
+      assert HarnessSetup.blank("native")["h"]["native"]["context_window"] == "256000"
+
+      switched = agent(:codex, %{"model" => "gpt-5.5"}) |> HarnessSetup.from_agent()
+
+      assert HarnessSetup.put_harness(switched, "native")["h"]["native"]["context_window"] ==
+               "256000"
+    end
+
+    test "a stored Summarise at above the 256k default opens clamped, with no change line" do
+      native = %{"preset" => "max_quality", "thinking" => "high", "summarize_at" => 300_000}
+
+      saved =
+        agent(:native, %{"provider" => "anthropic", "model" => "m", "native" => native})
+        |> HarnessSetup.from_agent()
+
+      assert saved["native"].summarize_at == 250_000
+
+      assert HarnessSetup.changes(
+               saved,
+               HarnessSetup.put_params(saved, %{"native" => %{"thinking" => "high"}})
+             ) == []
+    end
+
+    test "Max quality clamps Summarise at to 250k under the 256k default" do
+      draft =
+        "native"
+        |> HarnessSetup.blank()
+        |> HarnessSetup.put_params(%{"native" => %{"preset" => "max_quality"}})
+
+      assert draft["native"].summarize_at == 250_000
+
+      {:ok, attrs} =
+        HarnessSetup.to_attrs(
+          %Agent{},
+          HarnessSetup.put_params(draft, %{"h" => %{"model" => "m"}})
+        )
+
+      assert attrs["config"]["native"]["summarize_at"] == 250_000
+      assert attrs["config"]["context_window"] == 256_000
+    end
+
+    test "a cleared window is still refused (R6)" do
+      draft =
+        HarnessSetup.put_params(HarnessSetup.blank("native"), %{"h" => %{"context_window" => ""}})
+
+      assert HarnessSetup.errors(draft)["h.context_window"] == "Type the window in tokens."
+    end
+  end
+
+  describe "named API key (spec 03 R7, R8, R12)" do
+    test "the name round-trips, shows in changes, and Default deletes it" do
+      for {adapter, h} <- [
+            {:native, %{"provider" => "anthropic", "model" => "m"}},
+            {:claude_code, %{"command" => "cz"}},
+            {:codex, %{"model" => "gpt-5.5"}},
+            {:openai_chat, %{"endpoint" => "https://api.openai.com/v1", "model" => "m"}}
+          ] do
+        harness = to_string(adapter)
+
+        start =
+          agent(adapter, %{})
+          |> HarnessSetup.from_agent()
+          |> HarnessSetup.put_params(%{"harness" => harness, "h" => h})
+
+        named =
+          HarnessSetup.put_params(start, %{"h" => %{"api_key_secret" => "LLMOTIONS_API_KEY_2"}})
+
+        assert %{label: "API key", from: "—", to: "LLMOTIONS_API_KEY_2"} in HarnessSetup.changes(
+                 start,
+                 named
+               ),
+               harness
+
+        {:ok, attrs} = HarnessSetup.to_attrs(%Agent{}, named)
+        assert attrs["config"]["api_key_secret"] == "LLMOTIONS_API_KEY_2", harness
+
+        reloaded =
+          HarnessSetup.from_agent(agent(adapter, attrs["config"], attrs["runtime_config"]))
+
+        assert reloaded["h"][harness]["api_key_secret"] == "LLMOTIONS_API_KEY_2", harness
+
+        assert HarnessSetup.readiness_input(reloaded).api_key_secret == "LLMOTIONS_API_KEY_2"
+
+        default = HarnessSetup.put_params(reloaded, %{"h" => %{"api_key_secret" => ""}})
+        {:ok, attrs} = HarnessSetup.to_attrs(agent(adapter, attrs["config"]), default)
+        refute Map.has_key?(attrs["config"], "api_key_secret"), harness
+        assert HarnessSetup.readiness_input(default).api_key_secret == nil
+      end
+    end
+
+    test "a harness switch drops the name; Native's profile carries it" do
+      native =
+        agent(:native, %{"provider" => "anthropic", "model" => "m", "api_key_secret" => "MY_KEY"})
+
+      draft = HarnessSetup.from_agent(native)
+
+      assert HarnessSetup.readiness_input(draft).native_profile["api_key_secret"] == "MY_KEY"
+
+      {:ok, attrs} =
+        HarnessSetup.to_attrs(native, HarnessSetup.put_params(draft, %{"harness" => "cursor"}))
+
+      refute Map.has_key?(attrs["config"], "api_key_secret")
+
+      # Harnesses outside the four have no name.
+      http = HarnessSetup.from_agent(agent(:http, %{"url" => "https://h.example.com"}))
+      assert HarnessSetup.readiness_input(http).api_key_secret == nil
+    end
+
+    test "a name that is not an env name is refused" do
+      draft =
+        HarnessSetup.blank("codex")
+        |> HarnessSetup.put_params(%{"h" => %{"model" => "m", "api_key_secret" => "bad name"}})
+
+      assert HarnessSetup.errors(draft)["h.api_key_secret"] ==
+               "Use letters, digits and _ — e.g. LLMOTIONS_API_KEY_2."
+
+      assert HarnessSetup.errors(
+               HarnessSetup.put_params(draft, %{"h" => %{"api_key_secret" => "+new"}})
+             )["h.api_key_secret"]
+    end
+
+    test "key_choice?/1 and default_key_names/2" do
+      for name <- ~w(LLMOTIONS_API_KEY GITHUB_TOKEN OPENAI_KEY DB_PASSWORD),
+          do: assert(HarnessSetup.key_choice?(name), name)
+
+      for name <- ["OPENAI_CHAT_ENDPOINT", "LLMOTIONS_BASE_URL", "", nil],
+          do: refute(HarnessSetup.key_choice?(name), inspect(name))
+
+      assert HarnessSetup.default_key_names("native", %{"provider" => "anthropic"}) ==
+               ["ANTHROPIC_API_KEY"]
+
+      assert hd(
+               HarnessSetup.default_key_names("native", %{
+                 "provider" => "openai_compatible",
+                 "endpoint" => "https://cli.llmotions.com/v1"
+               })
+             ) == "LLMOTIONS_API_KEY"
+
+      assert HarnessSetup.default_key_names("claude_code", %{}) == ["ANTHROPIC_API_KEY"]
+      assert HarnessSetup.default_key_names("codex", %{}) == ["OPENAI_API_KEY", "CODEX_API_KEY"]
+
+      assert hd(
+               HarnessSetup.default_key_names("openai_chat", %{
+                 "endpoint" => "https://cli.llmotions.com/v1"
+               })
+             ) == "LLMOTIONS_API_KEY"
+
+      assert HarnessSetup.default_key_names("openclaw", %{}) == []
+      assert HarnessSetup.default_key_names(nil, nil) == []
+    end
+  end
+
+  describe "connections (spec 03 R22-R25)" do
+    @llm "https://cli.llmotions.com/v1/chat/completions"
+    @shared ["LLMOTIONS_API_KEY"]
+
+    defp company_agent(name, adapter, config, opts \\ []) do
+      %Agent{
+        id: Keyword.get(opts, :id, name),
+        name: name,
+        adapter: adapter,
+        config: config,
+        runtime_config: Keyword.get(opts, :rc, %{}),
+        governance_status: Keyword.get(opts, :status, "active"),
+        updated_at: DateTime.from_unix!(Keyword.get(opts, :at, 0))
+      }
+    end
+
+    defp compat(window \\ 400_000) do
+      %{
+        "provider" => "openai_compatible",
+        "endpoint" => @llm,
+        "model" => "muse-ember-1.1",
+        "context_window" => window,
+        "api_key_secret" => "LLMOTIONS_API_KEY"
+      }
+    end
+
+    test "agents equal but the window are one connection, with the latest window" do
+      [c] =
+        HarnessSetup.connections(
+          [
+            company_agent("CEO", :native, compat(400_000), at: 10),
+            company_agent("Dev", :native, compat(128_000), at: 20)
+          ],
+          nil,
+          @shared
+        )
+
+      assert c.harness == "native"
+      assert c.agents == ["Dev", "CEO"]
+      assert c.label == "cli.llmotions.com · muse-ember-1.1 · LLMOTIONS_API_KEY"
+      assert "c" <> _ = c.id
+
+      assert c.fields == %{
+               "provider" => "openai_compatible",
+               "endpoint" => @llm,
+               "model" => "muse-ember-1.1",
+               "context_window" => "128000",
+               "api_key_secret" => "LLMOTIONS_API_KEY"
+             }
+    end
+
+    test "order is most agents, then latest; at most 6 per harness" do
+      agents =
+        [
+          company_agent("A", :codex, %{"model" => "solo-old"}, at: 1),
+          company_agent("B", :codex, %{"model" => "pair"}, at: 2),
+          company_agent("C", :codex, %{"model" => "pair"}, at: 3),
+          company_agent("D", :codex, %{"model" => "solo-new"}, at: 9)
+        ] ++
+          for(
+            i <- 1..7,
+            do:
+              company_agent(
+                "O#{i}",
+                :openai_chat,
+                %{"endpoint" => "https://api.openai.com/v1", "model" => "m#{i}"},
+                at: i
+              )
+          )
+
+      cs = HarnessSetup.connections(agents, nil, @shared)
+      codex = for c <- cs, c.harness == "codex", do: c.fields["model"]
+      assert codex == ["pair", "solo-new", "solo-old"]
+
+      chat = for c <- cs, c.harness == "openai_chat", do: c.fields["model"]
+      assert chat == ~w(m7 m6 m5 m4 m3 m2)
+    end
+
+    test "leaves out self, terminated, other harnesses, blank and credential URLs" do
+      agents = [
+        company_agent("Self", :native, compat(), id: "self"),
+        company_agent("Gone", :codex, %{"model" => "x"}, status: "terminated"),
+        company_agent("Cursor", :cursor, %{"model" => "auto"}),
+        company_agent("Http", :http, %{"url" => "https://h.example.com"}),
+        company_agent("Blank", :codex, %{}),
+        company_agent("Claude", :claude_code, %{}),
+        company_agent("Claude2", :claude_code, %{"command" => "claude"}),
+        company_agent("Userinfo", :codex, %{
+          "model" => "m",
+          "base_url" => "https://u:p@x.example.com/v1"
+        }),
+        company_agent("Query", :openai_chat, %{
+          "endpoint" => "https://x.example.com/v1?key=abc",
+          "model" => "m"
+        }),
+        company_agent("Wrapper", :claude_code, %{"command" => "cz"})
+      ]
+
+      assert [%{agents: ["Wrapper"], harness: "claude_code"} = c] =
+               HarnessSetup.connections(agents, "self", @shared)
+
+      assert c.fields == %{
+               "command" => "cz",
+               "model" => "",
+               "base_url" => "",
+               "api_key_secret" => ""
+             }
+
+      assert c.label == "cz"
+    end
+
+    test "Native Anthropic shows the provider label; Claude Code reads its env model" do
+      cs =
+        HarnessSetup.connections(
+          [
+            company_agent("A", :native, %{
+              "provider" => "anthropic",
+              "model" => "claude-sonnet-5-5"
+            }),
+            company_agent("B", :claude_code, %{"command" => "cz"},
+              rc: %{
+                "env" => %{
+                  "ANTHROPIC_MODEL" => "glm-5",
+                  "ANTHROPIC_BASE_URL" => "https://gw.example.com",
+                  "FOO_TOKEN" => "x"
+                }
+              }
+            )
+          ],
+          nil,
+          @shared
+        )
+
+      native = Enum.find(cs, &(&1.harness == "native"))
+      assert native.label == "Anthropic · claude-sonnet-5-5"
+      assert native.fields["context_window"] == "256000"
+      assert native.fields["endpoint"] == ""
+
+      claude = Enum.find(cs, &(&1.harness == "claude_code"))
+      assert claude.label == "cz · gw.example.com · glm-5"
+      assert claude.fields["model"] == "glm-5"
+    end
+
+    test "never carries key values, tokens, headers or env rows" do
+      agents = [
+        company_agent(
+          "Sentinel",
+          :openai_chat,
+          %{
+            "endpoint" => "https://api.openai.com/v1",
+            "model" => "m",
+            "api_key" => "sk-SENTINEL",
+            "auth_token" => "sk-SENTINEL",
+            "headers" => %{"Authorization" => "Bearer sk-SENTINEL"},
+            "reasoning_effort" => "high"
+          },
+          rc: %{"env" => %{"FOO_TOKEN" => "sk-SENTINEL2"}}
+        ),
+        company_agent(
+          "Claude",
+          :claude_code,
+          %{"command" => "cz", "api_key" => "sk-SENTINEL"},
+          rc: %{"env" => %{"FOO_TOKEN" => "sk-SENTINEL2", "ANTHROPIC_API_KEY" => "sk-SENTINEL"}}
+        ),
+        company_agent("Http", :http, %{
+          "url" => "https://h.example.com",
+          "auth_token" => "sk-SENTINEL",
+          "headers" => %{"x-api-key" => "sk-SENTINEL"}
+        })
+      ]
+
+      cs = HarnessSetup.connections(agents, nil, @shared)
+      assert length(cs) == 2
+      refute inspect(cs) =~ "SENTINEL"
+      refute inspect(cs) =~ "high"
+
+      allowed = %{
+        "openai_chat" => ~w(endpoint model api_key_secret),
+        "claude_code" => ~w(command model base_url api_key_secret)
+      }
+
+      for c <- cs, do: assert(Enum.sort(Map.keys(c.fields)) == Enum.sort(allowed[c.harness]))
+    end
+
+    test "a key name outside shared_keys (another agent's own secret) is copied blank" do
+      own = %{"model" => "gpt-5.4-mini", "api_key_secret" => "A_OWN_KEY"}
+
+      agents = [
+        company_agent("A", :codex, own, at: 2),
+        company_agent("B", :codex, %{"model" => "gpt-5.4-mini"}, at: 1)
+      ]
+
+      assert [c] = HarnessSetup.connections(agents, nil, @shared)
+      assert c.fields["api_key_secret"] == ""
+      assert c.agents == ["A", "B"]
+      assert c.label == "gpt-5.4-mini"
+
+      assert [c] = HarnessSetup.connections(Enum.take(agents, 1), nil, ["A_OWN_KEY"])
+      assert c.fields["api_key_secret"] == "A_OWN_KEY"
+    end
+
+    test "put_connection replaces stale fields, moves rates and clamps Summarise at" do
+      [c] =
+        HarnessSetup.connections([company_agent("CEO", :native, compat(128_000))], nil, @shared)
+
+      pricing = %{"muse-ember-1.1" => @rates}
+
+      draft =
+        agent(:codex, %{"model" => "gpt-5.5"}, %{"pricing" => pricing})
+        |> HarnessSetup.from_agent()
+        |> HarnessSetup.put_harness("native")
+        |> HarnessSetup.put_params(%{
+          "h" => %{"endpoint" => "https://stale.example.com/v1", "model" => "typed"},
+          "native" => %{"preset" => "max_quality"}
+        })
+
+      assert draft["native"].summarize_at == 250_000
+
+      used = HarnessSetup.put_connection(draft, c)
+      h = used["h"]["native"]
+
+      assert h["endpoint"] == @llm
+      assert h["model"] == "muse-ember-1.1"
+      assert h["provider"] == "openai_compatible"
+      assert h["api_key_secret"] == "LLMOTIONS_API_KEY"
+      assert h["context_window"] == "128000"
+      assert used["native"].summarize_at == 120_000
+      assert used["rates"] == @rates
+      # D20: a level the new provider takes is kept.
+      assert used["native"].thinking == "high"
+    end
+
+    test "prefill_connection fills a blank draft, never a typed model or another harness" do
+      cs = HarnessSetup.connections([company_agent("CEO", :native, compat())], nil, @shared)
+
+      filled = HarnessSetup.prefill_connection(HarnessSetup.blank("native"), cs)
+      assert filled["h"]["native"]["model"] == "muse-ember-1.1"
+      assert filled["h"]["native"]["context_window"] == "400000"
+
+      typed =
+        HarnessSetup.blank("native") |> HarnessSetup.put_params(%{"h" => %{"model" => "mine"}})
+
+      assert HarnessSetup.prefill_connection(typed, cs) == typed
+
+      codex = HarnessSetup.blank("codex")
+      assert HarnessSetup.prefill_connection(codex, cs) == codex
+
+      assert HarnessSetup.prefill_connection(HarnessSetup.blank("native"), []) ==
+               HarnessSetup.blank("native")
+    end
+  end
+
+  describe "reasoning effort (spec 03 R27-R30)" do
+    test "Claude Code stores it as env, Codex and OpenAI Chat in config; Default stores nothing" do
+      claude = agent(:claude_code, %{"command" => "cz"}, %{"env" => %{"FOO" => "1"}})
+      attrs = save!(claude, %{"h" => %{"effort" => "max"}})
+
+      assert attrs["runtime_config"]["env"] == %{
+               "FOO" => "1",
+               "CLAUDE_CODE_EFFORT_LEVEL" => "max"
+             }
+
+      refute Map.has_key?(attrs["config"], "reasoning_effort")
+
+      reloaded =
+        HarnessSetup.from_agent(agent(:claude_code, attrs["config"], attrs["runtime_config"]))
+
+      assert reloaded["h"]["claude_code"]["effort"] == "max"
+      assert reloaded["env"] == %{"FOO" => "1"}
+
+      assert [%{label: "Effort", from: "max", to: "—"}] =
+               HarnessSetup.changes(
+                 reloaded,
+                 HarnessSetup.put_params(reloaded, %{"h" => %{"effort" => ""}})
+               )
+
+      for adapter <- [:codex, :openai_chat] do
+        base = %{"model" => "m", "endpoint" => "https://api.openai.com/v1"}
+        attrs = save!(agent(adapter, base), %{"h" => %{"effort" => "high"}})
+        assert attrs["config"]["reasoning_effort"] == "high", inspect(attrs)
+
+        saved = HarnessSetup.from_agent(agent(adapter, attrs["config"]))
+        assert saved["h"][to_string(adapter)]["effort"] == "high"
+
+        cleared = save!(agent(adapter, attrs["config"]), %{"h" => %{"effort" => ""}})
+        refute Map.has_key?(cleared["config"], "reasoning_effort"), inspect(adapter)
+      end
+
+      fresh = HarnessSetup.from_agent(agent(:codex, %{"model" => "m"}))
+
+      assert [%{label: "Effort", from: "—", to: "high"}] =
+               HarnessSetup.changes(
+                 fresh,
+                 HarnessSetup.put_params(fresh, %{"h" => %{"effort" => "high"}})
+               )
+    end
+
+    test "an env row with the effort name is read; a new one is refused; a switch drops it" do
+      claude = agent(:claude_code, %{}, %{"env" => %{"CLAUDE_CODE_EFFORT_LEVEL" => "low"}})
+      draft = HarnessSetup.from_agent(claude)
+      assert draft["h"]["claude_code"]["effort"] == "low"
+      assert draft["env"] == %{}
+
+      assert {:error,
+              %{"env" => "CLAUDE_CODE_EFFORT_LEVEL comes from the Model card. Remove this row."}} =
+               save(claude, %{"env" => %{"CLAUDE_CODE_EFFORT_LEVEL" => "high"}})
+
+      codex = agent(:codex, %{"model" => "m", "reasoning_effort" => "high"})
+      attrs = save!(codex, %{"harness" => "cursor", "h" => %{"model" => "auto"}})
+      refute Map.has_key?(attrs["config"], "reasoning_effort")
+    end
+
+    test "levels per harness; a value outside them is refused" do
+      assert HarnessSetup.effort_levels("claude_code") == ~w(low medium high xhigh max)
+      assert HarnessSetup.effort_levels("codex") == ~w(low medium high xhigh max)
+      assert HarnessSetup.effort_levels("openai_chat") == ~w(low medium high)
+      assert HarnessSetup.effort_levels("native") == []
+
+      assert {:error, %{"h.effort" => "Pick one of the levels shown."}} =
+               save(agent(:codex, %{"model" => "m"}), %{"h" => %{"effort" => "ultra"}})
+
+      assert {:error, %{"h.effort" => _}} =
+               save(
+                 agent(:openai_chat, %{"endpoint" => "https://api.openai.com/v1", "model" => "m"}),
+                 %{
+                   "h" => %{"effort" => "max"}
+                 }
+               )
+    end
+
+    test "Native thinking: Off falls back to Provider default where it is not offered" do
+      anthropic =
+        agent(:native, %{
+          "provider" => "anthropic",
+          "model" => "m",
+          "native" => %{"thinking" => "off"}
+        })
+
+      draft = HarnessSetup.from_agent(anthropic)
+      assert draft["native"].thinking == "off"
+
+      # The form re-posts the old seg value with the new provider.
+      moved =
+        HarnessSetup.put_params(draft, %{
+          "h" => %{"provider" => "openai_compatible", "endpoint" => @llm},
+          "native" => %{"thinking" => "off"}
+        })
+
+      assert moved["native"].thinking == "auto"
+
+      # D20/R29: a level the new provider takes is kept.
+      medium =
+        HarnessSetup.put_params(HarnessSetup.blank("native"), %{
+          "h" => %{"provider" => "google"},
+          "native" => %{"thinking" => "medium"}
+        })
+
+      assert medium["native"].thinking == "medium"
+
+      openai_off =
+        agent(:native, %{
+          "provider" => "openai",
+          "model" => "m",
+          "native" => %{"thinking" => "off"}
+        })
+
+      saved = HarnessSetup.from_agent(openai_off)
+      assert saved["native"].thinking == "auto"
+      assert HarnessSetup.changes(saved, saved) == []
+
+      assert %{label: "Thinking", from: "Provider default", to: "High"} in HarnessSetup.changes(
+               saved,
+               HarnessSetup.put_params(saved, %{"native" => %{"thinking" => "high"}})
+             )
+    end
+  end
+
   describe "prefill_from_profile/1 (R26)" do
     test "process-codex selects Custom command with the Codex template values" do
       draft = HarnessSetup.prefill_from_profile("process-codex")

@@ -46,7 +46,8 @@ defmodule Cympho.Native.OptionsTest do
   describe "validate/1" do
     test "returns the message of 16.3 for each bad value" do
       cases = [
-        {%{"thinking" => "max"}, "Native option thinking must be one of off, low, medium, high."},
+        {%{"thinking" => "max"},
+         "Native option thinking must be one of auto, off, low, medium, high."},
         {%{"tools" => ["shell"]}, "Native option tools may contain only files, commands, web."},
         {%{"tools" => ["mcp"]}, "Native option tools may contain only files, commands, web."},
         {%{"summarize_at" => 10},
@@ -107,6 +108,40 @@ defmodule Cympho.Native.OptionsTest do
              ]
 
       assert memory_estimate_mb(defaults()) == 8
+    end
+
+    test "no stored window caps Summarise at to 256k's 250k (D9, R4, R5)" do
+      assert default_context_window() == 256_000
+      assert summarize_max(%{}) == 250_000
+      assert summarize_max(%{"context_window" => nil}) == 250_000
+      assert summarize_max(%{"context_window" => 256_000}) == 250_000
+      assert summarize_limit(%{defaults() | summarize_at: 300_000}, %{}) == 250_000
+      assert summarize_max(%{"context_window" => 2_000_000}) == 1_000_000
+    end
+  end
+
+  describe "thinking levels (R27, R29)" do
+    test "Provider default on every provider, Off only on Anthropic" do
+      assert thinking_levels("anthropic") == ~w(auto off low medium high)
+
+      for provider <- ["openai", "openai_compatible", "google", "", nil] do
+        assert thinking_levels(provider) == ~w(auto low medium high), inspect(provider)
+      end
+
+      assert Enum.map(thinking_levels("anthropic"), &thinking_label/1) ==
+               ["Provider default", "Off", "Low", "Medium", "High"]
+    end
+
+    test "auto is a stored value and shows as one change from the preset" do
+      assert validate(%{"thinking" => "auto"}) == :ok
+      assert from_config(%{"native" => %{"thinking" => "auto"}}).thinking == "auto"
+      assert from_params(%{"thinking" => "auto"}, defaults()).thinking == "auto"
+
+      assert changes(%{defaults() | thinking: "auto"}) == [
+               "Thinking: Provider default (preset: Medium)"
+             ]
+
+      assert changes(%{defaults() | thinking: "high"}) == ["Thinking: High (preset: Medium)"]
     end
   end
 end

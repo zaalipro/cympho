@@ -347,14 +347,51 @@ defmodule Cympho.Runtime do
     # A fallback/backup env beats the agent's own rows (its ANTHROPIC_MODEL
     # must win). The Secrets-store keys travel with the env so diagnostics can
     # redact every stored value, whatever its name or length.
-    {:ok, config_env |> Map.merge(profile_env) |> Map.merge(secrets_env), Map.keys(secrets_env)}
+    env = config_env |> Map.merge(profile_env) |> Map.merge(secrets_env)
+    name = merged_adapter_config(agent, opts)["api_key_secret"]
+
+    with {:ok, env} <- apply_named_key(env, secrets_env, effective_adapter(agent, opts), name) do
+      {:ok, env, Map.keys(secrets_env)}
+    end
   end
+
+  @named_key_adapters ~w(claude_code codex openai_chat)
+
+  # A key the agent names (config "api_key_secret") comes from Secrets only,
+  # never env rows, and a missing one refuses the run with no fallback. Claude
+  # Code and Codex read it under their usual env name; OpenAI Chat reads it in
+  # `with_secret_backed_api_key/3`; Native looks it up itself (Native.Provider).
+  defp apply_named_key(env, secrets_env, adapter, name) when is_binary(name) and name != "" do
+    adapter = to_string(adapter)
+    value = secrets_env[name]
+
+    cond do
+      adapter not in @named_key_adapters ->
+        {:ok, env}
+
+      not is_binary(value) or String.trim(value) == "" ->
+        {:error,
+         {:no_adapter_available,
+          [{String.to_existing_atom(adapter), "#{name} is not in Settings > Secrets."}]}}
+
+      adapter == "claude_code" ->
+        {:ok, Map.put(env, "ANTHROPIC_API_KEY", value)}
+
+      adapter == "codex" ->
+        {:ok, Map.put(env, "OPENAI_API_KEY", value)}
+
+      true ->
+        {:ok, env}
+    end
+  end
+
+  defp apply_named_key(env, _secrets_env, _adapter, _name), do: {:ok, env}
 
   # The main agent's Claude Code routing never reaches the backup: what the
   # backup leaves blank means the provider default, not the main's gateway.
   defp drop_main_routing(env, opts) do
     if Keyword.get(opts, :runtime_profile_id) == "backup",
-      do: Map.drop(env, ["ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL"]),
+      do: Map.drop(env, ["ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_EFFORT_LEVEL"]),
       else: env
   end
 
@@ -406,16 +443,25 @@ defmodule Cympho.Runtime do
     end
   end
 
+  # A named key belongs to the agent's own runtime: backup and fallback
+  # profile runs look up their own keys.
   defp merged_adapter_config(agent, opts) do
-    agent
-    |> agent_config()
-    |> Map.merge(Keyword.get(opts, :adapter_config, %{}) || %{})
+    config =
+      agent
+      |> agent_config()
+      |> Map.merge(Keyword.get(opts, :adapter_config, %{}) || %{})
+
+    case Keyword.get(opts, :runtime_profile_id) do
+      id when is_binary(id) and id != "" -> Map.delete(config, "api_key_secret")
+      _ -> config
+    end
   end
 
   defp resolve_adapter(%Agent{} = agent, env, opts) do
     adapter = effective_adapter(agent, opts)
     backup? = Keyword.get(opts, :runtime_profile_id) == "backup"
-    config = agent |> merged_adapter_config(opts) |> drop_main_api_key(backup?)
+    config = merged_adapter_config(agent, opts)
+    config = drop_main_api_key(config, backup? or named_key?(config, adapter))
 
     case api_key_config(config, adapter, env, agent) do
       {:error, :missing_api_key} = error ->
@@ -451,10 +497,16 @@ defmodule Cympho.Runtime do
     end
   end
 
-  # The main runtime's stored key never reaches the backup: delete it (a nil
-  # would still block `put_config_new/3`) so the backup resolves its own.
-  defp drop_main_api_key(config, true = _backup?), do: Map.drop(config, ["api_key", :api_key])
-  defp drop_main_api_key(config, false = _backup?), do: config
+  # The main runtime's stored key never reaches the backup, nor a run whose
+  # agent names its key: delete it (a nil would still block `put_config_new/3`)
+  # so the run resolves its own (the named one).
+  defp drop_main_api_key(config, true = _drop?), do: Map.drop(config, ["api_key", :api_key])
+  defp drop_main_api_key(config, false = _drop?), do: config
+
+  defp named_key?(config, adapter) do
+    to_string(adapter) in @named_key_adapters and
+      match?(name when is_binary(name) and name != "", config["api_key_secret"])
+  end
 
   # Claude Code's model lives in env only, so a backup run checks that one,
   # against the command the adapter will actually run (blank = server default).
@@ -505,8 +557,14 @@ defmodule Cympho.Runtime do
 
     cond do
       openai_company_key_host_allowed?(host, env) ->
+        api_key =
+          case config_value(config, "api_key_secret") do
+            name when is_binary(name) and name != "" -> env[name]
+            _ -> openai_chat_api_key(endpoint, model, env)
+          end
+
         config
-        |> put_config_new("api_key", openai_chat_api_key(endpoint, model, env))
+        |> put_config_new("api_key", api_key)
         |> put_config_new("endpoint", endpoint)
         |> put_config_new("model", model)
 

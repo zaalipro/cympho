@@ -112,6 +112,54 @@ defmodule Cympho.Native.ProviderTest do
     assert Provider.endpoint_allowed?(company.id, "https://evil.example/v1")
   end
 
+  test "a named key wins over the default names", %{company: company} do
+    company_secret(company, "ANTHROPIC_API_KEY", "sk-default")
+    company_secret(company, "TEAM_KEY_2", "sk-named")
+    config = Map.put(@config, "api_key_secret", "TEAM_KEY_2")
+
+    assert %{"api_key" => "sk-named"} = Provider.put_api_key(config, company.id)
+    assert Provider.resolve_key(company.id, config) == {:ok, "sk-named"}
+    assert Provider.first_company_key(company.id, config) == "TEAM_KEY_2"
+
+    # A blank name keeps the automatic lookup.
+    assert %{"api_key" => "sk-default"} =
+             Provider.put_api_key(Map.put(@config, "api_key_secret", ""), company.id)
+  end
+
+  test "a missing named key errors with its name and never falls back", %{company: company} do
+    company_secret(company, "ANTHROPIC_API_KEY", "sk-default")
+    config = Map.put(@config, "api_key_secret", "TEAM_KEY_2")
+
+    missing =
+      {:error,
+       {:no_adapter_available,
+        [{:native, "Native agent needs a model API key: add TEAM_KEY_2 in Settings > Secrets."}]}}
+
+    assert Provider.put_api_key(config, company.id) == missing
+    assert Provider.resolve_key(company.id, config) == missing
+    assert Provider.resolve_key(nil, config) == missing
+    assert Provider.first_company_key(company.id, config) == nil
+  end
+
+  test "a named key is still refused on an unknown host first", %{company: company} do
+    company_secret(company, "TEAM_KEY_2", "sk-named")
+
+    config = %{
+      "provider" => "openai_compatible",
+      "model" => "m",
+      "endpoint" => "https://evil.example/v1",
+      "api_key_secret" => "TEAM_KEY_2"
+    }
+
+    assert {:error, {:no_adapter_available, [{:native, message}]}} =
+             Provider.put_api_key(config, company.id)
+
+    assert message =~ "only to known provider hosts"
+
+    assert {:error, {:no_adapter_available, [{:native, ^message}]}} =
+             Provider.resolve_key(company.id, config)
+  end
+
   test "duplicate active company secrets do not raise" do
     n = System.unique_integer([:positive])
     {:ok, other} = Companies.create_company(%{name: "N #{n}", slug: "n-#{n}"})

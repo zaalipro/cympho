@@ -125,6 +125,9 @@ defmodule Cympho.Native.Provider do
 
   def company_key_set(_company), do: MapSet.new()
 
+  # A key the agent names is the only one tried: no fallback to the default names.
+  defp config_keys(%{"api_key_secret" => name}) when is_binary(name) and name != "", do: [name]
+
   defp config_keys(config),
     do: key_names(config["provider"], config["endpoint"], config["model"])
 

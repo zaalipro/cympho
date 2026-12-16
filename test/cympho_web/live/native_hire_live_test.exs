@@ -46,6 +46,18 @@ defmodule CymphoWeb.NativeHireLiveTest do
   defp pressed(doc),
     do: attr(doc, ~s(#agent-runtime-profile [aria-pressed="true"]), "data-harness")
 
+  # API key chips as {value, label, checked?}.
+  defp key_chips(doc) do
+    doc
+    |> Floki.find(~s(input[type=radio][name="agent[h][api_key_secret]"]))
+    |> Enum.map(fn input ->
+      [id] = Floki.attribute(input, "id")
+
+      {hd(Floki.attribute(input, "value")), text(doc, ~s(label[for="#{id}"])),
+       Floki.attribute(input, "checked") != []}
+    end)
+  end
+
   defp submit(view, params) do
     view |> form("#new-agent-form", %{"agent" => params}) |> render_submit()
   end
@@ -244,7 +256,9 @@ defmodule CymphoWeb.NativeHireLiveTest do
       [mcp_for] = Floki.attribute(mcp, "for")
       assert attr(doc, "##{mcp_for}", "disabled") != []
 
-      assert text(doc, @model_card) =~ "Add ANTHROPIC_API_KEY in Settings › Secrets"
+      # The API key row (spec 03 R7): Default names the missing key, and no link leaves the page.
+      assert {"", "ANTHROPIC_API_KEY (missing)", true} in key_chips(doc)
+      assert Floki.find(doc, ~s(#{@model_card} a[href^="/settings/secrets"])) == []
 
       doc =
         view
@@ -263,17 +277,32 @@ defmodule CymphoWeb.NativeHireLiveTest do
 
       put_secret(company, "ANTHROPIC_API_KEY")
       doc = view |> validate(%{"h" => %{"model" => "claude-sonnet-5-5"}}) |> main_doc()
-      assert text(doc, @model_card) =~ ~r/ANTHROPIC_API_KEY\s*in Secrets/
-      refute text(doc, @model_card) =~ "Add ANTHROPIC_API_KEY in Settings"
+      assert {"", "ANTHROPIC_API_KEY (default)", true} in key_chips(doc)
+      refute text(doc, @model_card) =~ "(missing)"
     end
 
-    test "a provider that controls thinking gets the quiet note, not the radios", %{conn: conn} do
+    test "an OpenAI-compatible provider gets the thinking seg and keeps the level (R27, R29)", %{
+      conn: conn
+    } do
       {:ok, view, _html} = live(conn, "/agents/new")
       pick(view, "native")
       doc = view |> compatible(@llmotions, "my-model") |> main_doc()
 
-      assert text(doc, @model_card) =~ "This provider controls thinking."
-      assert Floki.find(doc, ~s(input[name="agent[native][thinking]"])) == []
+      refute text(doc, @model_card) =~ "This provider controls thinking."
+
+      assert texts(doc, "#agent-native-thinking label") ==
+               ["Provider default", "Low", "Medium", "High"]
+
+      assert attr(doc, ~s(input[name="agent[native][thinking]"][checked]), "value") == ["medium"]
+    end
+
+    test "a new Native draft starts at a 256k window (spec 03 R2)", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/agents/new")
+      doc = view |> pick("native") |> main_doc()
+
+      assert attr(doc, "#agent-native-context-window", "value") == ["256000"]
+      assert text(doc, ".su-marks button.is-on") == "256k"
+      assert text(doc, ".ink .su-ikv") =~ "256k · summarise 170k"
     end
 
     test "native.css stays scoped to the Native pages" do
@@ -429,8 +458,12 @@ defmodule CymphoWeb.NativeHireLiveTest do
       assert html =~ @config_gate
       refute html =~ ~r/runtime profile/i
 
-      # A blank context window holds Hire too (HarnessSetup.errors/1), before the key.
-      doc = view |> validate(%{"h" => %{"model" => "claude-sonnet-5-5"}}) |> main_doc()
+      # A cleared context window holds Hire too (HarnessSetup.errors/1), before the key.
+      doc =
+        view
+        |> validate(%{"h" => %{"model" => "claude-sonnet-5-5", "context_window" => ""}})
+        |> main_doc()
+
       assert text(doc, @gate) == @window_gate
       assert Floki.find(doc, ~s([data-testid="new-agent-hire-button"][disabled])) != []
 
@@ -491,13 +524,24 @@ defmodule CymphoWeb.NativeHireLiveTest do
       doc = view |> compatible("https://evil.example/v1", "my-model") |> main_doc()
       assert text(doc, @gate) == @host_gate
 
-      # With the key in Secrets, a blank context window is what still holds Hire.
-      doc = view |> compatible(@llmotions, "my-model") |> main_doc()
+      # With the key in Secrets, a cleared context window is what still holds Hire.
+      doc =
+        view
+        |> validate(%{
+          "h" => %{
+            "provider" => "openai_compatible",
+            "endpoint" => @llmotions,
+            "model" => "my-model",
+            "context_window" => ""
+          }
+        })
+        |> main_doc()
+
       assert text(doc, @gate) == @window_gate
 
       doc = view |> validate(%{"h" => %{"context_window" => "128000"}}) |> main_doc()
       assert Floki.find(doc, @gate) == []
-      assert text(doc, @model_card) =~ ~r/LLMOTIONS_API_KEY\s*in Secrets/
+      assert {"", "LLMOTIONS_API_KEY (default)", true} in key_chips(doc)
     end
   end
 

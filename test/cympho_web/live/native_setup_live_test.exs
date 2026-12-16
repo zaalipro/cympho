@@ -142,14 +142,13 @@ defmodule CymphoWeb.NativeSetupLiveTest do
       assert saved.runtime_config == agent.runtime_config
     end
 
-    test "the compatible and Google providers decide thinking (R11)", %{
-      conn: conn,
-      current_company: company
-    } do
+    test "every provider gets the thinking seg; a provider change keeps the level (R27, R29)",
+         %{conn: conn, current_company: company} do
       agent = native_agent(company, "native-claude-sonnet", %{})
       {:ok, view, _html} = setup_page(conn, agent)
 
-      assert [_ | _] = Floki.find(doc(view), ~s(input[name="agent[native][thinking]"]))
+      thinking = ~s(input[name="agent[native][thinking]"])
+      assert value(doc(view), thinking) == ~w(auto off low medium high)
 
       for provider <- ["openai_compatible", "google"] do
         d =
@@ -158,9 +157,59 @@ defmodule CymphoWeb.NativeSetupLiveTest do
           |> render_change()
           |> doc()
 
-        assert Floki.find(d, ~s(input[name="agent[native][thinking]"])) == []
-        assert text(d, "#agent-model") =~ "This provider controls thinking."
+        # Off is Anthropic's only; the level the agent had stays picked (A7).
+        assert value(d, thinking) == ~w(auto low medium high)
+        assert value(d, thinking <> "[checked]") == ["medium"]
+        assert text(d, "#agent-native-thinking") =~ "Provider default"
+        refute text(d, "#agent-model") =~ "This provider controls thinking."
       end
+    end
+
+    test "a stored Off on a provider without Off reads Provider default (A7)", %{
+      conn: conn,
+      current_company: company
+    } do
+      agent =
+        native_agent(company, "native-compatible-custom", %{
+          "endpoint" => @llmotions,
+          "model" => "my-model",
+          "native" => %{"thinking" => "off"}
+        })
+
+      {:ok, view, _html} = setup_page(conn, agent)
+      d = doc(view)
+
+      assert value(d, ~s(input[name="agent[native][thinking]"][checked])) == ["auto"]
+      assert text(d, ".ink .su-diff") =~ "Everything is saved."
+    end
+
+    test "a named company key reads as the API key chip, and Default deletes it (R7, R8)", %{
+      conn: conn,
+      current_company: company
+    } do
+      put_secret(company, "LLMOTIONS_API_KEY")
+      put_secret(company, "MY_OTHER_KEY")
+
+      agent =
+        native_agent(company, "native-compatible-custom", %{
+          "endpoint" => @llmotions,
+          "model" => "my-model",
+          "api_key_secret" => "MY_OTHER_KEY"
+        })
+
+      {:ok, view, _html} = setup_page(conn, agent)
+      d = doc(view)
+      chips = ~s(#agent-native-api-key-secret)
+
+      assert text(d, chips) =~ "LLMOTIONS_API_KEY (default)"
+      assert value(d, chips <> " input[checked]") == ["MY_OTHER_KEY"]
+      assert text(d, ".ink .su-ready li.is-ok") =~ "MY_OTHER_KEY in Secrets"
+
+      view
+      |> form(@form, %{"agent" => %{"h" => %{"api_key_secret" => ""}}})
+      |> render_submit()
+
+      refute Map.has_key?(Agents.get_agent!(agent.id).config, "api_key_secret")
     end
   end
 

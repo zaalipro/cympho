@@ -182,6 +182,7 @@ defmodule Cympho.Adapters.OpenAIChatAdapter do
         "temperature" => numeric_config(config, "temperature", 0.2)
       }
       |> maybe_put("max_tokens", integer_config(config, "max_tokens"))
+      |> maybe_put("reasoning_effort", reasoning_effort(config))
 
     {:ok, payload}
   end
@@ -542,6 +543,9 @@ defmodule Cympho.Adapters.OpenAIChatAdapter do
   defp endpoint(config), do: config_value(config, "endpoint") || config_value(config, "base_url")
   defp api_key(config), do: config_value(config, "api_key")
   defp model(config), do: config_value(config, "model") || @default_model
+
+  defp reasoning_effort(config),
+    do: Enum.find(~w(low medium high), &(&1 == config_value(config, "reasoning_effort")))
 
   @doc false
   def normalize_chat_url(endpoint) when endpoint in [nil, ""], do: ""

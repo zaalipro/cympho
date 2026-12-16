@@ -164,7 +164,7 @@ defmodule Cympho.RuntimeProfilesTest do
   describe "backup_profile/1" do
     @routing_keys ~w(model endpoint base_url command provider process_preset args cwd
       context_window model_arg_template prompt_arg_template prompt_stdin model_env_key url
-      method headers agent_runtime harness_id mode force headless)
+      method headers agent_runtime harness_id mode force headless reasoning_effort)
 
     test "is nil without a backup, with a blank or unknown adapter, or without runtime_config" do
       assert RuntimeProfiles.backup_profile(%{config: %{}, runtime_config: %{}}) == nil

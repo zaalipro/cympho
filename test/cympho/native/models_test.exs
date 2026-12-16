@@ -60,6 +60,30 @@ defmodule Cympho.Native.ModelsTest do
     assert Models.build(run("anthropic", "claude-opus-5-5"), nil).api_key == nil
   end
 
+  test "auto sends no thinking keys on anthropic and openai" do
+    assert Models.anthropic_thinking("claude-opus-5-5", "auto") == %{}
+    assert Models.openai_reasoning("auto") == %{}
+
+    model = Models.build(run("anthropic", "claude-opus-5-5", "auto"), "k")
+    assert model.thinking == nil
+    assert model.output_config == nil
+    assert Models.build(run("openai", "gpt-5.4-mini", "auto"), "k").reasoning == nil
+  end
+
+  test "compatible and google send the level for low, medium and high only" do
+    for level <- ["low", "medium", "high"] do
+      assert Models.build(run("openai_compatible", "m", level), "k").reasoning_effort == level
+
+      assert Models.build(run("google", "gemini-3-pro", level), "k").thinking_config ==
+               %{"thinkingLevel" => level}
+    end
+
+    for level <- ["auto", "off"] do
+      assert Models.build(run("openai_compatible", "m", level), "k").reasoning_effort == nil
+      assert Models.build(run("google", "gemini-3-pro", level), "k").thinking_config == nil
+    end
+  end
+
   test "search tools" do
     assert Models.search_tools("anthropic") == []
     assert Models.search_tools("openai_compatible") == []
