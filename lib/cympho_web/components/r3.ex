@@ -333,6 +333,11 @@ defmodule CymphoWeb.Components.R3 do
 
   @doc "The page's one primary (S2): a pill with a nested arrow nub. With a link it navigates (S7)."
   def primary_pill(assigns) do
+    # phx-disable-with swaps the button's text and drops the arrow nub, so it is
+    # ignored here. LiveView's in-flight lock (and form disable) still blocks a
+    # second click; the .pw busy rule in r3.css shows it.
+    assigns = update(assigns, :rest, &Map.delete(&1, :"phx-disable-with"))
+
     ~H"""
     <%= if link?(assigns) do %>
       <.link class="pw" navigate={@navigate} patch={@patch} href={@href} {@rest}>

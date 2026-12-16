@@ -236,6 +236,7 @@
 .cy-r3 .pw:active{transform:scale(.97)}
 .cy-r3 .nub{width:32px;height:32px;flex:none;border-radius:50%;background:var(--inv-nub-bg);color:var(--inv-nub-ink);display:grid;place-items:center;transition:transform .3s var(--ease)}
 .cy-r3 .pw:hover .nub{transform:translateX(2px)}
+.cy-r3 .pw.phx-click-loading,.cy-r3 .pw.phx-submit-loading{pointer-events:none;opacity:.72}
 .cy-r3 .pd{display:inline-flex;align-items:center;height:44px;padding:0 18px;border-radius:var(--r-pill);background:var(--inv-ghost-bg);border:1px solid var(--inv-ghost-line);color:var(--inv-ghost-ink);font-size:14px;font-weight:500;white-space:nowrap;transition:background .2s var(--ease)}
 .cy-r3 .pd:hover{background:var(--inv-ghost-hover)}
 

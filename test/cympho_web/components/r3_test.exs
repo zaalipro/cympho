@@ -880,4 +880,30 @@ defmodule CymphoWeb.Components.R3Test do
       end
     end
   end
+
+  describe "primary_pill phx-disable-with" do
+    test "drops phx-disable-with and keeps the arrow nub, as a button and as a link" do
+      assigns = %{}
+
+      for html <- [
+            doc(~H"""
+            <.primary_pill type="submit" phx-disable-with="Saving...">Save</.primary_pill>
+            """),
+            doc(~H"""
+            <.primary_pill href="/x" phx-disable-with="Going...">Go</.primary_pill>
+            """)
+          ] do
+        assert [pw] = Floki.find(html, ".pw")
+        assert Floki.attribute(pw, "phx-disable-with") == []
+        assert [_] = Floki.find(pw, ".nub use[href='#i-arrow-right']")
+      end
+    end
+
+    test "r3.css makes a pill busy while its click or submit is in flight" do
+      css = File.read!("assets/css/r3.css")
+
+      assert css =~
+               ".cy-r3 .pw.phx-click-loading,.cy-r3 .pw.phx-submit-loading{pointer-events:none;"
+    end
+  end
 end
