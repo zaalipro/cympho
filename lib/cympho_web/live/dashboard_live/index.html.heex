@@ -1,11 +1,47 @@
-<.page_frame page="home" title="Home" data-ui-complex-page>
+<.page_frame
+  id="home-tray"
+  phx-hook="Home"
+  page="home"
+  title="Home"
+  data-ui-complex-page
+>
   <:aside>
     {Calendar.strftime(@now, "%A %-d %b")},
     <span class="num">{Calendar.strftime(@now, "%H:%M")}</span>
   </:aside>
-  <:header_end :if={@runtime_controls_allowed}>
+  <:header_end>
+    <%!-- Every role switches Simple/Advanced here (app.js applyUIMode owns the
+         pressed state); only the Advanced company controls below are gated. --%>
+    <div
+      id="home-mode"
+      class="seg"
+      data-ui-mode-switch
+      phx-update="ignore"
+      role="group"
+      aria-label="Interface mode"
+      aria-describedby="interface-mode-help"
+    >
+      <button
+        type="button"
+        data-ui-mode-option="simple"
+        data-active="true"
+        aria-pressed="true"
+        aria-controls="main-content"
+      >
+        Simple
+      </button>
+      <button
+        type="button"
+        data-ui-mode-option="advanced"
+        data-active="false"
+        aria-pressed="false"
+        aria-controls="main-content"
+      >
+        Advanced
+      </button>
+    </div>
     <%!-- Advanced only: the company switch in the rail holds these for Simple. --%>
-    <div class="ui-advanced-only">
+    <div :if={@runtime_controls_allowed} class="ui-advanced-only">
       <.overflow_menu id="company-controls-menu" label="Company controls">
         <.menu_item
           :if={@company && @autonomy_status == :active && @operating_mode != :low_power}
@@ -37,7 +73,13 @@
 
   <%!-- The Next step: the first owner decision (stopped, problems, questions,
        reviews, approvals); with none, agents-off or all clear (plan §11 D1). --%>
-  <NextStep.pair :if={@next_item} item={@next_item} agents={@agent_names} spending={@spending} />
+  <NextStep.pair
+    :if={@next_item}
+    home
+    item={@next_item}
+    agents={@agent_names}
+    spending={@spending}
+  />
   <NextStep.server_off_step :if={!@next_item and !@runtime_enabled?} />
   <NextStep.all_clear :if={!@next_item and @runtime_enabled?} />
 
@@ -55,11 +97,26 @@
       ho={@hands_off}
       controls={@runtime_controls_allowed}
     />
-    <.band_card :if={@needs != []} id="ny-t" title="Needs you">
-      <:header_end><.text_link navigate={~p"/inbox"}>Open Inbox</.text_link></:header_end>
+    <.band_card :if={@needs != []} id="ny-t" title="Also needs you">
+      <:header_end>
+        <span class="home-qty">{length(@needs) + @needs_more}</span>
+        <span class="sr-only">Also needs you decisions</span>
+        <.text_link navigate={~p"/inbox"}>Open Inbox</.text_link>
+      </:header_end>
+      <details
+        id="home-help-queue"
+        class="home-help help-pop"
+        phx-mounted={Phoenix.LiveView.JS.ignore_attributes("open")}
+      >
+        <summary class="home-help-t" aria-label="How does this queue work?">?</summary>
+        <div class="home-help-panel">
+          The first item needing you is above, as the Next step. These are the next decisions from your Inbox, each shown once; answering one moves the next into the Next step.
+        </div>
+      </details>
       <ul class="rows">
         <NextStep.row
           :for={{item, n} <- Enum.with_index(@needs, 1)}
+          home
           item={item}
           n={n}
           agents={@agent_names}
@@ -70,54 +127,584 @@
       </p>
     </.band_card>
 
-    <.band_card id="day-t" title="Last 24 hours" band={false}>
-      <:header_end>
-        <span class="meta mono">{clock_day(@day_start)} → {clock_day(@now)}</span>
-      </:header_end>
-      <div class="strip">
-        <div class="cell">
-          <p class="v">{@finished_count}</p>
-          <p class="l">{if @finished_count == 1, do: "task finished", else: "tasks finished"}</p>
+    <div id="home-summary">
+      <.band_card id="work-t" title="Work now" band={false}>
+        <:header_end>
+          <span class="work-total">
+            {@running_work + @queued_work + @blocked_work}
+            {pluralize(@running_work + @queued_work + @blocked_work, "task")}
+          </span>
+        </:header_end>
+        <details
+          id="home-help-work"
+          class="home-help help-pop"
+          phx-mounted={Phoenix.LiveView.JS.ignore_attributes("open")}
+        >
+          <summary class="home-help-t" aria-label="How are tasks counted?">?</summary>
+          <div class="home-help-panel">
+            Running means a run is in progress. Queued is To do plus In review. Blocked is a task status, separate from the decisions above that need you.
+          </div>
+        </details>
+        <div class="work-counts">
+          <p class="work-count cell" data-count="running">
+            <.text_link navigate={~p"/issues?status=in_progress"}>
+              <span class="v">{@running_work}</span> Running
+            </.text_link>
+          </p>
+          <p class="work-count cell" data-count="queued">
+            <.text_link navigate={~p"/issues?status=todo"}>
+              <span class="v">{@queued_work}</span> Queued
+            </.text_link>
+            <span class="work-queued-detail">
+              {@queued_todo} to do, {@queued_in_review} in review
+            </span>
+          </p>
+          <p class="work-count cell" data-count="blocked">
+            <.text_link navigate={~p"/issues?status=blocked"}>
+              <span class="v">{@blocked_work}</span> Blocked
+            </.text_link>
+          </p>
         </div>
-        <div class="cell">
-          <p class="v mono">{money(@spent_today)}</p>
-          <p class="l">spent</p>
+        <div :if={@start_notice} class="start-notice" role="note">
+          <p>
+            <b>Automatic starts need attention.</b>
+            {start_notice_detail(@start_notice)}
+          </p>
+          <.text_link navigate={~p"/operations"}>Open Operations</.text_link>
         </div>
-      </div>
-      <ul :if={@finished != []} class="fin">
-        <li :for={issue <- @finished}>
-          <.status_glyph kind={:done} color={false} /><span class="mono">{issue.identifier}</span><span>{issue.title}</span>
-        </li>
-      </ul>
-      <div class="ruler" aria-hidden="true"></div>
-      <div :if={@spending} class="lim">
-        <p :if={@spending.limit} class="lim-line">
-          <b class="mono">{money(@spending.spent)}</b>
-          of <span class="mono">{money(@spending.limit)}</span>
-          in the last {window(@spending.days)} ({@spending.used_percent}%)
-        </p>
-        <.tick_meter
-          :if={@spending.limit}
-          percent={@spending.percent}
-          warn_percent={@spending.warn_percent}
-        />
-        <p :if={!@spending.limit} class="lim-line">
-          <b class="mono">{money(@spending.spent)}</b>
-          in the last {window(@spending.days)}. No spending limit is set.
-        </p>
-      </div>
-      <div class="cf">
-        <.text_link navigate={~p"/activity"}>See all activity</.text_link>
-        <.text_link navigate={~p"/costs"}>Open Spending</.text_link>
-      </div>
-    </.band_card>
+        <div
+          id="home-distribution"
+          class="work-distribution ui-advanced-only"
+          role="group"
+          aria-label={"Tasks by status. Running #{@running_work}, queued #{@queued_work}, blocked #{@blocked_work}."}
+        >
+          <span
+            :for={seg <- work_segments(@running_work, @queued_work, @blocked_work)}
+            class={"work-seg seg-#{seg.kind}"}
+            data-kind={seg.kind}
+            style={if seg.mark, do: nil, else: "flex-grow:#{seg.weight}"}
+            aria-hidden="true"
+          >
+            <i
+              :if={seg.mark}
+              class="work-mark"
+              data-kind={seg.kind}
+              aria-hidden="true"
+            >
+            </i>
+          </span>
+          <ul class="dist-groups">
+            <li class="dist-group">
+              <.text_link navigate={~p"/issues?status=in_progress"}>
+                <span class="v">{@running_work}</span> Running
+              </.text_link>
+            </li>
+            <li class="dist-group">
+              <.text_link navigate={~p"/issues?status=todo"}>{@queued_work} Queued</.text_link>
+            </li>
+            <li class="dist-group">
+              <.text_link navigate={~p"/issues?status=blocked"}>
+                {@blocked_work} Blocked
+              </.text_link>
+            </li>
+          </ul>
+        </div>
+        <div id="home-capacity" class="work-capacity ui-advanced-only">
+          <a href={~p"/operations#runtime-capacity"} class="capacity-link">
+            <span class="capacity-label">Capacity used</span>
+            <span
+              :if={capacity_used(@runtime_capacity) != nil}
+              class="meter"
+              role="meter"
+              aria-label={"Capacity used: #{capacity_raw(@runtime_capacity)}"}
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow={capacity_used(@runtime_capacity)}
+            >
+              <i
+                class="capacity-fill"
+                style={"width:#{capacity_used(@runtime_capacity)}%"}
+                aria-hidden="true"
+              >
+              </i>
+            </span>
+            <span :if={capacity_used(@runtime_capacity) != nil} class="capacity-pct">
+              {capacity_used(@runtime_capacity)}%
+            </span>
+            <span :if={capacity_used(@runtime_capacity) == nil} class="capacity-none">
+              No capacity configured
+            </span>
+            <span class="capacity-raw sr-only">{capacity_raw(@runtime_capacity)}</span>
+            <span class="capacity-pressure">{capacity_pressure(@runtime_capacity)}</span>
+          </a>
+          <p class="capacity-note">
+            Counts pending, running and queued runs against configured slots.
+          </p>
+        </div>
+      </.band_card>
+
+      <.band_card id="day-t" title="Last 24 hours" band={false}>
+        <:header_end>
+          <span class="meta mono">{clock_day(@day_start)} → {clock_day(@now)}</span>
+        </:header_end>
+        <details
+          id="home-help-day"
+          class="home-help help-pop"
+          phx-mounted={Phoenix.LiveView.JS.ignore_attributes("open")}
+        >
+          <summary class="home-help-t" aria-label="Which 24 hours?">?</summary>
+          <div class="home-help-panel">
+            Finished and Spent cover the rolling 24 hours from {clock_day(@day_start)} {Calendar.strftime(
+              @day_start,
+              "%H:%M"
+            )} to {clock_day(@now)} {Calendar.strftime(@now, "%H:%M")}. Open Budget window for the separate spending window; it is not a count of today.
+          </div>
+        </details>
+        <div id="day-totals" class="strip">
+          <.text_link navigate={~p"/activity"} class="cell">
+            <span class="v">{@finished_count}</span> Finished
+          </.text_link>
+          <.text_link navigate={~p"/costs"} class="cell">
+            <span class="v mono">{money(@spent_today)}</span> Spent
+          </.text_link>
+        </div>
+        <ul :if={@finished != []} class="fin">
+          <li :for={issue <- @finished}>
+            <.status_glyph kind={:done} color={false} />
+            <span class="mono">
+              {issue.identifier}
+            </span>
+            <span>{issue.title}</span>
+          </li>
+        </ul>
+        <div class="ruler" aria-hidden="true"></div>
+        <details
+          :if={@spending}
+          id="day-budget"
+          class="lim"
+          phx-mounted={Phoenix.LiveView.JS.ignore_attributes("open")}
+        >
+          <summary class="budget-toggle">Budget window</summary>
+          <p :if={@spending.limit} class="lim-line">
+            <b class="mono">{money(@spending.spent)}</b>
+            of <span class="mono">{money(@spending.limit)}</span>
+            in the last {window(@spending.days)} ({@spending.used_percent}%)
+          </p>
+          <.tick_meter
+            :if={@spending.limit}
+            percent={@spending.percent}
+            warn_percent={@spending.warn_percent}
+          />
+          <p :if={!@spending.limit} class="lim-line">
+            <b class="mono">{money(@spending.spent)}</b>
+            in the last {window(@spending.days)}. No spending limit is set.
+          </p>
+        </details>
+        <div class="cf">
+          <.text_link navigate={~p"/activity"}>See all activity</.text_link>
+          <.text_link navigate={~p"/costs"}>Open Spending</.text_link>
+        </div>
+      </.band_card>
+    </div>
   </div>
 
-  <%!-- Phones only (r3.css): the rail is a tab bar there, so Home carries the team. --%>
-  <.band_card id="tm-t" title="Your team" band={false} class="team-m">
+  <%!-- Advanced Operations tray: one server-rendered tab set. #home-tray (the
+       page frame) carries the single Home hook; JS disabled, every panel is
+       reachable and the noscript fallback un-gates this card from the root
+       Simple default. When the hook mounts it selects Issues and hides the
+       inactive panels. The frame is never phx-update="ignore", so live
+       patches (activity, run status, the 30s refresh) keep flowing. --%>
+  <.band_card
+    id="home-operations-t"
+    title="Operations"
+    section_id="home-operations"
+    band={false}
+    class="ui-advanced-only"
+  >
     <:header_end>
-      <.text_link navigate={~p"/agents"} arrow={false}>See all</.text_link>
+      <.text_link navigate={~p"/operations"}>Open Operations</.text_link>
     </:header_end>
+    <details
+      id="home-help-ops"
+      class="home-help help-pop"
+      phx-mounted={Phoenix.LiveView.JS.ignore_attributes("open")}
+    >
+      <summary class="home-help-t" aria-label="What's in Operations?">?</summary>
+      <div class="home-help-panel">
+        Issues shows what needs attention. Readiness covers the checks to run safely, and Activity shows recent changes. Full power is a setting, not a health check.
+      </div>
+    </details>
+
+    <div role="tablist" aria-label="Operations view" class="home-tabs">
+      <button
+        type="button"
+        role="tab"
+        id="home-tab-issues"
+        aria-controls="home-panel-issues"
+        aria-selected="true"
+        tabindex="0"
+        class="home-tab"
+      >
+        Issues
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="home-tab-readiness"
+        aria-controls="home-panel-readiness"
+        aria-selected="false"
+        tabindex="-1"
+        class="home-tab"
+      >
+        Readiness
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="home-tab-activity"
+        aria-controls="home-panel-activity"
+        aria-selected="false"
+        tabindex="-1"
+        class="home-tab"
+      >
+        Activity
+      </button>
+    </div>
+
+    <div
+      role="tabpanel"
+      id="home-panel-issues"
+      aria-labelledby="home-tab-issues"
+      tabindex="0"
+      class="home-panel"
+    >
+      <ul :if={@ops_exception_rows != []} class="home-rows">
+        <li
+          :for={row <- @ops_exception_rows}
+          data-exception={row.kind}
+          class="home-row"
+        >
+          <span class="home-row-dot" aria-hidden="true"></span>
+          <span class="home-row-main">
+            <span class="home-row-t">{row.title}</span>
+            <span :if={row.detail not in [nil, ""]} class="home-row-d">{row.detail}</span>
+          </span>
+          <a :if={row.path} href={row.path} class="lnk">{row.action}</a>
+        </li>
+      </ul>
+      <p :if={@ops_exception_rows == []} class="home-empty">
+        Nothing needs attention. Automatic starts, recent runs and agent guides are all clear.
+      </p>
+      <p class="home-row-foot">
+        <.text_link navigate={~p"/operations#runtime-failures"}>Execution history</.text_link>
+        <.text_link navigate={~p"/operations#prompt-drift-radar"}>
+          Prompt drift radar
+        </.text_link>
+      </p>
+
+      <details
+        :if={@needs_you_actions != [] or @later_actions != []}
+        id="home-disclosure-actions"
+        class="home-disclosure"
+        phx-mounted={Phoenix.LiveView.JS.ignore_attributes("open")}
+      >
+        <summary class="home-disclosure-t">Setup and later actions</summary>
+        <ul class="home-rows">
+          <li :for={action <- @needs_you_actions} class="home-row">
+            <span class="home-row-main">
+              <span class="home-row-t">{action.label}</span>
+              <span :if={Map.get(action, :detail)} class="home-row-d">
+                {Map.get(action, :detail)}
+              </span>
+            </span>
+            <a href={advanced_action_path(action)} class="lnk">
+              {Map.get(action, :action, "Open")}
+            </a>
+          </li>
+          <li :for={action <- @later_actions} class="home-row">
+            <span class="home-row-main">
+              <span class="home-row-t">{action.label}</span>
+              <span :if={Map.get(action, :detail)} class="home-row-d">
+                {Map.get(action, :detail)}
+              </span>
+            </span>
+            <a href={advanced_action_path(action)} class="lnk">
+              {Map.get(action, :action, "Open")}
+            </a>
+          </li>
+        </ul>
+      </details>
+
+      <details
+        :if={@recent_inbox != []}
+        id="home-disclosure-inbox"
+        class="home-disclosure"
+        data-testid="home-inbox-disclosure"
+        phx-mounted={Phoenix.LiveView.JS.ignore_attributes("open")}
+      >
+        <summary class="home-disclosure-t">
+          Recent inbox — {length(@recent_inbox)} latest
+        </summary>
+        <ul class="home-rows">
+          <li :for={item <- Enum.take(@recent_inbox, 3)} class="home-row">
+            <span class="home-row-main">
+              <span class="home-row-t">{inbox_item_title(item)}</span>
+              <span class="home-row-d">{inbox_item_meta(item)}</span>
+            </span>
+            <a href={inbox_item_link(item)} class="lnk">Open</a>
+          </li>
+        </ul>
+        <p class="home-row-foot">
+          <.text_link navigate={~p"/inbox"}>Open inbox</.text_link>
+        </p>
+      </details>
+
+      <details
+        id="home-disclosure-execution"
+        class="home-disclosure"
+        phx-mounted={Phoenix.LiveView.JS.ignore_attributes("open")}
+      >
+        <summary class="home-disclosure-t">Execution, patrol and routines</summary>
+        <p class="home-row-d">
+          {@patrol_summary.summary}
+        </p>
+        <p class="home-row-d">
+          Patrol — {@patrol_summary.label} · {@patrol_summary.stuck_count} stalled · {@patrol_summary.pending_wakes} wakes · {@patrol_summary.blocked_count} blocked
+        </p>
+        <p class="home-row-d">
+          {@routine_health.message}
+        </p>
+        <ul class="home-rows">
+          <li :for={signal <- @execution_health} class="home-row">
+            <span class="home-row-main">
+              <span class="home-row-t">{signal.label} — {signal.value}</span>
+              <span class="home-row-d">{signal.hint}</span>
+            </span>
+            <a href={signal.path} class="lnk">Open</a>
+          </li>
+          <li :for={issue <- @patrol_summary.issues} class="home-row">
+            <span class="home-row-main">
+              <span class="home-row-t">{issue.title}</span>
+              <span class="home-row-d">{patrol_route_label(issue)} · {patrol_age(issue)}</span>
+            </span>
+            <.text_link navigate={~p"/issues/#{issue.id}"}>Open</.text_link>
+          </li>
+        </ul>
+        <p class="home-row-foot">
+          <.text_link navigate={~p"/operations"}>All operations</.text_link>
+        </p>
+      </details>
+    </div>
+
+    <div
+      role="tabpanel"
+      id="home-panel-readiness"
+      aria-labelledby="home-tab-readiness"
+      tabindex="0"
+      class="home-panel"
+    >
+      <div class="home-score">
+        <span class="home-score-v" data-readiness-score>
+          {@autonomy_readiness.score}<span class="home-score-of">/100</span>
+        </span>
+        <span class="home-row-d">
+          Autonomy readiness · {readiness_count_summary(@autonomy_readiness)}
+        </span>
+      </div>
+
+      <ul :if={@ops_readiness_checks != []} class="home-rows">
+        <li
+          :for={check <- @ops_readiness_checks}
+          data-readiness-check
+          class="home-row"
+        >
+          <span class="home-row-main">
+            <span class="home-row-t">{check.label} — {check.health_label}</span>
+            <span :if={check.detail not in [nil, ""]} class="home-row-d">{check.detail}</span>
+          </span>
+          <a href={check.path} class="lnk">{check.action}</a>
+        </li>
+      </ul>
+      <p :if={@ops_readiness_checks == []} class="home-empty">
+        All readiness checks are healthy.
+      </p>
+
+      <div :if={@ceo_command_lane} class="home-ceo" data-testid="dashboard-ceo-command-lane">
+        <p class="home-row-t">
+          <span class="font-mono">
+            {@ceo_command_lane.candidate && @ceo_command_lane.candidate.identifier}
+          </span>
+          <%!-- Executive Overview: the CEO lane stays reachable once, here. --%>
+          Executive Overview — {@ceo_command_lane.label}
+        </p>
+        <p class="home-row-d">{@ceo_command_lane.summary}</p>
+        <p :if={@ceo_command_lane.candidate} class="home-row-d">
+          <span class="home-row-t">{@ceo_command_lane.candidate.title}</span>
+          <span :if={@ceo_command_lane.candidate.preflight_summary} class="home-row-d">
+            {@ceo_command_lane.candidate.preflight_summary}
+          </span>
+          Owner brief {@ceo_command_lane.candidate.brief_readiness_score || "-"} · {@ceo_command_lane.candidate.brief_readiness_label}
+        </p>
+        <p :if={@ceo_command_lane.candidate} class="home-row-foot">
+          <a href={@ceo_command_lane.candidate.target_path} class="lnk">
+            Run focused CEO issue
+          </a>
+        </p>
+        <div
+          :if={
+            @ceo_command_lane.candidate && @ceo_command_lane.candidate.focused_command &&
+              @ceo_command_lane.candidate.brief_readiness_status == :ready
+          }
+          id="dashboard-ceo-focused-command"
+          data-testid="dashboard-ceo-focused-command"
+          phx-hook="CopyToClipboard"
+          class="home-ceo-cmd"
+        >
+          <span class="home-row-d">Focused command</span>
+          <button
+            type="button"
+            data-copy-text={@ceo_command_lane.candidate.focused_command}
+            data-copy-label="Copy command"
+            data-copy-success-label="Copied"
+          >
+            Copy command
+          </button>
+          <code>{@ceo_command_lane.candidate.focused_command}</code>
+        </div>
+        <ul :if={@ceo_command_lane.steps != []} class="home-rows">
+          <li :for={step <- @ceo_command_lane.steps} class="home-row">
+            <span class="home-row-main">
+              <span class="home-row-t">
+                {step.label} — {step.value} · {status_label(step.state)}
+              </span>
+              <span :if={step.detail not in [nil, ""]} class="home-row-d">{step.detail}</span>
+            </span>
+          </li>
+        </ul>
+        <p class="home-row-foot">
+          <a href={@ceo_command_lane.action_path} class="lnk">
+            {@ceo_command_lane.action_label}
+          </a>
+          <.text_link navigate={~p"/operations#ceo-flow-verifier"}>
+            Inspect CEO flow in Operations
+          </.text_link>
+        </p>
+      </div>
+
+      <details
+        id="home-disclosure-goals"
+        class="home-disclosure"
+        phx-mounted={Phoenix.LiveView.JS.ignore_attributes("open")}
+      >
+        <summary class="home-disclosure-t">Goals, signoff, costs and organization</summary>
+        <ul class="home-rows">
+          <li class="home-row">
+            <span class="home-row-main">
+              <span class="home-row-t">
+                Goals — {@goal_alignment.aligned_percent}% linked
+              </span>
+              <span class="home-row-d">
+                {@goal_alignment.floating} floating · {@goal_alignment.goals_without_work} idle goals
+              </span>
+            </span>
+            <.text_link navigate={~p"/goals"}>Open goals</.text_link>
+          </li>
+          <li class="home-row">
+            <span class="home-row-main">
+              <span class="home-row-t">
+                Owner signoff — {if @owner_signoff_decision,
+                  do: "decision waiting",
+                  else: "none waiting"}
+              </span>
+              <span :if={@owner_signoff_decision} class="home-row-d">
+                {@owner_signoff_decision.issue_title}
+              </span>
+            </span>
+            <.text_link navigate={~p"/operations#owner-signoff-queue"}>
+              Open signoff queue
+            </.text_link>
+          </li>
+          <li class="home-row">
+            <span class="home-row-main">
+              <span class="home-row-t">
+                Costs — {cost_status_label(@cost_summary)} · {cost_period_label(@cost_summary)} {format_cost(
+                  @cost_summary.period_cost
+                )}{if Map.get(@cost_summary, :has_unpriced_usage?), do: " + unpriced"}
+              </span>
+            </span>
+            <.text_link navigate={~p"/costs"}>Open Spending</.text_link>
+          </li>
+          <li class="home-row">
+            <span class="home-row-main">
+              <span class="home-row-t">
+                Organization — {@total_agents} {pluralize(@total_agents, "agent")}
+              </span>
+            </span>
+            <.text_link navigate={~p"/org-chart"}>Org chart</.text_link>
+            <.text_link navigate={~p"/agents"}>Agents</.text_link>
+          </li>
+        </ul>
+      </details>
+      <p class="home-row-foot">
+        <.text_link navigate={~p"/operations"}>All operations</.text_link>
+      </p>
+    </div>
+
+    <div
+      role="tabpanel"
+      id="home-panel-activity"
+      aria-labelledby="home-tab-activity"
+      tabindex="0"
+      class="home-panel"
+    >
+      <ul :if={@ops_activity_rows != []} class="home-rows">
+        <li
+          :for={row <- @ops_activity_rows}
+          data-activity-row
+          data-activity-id={row.id}
+          class={["home-row", @flash_activity_id == row.id && "home-activity-flash"]}
+        >
+          <span class="home-row-dot" aria-hidden="true"></span>
+          <span class="home-row-main">
+            <span class="home-row-t">
+              {row.label}<span :if={row.issue_id} class="mono"> {String.slice(row.issue_id, 0, 8)}</span>
+            </span>
+            <span class="home-row-d mono">
+              {Calendar.strftime(row.at, "%b %d · %H:%M")}
+            </span>
+          </span>
+          <a :if={row.issue_id} href={"/issues/#{row.issue_id}"} class="lnk">Open</a>
+        </li>
+      </ul>
+      <.empty_state
+        :if={@ops_activity_rows == []}
+        title="No recent activity"
+        message="All quiet. Agent and issue events will appear here as work happens."
+        class="py-10"
+      />
+      <p class="home-row-foot">
+        <.text_link navigate={~p"/activity"}>See all activity</.text_link>
+        <.text_link navigate={~p"/operations"}>Open Operations</.text_link>
+      </p>
+    </div>
+  </.band_card>
+  <noscript id="home-operations-noscript">
+    <style>
+      #home-operations.ui-advanced-only{display:block!important}
+    </style>
+  </noscript>
+
+  <%!-- Phones only (r3.css): the rail is a tab bar there, so Home carries the
+       team after Operations. A native disclosure starts open; the roster
+       works without enhancement and its `open` state survives patches. --%>
+  <details
+    id="home-team"
+    class="team-m card"
+    open
+    phx-mounted={Phoenix.LiveView.JS.ignore_attributes("open")}
+  >
+    <summary class="team-m-t">Your team</summary>
+    <a href={~p"/agents"} class="lnk team-m-all">See all</a>
     <ul class="roster">
       <.team_row
         :for={row <- @team}
@@ -131,1059 +718,5 @@
         unread={row.unread}
       />
     </ul>
-  </.band_card>
-
-  <%!-- Advanced: the operator panels, unchanged below the r3 blocks (plan §0.2). --%>
-  <div class="ui-advanced-only">
-    <%!-- ============================================================
-           Setup and health — the operator queue (readiness, budgets, goal
-           links, CEO flow, nudges). The owner's decisions are the Next step
-           and Needs you above.
-           ============================================================ --%>
-    <section aria-label="Setup and health" class="mb-5">
-      <div class="mb-3 px-1">
-        <p class="font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand">
-          Setup and health
-        </p>
-      </div>
-
-      <div class="stagger-children grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
-        <.needs_you_card :for={action <- @needs_you_actions} action={action} />
-      </div>
-
-      <details
-        :if={@later_actions != []}
-        id="later-actions"
-        class="group mt-3 px-1"
-        phx-mounted={JS.ignore_attributes("open")}
-      >
-        <summary class="flex cursor-pointer list-none items-center gap-2 rounded-md px-2 py-1.5 text-xs font-590 text-text-tertiary transition hover:bg-surface/40 hover:text-text-primary [&::-webkit-details-marker]:hidden">
-          <span class="hero-chevron-right-mini h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-90">
-          </span>
-          Later — {length(@later_actions)} lower-priority {pluralize(
-            length(@later_actions),
-            "item"
-          )}, nothing urgent
-        </summary>
-        <ul class="mt-1.5 space-y-1">
-          <li :for={{action, idx} <- Enum.with_index(@later_actions, 1)} class="group/row min-w-0">
-            <a
-              href={advanced_action_path(action)}
-              class="ui-advanced-only flex items-start gap-3 rounded-md border-l-2 border-transparent py-1 pl-3 pr-2 transition hover:border-brand hover:bg-surface/40"
-              title={Map.get(action, :detail)}
-            >
-              <span class="mt-0.5 w-5 shrink-0 font-mono text-[11px] tabular-nums text-text-quaternary">
-                {String.pad_leading(Integer.to_string(idx), 2, "0")}
-              </span>
-              <span class="min-w-0 flex-1">
-                <span class="block truncate text-sm font-510 text-text-primary">
-                  {action.label}
-                </span>
-                <span class="block truncate text-[11px] text-text-quaternary">
-                  {Map.get(action, :action)} · {Map.get(action, :detail)}
-                </span>
-              </span>
-            </a>
-          </li>
-        </ul>
-      </details>
-    </section>
-
-    <%!-- ============================================================
-           Company health — one glanceable card: operating mode, agent
-           roll-up with a pulse dot, the four numbers that change
-           decisions, and the runtime capacity gauge.
-           ============================================================ --%>
-    <section aria-label="Company health" class="ui-advanced-only ember-glass mb-5 p-5">
-      <div class="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(220px,0.95fr)_minmax(0,1.35fr)_minmax(250px,0.95fr)] lg:items-center">
-        <div class="min-w-0">
-          <div class="flex flex-wrap items-center gap-2">
-            <p class="font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand/90">
-              Company health
-            </p>
-            <span class={"inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-510 #{mode_badge_class(@operating_mode)}"}>
-              {status_label(@operating_mode)}
-            </span>
-          </div>
-          <div class="mt-3 flex items-center gap-2.5">
-            <span
-              class={[
-                "cympho-pulse-dot h-2.5 w-2.5 shrink-0 rounded-full",
-                rollup_dot_class(@agent_rollup.level)
-              ]}
-              style={"--cympho-pulse-color: #{rollup_pulse_color(@agent_rollup.level)};"}
-            >
-            </span>
-            <p class="min-w-0 truncate text-sm font-590 text-text-primary">
-              {@agent_rollup.headline}
-            </p>
-          </div>
-          <p class="mt-1.5 text-xs leading-4 text-text-tertiary">
-            {mode_description(@operating_mode)}
-          </p>
-        </div>
-
-        <div class="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-border bg-border/60 sm:grid-cols-4">
-          <div class="bg-surface/60 px-3 py-2.5">
-            <p class="text-[10px] font-590 uppercase tracking-[0.12em] text-text-quaternary">
-              Running
-            </p>
-            <p class="mt-1 font-serif text-[24px] font-510 leading-none tabular-nums text-text-primary">
-              {@running_work}
-            </p>
-          </div>
-          <div class="bg-surface/60 px-3 py-2.5">
-            <p class="text-[10px] font-590 uppercase tracking-[0.12em] text-text-quaternary">
-              Queued
-            </p>
-            <p class="mt-1 font-serif text-[24px] font-510 leading-none tabular-nums text-text-primary">
-              {@queued_work}
-            </p>
-          </div>
-          <a
-            href={~p"/issues?status=blocked"}
-            class="group bg-surface/60 px-3 py-2.5 transition hover:bg-surface-hover"
-          >
-            <p class="text-[10px] font-590 uppercase tracking-[0.12em] text-text-quaternary group-hover:text-text-tertiary">
-              Blocked
-            </p>
-            <p class={[
-              "mt-1 font-serif text-[24px] font-510 leading-none tabular-nums",
-              if(@blocked_work > 0, do: "text-brand", else: "text-text-primary")
-            ]}>
-              {@blocked_work}
-            </p>
-          </a>
-          <div class="bg-surface/60 px-3 py-2.5">
-            <p class="text-[10px] font-590 uppercase tracking-[0.12em] text-text-quaternary">
-              Agents
-            </p>
-            <p class="mt-1 font-serif text-[24px] font-510 leading-none tabular-nums text-text-primary">
-              {@active_agents}<span class="text-text-quaternary/80">/{@total_agents}</span>
-            </p>
-          </div>
-        </div>
-
-        <a
-          href={~p"/operations#runtime-capacity"}
-          class="group flex min-w-0 items-center gap-4 rounded-lg border border-transparent px-2 py-1.5 transition hover:border-border-hover hover:bg-surface/40"
-        >
-          <div class={["relative shrink-0", capacity_text_class(@runtime_capacity.level)]}>
-            <svg viewBox="0 0 50 50" class="h-14 w-14 -rotate-90">
-              <circle
-                cx="25"
-                cy="25"
-                r="20"
-                fill="none"
-                stroke="rgba(255,255,255,0.06)"
-                stroke-width="4"
-              />
-              <circle
-                cx="25"
-                cy="25"
-                r="20"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="4"
-                stroke-linecap="round"
-                stroke-dasharray={gauge_arc(capacity_percent(@runtime_capacity))}
-              />
-            </svg>
-            <div class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
-              <span class="font-mono text-[12px] font-590 leading-none tabular-nums text-text-primary">
-                {capacity_percent(@runtime_capacity)}%
-              </span>
-            </div>
-          </div>
-          <div class="min-w-0 flex-1">
-            <p class="text-[10px] font-590 uppercase tracking-[0.12em] text-text-quaternary">
-              Runtime capacity
-            </p>
-            <p class="mt-0.5 truncate text-sm font-590 text-text-primary">
-              {@runtime_capacity.label}
-            </p>
-            <p class="mt-0.5 truncate text-[11px] text-text-quaternary">
-              <span class="font-mono tabular-nums text-text-tertiary">
-                {@runtime_capacity.running_runs}
-              </span>
-              running now
-            </p>
-          </div>
-        </a>
-      </div>
-    </section>
-
-    <section
-      :if={@ceo_command_lane}
-      id="dashboard-ceo-command-lane"
-      data-testid="dashboard-ceo-command-lane"
-      class="ember-glass ui-advanced-only mb-5 overflow-hidden"
-    >
-      <div class="grid grid-cols-1 lg:grid-cols-[minmax(0,1.6fr)_minmax(260px,0.8fr)]">
-        <div class="min-w-0 p-4">
-          <div class="flex flex-wrap items-center gap-2">
-            <p class="font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand/90">
-              Executive Overview
-            </p>
-            <span class={"inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-510 #{ceo_command_stage_class(@ceo_command_lane.stage)}"}>
-              {@ceo_command_lane.label}
-            </span>
-          </div>
-          <h2 class="mt-1 text-base font-590 text-text-primary">
-            First useful CEO result
-          </h2>
-          <p
-            class="mt-1 max-w-3xl text-sm leading-5 text-text-tertiary"
-            title={@ceo_command_lane.summary_detail}
-          >
-            {@ceo_command_lane.summary}
-          </p>
-
-          <div
-            :if={@ceo_command_lane.candidate}
-            class="mt-4 border-t border-border pt-3"
-          >
-            <div class="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-              <a
-                href={@ceo_command_lane.candidate.target_path}
-                class="group min-w-0 text-sm font-590 text-text-primary hover:text-brand"
-              >
-                <span class="font-mono text-[12px] text-brand">
-                  {@ceo_command_lane.candidate.identifier}
-                </span>
-                <span class="mx-1 text-text-quaternary">/</span>
-                <span class="break-words group-hover:text-brand">
-                  {@ceo_command_lane.candidate.title}
-                </span>
-              </a>
-              <span class="shrink-0 rounded-full border border-border bg-surface/50 px-2 py-0.5 text-[11px] font-510 text-text-tertiary">
-                {@ceo_command_lane.candidate.status_label}
-              </span>
-            </div>
-
-            <div class="mt-2 flex flex-wrap gap-2">
-              <span class={"inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-510 #{ceo_command_stage_class(@ceo_command_lane.candidate.brief_readiness_status)}"}>
-                Owner brief {@ceo_command_lane.candidate.brief_readiness_score || "-"}
-              </span>
-              <span class={"inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-510 #{ceo_command_stage_class(@ceo_command_lane.candidate.preflight_status)}"}>
-                {@ceo_command_lane.candidate.preflight_label}
-              </span>
-            </div>
-
-            <p class="mt-2 line-clamp-2 text-xs leading-4 text-text-tertiary">
-              {@ceo_command_lane.candidate.brief_readiness_label} · {@ceo_command_lane.candidate.brief_readiness_next ||
-                @ceo_command_lane.candidate.preflight_summary}
-            </p>
-
-            <div
-              :if={
-                @ceo_command_lane.candidate.focused_command &&
-                  @ceo_command_lane.candidate.brief_readiness_status == :ready
-              }
-              id="dashboard-ceo-focused-command"
-              data-testid="dashboard-ceo-focused-command"
-              phx-hook="CopyToClipboard"
-              class="mt-3 rounded-lg border border-border bg-canvas/70 px-3 py-2.5"
-            >
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <p class="text-[10px] font-590 uppercase tracking-[0.14em] text-text-quaternary">
-                  Focused command
-                </p>
-                <button
-                  type="button"
-                  data-copy-text={@ceo_command_lane.candidate.focused_command}
-                  data-copy-label="Copy command"
-                  data-copy-success-label="Copied"
-                  class="rounded-md border border-border bg-panel px-2 py-1 text-[11px] font-510 text-text-secondary transition hover:border-border-hover hover:bg-surface-hover hover:text-text-primary"
-                >
-                  Copy command
-                </button>
-              </div>
-              <code class="mt-1.5 block overflow-x-auto whitespace-pre-wrap font-mono text-[11px] leading-5 text-text-secondary">
-                {@ceo_command_lane.candidate.focused_command}
-              </code>
-            </div>
-          </div>
-        </div>
-
-        <div class="border-t border-border p-4 lg:border-l lg:border-t-0">
-          <p class="text-[11px] font-590 uppercase tracking-[0.14em] text-text-quaternary">
-            Do this next
-          </p>
-          <a
-            href={@ceo_command_lane.action_path}
-            class={"mt-3 inline-flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2.5 text-sm font-590 transition hover:bg-surface-hover/50 #{next_action_card_class(@ceo_command_lane.action_tone)}"}
-          >
-            <span class="min-w-0 truncate text-text-primary">
-              {@ceo_command_lane.action_label}
-            </span>
-            <span class={"shrink-0 rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-[0.1em] #{next_action_pill_class(@ceo_command_lane.action_tone)}"}>
-              Open
-            </span>
-          </a>
-
-          <a
-            href="/operations#ceo-flow-verifier"
-            class="mt-3 inline-flex text-xs font-590 text-text-tertiary hover:text-text-primary"
-          >
-            Inspect CEO flow in Operations
-          </a>
-        </div>
-      </div>
-
-      <div
-        :if={@ceo_command_lane.steps != []}
-        class="stagger-children grid grid-cols-2 border-t border-border md:grid-cols-4"
-      >
-        <div
-          :for={step <- @ceo_command_lane.steps}
-          class={"min-w-0 border-r border-border px-4 py-3 last:border-r-0 #{ceo_command_step_class(step.state)}"}
-        >
-          <div class="flex items-center justify-between gap-2">
-            <p class="truncate text-[10px] font-590 uppercase tracking-[0.12em] text-text-quaternary">
-              {step.label}
-            </p>
-            <span class={["h-2 w-2 shrink-0 rounded-full", ceo_command_step_dot(step.state)]}>
-            </span>
-          </div>
-          <div class="mt-1 flex items-end gap-2">
-            <span class="font-mono text-[24px] font-590 leading-none tabular-nums text-text-primary">
-              {step.value}
-            </span>
-            <span class="pb-0.5 text-[11px] font-510 text-text-tertiary">
-              {status_label(step.state)}
-            </span>
-          </div>
-          <p class="mt-1 truncate text-xs text-text-quaternary">{step.detail}</p>
-        </div>
-      </div>
-    </section>
-
-    <section
-      data-testid="autonomy-readiness"
-      class="ui-advanced-only mb-5 rounded-2xl border border-hairline bg-surface-1 p-4 shadow-card"
-    >
-      <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-        <div class="min-w-0">
-          <div class="flex flex-wrap items-center gap-2">
-            <p class="text-[11px] font-590 uppercase tracking-[0.14em] text-text-quaternary">
-              Autonomy readiness
-            </p>
-            <span class={"inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-510 #{readiness_badge_class(@autonomy_readiness.level)}"}>
-              {@autonomy_readiness.label}
-            </span>
-          </div>
-          <h2 class="mt-1 text-base font-590 text-text-primary">
-            Can agents run, inspect, and report safely?
-          </h2>
-          <p
-            class="mt-1 max-w-3xl text-sm leading-5 text-text-tertiary"
-            title={@autonomy_readiness.summary}
-          >
-            {readiness_count_summary(@autonomy_readiness)}
-          </p>
-        </div>
-
-        <div class="flex shrink-0 items-end gap-2">
-          <p class={[
-            "font-mono text-[40px] font-590 leading-none tabular-nums",
-            readiness_score_text(@autonomy_readiness.level)
-          ]}>
-            {@autonomy_readiness.score}
-          </p>
-          <p class="pb-1 text-[11px] font-590 uppercase tracking-[0.14em] text-text-quaternary">
-            / 100
-          </p>
-        </div>
-      </div>
-
-      <div
-        :if={@autonomy_readiness.paperclip}
-        data-testid="operating-readiness"
-        title={@autonomy_readiness.paperclip.summary}
-        class="mt-4 flex flex-col gap-3 rounded-lg border border-border bg-canvas/55 p-3 lg:flex-row lg:items-start lg:justify-between"
-      >
-        <%!-- The ready / review / setup counters beside this label restate the
-               paperclip summary, so the sentence lives on the box's title. --%>
-        <div class="min-w-0">
-          <div class="flex flex-wrap items-center gap-2">
-            <p class="text-[11px] font-590 uppercase tracking-[0.14em] text-text-quaternary">
-              Autonomous operating readiness
-            </p>
-            <span class={"inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-510 #{readiness_badge_class(@autonomy_readiness.paperclip.level)}"}>
-              {@autonomy_readiness.paperclip.label}
-            </span>
-          </div>
-        </div>
-
-        <div class="grid shrink-0 grid-cols-3 divide-x divide-border overflow-hidden rounded-md border border-border bg-surface/40">
-          <div class="px-3 py-2">
-            <p class="text-[10px] font-590 uppercase tracking-[0.12em] text-text-quaternary">
-              Ready
-            </p>
-            <p class="mt-1 font-mono text-[20px] font-590 leading-none tabular-nums text-teal-300">
-              {@autonomy_readiness.paperclip.ready_count}
-            </p>
-          </div>
-          <div class="px-3 py-2">
-            <p class="text-[10px] font-590 uppercase tracking-[0.12em] text-text-quaternary">
-              Review
-            </p>
-            <p class="mt-1 font-mono text-[20px] font-590 leading-none tabular-nums text-amber-300">
-              {@autonomy_readiness.paperclip.attention_count}
-            </p>
-          </div>
-          <div class="px-3 py-2">
-            <p class="text-[10px] font-590 uppercase tracking-[0.12em] text-text-quaternary">
-              Setup
-            </p>
-            <p class="mt-1 font-mono text-[20px] font-590 leading-none tabular-nums text-text-tertiary">
-              {@autonomy_readiness.paperclip.missing_count}
-            </p>
-          </div>
-        </div>
-      </div>
-
-      <%!-- One card per readiness concern. The operating primitives for org,
-             runtime, and agent guides restated their signal card's summary
-             verbatim, so readiness_cards/1 keeps only the primitives that add
-             a concern the signals do not already cover. --%>
-      <div class="stagger-children mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
-        <a
-          :for={signal <- readiness_cards(@autonomy_readiness)}
-          href={signal.path}
-          title={signal.summary}
-          class={"group rounded-lg border px-3 py-3 transition hover:bg-surface-hover/50 #{readiness_signal_class(signal.level)}"}
-        >
-          <div class="flex items-start justify-between gap-2">
-            <div class="min-w-0">
-              <p class="text-[10px] font-590 uppercase tracking-[0.12em] text-text-quaternary">
-                {signal.label}
-              </p>
-              <p class={["mt-1 text-sm font-590", readiness_signal_text(signal.level)]}>
-                {signal.health_label}
-              </p>
-            </div>
-            <span class={[
-              "shrink-0 font-mono text-[18px] font-590 tabular-nums",
-              readiness_signal_text(signal.level)
-            ]}>
-              {signal.metric}
-            </span>
-          </div>
-          <p class="mt-2 line-clamp-2 min-h-8 text-xs leading-4 text-text-tertiary">
-            {readiness_card_detail(signal)}
-          </p>
-          <div class="mt-3 flex items-center justify-between gap-2 text-[11px] font-590 text-text-secondary transition group-hover:text-text-primary">
-            <span>{Map.get(signal, :action_label, "Open")}</span>
-            <span class="hero-arrow-up-right-mini h-3.5 w-3.5 shrink-0"></span>
-          </div>
-        </a>
-      </div>
-    </section>
-
-    <%!-- ============================================================
-           Execution Health — tone-keyed tiles with gradient atmosphere.
-           Advanced mode only; simple mode gets the same truths through
-           the "Needs you" row.
-           ============================================================ --%>
-    <div class="ui-advanced-only mb-5 rounded-2xl border border-hairline bg-surface-1 p-4 shadow-card">
-      <div class="mb-1 flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <p class="font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand/90">
-            Execution health
-          </p>
-          <h2 class="mt-1 font-serif text-[19px] font-510 text-text-primary">
-            Owner morning brief
-          </h2>
-        </div>
-        <a href="/operations" class="text-xs font-590 text-text-tertiary hover:text-text-primary">
-          Open Operations →
-        </a>
-      </div>
-      <hr class="ember-rule mb-4 mt-2" />
-
-      <div class="stagger-children grid grid-cols-2 gap-2.5 md:grid-cols-3 xl:grid-cols-6">
-        <a
-          :for={signal <- @execution_health}
-          href={signal.path}
-          class={"group relative overflow-hidden rounded-lg border px-3 py-3 transition hover:bg-surface-hover/40 #{health_signal_class(signal.tone)}"}
-        >
-          <div class={"pointer-events-none absolute inset-0 bg-gradient-to-br opacity-25 transition group-hover:opacity-40 #{health_tone_glow(signal.tone)}"}>
-          </div>
-          <div class="relative">
-            <div class="flex items-start justify-between gap-2">
-              <p class="truncate text-[10px] font-590 uppercase tracking-[0.12em] text-text-quaternary">
-                {signal.label}
-              </p>
-              <span class={["shrink-0", health_tone_text(signal.tone)]}>
-                <span class={"hero-#{health_tone_icon(signal.tone)}-mini opacity-70"}></span>
-              </span>
-            </div>
-            <p class={[
-              "mt-2 font-serif text-[34px] font-510 leading-none tabular-nums",
-              health_tone_text(signal.tone)
-            ]}>
-              {signal.value}
-            </p>
-            <p class="mt-2 min-h-8 text-xs leading-4 text-text-tertiary">{signal.hint}</p>
-          </div>
-        </a>
-      </div>
-    </div>
-
-    <%!-- ============================================================
-           Work Metrics — single instrument band, advanced mode only.
-           The decision-driving numbers already live in Company health.
-           ============================================================ --%>
-    <div class="ui-advanced-only stagger-children mb-5 grid grid-cols-2 divide-y divide-border overflow-hidden rounded-2xl border border-hairline bg-surface-1 sm:grid-cols-3 sm:divide-y-0 sm:divide-x lg:grid-cols-6">
-      <%!-- Queued --%>
-      <div class="ember-stat px-4 py-3.5 sm:border-r sm:border-border">
-        <div class="flex items-center justify-between">
-          <p class="text-[10px] font-590 uppercase tracking-[0.14em] text-text-quaternary">
-            Queued
-          </p>
-          <svg
-            viewBox="0 0 60 20"
-            preserveAspectRatio="none"
-            class="h-5 w-14 text-text-quaternary/60"
-          >
-            <polyline
-              points={sparkline_points(throughput_counts(@throughput.created))}
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.2"
-              stroke-linejoin="round"
-              stroke-linecap="round"
-            />
-          </svg>
-        </div>
-        <p class="mt-1.5 font-serif text-[30px] font-510 leading-none tabular-nums text-text-primary">
-          {@queued_work}
-        </p>
-        <p class="mt-1 truncate text-xs text-text-quaternary">
-          Total {total_issues(@issue_status_counts)} issues
-        </p>
-      </div>
-
-      <%!-- Running --%>
-      <div class="ember-stat px-4 py-3.5 sm:border-r-0 lg:border-r lg:border-border">
-        <div class="flex items-center justify-between">
-          <p class="text-[10px] font-590 uppercase tracking-[0.14em] text-text-quaternary">
-            Running
-          </p>
-          <span class="hero-play-mini text-brand/70"></span>
-        </div>
-        <p class="mt-1.5 font-serif text-[30px] font-510 leading-none tabular-nums text-brand">
-          {@running_work}
-        </p>
-        <p class="mt-1 truncate text-xs text-text-quaternary">Checked out</p>
-      </div>
-
-      <%!-- Blocked --%>
-      <div class="ember-stat px-4 py-3.5 lg:border-r lg:border-border">
-        <div class="flex items-center justify-between">
-          <p class="text-[10px] font-590 uppercase tracking-[0.14em] text-text-quaternary">
-            Blocked
-          </p>
-          <span class="hero-no-symbol-mini text-brand/70"></span>
-        </div>
-        <p class={[
-          "mt-1.5 font-serif text-[30px] font-510 leading-none tabular-nums",
-          if(@blocked_work > 0, do: "text-brand", else: "text-text-primary")
-        ]}>
-          {@blocked_work}
-        </p>
-        <p class="mt-1 truncate text-xs text-text-quaternary">Needs action</p>
-      </div>
-
-      <%!-- Agents --%>
-      <div class="ember-stat px-4 py-3.5 lg:border-r lg:border-border">
-        <div class="flex items-center justify-between">
-          <p class="text-[10px] font-590 uppercase tracking-[0.14em] text-text-quaternary">
-            Agents
-          </p>
-          <span class="hero-user-group-mini text-green-400/70"></span>
-        </div>
-        <p class="mt-1.5 font-serif text-[30px] font-510 leading-none tabular-nums text-green-300">
-          {@active_agents}<span class="text-text-quaternary/80">/{@total_agents}</span>
-        </p>
-        <p class="mt-1 truncate text-xs text-text-quaternary">Active capacity</p>
-      </div>
-
-      <%!-- Goal alignment --%>
-      <div class="ember-stat px-4 py-3.5 lg:border-r lg:border-border">
-        <div class="flex items-center justify-between">
-          <p class="text-[10px] font-590 uppercase tracking-[0.14em] text-text-quaternary">
-            Goal links
-          </p>
-          <span class="hero-flag-mini text-teal-400/70"></span>
-        </div>
-        <p class={[
-          "mt-1.5 font-serif text-[30px] font-510 leading-none tabular-nums",
-          alignment_text_class(@goal_alignment.status)
-        ]}>
-          {@goal_alignment.aligned_percent}<span class="text-text-quaternary/80">%</span>
-        </p>
-        <p class="mt-1 truncate text-xs text-text-quaternary">
-          {@goal_alignment.floating} floating · {@goal_alignment.goals_without_work} idle goals
-        </p>
-      </div>
-
-      <%!-- Closed 7d --%>
-      <div class="ember-stat px-4 py-3.5">
-        <div class="flex items-center justify-between">
-          <p class="text-[10px] font-590 uppercase tracking-[0.14em] text-text-quaternary">
-            Closed 7d
-          </p>
-          <svg viewBox="0 0 60 20" preserveAspectRatio="none" class="h-5 w-14 text-green-400/70">
-            <polyline
-              points={sparkline_points(throughput_counts(@throughput.closed))}
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.2"
-              stroke-linejoin="round"
-              stroke-linecap="round"
-            />
-          </svg>
-        </div>
-        <p class="mt-1.5 font-serif text-[30px] font-510 leading-none tabular-nums text-text-primary">
-          {throughput_total(@throughput.closed)}
-        </p>
-        <p class="mt-1 flex min-w-0 items-center gap-1.5 text-xs">
-          <span class="truncate text-text-quaternary">
-            {cost_period_label(@cost_summary)} {format_cost(@cost_summary.period_cost)}
-            <span :if={Map.get(@cost_summary, :has_unpriced_usage?)} class="text-amber-300">
-              + unpriced
-            </span>
-          </span>
-          <span class={[
-            "shrink-0 font-590",
-            cost_text_class(@cost_summary.budget_status)
-          ]}>
-            {cost_status_label(@cost_summary)}
-          </span>
-        </p>
-      </div>
-    </div>
-
-    <%!-- ============================================================
-           While you were away — the catch-up row. Activity ticker and
-           inbox side by side; deeper telemetry stays in advanced mode.
-           ============================================================ --%>
-    <section aria-label="While you were away" class="ui-advanced-only mt-5">
-      <div class="mb-3 px-1">
-        <p class="font-serif text-[13px] font-510 italic tracking-[0.02em] text-brand">
-          While you were away
-        </p>
-        <p class="mt-0.5 text-xs text-text-quaternary">
-          What agents did recently — nothing here requires a response.
-        </p>
-      </div>
-
-      <div class="stagger-children grid grid-cols-1 gap-4 lg:grid-cols-2 lg:items-stretch">
-        <.panel class="overflow-hidden">
-          <div class="border-b border-border px-4 py-3">
-            <h2 class="text-sm font-590 text-text-primary">Recent Activity</h2>
-          </div>
-
-          <.empty_state
-            :if={Enum.empty?(@recent_activities)}
-            title="No recent activity"
-            message="All quiet. Agent and issue events will appear here as work happens."
-            class="py-10"
-          />
-
-          <div
-            :if={!Enum.empty?(@recent_activities)}
-            class="relative max-h-72 overflow-y-auto px-4 py-2"
-          >
-            <div class="absolute bottom-2 left-[22px] top-2 w-px bg-border"></div>
-            <ul class="relative space-y-2.5">
-              <li
-                :for={activity <- @recent_activities}
-                class={[
-                  "relative flex items-start gap-3 rounded-md py-1 pl-4 transition hover:bg-surface-hover/60",
-                  @flash_activity_id == activity.id && "cympho-activity-flash"
-                ]}
-              >
-                <span class={[
-                  "absolute left-[2px] top-2 h-2 w-2 rounded-full ring-2 ring-panel",
-                  activity_icon(activity.action)
-                ]}>
-                </span>
-                <div class="min-w-0 flex-1">
-                  <p class="truncate text-sm text-text-primary">
-                    {activity_label(activity.action)}
-                    <span
-                      :if={activity.issue_id}
-                      class="font-mono text-[11px] text-text-quaternary"
-                    >
-                      {activity.issue_id |> String.slice(0, 8)}
-                    </span>
-                  </p>
-                  <p class="mt-0.5 font-mono text-[10px] tabular-nums text-text-quaternary">
-                    {Calendar.strftime(activity.inserted_at, "%b %d · %H:%M")}
-                  </p>
-                </div>
-              </li>
-            </ul>
-          </div>
-        </.panel>
-
-        <.panel class="flex flex-col overflow-hidden">
-          <div class="flex items-center justify-between border-b border-border px-4 py-3">
-            <div>
-              <h2 class="text-sm font-590 text-text-primary">Inbox</h2>
-              <p class="mt-0.5 text-[11px] text-text-quaternary">Latest agent inbox items</p>
-            </div>
-            <.app_link
-              navigate={~p"/inbox"}
-              class="text-xs text-text-tertiary hover:text-text-primary"
-            >
-              Open inbox →
-            </.app_link>
-          </div>
-
-          <.empty_state
-            :if={Enum.empty?(@recent_inbox)}
-            title="Inbox empty"
-            message="Nothing waiting. Agent updates will surface here as they arrive."
-            class="py-10"
-          />
-
-          <div :if={!Enum.empty?(@recent_inbox)} class="divide-y divide-border">
-            <.app_link
-              :for={item <- @recent_inbox}
-              navigate={inbox_item_link(item)}
-              class="group flex items-start gap-3 border-l-2 border-transparent px-4 py-3 transition hover:border-brand hover:bg-surface-hover/70"
-            >
-              <span class={[
-                "mt-1.5 h-2 w-2 shrink-0 rounded-full",
-                inbox_dot(item.status)
-              ]}>
-              </span>
-              <div class="min-w-0 flex-1">
-                <p class={[
-                  "truncate text-sm text-text-primary",
-                  if(item.status == "unread", do: "font-590", else: "font-510")
-                ]}>
-                  {inbox_item_title(item)}
-                </p>
-                <p class="mt-0.5 truncate text-[11px] text-text-quaternary">
-                  {inbox_item_meta(item)}
-                </p>
-              </div>
-              <span class="ml-2 shrink-0 rounded-md border border-border/60 bg-surface/40 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-text-quaternary">
-                {Calendar.strftime(item.inserted_at, "%b %d")}
-              </span>
-            </.app_link>
-          </div>
-        </.panel>
-      </div>
-    </section>
-
-    <%!-- ============================================================
-           Deep dive — roster, status donuts, patrol, throughput,
-           routine health. Advanced mode only.
-           ============================================================ --%>
-    <div class="ui-advanced-only stagger-children mt-4 grid grid-cols-1 gap-4 lg:grid-cols-3 lg:items-stretch">
-      <.panel class="flex flex-col overflow-hidden">
-        <div class="flex items-center justify-between border-b border-border px-4 py-3">
-          <h2 class="text-sm font-590 text-text-primary">Active Agents</h2>
-          <.app_link
-            navigate={~p"/org-chart"}
-            class="text-xs text-text-tertiary hover:text-text-primary"
-          >
-            Org chart →
-          </.app_link>
-        </div>
-
-        <.empty_state
-          :if={Enum.empty?(@active_agent_list)}
-          title="No active agents"
-          message="Start a company to create the CEO, CTO, and engineers."
-          class="py-10"
-        />
-
-        <div :if={!Enum.empty?(@active_agent_list)} class="divide-y divide-border">
-          <div
-            :for={agent <- @active_agent_list}
-            title={agent_role_label(agent)}
-            class="group flex items-center gap-3 border-l-2 border-transparent px-4 py-3 transition hover:border-brand hover:bg-surface-hover/70"
-          >
-            <div class="relative shrink-0">
-              <div class="flex h-10 w-10 items-center justify-center rounded-xl border border-border bg-gradient-to-br from-brand/15 to-surface text-xs font-590 text-brand">
-                {agent_initials(agent)}
-              </div>
-              <span
-                class={[
-                  "absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-panel",
-                  agent_status_dot(agent.status),
-                  agent.status == :running && "cympho-pulse-dot"
-                ]}
-                style={
-                  if agent.status == :running, do: "--cympho-pulse-color: rgba(93,184,166,0.6);"
-                }
-              >
-              </span>
-            </div>
-            <div class="min-w-0 flex-1">
-              <p class="truncate text-sm font-510 text-text-primary">{agent.name}</p>
-              <p
-                :if={agent_role_subtitle(agent)}
-                class="truncate text-[11px] text-text-quaternary"
-              >
-                {agent_role_subtitle(agent)}
-              </p>
-            </div>
-            <span class="hidden font-mono text-[10px] uppercase tracking-[0.1em] text-text-quaternary group-hover:inline">
-              {status_label(agent.status)}
-            </span>
-          </div>
-        </div>
-      </.panel>
-
-      <%!-- Twin donuts: Issues + Agents by status --%>
-      <.panel class="flex flex-col p-4">
-        <div class="grid grid-cols-2 gap-4">
-          <%= for {title, counts, color_fun, total} <- [
-              {"Issues by Status", @issue_status_counts, &status_stroke/1, total_issues(@issue_status_counts)},
-              {"Agents by Status", @agent_status_counts, &agent_stroke/1, @total_agents}
-            ] do %>
-            <div class="min-w-0">
-              <h2 class="text-[11px] font-590 uppercase tracking-[0.14em] text-text-quaternary">
-                {title}
-              </h2>
-              <div class="mt-3 flex flex-col items-center">
-                <div class="relative h-28 w-28">
-                  <svg viewBox="0 0 36 36" class="h-28 w-28 -rotate-90">
-                    <circle
-                      cx="18"
-                      cy="18"
-                      r="15.9155"
-                      fill="none"
-                      stroke="rgba(255,255,255,0.05)"
-                      stroke-width="3.2"
-                    />
-                    <%= for arc <- donut_arcs(counts, color_fun) do %>
-                      <circle
-                        cx="18"
-                        cy="18"
-                        r="15.9155"
-                        fill="none"
-                        stroke={arc.color}
-                        stroke-width="3.2"
-                        stroke-linecap="butt"
-                        stroke-dasharray={arc.dash_array}
-                        stroke-dashoffset={arc.dash_offset}
-                      />
-                    <% end %>
-                  </svg>
-                  <div class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
-                    <span class="font-mono text-[26px] font-590 leading-none tabular-nums text-text-primary">
-                      {if total > 0, do: total, else: "—"}
-                    </span>
-                    <span class="mt-1 text-[10px] uppercase tracking-[0.12em] text-text-quaternary">
-                      Total
-                    </span>
-                  </div>
-                </div>
-                <ul class="mt-3 w-full space-y-1">
-                  <li
-                    :for={%{status: status, count: count} <- counts}
-                    :if={count > 0}
-                    class="flex items-center gap-2"
-                  >
-                    <span
-                      class="h-2 w-2 shrink-0 rounded-full"
-                      style={"background: #{color_fun.(status)};"}
-                    >
-                    </span>
-                    <span class="min-w-0 flex-1 truncate text-[11px] text-text-tertiary">
-                      {status_label(status)}
-                    </span>
-                    <span class="font-mono text-[11px] tabular-nums text-text-secondary">
-                      {count}
-                    </span>
-                  </li>
-                </ul>
-              </div>
-            </div>
-          <% end %>
-        </div>
-      </.panel>
-
-      <.panel class="p-4" data-testid="autonomy-patrol">
-        <div class="mb-3 flex items-start justify-between gap-3">
-          <div class="min-w-0">
-            <p class="text-[11px] font-590 uppercase tracking-[0.14em] text-text-quaternary">
-              Bottlenecks
-            </p>
-            <h2 class="mt-1 text-sm font-590 text-text-primary">Stuck work</h2>
-          </div>
-          <span class={"shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-510 #{patrol_badge_class(@patrol_summary.level)}"}>
-            {@patrol_summary.label}
-          </span>
-        </div>
-
-        <div class="grid grid-cols-3 divide-x divide-border overflow-hidden rounded-lg border border-border bg-surface/40">
-          <div class="px-3 py-2.5">
-            <p class="text-[10px] font-590 uppercase tracking-[0.12em] text-text-quaternary">
-              Stalled
-            </p>
-            <p class={[
-              "mt-1 font-mono text-[24px] font-590 leading-none tabular-nums",
-              patrol_metric_text(@patrol_summary.level)
-            ]}>
-              {@patrol_summary.stuck_count}
-            </p>
-          </div>
-          <div class="px-3 py-2.5">
-            <p class="text-[10px] font-590 uppercase tracking-[0.12em] text-text-quaternary">
-              Wakes
-            </p>
-            <p class="mt-1 font-mono text-[24px] font-590 leading-none tabular-nums text-text-primary">
-              {@patrol_summary.pending_wakes}
-            </p>
-          </div>
-          <div class="px-3 py-2.5">
-            <p class="text-[10px] font-590 uppercase tracking-[0.12em] text-text-quaternary">
-              Blocked
-            </p>
-            <p class={[
-              "mt-1 font-mono text-[24px] font-590 leading-none tabular-nums",
-              if(@patrol_summary.blocked_count > 0, do: "text-brand", else: "text-text-primary")
-            ]}>
-              {@patrol_summary.blocked_count}
-            </p>
-          </div>
-        </div>
-
-        <p class="mt-3 text-sm leading-5 text-text-tertiary">
-          {@patrol_summary.summary}
-        </p>
-
-        <div
-          :if={Enum.empty?(@patrol_summary.issues)}
-          class="mt-4 rounded-lg border border-border bg-surface/30 px-3 py-3"
-        >
-          <p class="text-sm font-510 text-text-primary">Nothing stuck</p>
-        </div>
-
-        <div :if={!Enum.empty?(@patrol_summary.issues)} class="mt-4 space-y-2">
-          <.app_link
-            :for={issue <- @patrol_summary.issues}
-            navigate={~p"/issues/#{issue.id}"}
-            class={"block rounded-lg border px-3 py-2 transition hover:bg-surface-hover/40 #{patrol_issue_class(issue.status)}"}
-          >
-            <div class="flex items-start justify-between gap-2">
-              <p class="min-w-0 flex-1 truncate text-sm font-510 text-text-primary">
-                {issue.title}
-              </p>
-              <span class="shrink-0 rounded-md bg-canvas/70 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-text-tertiary">
-                {patrol_age(issue)}
-              </span>
-            </div>
-            <div class="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
-              <span class="font-590 text-text-secondary">{status_label(issue.status)}</span>
-              <span class="text-text-quaternary">/</span>
-              <span class="min-w-0 truncate text-text-quaternary">
-                {patrol_route_label(issue)}
-              </span>
-            </div>
-          </.app_link>
-        </div>
-      </.panel>
-    </div>
-
-    <div class="ui-advanced-only mt-4 grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1.5fr)_minmax(320px,1fr)]">
-      <.panel class="p-4">
-        <div class="mb-4 flex items-center justify-between">
-          <div>
-            <h2 class="text-sm font-590 text-text-primary">Issue Throughput</h2>
-            <p class="mt-0.5 text-[11px] text-text-quaternary">Created vs. closed, last 7 days</p>
-          </div>
-          <div class="flex items-center gap-3 text-[11px] text-text-quaternary">
-            <span class="inline-flex items-center gap-1.5">
-              <span class="h-2 w-2 rounded-sm bg-brand"></span> Created
-            </span>
-            <span class="inline-flex items-center gap-1.5">
-              <span class="h-2 w-2 rounded-sm bg-green-400/70"></span> Closed
-            </span>
-          </div>
-        </div>
-        <div
-          class="relative flex h-40 items-end gap-2 rounded-md"
-          style="background-image: repeating-linear-gradient(to top, rgba(255,255,255,0.04) 0, rgba(255,255,255,0.04) 1px, transparent 1px, transparent 33.333%);"
-        >
-          <div
-            :for={%{date: date, count: count} <- @throughput.created}
-            class="group flex flex-1 flex-col items-center gap-2"
-          >
-            <span class="font-mono text-[10px] tabular-nums text-text-quaternary opacity-0 transition group-hover:opacity-100">
-              {count}
-            </span>
-            <div class="relative flex h-28 w-full items-end justify-center gap-0.5">
-              <div
-                class="w-2/5 rounded-t-md bg-gradient-to-t from-brand/25 to-brand transition group-hover:from-brand/40 group-hover:to-accent-hover"
-                style={"height: #{chart_height(count, @throughput.created)}%;"}
-              >
-              </div>
-              <div
-                class="w-2/5 rounded-t-md bg-gradient-to-t from-green-500/15 to-green-400/80 transition group-hover:from-green-500/25 group-hover:to-green-300"
-                style={"height: #{chart_height(closed_for(date, @throughput.closed), @throughput.closed)}%;"}
-              >
-              </div>
-            </div>
-            <span class="w-full truncate text-center font-mono text-[10px] tabular-nums text-text-quaternary">
-              {format_date(date)}
-            </span>
-          </div>
-        </div>
-      </.panel>
-
-      <.panel class="p-4">
-        <h2 class="mb-3 text-sm font-590 text-text-primary">Routine Health</h2>
-        <div class={"flex items-center gap-3 rounded-md px-3 py-2 " <> routine_health_bg_class(@routine_health)}>
-          <span class={"h-2.5 w-2.5 shrink-0 rounded-full " <> routine_health_dot_class(@routine_health)}>
-          </span>
-          <span class="text-sm text-text-tertiary">{@routine_health.message}</span>
-        </div>
-      </.panel>
-    </div>
-
-    <%!-- ============================================================
-           Prompt bar — Claude-style task entry. Reuses the quick-create
-           modal (click / Enter → new issue) and the command palette
-           (inner search button, a sibling so the two delegated
-           data-* handlers never collide). No new backend.
-           ============================================================ --%>
-    <div class="ui-advanced-only mt-8">
-      <div class="flex items-center gap-2 rounded-2xl border border-hairline bg-surface-1 px-4 py-3 shadow-card transition-colors focus-within:border-hairline-strong hover:border-hairline-strong">
-        <div
-          role="button"
-          tabindex="0"
-          data-quick-create-trigger
-          aria-label="Describe a task — create a new issue"
-          class="group flex flex-1 items-center gap-3 min-w-0 cursor-text rounded-xl focus:outline-none"
-        >
-          <.spark class="h-5 w-5 shrink-0 text-brand" />
-          <span class="flex-1 truncate text-left text-[15px] text-text-tertiary">
-            Describe a task or ask a question…
-          </span>
-          <kbd class="kbd shrink-0">C</kbd>
-        </div>
-        <button
-          type="button"
-          data-action="open-command-palette"
-          aria-label="Open command palette"
-          class="ml-1 hidden sm:inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-text-quaternary hover:bg-surface-hover hover:text-text-primary transition-colors shrink-0"
-        >
-          <span class="hero-magnifying-glass-mini w-4 h-4"></span>
-          <kbd class="kbd">⌘K</kbd>
-        </button>
-      </div>
-    </div>
-  </div>
+  </details>
 </.page_frame>

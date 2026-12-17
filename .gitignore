@@ -7,6 +7,7 @@
 !/priv/static/images/
 /priv/static/images/*
 !/priv/static/images/favicon.svg
+!/priv/static/images/home-blocker.svg
 
 # The config/prod.secret.exs file may contain sensitive data
 /config/prod.secret.exs

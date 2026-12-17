@@ -8,8 +8,91 @@
 
 /* Needs you is absent when the Next step is the only decision; Last 24 hours then takes the row */
 .cy-r3 [data-page="home"] .lower>:only-child{grid-column:1 / -1}
-/* "N more in Inbox" under the four Needs-you rows */
+
+/* Work now + Last 24 hours share one summary column beside Needs you
+   (Queue:summary 1.37:1), stacking by 1180px; a lone summary with no queue
+   spans the row. The two cards keep their own windows independent. */
+.cy-r3 [data-page="home"] .lower{grid-template-columns:minmax(0,1.37fr) minmax(0,1fr)}
+.cy-r3 [data-page="home"] #home-summary{display:flex;flex-direction:column;gap:16px;min-width:0}
+.cy-r3 [data-page="home"] .lower>#home-summary:only-child{grid-column:1 / -1}
+.cy-r3 [data-page="home"] .work-total{font-size:12px;line-height:16px;color:var(--ink-2);white-space:nowrap}
+.cy-r3 [data-page="home"] .work-counts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:6px 4px 0}
+.cy-r3 [data-page="home"] .work-count{display:flex;flex-direction:column;gap:2px;padding:6px 12px 10px}
+.cy-r3 [data-page="home"] .work-count+.work-count{border-left:1px solid var(--hair)}
+.cy-r3 [data-page="home"] .work-count .lnk{flex-direction:column;align-items:flex-start;gap:2px;font-size:13px;line-height:18px;color:var(--ink-2)}
+.cy-r3 [data-page="home"] .work-count .v{font-size:28px;line-height:34px;font-weight:500;letter-spacing:-.02em;color:var(--ink-hi);font-variant-numeric:tabular-nums}
+.cy-r3 [data-page="home"] .work-count[data-count="blocked"] .v{color:var(--stopped)}
+.cy-r3 [data-page="home"] .work-queued-detail{font-size:12px;line-height:16px;color:var(--ink-2)}
+.cy-r3 [data-page="home"] .start-notice{margin:4px 8px 8px;padding:10px 12px;border-radius:12px;border:1px solid var(--waiting-line);background:var(--waiting-bg);color:var(--ink);display:flex;flex-direction:column;gap:8px;font-size:13px;line-height:18px}
+.cy-r3 [data-page="home"] .start-notice b{font-weight:560}
+.cy-r3 [data-page="home"] .start-notice .lnk{align-self:flex-start}
+.cy-r3 [data-page="home"] #day-totals .cell{display:flex;flex-direction:column;gap:2px;padding:6px 12px 10px;font-size:13px;line-height:18px;color:var(--ink-2)}
+.cy-r3 [data-page="home"] #day-totals .v{font-size:28px;line-height:34px;font-weight:500;letter-spacing:-.02em;color:var(--ink-hi);font-variant-numeric:tabular-nums}
+.cy-r3 [data-page="home"] #day-totals .v.mono{font-size:24px}
+.cy-r3 [data-page="home"] details#day-budget{margin:0 4px}
+.cy-r3 [data-page="home"] .budget-toggle{cursor:pointer;padding:6px 8px;font-size:13px;font-weight:500;color:var(--ink-2);list-style:none}
+.cy-r3 [data-page="home"] .budget-toggle::-webkit-details-marker{display:none}
+.cy-r3 [data-page="home"] .budget-toggle:hover{color:var(--ink)}
+@media (max-width:1180px){
+  .cy-r3 [data-page="home"] .lower{grid-template-columns:minmax(0,1fr)}
+  .cy-r3 [data-page="home"] #home-summary{gap:16px}
+}
+@media (max-width:640px){
+  .cy-r3 [data-page="home"] .work-count .lnk,.cy-r3 [data-page="home"] #day-totals .cell{min-height:44px}
+  .cy-r3 [data-page="home"] .budget-toggle{min-height:44px;display:flex;align-items:center}
+}
+@media (forced-colors:active){
+  .cy-r3 [data-page="home"] .start-notice{border:1px solid CanvasText}
+}
+@media (prefers-reduced-motion:reduce){
+  .cy-r3 [data-page="home"] .work-count .lnk,.cy-r3 [data-page="home"] .budget-toggle{transition:none}
+}
+
+/* The illustrated blocker lead is one inverse surface: paper and ink card join, the ticket
+   and the reason sit above the title, the spec note under it, the artwork to the right.
+   The ink card's own texts keep clear of the art column so nothing overlaps it. */
+.cy-r3 [data-page="home"] .next:has(>.paper.home-lead-paper){grid-template-columns:minmax(0,1fr);gap:0}
+.cy-r3 [data-page="home"] .next .home-lead-paper{border-radius:var(--r-card) var(--r-card) 0 0;border-bottom:0;background:linear-gradient(180deg,var(--inv-top) 0%,var(--inv-mid) 62%,var(--inv-bot) 100%);color:var(--inv-ink-hi);box-shadow:none}
+.cy-r3 [data-page="home"] .next:has(>.paper.home-lead-paper)>.ink{border-radius:0 0 var(--r-card) var(--r-card)}
+.cy-r3 [data-page="home"] .home-lead-paper :is(.eyebrow,.nt,.obj,.pf){color:var(--inv-ink-2)}
+.cy-r3 [data-page="home"] .home-lead-paper .nt{color:var(--inv-ink-hi)}
+.cy-r3 [data-page="home"] .home-lead-paper .obj b{color:var(--inv-ink-hi)}
+.cy-r3 [data-page="home"] .home-lead-paper .ul{color:var(--inv-ink-hi)}
+.cy-r3 [data-page="home"] .home-lead-blocked{display:inline-flex;align-items:center;gap:6px;color:var(--inv-stopped);font-weight:570}
+.cy-r3 [data-page="home"] .home-lead-blocked .g{width:13px;height:13px}
+.cy-r3 [data-page="home"] .next:has(>.paper.home-lead-paper)>.ink :is(.ink-h,.ink-note,.conseq li){max-width:64%}
+.cy-r3 [data-page="home"] .home-lead-art{position:absolute;top:34px;right:24px;width:36%;max-width:200px;pointer-events:none}
+.cy-r3 [data-page="home"] .home-lead-art img{display:block;width:100%;height:auto;max-height:200px}
+.cy-r3 [data-page="home"] .home-lead-art:hover{transform:none}
+html[data-ui-mode="advanced"] [data-page="home"] .home-lead-art img{max-height:157px}
+
+/* phone: the art is 78px tall and stands clear of the ink footer row. The
+   footer itself reserves that height on its right end (padding-right), so
+   the art — bottom offset from the ink card's padding box — can never cover
+   the 44px primary pill or its nub; the copy above keeps its measure so the
+   title never runs under the picture. */
+@media (max-width:640px){
+  .cy-r3 [data-page="home"] .home-lead-art{top:auto;bottom:16px;right:16px;width:37%;max-width:155px}
+  .cy-r3 [data-page="home"] .home-lead-art img{max-height:78px}
+  .cy-r3 [data-page="home"] .home-lead-paper .nt,.cy-r3 [data-page="home"] .home-lead-paper .obj{max-width:62%}
+  .cy-r3 [data-page="home"] .home-lead-paper .pf{max-width:62%}
+  .cy-r3 [data-page="home"] .next:has(>.paper.home-lead-paper)>.ink :is(.ink-h,.ink-note,.conseq li){max-width:none}
+  .cy-r3 [data-page="home"] .next:has(>.paper.home-lead-paper)>.ink .ink-f{padding-right:calc(var(--r-card,16px) + 94px)}
+}
+/* "N more in Inbox" under the queue rows */
 .cy-r3 [data-page="home"] .more{padding:2px 8px 4px}
+
+/* the queue count beside Open Inbox: rows shown plus the Inbox overflow */
+.cy-r3 [data-page="home"] .home-qty{display:inline-flex;align-items:center;min-width:22px;height:20px;padding:0 7px;border-radius:var(--r-pill);background:var(--count-bg);color:var(--count-ink);font:600 12px/20px var(--mono);text-align:center}
+
+/* phone: the mode switch and the Advanced company controls share the header row
+   with the title; let the row wrap instead of overflowing, keep both at 44px */
+@media (max-width:640px){
+  .cy-r3 [data-page="home"] .ctx{flex-wrap:wrap}
+  .cy-r3 [data-page="home"] .ctx-end{flex-wrap:wrap;justify-content:flex-end}
+  .cy-r3 [data-page="home"] #home-mode{flex:none;width:auto}
+  .cy-r3 [data-page="home"] #home-mode button{flex:none;min-height:44px}
+}
 
 /* Hands-off (spec 8.5): the open run's band right after the Next step; no strip and no primary.
    With Needs you empty it takes that slot in .lower, beside Last 24 hours; with Needs you present
@@ -23,6 +106,56 @@
 .cy-r3 [data-page="home"] .hof-f{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:6px 4px 0;padding:12px 4px 4px 8px;border-top:1px solid var(--hair)}
 .cy-r3 [data-page="home"] .hof-acts{display:flex;align-items:center;gap:8px;flex:none}
 
+/* Advanced Work now detail (Task 4): bounded marks/segments plus a runs-over-
+   slots capacity meter. Marks and meter fills use semantic tokens only; the
+   blocked pattern is a repeating gradient of two tokens (contrast is carried
+   by the counts and accessible text, never colour alone). */
+.cy-r3 [data-page="home"] .work-distribution{display:flex;flex-wrap:wrap;gap:4px;margin:4px 8px 0}
+.cy-r3 [data-page="home"] .work-seg{display:flex;align-items:stretch;min-height:34px;flex:1 1 0}
+.cy-r3 [data-page="home"] .work-distribution .dist-groups{flex-basis:100%}
+.cy-r3 [data-page="home"] .work-mark{display:block;flex:1;border-radius:4px;background:var(--idle)}
+.cy-r3 [data-page="home"] .seg-running .work-mark{background:var(--working)}
+.cy-r3 [data-page="home"] .seg-queued .work-mark{background:var(--idle)}
+.cy-r3 [data-page="home"] .seg-blocked .work-mark{background:repeating-linear-gradient(-45deg,var(--stopped) 0 3px,var(--idle) 3px 5px)}
+/* Past sixty tasks the spans themselves are the segments (no .work-mark
+   child), so the status fill must live on .work-seg, not only its descendant. */
+.cy-r3 [data-page="home"] .work-seg.seg-running{background:var(--working)}
+.cy-r3 [data-page="home"] .work-seg.seg-queued{background:var(--idle)}
+.cy-r3 [data-page="home"] .work-seg.seg-blocked{background:repeating-linear-gradient(-45deg,var(--stopped) 0 3px,var(--idle) 3px 5px)}
+.cy-r3 [data-page="home"] .dist-groups{display:flex;gap:12px;list-style:none;margin:4px 0 0;padding:0;font-size:12px;line-height:16px;color:var(--ink-2)}
+.cy-r3 [data-page="home"] .dist-group .lnka,.cy-r3 [data-page="home"] .dist-group .lnk{align-items:baseline}
+.cy-r3 [data-page="home"] .work-capacity{margin:8px 8px 8px}
+.cy-r3 [data-page="home"] .capacity-link{display:flex;align-items:center;gap:12px;min-height:36px;padding:6px 8px;border-radius:8px;color:var(--ink-2);font-size:13px;line-height:18px;text-decoration:none}
+.cy-r3 [data-page="home"] .capacity-link:hover{background:var(--hover);color:var(--ink)}
+.cy-r3 [data-page="home"] .capacity-label{white-space:nowrap}
+.cy-r3 [data-page="home"] .meter{height:6px;flex:1;min-width:40px;background:var(--lift);overflow:hidden;border-radius:6px}
+.cy-r3 [data-page="home"] .capacity-fill{display:block;height:100%;border-radius:0 5px 5px 0;background:var(--working)}
+.cy-r3 [data-page="home"] .capacity-pct{font-weight:500;color:var(--ink);font-variant-numeric:tabular-nums;white-space:nowrap}
+.cy-r3 [data-page="home"] .capacity-none{color:var(--ink-2);white-space:nowrap}
+.cy-r3 [data-page="home"] .capacity-pressure{color:var(--ink-2);white-space:nowrap}
+.cy-r3 [data-page="home"] .capacity-note{margin:2px 8px 0;font-size:12px;line-height:16px;color:var(--ink-2)}
+.cy-r3 [data-page="home"] .sr-only{position:absolute;width:1px;height:1px;clip-path:inset(100%);overflow:hidden;white-space:nowrap;pointer-events:none}
+/* Advanced density: tighter gaps and rows than Simple (16px/70px). Mode is
+   html[data-ui-mode], the same attribute that gates .ui-advanced-only. */
+html[data-ui-mode="advanced"] [data-page="home"] .lower{gap:13px}
+html[data-ui-mode="advanced"] [data-page="home"] #home-summary{gap:13px}
+html[data-ui-mode="advanced"] [data-page="home"] .tray{gap:13px}
+html[data-ui-mode="advanced"] [data-page="home"] .rows .row{min-height:60px;padding:7px 12px}
+html[data-ui-mode="advanced"] [data-page="home"] .work-distribution{margin-top:2px}
+html[data-ui-mode="advanced"] [data-page="home"] .work-seg{min-height:34px}
+@media (forced-colors:active){
+  .cy-r3 [data-page="home"] .work-mark,.cy-r3 [data-page="home"] .capacity-fill{forced-color-adjust:none}
+  .cy-r3 [data-page="home"] .work-mark{outline:1px solid CanvasText}
+  .cy-r3 [data-page="home"] .meter{outline:1px solid CanvasText}
+}
+@media (prefers-reduced-motion:reduce){
+  .cy-r3 [data-page="home"] .capacity-link{transition:none}
+}
+@media (max-width:640px){
+  .cy-r3 [data-page="home"] .capacity-link{min-height:44px}
+  .cy-r3 [data-page="home"] .capacity-pressure{display:none}
+}
+
 /* phone: stacked, the goal on one line, the stop line over Pause run and Stop run
    (r3.css makes every .pl 44 px tall at this width) */
 @media (max-width:640px){
@@ -30,4 +163,106 @@
   .cy-r3 [data-page="home"] .hof-m{white-space:nowrap}
   .cy-r3 [data-page="home"] .hof-f{flex-direction:column;align-items:stretch;gap:8px;margin:6px 0 0;padding:10px 4px 2px}
   .cy-r3 [data-page="home"] .hof-f .lim-line{padding:0 8px;font-size:13px;line-height:18px}
+}
+
+/* Operations tray (Task 5): one Advanced tab set replacing the operator wall.
+   Tokens only; the selected tab is told by weight and position as well as
+   colour, rows carry a word plus a real link, and focus uses the shared
+   r3 ring. Panels stay live (no phx-update="ignore"); the hook in home.js
+   only toggles `hidden` and roving tabindex. */
+.cy-r3 [data-page="home"] #home-operations{margin-top:16px}
+.cy-r3 [data-page="home"] .home-tabs{display:flex;gap:2px;flex-wrap:wrap;border-bottom:1px solid var(--hair);margin:0 4px}
+.cy-r3 [data-page="home"] .home-tab{appearance:none;background:none;border:0;border-bottom:2px solid transparent;margin-bottom:-1px;padding:10px 14px;font:500 13px/18px var(--sans,inherit);color:var(--ink-2);cursor:pointer}
+.cy-r3 [data-page="home"] .home-tab:hover{color:var(--ink)}
+.cy-r3 [data-page="home"] .home-tab[aria-selected="true"]{color:var(--ink-hi);font-weight:560;border-bottom-color:var(--ink-hi)}
+.cy-r3 [data-page="home"] .home-panel{padding:8px 4px 4px}
+.cy-r3 [data-page="home"] .home-panel[hidden]{display:none}
+.cy-r3 [data-page="home"] .home-rows{list-style:none;margin:0;padding:0}
+.cy-r3 [data-page="home"] .home-row{display:flex;align-items:flex-start;gap:10px;padding:9px 8px;border-bottom:1px solid var(--hair)}
+.cy-r3 [data-page="home"] .home-row:last-child{border-bottom:0}
+.cy-r3 [data-page="home"] .home-row-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--stopped);margin-top:5px}
+.cy-r3 [data-page="home"] .home-row-main{display:flex;flex-direction:column;gap:1px;flex:1;min-width:0}
+.cy-r3 [data-page="home"] .home-row-t{font-size:13px;line-height:18px;font-weight:500;color:var(--ink);overflow-wrap:anywhere}
+.cy-r3 [data-page="home"] .home-row-d{font-size:12px;line-height:16px;color:var(--ink-2);overflow-wrap:anywhere}
+.cy-r3 [data-page="home"] .home-row .lnk{flex:none}
+.cy-r3 [data-page="home"] .home-empty{padding:10px 8px;font-size:13px;line-height:18px;color:var(--ink-2)}
+.cy-r3 [data-page="home"] .home-row-foot{display:flex;flex-wrap:wrap;gap:8px 16px;margin:8px 8px 4px}
+.cy-r3 [data-page="home"] .home-disclosure{margin:4px 8px 2px}
+.cy-r3 [data-page="home"] .home-disclosure-t{cursor:pointer;padding:8px 0;font-size:13px;font-weight:500;color:var(--ink-2);list-style:none}
+.cy-r3 [data-page="home"] .home-disclosure-t::-webkit-details-marker{display:none}
+.cy-r3 [data-page="home"] .home-disclosure-t:hover{color:var(--ink)}
+.cy-r3 [data-page="home"] .home-score{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;padding:6px 8px 10px}
+.cy-r3 [data-page="home"] .home-score-v{font-size:28px;line-height:34px;font-weight:500;letter-spacing:-.02em;color:var(--ink-hi);font-variant-numeric:tabular-nums}
+.cy-r3 [data-page="home"] .home-score-of{font-size:13px;color:var(--ink-2)}
+.cy-r3 [data-page="home"] .home-ceo{margin:10px 8px 4px;padding:10px 12px;border:1px solid var(--hair);border-radius:12px;display:flex;flex-direction:column;gap:6px}
+.cy-r3 [data-page="home"] .home-ceo-cmd{display:flex;flex-direction:column;gap:6px}
+.cy-r3 [data-page="home"] .home-ceo-cmd code{overflow-x:auto;white-space:pre-wrap;font-size:11px;line-height:18px;color:var(--ink-2)}
+.cy-r3 [data-page="home"] .home-activity-flash{background:var(--hover)}
+@media (max-width:1180px){
+  .cy-r3 [data-page="home"] #home-operations{margin-top:13px}
+}
+@media (max-width:640px){
+  .cy-r3 [data-page="home"] .home-tab{min-height:44px;padding:10px 12px}
+  .cy-r3 [data-page="home"] .home-row{padding:8px 4px}
+  .cy-r3 [data-page="home"] .home-row .lnk{min-height:44px;display:inline-flex;align-items:center;padding:0 4px}
+  .cy-r3 [data-page="home"] .home-disclosure-t{min-height:44px;display:flex;align-items:center}
+}
+@media (forced-colors:active){
+  .cy-r3 [data-page="home"] .home-tab[aria-selected="true"]{border-bottom-color:CanvasText}
+  .cy-r3 [data-page="home"] .home-row-dot{outline:1px solid CanvasText}
+}
+@media (prefers-reduced-motion:reduce){
+  .cy-r3 [data-page="home"] .home-tab{transition:none}
+}
+
+/* Progressive help: one labelled "?" row per Home surface. Native details, so
+   it opens with JS off; the summary is a 44px phone target with the shared
+   focus ring (summaries are not in the global button ring list). The panel
+   is in flow under its row and wraps long words instead of overflowing.
+   On the illustrated lead the help sits in the paper, so its colours follow
+   the inverse surface. */
+.cy-r3 [data-page="home"] .home-help{margin:4px 8px 2px}
+.cy-r3 [data-page="home"] .home-help-t{display:inline-flex;align-items:center;justify-content:center;min-width:28px;min-height:28px;padding:4px 8px;border-radius:var(--r-pill);font:600 12px/16px var(--sans);color:var(--ink-2);cursor:pointer;list-style:none}
+.cy-r3 [data-page="home"] .home-help-t::-webkit-details-marker{display:none}
+.cy-r3 [data-page="home"] .home-help-t:hover{color:var(--ink);background:var(--hover)}
+.cy-r3 [data-page="home"] .home-help-t:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px;box-shadow:0 0 0 4px var(--focus-gap)}
+.cy-r3 [data-page="home"] .home-help-panel{padding:4px 8px 8px;font-size:13px;line-height:18px;color:var(--ink-2);overflow-wrap:anywhere;max-width:62ch}
+.cy-r3 [data-page="home"] .next .paper .home-help-panel{color:var(--inv-ink-2)}
+.cy-r3 [data-page="home"] .next .paper .home-help-t{color:var(--inv-ink-2)}
+@media (max-width:640px){
+  .cy-r3 [data-page="home"] .home-help-t{min-width:44px;min-height:44px}
+  .cy-r3 [data-page="home"] .home-help-panel{padding:4px 4px 8px}
+}
+@media (forced-colors:active){
+  .cy-r3 [data-page="home"] .home-help-panel{border:1px solid CanvasText}
+}
+
+/* Phone team disclosure after Operations: a .card surface (band_card's own
+   header look) whose summary is the "Your team" toggle. The summary must be
+   the details' first child for the browser to treat it as the toggle, so
+   the header row is the details itself laid out as a wrapping flex row:
+   summary left, See-all right, roster on its own full-width line below.
+   See-all stays a direct child of the details, outside the collapsible
+   roster, so it remains visible (and tappable) when the team is collapsed;
+   only the roster hides. Long names and words wrap inside their links.
+   Phone-only: the base rule is display:none, and the flex header-row layout
+   lives under the 640px breakpoint with r3.css's own .team-m display — a
+   scoped display:flex outside it would outrank r3.css and render the
+   roster on desktop as well. */
+.cy-r3 [data-page="home"] details.team-m{display:none}
+.cy-r3 [data-page="home"] .team-m-t{font-size:16px;line-height:22px;font-weight:500;color:var(--ink);cursor:pointer;list-style:none;min-height:44px;display:flex;align-items:center;padding:6px 4px 6px 12px;margin-right:auto}
+.cy-r3 [data-page="home"] .team-m-t::-webkit-details-marker{display:none}
+.cy-r3 [data-page="home"] .team-m-t:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px;box-shadow:0 0 0 4px var(--focus-gap);border-radius:4px}
+.cy-r3 [data-page="home"] details.team-m>a.team-m-all{display:inline-flex;align-items:center;min-height:44px;padding:6px 12px 6px 4px}
+.cy-r3 [data-page="home"] details.team-m>a.team-m-all:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px;box-shadow:0 0 0 4px var(--focus-gap);border-radius:4px}
+.cy-r3 [data-page="home"] .team-m .roster{list-style:none;margin:0;padding:0;flex:1 1 100%;min-width:0}
+.cy-r3 [data-page="home"] details.team-m:not([open])>.roster{display:none}
+.cy-r3 [data-page="home"] .team-m .m-name,.cy-r3 [data-page="home"] .team-m .m-word{overflow-wrap:anywhere}
+@media (max-width:640px){
+  .cy-r3 [data-page="home"] details.team-m[open]{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;column-gap:12px;padding:8px}
+  .cy-r3 [data-page="home"] details.team-m:not([open]){display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;column-gap:12px;padding:8px}
+  .cy-r3 [data-page="home"] .team-m-t{min-height:44px}
+}
+@media (forced-colors:active){
+  .cy-r3 [data-page="home"] .team-m-t{border:1px solid CanvasText}
 }

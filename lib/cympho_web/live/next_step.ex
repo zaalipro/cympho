@@ -128,53 +128,131 @@ defmodule CymphoWeb.NextStep do
   attr :agents, :map, default: %{}, doc: "agent id => name"
   attr :spending, :map, default: nil, doc: "CymphoWeb.TeamRail.spending/1"
 
+  attr :home, :boolean,
+    default: false,
+    doc: "draws Home's illustrated lead for an overdue blocked task; Home only"
+
   @doc "The Next step for one owner item."
   def pair(assigns) do
-    assigns = assign(assigns, :v, view(assigns.item, assigns.agents, assigns.from))
+    illustrated = illustrated?(assigns)
+    v = view(assigns.item, assigns.agents, assigns.from, illustrated)
+
+    assigns =
+      assigns
+      |> assign(:v, v)
+      |> assign(:illustrated, illustrated)
 
     ~H"""
     <%= case @v.layout do %>
       <% :stopped -> %>
-        <.paused_step spending={@spending} />
+        <.paused_step spending={@spending} home={@home} v={@v} />
       <% :question -> %>
-        <.question_pair v={@v} />
+        <.question_pair v={@v} home={@home} />
       <% :goal_run -> %>
-        <.goal_run_pair item={@item} v={@v} from={@from} />
+        <.goal_run_pair item={@item} v={@v} from={@from} home={@home} />
       <% :generic -> %>
-        <.generic_pair v={@v} />
+        <.generic_pair v={@v} illustrated={@illustrated} home={@home} />
+    <% end %>
+    """
+  end
+
+  # Home's one illustrated lead: an overdue blocked task drawn as a :stuck_issue
+  # whose only action navigates to the task. Fresh blocks (human_action),
+  # failed runs, sign-offs, questions, ended runs and a stopped company keep
+  # their ordinary pair everywhere, Home included. The gate reads the item
+  # alone, before the view is built, so only Home ever sees the illustrated
+  # copy; every other caller keeps the ordinary defaults below.
+  defp illustrated?(%{home: true, item: item}) when is_map(item) do
+    item.kind == :stuck_issue and match?(%{status: :blocked}, item.issue) and
+      is_nil(item[:signoff])
+  end
+
+  defp illustrated?(_assigns), do: false
+
+  attr :v, :map, required: true
+  attr :illustrated, :boolean, default: false
+  attr :home, :boolean, default: false
+
+  defp generic_pair(assigns) do
+    ~H"""
+    <%= if @illustrated do %>
+      <.next_step>
+        <:problem>
+          <.problem_card title={@v.title} class="home-lead-paper">
+            <:eyebrow>
+              <span class="home-lead-ticket mono">{@v.ticket}</span>
+              <span class="home-lead-blocked">
+                <.r3_icon name="i-stop" class="g" /> Blocked over 30 min
+              </span>
+            </:eyebrow>
+            <%!-- The title above already says the task; the generic object line
+             would repeat the blocked reason with a dangling dash, so the
+             illustrated paper suppresses lead/rest entirely. --%>
+            <.run_bars :if={@v.runs != []} runs={@v.runs} label={@v.runs_label} />
+            <.tick_meter :if={@v.meter} percent={@v.meter} />
+            <.home_next_help :if={@home} v={@v} />
+            <:foot :if={@v.foot}><.foot foot={@v.foot} /></:foot>
+          </.problem_card>
+        </:problem>
+        <:resolution>
+          <.ink_card heading={@v.heading} data-testid={@v.testid}>
+            <.consequences :if={@v.effects != []} rows={@v.effects} />
+            <.ink_note :if={@v.note}>{@v.note}</.ink_note>
+            <.ink_foot verb={@v.verb}>
+              <:secondary :if={@v.ghost}><.action pill={:ghost} action={@v.ghost} /></:secondary>
+              <:primary><.action pill={:primary} action={@v.primary} /></:primary>
+            </.ink_foot>
+            <div class="home-lead-art" aria-hidden="true">
+              <img src="/images/home-blocker.svg" alt="" aria-hidden="true" />
+            </div>
+          </.ink_card>
+        </:resolution>
+      </.next_step>
+    <% else %>
+      <.next_step>
+        <:problem>
+          <.problem_card title={@v.title}>
+            <:eyebrow><.eyebrow word={@v.word} time={@v.time} /></:eyebrow>
+            <p :if={@v.lead} class="obj"><b>{@v.lead}</b>{@v.rest}</p>
+            <.run_bars :if={@v.runs != []} runs={@v.runs} label={@v.runs_label} />
+            <.tick_meter :if={@v.meter} percent={@v.meter} />
+            <.home_next_help :if={@home} v={@v} />
+            <:foot :if={@v.foot}><.foot foot={@v.foot} /></:foot>
+          </.problem_card>
+        </:problem>
+        <:resolution>
+          <.ink_card heading={@v.heading} data-testid={@v.testid}>
+            <.consequences :if={@v.effects != []} rows={@v.effects} />
+            <.ink_note :if={@v.note}>{@v.note}</.ink_note>
+            <.ink_foot verb={@v.verb}>
+              <:secondary :if={@v.ghost}><.action pill={:ghost} action={@v.ghost} /></:secondary>
+              <:primary><.action pill={:primary} action={@v.primary} /></:primary>
+            </.ink_foot>
+          </.ink_card>
+        </:resolution>
+      </.next_step>
     <% end %>
     """
   end
 
   attr :v, :map, required: true
+  attr :home, :boolean, default: false
 
-  defp generic_pair(assigns) do
+  @doc false
+  def home_next_help(assigns) do
     ~H"""
-    <.next_step>
-      <:problem>
-        <.problem_card title={@v.title}>
-          <:eyebrow><.eyebrow word={@v.word} time={@v.time} /></:eyebrow>
-          <p :if={@v.lead} class="obj"><b>{@v.lead}</b>{@v.rest}</p>
-          <.run_bars :if={@v.runs != []} runs={@v.runs} label={@v.runs_label} />
-          <.tick_meter :if={@v.meter} percent={@v.meter} />
-          <:foot :if={@v.foot}><.foot foot={@v.foot} /></:foot>
-        </.problem_card>
-      </:problem>
-      <:resolution>
-        <.ink_card heading={@v.heading} data-testid={@v.testid}>
-          <.consequences :if={@v.effects != []} rows={@v.effects} />
-          <.ink_note :if={@v.note}>{@v.note}</.ink_note>
-          <.ink_foot verb={@v.verb}>
-            <:secondary :if={@v.ghost}><.action pill={:ghost} action={@v.ghost} /></:secondary>
-            <:primary><.action pill={:primary} action={@v.primary} /></:primary>
-          </.ink_foot>
-        </.ink_card>
-      </:resolution>
-    </.next_step>
+    <details
+      id="home-help-next"
+      class="home-help help-pop"
+      phx-mounted={Phoenix.LiveView.JS.ignore_attributes("open")}
+    >
+      <summary class="home-help-t" aria-label="Why is this first?">?</summary>
+      <div class="home-help-panel">
+        Company stops come first, then stalled or failed work, then questions, reviews and approvals in age order. This is the first item that needs you, so it sits above the rest of the queue.
+      </div>
+    </details>
     """
   end
-
-  attr :v, :map, required: true
 
   # A question parks its task; its answer goes back from the resolution card itself.
   defp question_pair(assigns) do
@@ -187,20 +265,45 @@ defmodule CymphoWeb.NextStep do
             <.quote_mark />
             <p>{@v.question}</p>
           </blockquote>
+          <.home_next_help :if={@home} v={@v} />
           <:foot><.foot foot={@v.foot} /></:foot>
         </.problem_card>
       </:problem>
       <:resolution>
         <.ink_card form={@v.title} id="ns-answer" phx-submit="respond_questions">
           <input type="hidden" name="_id" value={@v.interaction_id} />
+          <div
+            :if={@home}
+            id={"ns-answer-#{@v.interaction_id}"}
+            data-interaction-id={@v.interaction_id}
+          >
+            <.option_rows
+              :if={@v.options != []}
+              name="response"
+              legend="Your answer"
+              items={Enum.map(@v.options, &%{value: &1, label: &1})}
+              describedby="ns-q"
+            />
+            <fieldset :if={@v.options == []} class="opts" aria-describedby="ns-q">
+              <legend>Your answer</legend>
+              <div class="own-box open">
+                <label class="sr" for={"ns-own-#{@v.interaction_id}"}>Your answer</label>
+                <textarea
+                  id={"ns-own-#{@v.interaction_id}"}
+                  name="own_response"
+                  rows="2"
+                ></textarea>
+              </div>
+            </fieldset>
+          </div>
           <.option_rows
-            :if={@v.options != []}
+            :if={!@home and @v.options != []}
             name="response"
             legend="Your answer"
             items={Enum.map(@v.options, &%{value: &1, label: &1})}
             describedby="ns-q"
           />
-          <fieldset :if={@v.options == []} class="opts" aria-describedby="ns-q">
+          <fieldset :if={!@home and @v.options == []} class="opts" aria-describedby="ns-q">
             <legend>Your answer</legend>
             <div class="own-box open">
               <label class="sr" for="ns-own">Your answer</label>
@@ -283,6 +386,14 @@ defmodule CymphoWeb.NextStep do
 
   attr :spending, :map, default: nil, doc: "CymphoWeb.TeamRail.spending/1"
 
+  attr :home, :boolean,
+    default: false,
+    doc: "Home only: render the labelled next-step help in the problem card"
+
+  attr :v, :map,
+    default: nil,
+    doc: "Home's next-step view, required by home_next_help/1 when home is set"
+
   @doc "The company is paused at its spending limit."
   def paused_step(assigns) do
     assigns =
@@ -307,6 +418,7 @@ defmodule CymphoWeb.NextStep do
           <.tick_meter percent={100} class="full">
             <:legend><span class="z st">agents stop</span></:legend>
           </.tick_meter>
+          <.home_next_help :if={@home} v={@v} />
         </.problem_card>
       </:problem>
       <:resolution>
@@ -404,6 +516,15 @@ defmodule CymphoWeb.NextStep do
   attr :quote, :string, default: nil, doc: "the CEO's summary (goal met) or latest update"
   attr :open_count, :integer, default: 0, doc: "open goal work, for the label without a quote"
   attr :from, :string, default: nil, doc: "the page it is drawn on, for ?from="
+
+  attr :home, :boolean,
+    default: false,
+    doc: "Home only: render the labelled next-step help in the problem card"
+
+  attr :v, :map,
+    default: nil,
+    doc: "Home's next-step view, required by home_next_help/1 when home is set"
+
   slot :foot_extra, doc: "a second footer link (the report's Close report)"
 
   @doc """
@@ -445,6 +566,7 @@ defmodule CymphoWeb.NextStep do
           <span :if={!@full} class="w">80%</span>
         </:legend>
       </.tick_meter>
+      <.home_next_help :if={@home} v={@v} />
       <:foot>
         <.link class="ul" navigate={@goal_href}>Open the goal</.link>
         {render_slot(@foot_extra)}
@@ -456,6 +578,7 @@ defmodule CymphoWeb.NextStep do
   attr :item, :map, required: true
   attr :v, :map, required: true
   attr :from, :string, default: "/"
+  attr :home, :boolean, default: false
 
   # The one primary opens the goal's run page; the decision is made on the report (S7).
   defp goal_run_pair(assigns) do
@@ -468,6 +591,8 @@ defmodule CymphoWeb.NextStep do
           quote={@item.quote}
           open_count={@item.open_count}
           from={@from}
+          home={@home}
+          v={@v}
         />
       </:problem>
       <:resolution>
@@ -490,9 +615,13 @@ defmodule CymphoWeb.NextStep do
   attr :agents, :map, default: %{}
   attr :idp, :string, default: "ny"
 
+  attr :home, :boolean,
+    default: false,
+    doc: "Home's queue: a stuck or failed task row shows the task's own title and its state"
+
   @doc "A closed Needs-you row: kind tile, verb-first title, meta, one verb."
   def row(assigns) do
-    assigns = assign(assigns, :v, view(assigns.item, assigns.agents, assigns.from))
+    assigns = assign(assigns, :v, row_view(assigns))
 
     ~H"""
     <.needs_row
@@ -522,9 +651,26 @@ defmodule CymphoWeb.NextStep do
   defp tiles, do: @tiles
   defp icons, do: @icons
 
+  # Home's queue states a task problem in the task's own words (the approved
+  # mock): a stuck task reads as its title plus Stalled/Blocked, a failed run
+  # as its title plus Run failed. Everything else — sign-offs included — and
+  # every non-Home row keeps the ordinary verb-first copy from view/3.
+  defp row_view(%{home: true, item: %{kind: kind} = item} = assigns)
+       when kind in [:stuck_issue, :failed_run] do
+    v = view(item, assigns.agents, assigns.from)
+    word = if kind == :failed_run, do: "Run failed", else: stuck_word(item.issue)
+
+    Map.merge(v, %{title: item.issue.title, word: word})
+  end
+
+  defp row_view(assigns), do: view(assigns.item, assigns.agents, assigns.from)
+
+  defp stuck_word(%{status: :blocked}), do: "Blocked"
+  defp stuck_word(_issue), do: "Stalled"
+
   ## ── One item, in the owner's words ────────────────────────────
 
-  defp view(item, agents, from) do
+  defp view(item, agents, from, illustrated \\ false) do
     owner = OwnerAttention.owner_kind(item)
     issue = item.issue
 
@@ -543,6 +689,7 @@ defmodule CymphoWeb.NextStep do
       heading: nil,
       effects: [],
       note: nil,
+      ticket: issue && identifier(issue),
       ghost: nil,
       primary: nil,
       verb: "open",
@@ -553,11 +700,11 @@ defmodule CymphoWeb.NextStep do
       row_href: (issue && issue_href(issue, from)) || with_from(item.target_path, from)
     }
 
-    Map.merge(base, details(item, issue, agents, from))
+    Map.merge(base, details(item, issue, agents, from, illustrated))
   end
 
   # An owner sign-off a page drew in as a review (DashboardLive): accept or revise here.
-  defp details(%{signoff: decision}, issue, _agents, from) do
+  defp details(%{signoff: decision}, issue, _agents, from, _illustrated) do
     id = identifier(issue)
     ceo = if decision.assignee_name in [nil, "Unassigned"], do: nil, else: decision.assignee_name
 
@@ -596,7 +743,7 @@ defmodule CymphoWeb.NextStep do
   end
 
   # An ended hands-off run (spec 8.5): report the run's end and its goal's open task count.
-  defp details(%{kind: :goal_run_ended, run: run} = item, _issue, _agents, from) do
+  defp details(%{kind: :goal_run_ended, run: run} = item, _issue, _agents, from, _illustrated) do
     report = with_from("/goals/#{run.goal_id}/run", from)
 
     %{
@@ -613,7 +760,7 @@ defmodule CymphoWeb.NextStep do
     }
   end
 
-  defp details(%{kind: :agent_paused, agent: agent} = item, issue, _agents, from) do
+  defp details(%{kind: :agent_paused, agent: agent} = item, issue, _agents, from, _illustrated) do
     {lead, rest} = split_summary(item.summary)
     waiting? = issue != nil and is_nil(issue.assignee_id)
     id = issue && identifier(issue)
@@ -648,7 +795,7 @@ defmodule CymphoWeb.NextStep do
     }
   end
 
-  defp details(%{kind: :interaction} = item, issue, _agents, from) do
+  defp details(%{kind: :interaction} = item, issue, _agents, from, _illustrated) do
     name = agent_name(item) || "The agent"
     id = identifier(issue)
     asks = item.interaction_kind == :ask_user_questions
@@ -694,7 +841,7 @@ defmodule CymphoWeb.NextStep do
     end
   end
 
-  defp details(%{kind: :review_queue} = item, issue, agents, from) do
+  defp details(%{kind: :review_queue} = item, issue, agents, from, _illustrated) do
     id = identifier(issue)
     person = Map.get(agents, issue.assignee_id) || agent_name(item) || "the team"
     role = issue.assigned_role && ", for the next free #{humanize(issue.assigned_role)}"
@@ -713,7 +860,7 @@ defmodule CymphoWeb.NextStep do
     }
   end
 
-  defp details(%{kind: :board_approval} = item, _issue, _agents, from) do
+  defp details(%{kind: :board_approval} = item, _issue, _agents, from, _illustrated) do
     href = with_from(item.target_path, from)
 
     %{
@@ -728,7 +875,7 @@ defmodule CymphoWeb.NextStep do
     }
   end
 
-  defp details(%{kind: :approval} = item, _issue, _agents, from) do
+  defp details(%{kind: :approval} = item, _issue, _agents, from, _illustrated) do
     href = with_from(item.target_path, from)
     name = agent_name(item)
 
@@ -744,7 +891,7 @@ defmodule CymphoWeb.NextStep do
     }
   end
 
-  defp details(%{kind: :budget_incident} = item, _issue, _agents, _from) do
+  defp details(%{kind: :budget_incident} = item, _issue, _agents, _from, _illustrated) do
     %{
       layout: if(OwnerAttention.owner_kind(item) == :stopped, do: :stopped, else: :generic),
       title:
@@ -760,7 +907,7 @@ defmodule CymphoWeb.NextStep do
     }
   end
 
-  defp details(%{kind: :failed_run} = item, issue, _agents, from) do
+  defp details(%{kind: :failed_run} = item, issue, _agents, from, _illustrated) do
     id = identifier(issue)
     name = agent_name(item) || "The agent"
 
@@ -774,7 +921,24 @@ defmodule CymphoWeb.NextStep do
     }
   end
 
-  defp details(%{kind: :stuck_issue} = item, issue, _agents, from) do
+  # The illustrated (Home-only) blocked form: the task's own title, the spec
+  # note and "Review blocker". Every other caller — and every non-blocked
+  # stuck issue — keeps the ordinary "Check on {id}" copy below verbatim.
+  defp details(%{kind: :stuck_issue}, issue, _agents, from, true)
+       when is_map(issue) do
+    id = identifier(issue)
+
+    %{
+      title: issue.title,
+      lead: nil,
+      rest: nil,
+      heading: "Decide on #{id}",
+      note: "Check the agent’s last update or reassign the task.",
+      primary: {:link, "Review blocker", issue_href(issue, from)}
+    }
+  end
+
+  defp details(%{kind: :stuck_issue} = item, issue, _agents, from, _illustrated) do
     id = identifier(issue)
     [label | _] = String.split(item.title, " · ", parts: 2)
 
@@ -788,7 +952,7 @@ defmodule CymphoWeb.NextStep do
     }
   end
 
-  defp details(%{kind: :human_action}, issue, _agents, from) do
+  defp details(%{kind: :human_action}, issue, _agents, from, _illustrated) do
     id = identifier(issue)
     blocked? = issue.status == :blocked
 

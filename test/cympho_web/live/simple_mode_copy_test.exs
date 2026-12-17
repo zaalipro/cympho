@@ -297,7 +297,11 @@ defmodule CymphoWeb.SimpleModeCopyTest do
                  "/approvals?status=pending",
                  "/costs",
                  # r3: Home's own links (Last 24 hours, the hire vote).
-                 "/activity"
+                 "/activity",
+                 # Work now status filters (real issue statuses, no hash).
+                 "/issues?status=in_progress",
+                 "/issues?status=todo",
+                 "/issues?status=blocked"
                ] or
                  String.starts_with?(href, "/board-approvals/") or
                  String.starts_with?(href, "/inbox") or

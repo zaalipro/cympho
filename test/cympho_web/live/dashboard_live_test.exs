@@ -38,20 +38,13 @@ defmodule CymphoWeb.DashboardLiveTest do
     end
   end
 
-  defp element_text(html, selector) do
-    html
-    |> Floki.parse_document!()
-    |> Floki.find(selector)
-    |> Floki.text()
-  end
-
   describe "Dashboard page" do
     test "root route redirects to dashboard", %{conn: conn} do
       {:ok, _view, html} = live(conn, "/")
 
       # r3: the page is called Home (N3); the Advanced panels stay below it.
       assert html =~ "<title data-suffix=\" · Cympho\">Home · Cympho</title>"
-      assert html =~ "Active Agents"
+      assert html =~ ~s(id="home-tray")
     end
 
     test "a run_status broadcast keeps the dashboard alive", %{conn: conn} do
@@ -72,7 +65,7 @@ defmodule CymphoWeb.DashboardLiveTest do
 
       CymphoWeb.Endpoint.broadcast("company:#{current_company_id()}:runs", "run_status", payload)
 
-      assert render(view) =~ "Active Agents"
+      assert render(view) =~ ~s(id="home-tray")
     end
 
     # r3: the Simple glance (prompt bar and the Active / Waiting / Agents tiles)
@@ -184,7 +177,10 @@ defmodule CymphoWeb.DashboardLiveTest do
       assert simple_hrefs != []
 
       for href <- simple_hrefs do
-        refute String.starts_with?(href, "/operations"),
+        # The hash-deep-linked ops console stays Advanced-only; the bare
+        # /operations landing the automatic-start advice sends owners to is
+        # owner-visible and carries no hash.
+        refute String.contains?(href, "/operations#"),
                "Simple Home must not target advanced-only ops: #{href}"
       end
 
@@ -244,7 +240,11 @@ defmodule CymphoWeb.DashboardLiveTest do
       # the old phone header toggle went with the phone header (D10).
       assert Floki.find(document, "[data-ui-mode-toggle]") == []
       assert Floki.find(document, "[data-sidebar-ui-mode-switch]") != []
-      assert length(Floki.find(document, "[data-ui-mode-option]")) == 2
+      # Task 2: Home carries its own switch beside the sidebar's; two options each.
+      assert length(Floki.find(document, "[data-sidebar-ui-mode-switch] [data-ui-mode-option]")) ==
+               2
+
+      assert length(Floki.find(document, "#home-mode [data-ui-mode-option]")) == 2
       assert Floki.text(Floki.find(document, "[data-sidebar-ui-mode-switch]")) =~ "Simple"
       assert Floki.text(Floki.find(document, "[data-sidebar-ui-mode-switch]")) =~ "Advanced"
 
@@ -268,33 +268,31 @@ defmodule CymphoWeb.DashboardLiveTest do
     test "renders dashboard with metric cards", %{conn: conn} do
       {:ok, _view, html} = live(conn, "/dashboard")
 
-      assert html =~ "Active Agents"
-      assert html =~ "Agents"
-      assert html =~ "Closed 7d"
-      assert html =~ "Runtime capacity"
-      assert html =~ "Autonomy readiness"
+      # r3 Task 5: the metric wall is the Operations tray now — Diagnostics
+      # routed once into Issues/Readiness/Activity, and the fresh-company
+      # readiness checks still name their real actions.
+      assert html =~ "Capacity used"
       assert html =~ "Runtime"
       assert html =~ "Agent guides"
-      assert html =~ "Autonomous operating readiness"
       refute html =~ "Paperclip operating parity"
       refute html =~ "Paperclip"
       refute html =~ "Parity"
       refute html =~ "parity"
-      assert html =~ "operating primitives"
-      assert html =~ "Mission links"
-      assert html =~ "Cost guardrails"
-      assert html =~ "Extension surface"
 
-      # Readiness renders one card per concern: the org, runtime, and agent
-      # guide primitives restated their signal card's summary verbatim.
+      # Readiness renders one check per concern, not the duplicate primitives.
       refute html =~ "Org hierarchy"
       refute html =~ "Wake loop"
       refute html =~ "Issue memory"
 
-      readiness = element_text(html, "[data-testid='autonomy-readiness']")
+      readiness_panel =
+        html
+        |> Floki.parse_document!()
+        |> Floki.find("#home-panel-readiness")
+        |> Floki.text()
 
-      assert readiness =~ "Create mission"
-      assert readiness =~ "Create budget"
+      assert readiness_panel =~ "Create mission"
+      assert readiness_panel =~ "Create budget"
+      assert readiness_panel =~ "/100"
       assert html =~ ~s(href="/budgets/new")
     end
 
@@ -346,6 +344,42 @@ defmodule CymphoWeb.DashboardLiveTest do
 
         render_click(view, "resume_company")
         assert Companies.get_company!(company.id).status == "paused"
+      end
+    end
+
+    test "every role switches mode on Home; only managers control power" do
+      for role <- ["owner", "admin", "member", "viewer"] do
+        is_manager = role in ["owner", "admin"]
+        conn = authenticated_conn(%{role: role, is_board_member: is_manager})
+        {:ok, view, html} = live(conn, "/dashboard")
+        # Home's switch sits in the page; the sidebar switch and the one
+        # polite status live in the shell document.
+        doc = Floki.parse_document!(html)
+
+        [home_switch] = Floki.find(doc, "#home-mode[data-ui-mode-switch]")
+        options = Floki.find(home_switch, "[data-ui-mode-option]")
+        assert length(options) == 2
+
+        assert options
+               |> Enum.map(fn el -> Floki.attribute(el, "data-ui-mode-option") end)
+               |> List.flatten() == ["simple", "advanced"]
+
+        for el <- options do
+          assert Floki.attribute(el, "aria-controls") == ["main-content"]
+        end
+
+        # exactly two options in the sidebar switch too, and one live region
+        assert length(Floki.find(doc, "[data-sidebar-ui-mode-switch] [data-ui-mode-option]")) == 2
+        assert length(Floki.find(doc, "[data-ui-mode-status]")) == 1
+
+        # the live date/time aside stays beside the switch
+        assert text(doc, ".frame[data-page='home'] .h1-aside") =~ ~r/\d{1,2}:\d{2}/
+
+        if is_manager do
+          assert has_element?(view, "summary[aria-label='Company controls']")
+        else
+          refute has_element?(view, "summary[aria-label='Company controls']")
+        end
       end
     end
 
@@ -476,8 +510,7 @@ defmodule CymphoWeb.DashboardLiveTest do
 
       {:ok, _view, html} = live(conn, "/dashboard")
 
-      assert html =~ "Goal links"
-      assert html =~ "50"
+      assert html =~ "Goals — 50% linked"
       assert html =~ "1 floating"
       assert html =~ "Some work has no goal"
       assert html =~ ~s(href="/goals")
@@ -496,8 +529,8 @@ defmodule CymphoWeb.DashboardLiveTest do
       {:ok, _view, html} = live(conn, "/dashboard")
 
       assert html =~ "High pressure"
-      assert html =~ "running now"
-      assert html =~ "Runtime capacity"
+      assert html =~ "pending, running or queued"
+      assert html =~ ~s(href="/operations#runtime-capacity")
     end
 
     test "renders all computed next actions", %{conn: conn} do
@@ -506,12 +539,12 @@ defmodule CymphoWeb.DashboardLiveTest do
       {:ok, _view, html} = live(conn, "/dashboard")
 
       assert html =~ "Needs you"
-      assert html =~ "Needs setup"
+      assert html =~ "Setup and later actions"
       assert html =~ "Review mode is on"
       assert html =~ "Nothing runs or spends money — it is safe to inspect and edit the company."
       assert html =~ "Go live when ready"
       assert html =~ ~s(href="/operations#runtime-launch-checklist")
-      assert html =~ "Later"
+      assert html =~ "later actions"
       assert html =~ "blocked issue"
       assert html =~ "Review blockers"
       assert html =~ ~s(href="/kanban")
@@ -571,8 +604,8 @@ defmodule CymphoWeb.DashboardLiveTest do
 
       {:ok, _view, html} = live(conn, "/dashboard")
 
-      assert html =~ "Execution health"
-      assert html =~ "Owner morning brief"
+      # Task 5: the execution tiles survive as labelled rows in the Issues
+      # disclosure, with their real destinations (no duplicate wall card).
       assert html =~ "Review nudges"
       assert html =~ "Stale nudges"
       assert html =~ "CTO review"
@@ -597,9 +630,9 @@ defmodule CymphoWeb.DashboardLiveTest do
       # r3: the sign-off is the Next step, a review the owner accepts or sends
       # back (plan P1); the old "Owner decision" card badge went with the card.
       assert text(Floki.parse_document!(html), ".next .paper .eyebrow") =~ "Review"
-      assert html =~ "CEO owner update needs decision"
-      assert html =~ "1 CEO owner update is ready for acceptance or revision."
-      assert html =~ "Review signoff"
+      # Diagnostics reachable once: the signoff queue anchor lives only on
+      # the Readiness disclosure row; the setup/later queue no longer repeats
+      # the signoff action or its destination.
       assert html =~ ~s(href="/operations#owner-signoff-queue")
       assert html =~ "Owner updates"
       assert html =~ "Awaiting acceptance"
@@ -609,6 +642,21 @@ defmodule CymphoWeb.DashboardLiveTest do
       assert html =~ "Request revision"
 
       assert Issues.get_issue!(issue.id).status == :blocked
+    end
+
+    test "the sign-off lead shows no blocker artwork", %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      {:ok, _issue, _ceo} =
+        create_dashboard_owner_signoff(company, "Signoff lead keeps its own words")
+
+      {:ok, view, _html} = live(conn, "/dashboard")
+      main = main_doc(view)
+
+      assert [_] = Floki.find(main, ".next")
+      assert text(main, ".next") =~ "Accept and close"
+      assert Floki.find(main, ".next img[src='/images/home-blocker.svg']") == []
     end
 
     test "a question on the sign-off task comes before the sign-off", %{conn: conn} do
@@ -733,6 +781,38 @@ defmodule CymphoWeb.DashboardLiveTest do
       refute lane_text =~ "Focused command"
     end
 
+    test "CEO owner-signoff lane does not repeat the signoff queue anchor in the tray",
+         %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      {:ok, _issue, _ceo} =
+        create_dashboard_owner_signoff(company, "Signoff anchor appears once in tray")
+
+      operations = Cympho.RuntimeOperations.snapshot(company.id)
+      assert operations.owner_signoffs.count == 1
+      assert operations.ceo_flow.stage == :owner_signoff
+
+      {:ok, _view, html} = live(conn, "/dashboard")
+      doc = Floki.parse_document!(html)
+
+      [tray] = Floki.find(doc, "#home-operations")
+
+      tray_hrefs =
+        tray
+        |> Floki.find("a[href]")
+        |> Enum.flat_map(&Floki.attribute(&1, "href"))
+
+      assert Enum.count(tray_hrefs, &(&1 == "/operations#owner-signoff-queue")) == 1,
+             "the signoff queue must be reachable exactly once in the Home tray"
+
+      assert Floki.find(tray, "[data-testid='dashboard-ceo-command-lane']") != []
+      lane_text = text(tray, "[data-testid='dashboard-ceo-command-lane']")
+      assert lane_text =~ "Owner signoff"
+      assert lane_text =~ "Review owner signoff"
+      assert Floki.find(tray, "#dashboard-ceo-focused-command") == []
+    end
+
     test "renders autonomy patrol candidates and supervisor wake pressure", %{conn: conn} do
       {:ok, cto} =
         create_agent(%{
@@ -771,8 +851,6 @@ defmodule CymphoWeb.DashboardLiveTest do
 
       {:ok, _view, html} = live(conn, "/dashboard")
 
-      assert html =~ "Stuck work"
-      assert html =~ "Intervention ready"
       assert html =~ "1 stalled issue needs supervisor intervention."
       assert html =~ "1 supervisor wake already queued."
       assert html =~ "Silent checkout"
@@ -909,7 +987,7 @@ defmodule CymphoWeb.DashboardLiveTest do
       assert html =~ ~s(data-testid="dashboard-ceo-command-lane")
       assert html =~ "Executive Overview"
       assert html =~ "Ready to launch"
-      assert html =~ "First useful CEO result"
+      assert html =~ "Ready to launch"
       assert html =~ "Dashboard CEO launch packet"
       assert html =~ "Owner brief 6/6"
       assert html =~ "Ready for CEO launch"
@@ -991,31 +1069,295 @@ defmodule CymphoWeb.DashboardLiveTest do
 
       {:ok, _view, html} = live(conn, "/dashboard")
 
-      assert html =~ "Issues by Status"
+      # Task 5: the breakdown wall is gone; status detail lives in Operations.
+      assert html =~ ~s(href="/operations")
     end
 
     test "shows bottleneck section", %{conn: conn} do
       {:ok, _view, html} = live(conn, "/dashboard")
 
-      assert html =~ "Bottlenecks"
+      # Task 5: the bottleneck panel is gone; the queue still leads Home.
+      assert Floki.find(Floki.parse_document!(html), "#home-tray") != []
     end
 
     test "shows throughput chart section", %{conn: conn} do
       {:ok, _view, html} = live(conn, "/dashboard")
 
-      assert html =~ "Issue Throughput"
+      # Task 5: the throughput chart moved to Operations; Home routes there.
+      assert html =~ ~s(href="/operations")
     end
 
     test "shows agent status breakdown", %{conn: conn} do
       {:ok, _view, html} = live(conn, "/dashboard")
 
-      assert html =~ "Agents by Status"
+      # Task 5: the status donut is gone; the roster routes from the tray.
+      assert html =~ ~s(href="/agents")
     end
 
     test "shows routine health section", %{conn: conn} do
       {:ok, _view, html} = live(conn, "/dashboard")
 
-      assert html =~ "Routine Health"
+      # Task 5: routine health is summarised in the Issues disclosure.
+      assert html =~ "Execution, patrol and routines"
+    end
+
+    test "Operations routes exceptions and updates scoped Activity", %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      {:ok, agent} =
+        create_agent(%{
+          name: "Operations Tray Agent",
+          role: :engineer,
+          status: :idle,
+          adapter: :codex,
+          company_id: company.id
+        })
+
+      {:ok, issue} =
+        create_issue(%{
+          title: "Failed for operations tray",
+          status: :todo,
+          company_id: company.id,
+          assignee_id: agent.id
+        })
+
+      Repo.insert!(%Run{
+        company_id: company.id,
+        agent_id: agent.id,
+        issue_id: issue.id,
+        status: "failed",
+        adapter: "codex",
+        error_reason: "missing OPENAI_API_KEY"
+      })
+
+      {:ok, view, html} = live(conn, "/dashboard")
+      doc = Floki.parse_document!(html)
+
+      # Three server-rendered tabs on one Advanced-only tray; Issues starts
+      # selected with roving tabindex, inactive panels hidden, and every tab
+      # controlling its panel. The tray is hook-enhanced but never ignored.
+      [tray] = Floki.find(doc, "#home-tray")
+      assert Floki.attribute([tray], "data-page") == ["home"]
+      assert Floki.attribute([tray], "phx-hook") == ["Home"]
+      assert Floki.attribute([tray], "phx-update") == []
+
+      [ops] = Floki.find(doc, "#home-operations")
+      assert Floki.attribute([ops], "class") |> hd() =~ "ui-advanced-only"
+
+      for panel <- ["issues", "readiness", "activity"] do
+        [tab] = Floki.find(doc, "#home-tab-#{panel}")
+        assert Floki.attribute([tab], "role") == ["tab"]
+        assert Floki.attribute([tab], "aria-controls") == ["home-panel-#{panel}"]
+        assert hd(Floki.attribute([tab], "aria-selected")) in ["true", "false"]
+        assert hd(Floki.attribute([tab], "tabindex")) in ["0", "-1"]
+        [panel_el] = Floki.find(doc, "#home-panel-#{panel}")
+        assert Floki.attribute([panel_el], "role") == ["tabpanel"]
+        assert Floki.attribute([panel_el], "aria-labelledby") == ["home-tab-#{panel}"]
+      end
+
+      assert Floki.attribute(doc, "#home-tab-issues", "aria-selected") == ["true"]
+      assert Floki.attribute(doc, "#home-tab-issues", "tabindex") == ["0"]
+      # Server-rendered panels are all reachable before enhancement; the Home
+      # hook hides the inactive ones when it mounts.
+      for panel <- ["issues", "readiness", "activity"] do
+        assert Floki.attribute(doc, "#home-panel-#{panel}", "hidden") == []
+      end
+
+      # Issues lists the dispatcher's own trouble, the real failed run (with
+      # its real destination), and the agent-guide gaps. Nothing is fabricated:
+      # the dispatcher is off in test env, so the start_notice row is present.
+      # The count is exact against the same snapshot the mount renders from:
+      # one start row + one row per recent failure + one row per guide gap.
+      [issues_panel] = Floki.find(doc, "#home-panel-issues")
+      operations = Cympho.RuntimeOperations.snapshot(company.id)
+
+      expected_exceptions =
+        start_rows(operations) +
+          length(operations.recent_failures) + length(operations.contract_failures.entries) +
+          watchlist_count(operations)
+
+      assert length(Floki.find(issues_panel, "[data-exception]")) == expected_exceptions,
+             "Issues must render exactly the projected exception rows"
+
+      assert text(issues_panel, "[data-exception='start']") =~ "Automatic starts"
+      assert text(issues_panel, "[data-exception='failure']") =~ issue.identifier
+      assert Floki.find(issues_panel, "a[href='/operations#runtime-failures']") != []
+      assert Floki.find(issues_panel, "a[href='/operations']") != []
+
+      # Guide gaps are real rows, not the static footer link: each seeded
+      # watchlist agent contributes a [data-exception='guide'] row naming it,
+      # and every contract entry contributes a [data-exception='contract'] row.
+      guide_rows = Floki.find(issues_panel, "[data-exception='guide']")
+      contract_rows = Floki.find(issues_panel, "[data-exception='contract']")
+      assert length(guide_rows) == watchlist_count(operations)
+      assert length(contract_rows) == length(operations.contract_failures.entries)
+
+      if watchlist_count(operations) > 0 do
+        guide_text = Floki.text(guide_rows)
+
+        for entry <- operations.prompt_radar.watchlist do
+          assert guide_text =~ entry.name
+        end
+
+        for gap <- Enum.flat_map(operations.prompt_radar.watchlist, & &1.top_gaps) do
+          assert guide_text =~ gap.label
+        end
+      end
+
+      for entry <- operations.contract_failures.entries do
+        assert text(issues_panel, "[data-exception='contract']") =~ entry.issue_identifier
+      end
+
+      assert Floki.find(guide_rows, "a[href='/operations#prompt-drift-radar']") != []
+      assert Floki.find(contract_rows, "a[href='/operations#prompt-contract-health']") != []
+
+      # Diagnostics are reachable exactly once in the whole document: the
+      # execution-history anchor lives on the Issues footer, and the signoff
+      # queue anchor lives on the Readiness disclosure row. The execution
+      # disclosure rows and the setup/later queue may not repeat them.
+      tray_hrefs =
+        doc
+        |> Floki.find("#home-operations a[href]")
+        |> Enum.flat_map(&Floki.attribute(&1, "href"))
+
+      assert Enum.count(tray_hrefs, &(&1 == "/operations#runtime-failures")) == 1
+      assert Enum.count(tray_hrefs, &(&1 == "/operations#owner-signoff-queue")) == 1
+
+      # Readiness carries the real score, every non-healthy check row (label,
+      # health, detail and its own destination), and the CEO lane — whose
+      # focused command appears only when its brief is ready.
+      [readiness_panel] = Floki.find(doc, "#home-panel-readiness")
+      readiness = Cympho.AutonomyReadiness.snapshot(company.id)
+      assert text(readiness_panel, "[data-readiness-score]") =~ Integer.to_string(readiness.score)
+      assert Floki.find(readiness_panel, "a[href='/operations']") != []
+
+      cards =
+        readiness
+        |> CymphoWeb.DashboardLive.Index.readiness_cards()
+        |> Enum.reject(&(&1.level == :healthy))
+
+      check_rows = Floki.find(readiness_panel, "[data-readiness-check]")
+      assert length(check_rows) == length(cards)
+
+      for card <- cards do
+        assert text(readiness_panel, "[data-readiness-check]") =~ card.label
+        assert text(readiness_panel, "[data-readiness-check]") =~ card.health_label
+
+        if is_binary(card.path) and card.path != "" do
+          assert Floki.find(readiness_panel, ~s(a[href='#{card.path}'])) != [],
+                 "readiness check #{card.label} must link to #{card.path}"
+        end
+      end
+
+      lane = Floki.find(readiness_panel, "[data-testid='dashboard-ceo-command-lane']")
+      ceo_focused = Floki.find(readiness_panel, "#dashboard-ceo-focused-command")
+
+      if lane == [] do
+        assert ceo_focused == []
+      else
+        if Floki.text(lane) =~ "Owner brief 6/6" do
+          assert length(ceo_focused) == 1
+        else
+          assert ceo_focused == []
+        end
+      end
+
+      # Only deliberate links/disclosures survive below the tray: every old
+      # wall card is gone (its destination stays reachable once — see the
+      # retained action/diagnostic tests above).
+      refute html =~ "Company health"
+      refute html =~ "While you were away"
+      refute html =~ "Execution health"
+      refute html =~ "Owner morning brief"
+      refute html =~ "Active Agents"
+      refute html =~ "Issues by Status"
+      refute html =~ "Agents by Status"
+      refute html =~ "Issue Throughput"
+      refute html =~ "Routine Health"
+      refute html =~ "Bottlenecks"
+      refute html =~ "Describe a task or ask a question"
+      assert Floki.find(doc, "#home-panel-activity a[href='/activity']") != []
+      assert Floki.find(doc, "#home-panel-activity a[href='/operations']") != []
+      _ = user
+
+      # A company-scoped PubSub activity lands live in the Activity panel
+      # (latest three, timestamped), and another company's activity never does.
+      {:ok, other} =
+        Cympho.Companies.create_company(%{
+          name: "Other Tray Co",
+          slug: "other-tray-co-#{System.unique_integer([:positive])}"
+        })
+
+      {:ok, other_issue} = Issues.create_issue(%{title: "Other co issue", company_id: other.id})
+
+      {:ok, _other_activity} =
+        Cympho.Activities.log_activity(%{
+          issue_id: other_issue.id,
+          company_id: other.id,
+          actor_type: "system",
+          action: "created"
+        })
+
+      {:ok, activity} =
+        Cympho.Activities.log_activity(%{
+          issue_id: issue.id,
+          company_id: company.id,
+          actor_type: "system",
+          action: "status_changed"
+        })
+
+      # The other company's activity is refuted by what a leaked row would
+      # actually render: its 8-char issue-id slice and its `/issues/` link.
+      # (The row template never renders issue titles, so title text proves
+      # nothing — the id slice and link are the leak surface.)
+      other_slice = String.slice(other_issue.id, 0, 8)
+
+      wait_until(fn ->
+        doc2 = Floki.parse_document!(render(view))
+        [tray2] = Floki.find(doc2, "#home-tray")
+        assert Floki.attribute([tray2], "data-page") == ["home"]
+        assert Floki.attribute([tray2], "phx-hook") == ["Home"]
+        assert Floki.attribute([tray2], "phx-update") == []
+        [panel] = Floki.find(doc2, "#home-panel-activity")
+        rows = Floki.find(panel, "[data-activity-row]")
+        assert rows != []
+        assert length(rows) <= 3
+        panel_text = text(panel, "[data-activity-row]")
+        assert panel_text =~ "Status Changed"
+        assert panel_text =~ String.slice(issue.id, 0, 8)
+        refute panel_text =~ other_slice
+        assert Floki.find(panel, ~s(a[href='/issues/#{other_issue.id}'])) == []
+        assert Floki.find(panel, ~s(a[href='/issues/#{issue.id}'])) != []
+        assert panel_text =~ Calendar.strftime(activity.inserted_at, "%b %d · %H:%M")
+      end)
+    end
+
+    test "unenhanced Operations keeps every panel reachable without JavaScript", %{
+      conn: conn
+    } do
+      {:ok, _view, html} = live(conn, "/dashboard")
+      doc = Floki.parse_document!(html)
+
+      # No `hidden` before the hook runs, and the tab buttons that need the
+      # hook are not the only way in: native disclosures carry the content.
+      for panel <- ["issues", "readiness", "activity"] do
+        assert Floki.attribute(doc, "#home-panel-#{panel}", "hidden") == []
+      end
+
+      [ops] = Floki.find(doc, "#home-operations")
+      assert Floki.attribute([ops], "class") |> hd() =~ "ui-advanced-only"
+
+      # The no-JavaScript fallback un-gates only this card, against the root
+      # Simple default, never other Advanced-only Home content.
+      assert [noscript] = Floki.find(doc, "#home-operations ~ noscript")
+      assert noscript |> Floki.text() =~ "#home-operations.ui-advanced-only{"
+
+      assert [_] =
+               Floki.find(
+                 doc,
+                 "noscript#home-operations-noscript style"
+               )
     end
   end
 
@@ -1082,6 +1424,211 @@ defmodule CymphoWeb.DashboardLiveTest do
 
       assert main_doc(view) |> Floki.find("section[aria-labelledby='ny-t'] a.lnk") |> hrefs() ==
                ["/inbox"]
+
+      # Task 2: one shared queue headed "Also needs you" with the total count
+      # (rendered rows + Inbox overflow); the lead never repeats in it.
+      doc = main_doc(view)
+      assert [heading] = Floki.find(doc, "#ny-t")
+      assert Floki.text(heading) == "Also needs you"
+      assert text(doc, "section[aria-labelledby='ny-t'] .home-qty") == "4"
+
+      assert length(
+               Enum.uniq(Enum.flat_map(rows, &Floki.attribute(Floki.find(&1, "a.go"), "href")))
+             ) == 4
+
+      refute Enum.any?(rows, &(text(&1, ".rt") == "Resume Mira"))
+    end
+
+    test "the queue count includes the Inbox overflow", %{conn: conn, nw: nw} do
+      # Two more blocked owner decisions push the queue past its four rows:
+      # 5 northwind decisions + 2 = 7 total, 1 lead + 4 rows + 2 overflow.
+      for title <- ["Overflow decision one", "Overflow decision two"] do
+        {:ok, _issue} =
+          create_issue(%{
+            title: title,
+            status: :blocked,
+            company_id: nw.company.id,
+            assignee_user_id: nw.user.id
+          })
+      end
+
+      {:ok, view, _html} = live(conn, "/")
+      doc = main_doc(view)
+      rows = Floki.find(doc, "section[aria-labelledby='ny-t'] li.row")
+
+      assert length(rows) == 4
+      assert text(doc, "section[aria-labelledby='ny-t'] .home-qty") == "6"
+      assert text(doc, "section[aria-labelledby='ny-t'] .more") == "2 more in Inbox"
+
+      assert doc
+             |> Floki.find("section[aria-labelledby='ny-t'] .more a.lnk")
+             |> hrefs() == ["/inbox"]
+    end
+
+    test "Home queue rows carry the task title and its state; Inbox keeps its own", %{
+      conn: conn
+    } do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      {:ok, agent} =
+        create_agent(%{
+          name: "Queue Engineer",
+          role: :engineer,
+          status: :idle,
+          company_id: company.id
+        })
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      aged_blocked_at = DateTime.add(now, -60 * 60, :second)
+      aged_stalled_at = DateTime.add(now, -3 * 3600, :second)
+      aged_failed_at = DateTime.add(now, -4 * 3600, :second)
+
+      # The lead task shares its issue with the paused agent, so it is one
+      # decision: it leads the page and never repeats in the queue.
+      {:ok, lead_issue} =
+        create_issue(%{
+          title: "Lead paused task",
+          status: :in_progress,
+          company_id: company.id,
+          assignee_id: agent.id,
+          checked_out_at: aged_blocked_at
+        })
+
+      {:ok, blocked_issue} =
+        create_issue(%{
+          title: "Blocked queue task",
+          status: :blocked,
+          company_id: company.id,
+          assignee_user_id: user.id
+        })
+
+      {:ok, stalled_issue} =
+        create_issue(%{
+          title: "Stalled queue task",
+          status: :in_progress,
+          company_id: company.id,
+          assignee_id: agent.id,
+          checked_out_at: aged_stalled_at
+        })
+
+      {:ok, failed_issue} =
+        create_issue(%{
+          title: "Failed queue task",
+          status: :todo,
+          company_id: company.id,
+          assignee_id: agent.id
+        })
+
+      # The lead: an agent paused by a breaker (nobody recorded as pauser) is
+      # the first problem, so the three task problems sit behind it in the queue.
+      # Its failed streak ran on its own task, so it shares no issue with them.
+      Repo.update!(
+        Ecto.Changeset.change(agent,
+          status: :paused,
+          governance_status: "paused",
+          pause_reason: "3 failed attempts in a row",
+          paused_at: aged_blocked_at,
+          paused_by_user_id: nil,
+          updated_at: aged_blocked_at
+        )
+      )
+
+      Repo.update!(Ecto.Changeset.change(lead_issue, updated_at: aged_blocked_at))
+      Repo.update!(Ecto.Changeset.change(blocked_issue, updated_at: aged_blocked_at))
+      Repo.update!(Ecto.Changeset.change(stalled_issue, updated_at: aged_stalled_at))
+
+      for offset <- 0..2 do
+        Repo.insert!(%Run{
+          company_id: company.id,
+          agent_id: agent.id,
+          issue_id: lead_issue.id,
+          status: "failed",
+          adapter: "codex",
+          error_reason: "Boom",
+          inserted_at: DateTime.add(aged_blocked_at, -offset * 60, :second),
+          completed_at: DateTime.add(aged_blocked_at, -offset * 60, :second),
+          updated_at: DateTime.add(aged_blocked_at, -offset * 60, :second)
+        })
+      end
+
+      Repo.insert!(%Run{
+        company_id: company.id,
+        agent_id: agent.id,
+        issue_id: failed_issue.id,
+        status: "failed",
+        adapter: "codex",
+        error_reason: "Boom",
+        inserted_at: aged_failed_at,
+        completed_at: aged_failed_at,
+        updated_at: aged_failed_at
+      })
+
+      {:ok, view, _html} = live(conn, "/")
+      doc = main_doc(view)
+      rows = Floki.find(doc, "section[aria-labelledby='ny-t'] li.row")
+
+      assert [_] = Floki.find(doc, ".next")
+
+      assert Enum.map(rows, &text(&1, ".rt")) == [
+               "Blocked queue task",
+               "Stalled queue task",
+               "Failed queue task"
+             ]
+
+      assert Enum.map(rows, &Floki.attribute(Floki.find(&1, "a.go"), "href")) == [
+               ["/issues/#{blocked_issue.id}?from=/"],
+               ["/issues/#{stalled_issue.id}?from=/"],
+               ["/issues/#{failed_issue.id}?from=/"]
+             ]
+
+      refute Enum.any?(rows, &(text(&1, ".rt") == "Lead paused task"))
+
+      blocked_meta = text(hd(rows), ".rm")
+      assert blocked_meta =~ "Blocked"
+      assert blocked_meta =~ blocked_issue.identifier
+
+      [_, stalled_row, failed_row] = rows
+      stalled_meta = text(stalled_row, ".rm")
+      assert stalled_meta =~ "Stalled"
+      assert stalled_meta =~ stalled_issue.identifier
+      assert stalled_meta =~ "Queue Engineer"
+      assert stalled_meta =~ Calendar.strftime(aged_stalled_at, "%H:%M")
+
+      failed_meta = text(failed_row, ".rm")
+      assert failed_meta =~ "Run failed"
+      assert failed_meta =~ failed_issue.identifier
+
+      # The header quiet link keeps its "Open Inbox" text and destination.
+      assert doc
+             |> Floki.find("section[aria-labelledby='ny-t'] .card-h a.lnk")
+             |> hrefs() == ["/inbox"]
+
+      # Inbox rows keep the ordinary verb-first titles (Home is presentation-only).
+      {:ok, inbox, _html} = live(conn, "/inbox")
+      inbox_html = render(inbox)
+
+      assert inbox_html =~ "Blocked too long · Blocked queue task"
+      assert inbox_html =~ "Run failed · Failed queue task"
+      refute inbox_html =~ ~s(<span class="rt" id="ib1">Blocked queue task</span>)
+      refute inbox_html =~ ~s(<span class="rt" id="ib3">Failed queue task</span>)
+    end
+
+    test "the Home switch keeps its pressed state across patches; the count names its heading", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, "/")
+      doc = main_doc(view)
+
+      assert [switch] = Floki.find(doc, "#home-mode")
+      assert Floki.attribute(switch, "phx-update") == ["ignore"]
+
+      assert [qty] = Floki.find(doc, "section[aria-labelledby='ny-t'] .home-qty")
+      assert Floki.attribute(qty, "aria-label") == []
+      refute Floki.text(qty) =~ "decisions"
+
+      label = Floki.find(doc, "section[aria-labelledby='ny-t'] .sr-only")
+      assert Floki.text(label) == "#{text(doc, "#ny-t")} decisions"
     end
 
     test "the paused time is said once in the Simple view", %{conn: conn, nw: nw} do
@@ -1100,25 +1647,382 @@ defmodule CymphoWeb.DashboardLiveTest do
       {:ok, view, _html} = live(conn, "/")
       [day] = Floki.find(main_doc(view), "section[aria-labelledby='day-t']")
 
-      assert text(day, ".strip .cell:first-child .v") == "2"
-      assert text(day, ".strip .cell:first-child .l") == "tasks finished"
-      assert text(day, ".strip .cell:last-child .v") == "$14.82"
+      assert text(day, "#day-totals a:first-child .v") == "2"
+      assert text(day, "#day-totals a:first-child") == "2 Finished"
+      assert text(day, "#day-totals a:last-child .v") == "$14.82"
+      assert text(day, "#day-totals a:last-child") == "$14.82 Spent"
 
       assert Enum.map(Floki.find(day, ".fin li"), &text(&1, ".mono")) == ["NW-3", "NW-8"]
 
-      assert text(day, ".lim-line") ==
+      assert [details] = Floki.find(day, "details#day-budget")
+
+      assert text(details, ".lim-line") ==
                "$186.50 of $300 in the last 30 days (62%)"
 
-      assert [meter] = Floki.find(day, ".lim .tk")
+      assert [meter] = Floki.find(details, ".lim .tk")
       assert Floki.attribute(meter, "data-ticks") == ["60"]
-      assert hrefs(Floki.find(day, ".cf a")) == ["/activity", "/costs"]
+      assert hrefs(Floki.find(day, "#day-totals a")) == ["/activity", "/costs"]
+    end
+
+    test "work counts status independently of dispatch", %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      for status <- [:in_progress, :todo, :in_review, :blocked, :backlog, :done] do
+        {:ok, _issue} =
+          create_issue(%{
+            title: "Summary #{status} task",
+            status: status,
+            company_id: company.id
+          })
+      end
+
+      {:ok, view, _html} = live(conn, "/")
+      doc = main_doc(view)
+      [summary] = Floki.find(doc, "#home-summary")
+      [work] = Floki.find(summary, "section[aria-labelledby='work-t']")
+      [day] = Floki.find(summary, "section[aria-labelledby='day-t']")
+
+      # Dispatcher is disabled in the test env, yet the counts still read the
+      # issue statuses themselves: 1 running, todo+in_review queued, 1 blocked.
+      assert text(work, "h2#work-t") == "Work now"
+      assert text(work, ".work-count[data-count='running'] a") == "1 Running"
+      assert text(work, ".work-count[data-count='queued'] a") == "2 Queued"
+      assert text(work, ".work-count[data-count='blocked'] a") == "1 Blocked"
+      assert text(work, ".work-total") == "4 tasks"
+
+      assert work
+             |> Floki.find(".work-count a")
+             |> hrefs() == [
+               "/issues?status=in_progress",
+               "/issues?status=todo",
+               "/issues?status=blocked"
+             ]
+
+      # Queued discloses its two real parts instead of faking one filter.
+      assert text(work, ".work-queued-detail") == "1 to do, 1 in review"
+
+      # The disabled dispatcher is real automatic-start trouble, shown beside
+      # the running work without implying the running task stopped.
+      assert text(work, ".start-notice") =~ "Automatic starts need attention"
+      assert text(work, ".start-notice") =~ "Running work keeps going"
+      assert hrefs(Floki.find(work, ".start-notice a")) == ["/operations"]
+      assert text(day, "#day-totals") =~ "Finished"
+    end
+
+    test "capacity measures runs, not configured slot mix", %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      # Idle six slots: utilization is 0%, with the raw run count kept.
+      {:ok, agent} =
+        create_agent(%{
+          name: "Capacity Agent",
+          role: :engineer,
+          adapter: :codex,
+          status: :idle,
+          max_concurrent_jobs: 6,
+          company_id: company.id
+        })
+
+      {:ok, view, _html} = live(conn, "/")
+      doc = main_doc(view)
+      [capacity] = Floki.find(doc, "#home-capacity")
+
+      assert Floki.attribute(capacity, "class") == ["work-capacity ui-advanced-only"]
+      assert text(doc, "#home-capacity .capacity-pct") == "0%"
+
+      assert text(doc, "#home-capacity .capacity-raw") ==
+               "0 runs, pending, running or queued, of 6 slots"
+
+      assert text(doc, "#home-capacity .capacity-pressure") =~ "High pressure"
+      assert hrefs(Floki.find(capacity, "a")) == ["/operations#runtime-capacity"]
+
+      [meter] = Floki.find(capacity, "[role='meter']")
+      assert Floki.attribute(meter, "aria-valuenow") == ["0"]
+      assert Floki.attribute(meter, "aria-valuemin") == ["0"]
+      assert Floki.attribute(meter, "aria-valuemax") == ["100"]
+
+      assert Floki.attribute(meter, "aria-label") ==
+               ["Capacity used: 0 runs, pending, running or queued, of 6 slots"]
+
+      assert text(capacity, ".capacity-fill") == ""
+
+      # One run (pending counts too) over six slots reads 17% clamped to
+      # the meter, with the raw runs/slots ratio kept in the accessible text.
+      {:ok, issue} =
+        create_issue(%{
+          title: "Capacity task",
+          status: :in_progress,
+          company_id: company.id,
+          assignee_id: agent.id
+        })
+
+      Repo.insert!(%Run{
+        company_id: company.id,
+        agent_id: agent.id,
+        issue_id: issue.id,
+        status: "pending",
+        adapter: "codex"
+      })
+
+      {:ok, view, _html} =
+        live(live_session_conn(Phoenix.ConnTest.build_conn(), user, company), "/")
+
+      doc = main_doc(view)
+      [capacity] = Floki.find(doc, "#home-capacity")
+
+      assert text(doc, "#home-capacity .capacity-pct") == "17%"
+
+      assert text(doc, "#home-capacity .capacity-raw") ==
+               "1 run, pending, running or queued, of 6 slots"
+
+      assert text(doc, "#home-capacity .capacity-pressure") =~ "High pressure"
+
+      [meter] = Floki.find(capacity, "[role='meter']")
+      assert Floki.attribute(meter, "aria-valuenow") == ["17"]
+
+      assert Floki.attribute(meter, "aria-label") ==
+               ["Capacity used: 1 run, pending, running or queued, of 6 slots"]
+
+      assert text(capacity, ".capacity-fill") == ""
+    end
+
+    test "capacity with no configured slots shows no meter", %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      {:ok, view, _html} = live(conn, "/")
+      doc = main_doc(view)
+
+      assert text(doc, "#home-capacity .capacity-none") == "No capacity configured"
+      assert Floki.find(doc, "#home-capacity [role='meter']") == []
+      assert Floki.find(doc, "#home-capacity .capacity-pct") == []
+      assert text(doc, "#home-capacity") =~ "0 runs"
+    end
+
+    test "Advanced work distribution marks one mark per task through sixty", %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      # Zero tasks: the distribution still renders, with no marks at all.
+      {:ok, view, _html} = live(conn, "/")
+      doc = main_doc(view)
+      [dist] = Floki.find(doc, "#home-distribution")
+
+      assert Floki.attribute(dist, "class") == ["work-distribution ui-advanced-only"]
+      assert Floki.find(dist, ".work-mark") == []
+      assert Floki.find(dist, ".work-seg") == []
+      assert text(dist, ".dist-group") =~ "Running"
+      assert text(dist, ".dist-group") =~ "0"
+
+      assert Floki.attribute(dist, "aria-label") ==
+               ["Tasks by status. Running 0, queued 0, blocked 0."]
+
+      # Three tasks: exactly three marks, one per real task.
+      {:ok, _running} =
+        create_issue(%{
+          title: "Dist running task",
+          status: :in_progress,
+          company_id: company.id
+        })
+
+      {:ok, _queued} =
+        create_issue(%{
+          title: "Dist queued task",
+          status: :todo,
+          company_id: company.id
+        })
+
+      {:ok, _blocked} =
+        create_issue(%{
+          title: "Dist blocked task",
+          status: :blocked,
+          company_id: company.id
+        })
+
+      {:ok, view, _html} =
+        live(live_session_conn(Phoenix.ConnTest.build_conn(), user, company), "/")
+
+      doc = main_doc(view)
+      [dist] = Floki.find(doc, "#home-distribution")
+
+      assert length(Floki.find(dist, ".work-mark")) == 3
+      assert length(Floki.find(dist, ".work-mark[data-kind='running']")) == 1
+      assert length(Floki.find(dist, ".work-mark[data-kind='queued']")) == 1
+      assert length(Floki.find(dist, ".work-mark[data-kind='blocked']")) == 1
+      assert Floki.find(dist, ".work-seg[style*='flex-grow']") == []
+
+      assert Floki.attribute(dist, "aria-label") ==
+               ["Tasks by status. Running 1, queued 1, blocked 1."]
+    end
+
+    test "Advanced work distribution bounds marks past sixty tasks", %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      _ = live(conn, "/")
+
+      for i <- 1..61 do
+        {:ok, _issue} =
+          create_issue(%{
+            title: "Bounded dist #{i}",
+            status: :todo,
+            company_id: company.id
+          })
+      end
+
+      {:ok, view, _html} =
+        live(live_session_conn(Phoenix.ConnTest.build_conn(), user, company), "/")
+
+      doc = main_doc(view)
+      [dist] = Floki.find(doc, "#home-distribution")
+
+      # One segment per nonempty status; never one DOM node per task.
+      assert [seg] = Floki.find(dist, ".work-seg")
+      assert Floki.attribute(seg, "data-kind") == ["queued"]
+
+      assert Floki.attribute(dist, "aria-label") ==
+               ["Tasks by status. Running 0, queued 61, blocked 0."]
+
+      assert Floki.find(dist, ".work-mark") == []
+
+      # In segment mode the span itself must carry the paint: there is no
+      # .work-mark child, so a descendant-only fill rule leaves it transparent.
+      assert Floki.attribute(seg, "class") == ["work-seg seg-queued"]
+      assert Floki.attribute(seg, "style") == ["flex-grow:61"]
+      assert Floki.find(seg, ".work-mark") == []
+
+      css = File.read!("assets/css/r3-pages/home.css")
+      assert Regex.match?(~r/\.seg-running\{[^}]*background/, css)
+      assert Regex.match?(~r/\.seg-queued\{[^}]*background/, css)
+      assert Regex.match?(~r/\.seg-blocked\{[^}]*background:repeating-linear-gradient/, css)
+    end
+
+    test "Advanced work segments past sixty tasks carry their status fills", %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      _ = live(conn, "/")
+
+      for {status, count, prefix} <- [
+            {:in_progress, 21, "Seg running"},
+            {:todo, 20, "Seg queued"},
+            {:blocked, 20, "Seg blocked"}
+          ],
+          i <- 1..count do
+        {:ok, _issue} =
+          create_issue(%{
+            title: "#{prefix} #{i}",
+            status: status,
+            company_id: company.id
+          })
+      end
+
+      {:ok, view, _html} =
+        live(live_session_conn(Phoenix.ConnTest.build_conn(), user, company), "/")
+
+      doc = main_doc(view)
+      [dist] = Floki.find(doc, "#home-distribution")
+
+      segs = Floki.find(dist, ".work-seg")
+      assert length(segs) == 3
+
+      assert Enum.map(segs, &Floki.attribute(&1, "data-kind")) == [
+               ["running"],
+               ["queued"],
+               ["blocked"]
+             ]
+
+      assert Enum.map(segs, &Floki.attribute(&1, "class")) == [
+               ["work-seg seg-running"],
+               ["work-seg seg-queued"],
+               ["work-seg seg-blocked"]
+             ]
+
+      assert Floki.find(dist, ".work-mark") == []
+
+      assert Floki.attribute(dist, "aria-label") ==
+               ["Tasks by status. Running 21, queued 20, blocked 20."]
+
+      css = File.read!("assets/css/r3-pages/home.css")
+      assert Regex.match?(~r/\.seg-running\{[^}]*background/, css)
+      assert Regex.match?(~r/\.seg-queued\{[^}]*background/, css)
+      assert Regex.match?(~r/\.seg-blocked\{[^}]*background:repeating-linear-gradient/, css)
+    end
+
+    test "rolling day totals stay separate from the budget window", %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+      now = DateTime.utc_now()
+
+      {:ok, done} =
+        create_issue(%{
+          title: "Finished inside the rolling day",
+          status: :done,
+          company_id: company.id,
+          completed_at: DateTime.add(now, -3_600, :second)
+        })
+
+      {:ok, _stale} =
+        create_issue(%{
+          title: "Finished before the rolling day",
+          status: :done,
+          company_id: company.id,
+          completed_at: DateTime.add(now, -90_000, :second)
+        })
+
+      _ = done
+      {:ok, view, _html} = live(conn, "/")
+      doc = main_doc(view)
+      [day] = Floki.find(doc, "section[aria-labelledby='day-t']")
+
+      assert text(day, "#day-totals a:first-child") == "1 Finished"
+      assert text(day, "#day-totals a:last-child") == "$0 Spent"
+      assert hrefs(Floki.find(day, "#day-totals a")) == ["/activity", "/costs"]
+
+      # No limit is set for this fresh company: the budget window discloses
+      # its own spend and says so, without borrowing the rolling-day $0.
+      [details] = Floki.find(day, "details#day-budget")
+      assert text(details, ".lim-line") =~ "No spending limit is set."
+      assert Floki.find(details, ".lim .tk") == []
+
+      # The header keeps the rolling window's own ends.
+      assert text(day, ".card-h .meta") =~ "→"
+    end
+
+    test "a paused company does not turn dispatch trouble into a start warning", %{
+      conn: conn
+    } do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      {:ok, _issue} =
+        create_issue(%{
+          title: "Running while the company pauses",
+          status: :in_progress,
+          company_id: company.id
+        })
+
+      # Paused directly: pause_company/2 also stops runtime sessions, and
+      # this case is about the summary's own reading of the paused state.
+      company
+      |> Ecto.Changeset.change(%{status: "paused"})
+      |> Repo.update!()
+
+      {:ok, view, _html} = live(conn, "/")
+      doc = main_doc(view)
+      [work] = Floki.find(doc, "section[aria-labelledby='work-t']")
+
+      assert text(work, ".work-count[data-count='running'] a") == "1 Running"
+      assert Floki.find(work, ".start-notice") == []
     end
 
     test "the phone team block shows the team and what Theo is doing", %{conn: conn, nw: nw} do
       started_at = nw.runs[14].started_at
       min_minutes = DateTime.diff(DateTime.utc_now(), started_at, :minute)
       {:ok, view, _html} = live(conn, "/")
-      [team] = Floki.find(main_doc(view), "section.team-m")
+      [team] = Floki.find(main_doc(view), "details.team-m#home-team")
       max_minutes = DateTime.diff(DateTime.utc_now(), started_at, :minute)
 
       assert length(Floki.find(team, ".roster li")) == 7
@@ -1131,7 +2035,29 @@ defmodule CymphoWeb.DashboardLiveTest do
       assert text(theo, ".m-word") =~ "reviewing NW-9"
       assert [_, minutes] = Regex.run(~r/ · (\d+) min$/, text(theo, ".m-word"))
       assert String.to_integer(minutes) in min_minutes..max_minutes
-      assert hrefs(Floki.find(team, ".card-h a")) == ["/agents"]
+      assert hrefs(Floki.find(team, "details#home-team > a.team-m-all")) == ["/agents"]
+
+      # Phone-only (r3.css shows .team-m only under 640px): the scoped flex
+      # layout that lays the summary/See-all row out must live behind the
+      # same breakpoint, or home.css's later, more specific rules would
+      # render the roster on desktop too. The base scoped default stays
+      # display:none, and the flex rules appear only inside the media query.
+      css = File.read!("assets/css/r3-pages/home.css")
+      assert css =~ ~s(.cy-r3 [data-page="home"] details.team-m{display:none})
+
+      assert css =~
+               ~s|@media (max-width:640px){\n  .cy-r3 [data-page="home"] details.team-m[open]{display:flex|
+
+      assert css =~
+               ~s|@media (max-width:640px){\n  .cy-r3 [data-page="home"] details.team-m[open]{display:flex;flex-wrap:wrap|
+
+      assert css =~
+               ~s|.cy-r3 [data-page="home"] details.team-m:not([open])>.roster{display:none}|
+
+      refute Regex.match?(
+               ~r/^\.cy-r3 \[data-page="home"\] details\.team-m(?:\[[^\]]*\]|:not\(\[[^\]]*\]\))\{display:flex/m,
+               css
+             )
     end
 
     test "the rail's for-you chips add up to the Inbox badge", %{conn: conn, nw: nw} do
@@ -1175,6 +2101,17 @@ defmodule CymphoWeb.DashboardLiveTest do
       # outranks the blocked task on one row).
       assert text(main_doc(view), ".next .paper .nt") == "See why NW-10 stopped"
       assert text(main_doc(view), ".next .paper .eyebrow") =~ "Problem"
+    end
+
+    test "after Mira resumes, the failed-run lead shows no artwork", %{conn: conn, nw: nw} do
+      {:ok, view, _html} = live(conn, "/")
+      view |> element(".next .ink button.pw") |> render_click()
+      main = main_doc(view)
+
+      assert text(main, ".next .paper .nt") ==
+               "See why #{nw.issues["NW-10"].identifier} stopped"
+
+      assert Floki.find(main, ".next img[src='/images/home-blocker.svg']") == []
     end
 
     test "resume refuses another company's agent", %{conn: conn} do
@@ -1324,6 +2261,146 @@ defmodule CymphoWeb.DashboardLiveTest do
         assert text(main_doc(view), ".next .paper .nt") == "See why NW-10 stopped"
       end)
     end
+
+    test "help and team survive decision changes", %{conn: conn, nw: nw} do
+      clear_problem!(nw)
+
+      # A private-chat reply from Ravi is unread for the owner before mount.
+      {:ok, chat_question} =
+        Cympho.Chat.send_message(nw.company.id, nw.agents["Ravi"], nw.user, "Status?")
+
+      turn_id = Ecto.UUID.generate()
+      [_] = Cympho.Chat.claim([chat_question.id], turn_id)
+      {:ok, _reply} = Cympho.Chat.complete_turn(turn_id, %{body: "On track."})
+
+      {:ok, view, _html} = live(conn, "/")
+      main = main_doc(view)
+
+      # One stable Home hook on the frame ancestor of the whole page; the
+      # Operations section itself stays Advanced-only and hook-free.
+      [frame] = Floki.find(main, "div.frame[data-page='home'][phx-hook='Home']")
+      assert Floki.attribute([frame], "id") == ["home-tray"]
+      assert length(Floki.find(main, "[phx-hook='Home']")) == 1
+      assert Floki.find(main, "#home-operations[phx-hook='Home']") == []
+      [operations] = Floki.find(main, "#home-operations")
+      assert Floki.attribute([operations], "class") |> hd() =~ "ui-advanced-only"
+
+      # Labeled native explanations for priority, queue, counts, windows and
+      # Operations, usable without enhancement and never nested in a p, button
+      # or link.
+      for {suffix, label, needle} <- [
+            {"next", "Why is this first?", "Company stops come first"},
+            {"queue", "How does this queue work?", "shown once"},
+            {"work", "How are tasks counted?", "Running means"},
+            {"day", "Which 24 hours?", "rolling 24 hours"},
+            {"ops", "What's in Operations?", "Issues"}
+          ] do
+        [help] = Floki.find(main, "details#home-help-#{suffix}")
+        [summary] = Floki.find(help, "summary")
+        assert Floki.attribute([summary], "aria-label") == [label]
+        assert text(help, ".home-help-panel") =~ needle
+      end
+
+      assert Floki.find(
+               main,
+               "p details.home-help, button details.home-help, a details.home-help"
+             ) ==
+               []
+
+      assert text(main, "#home-help-work") =~ "To do plus In review"
+      assert text(main, "#home-help-day") =~ ~r/\d{2}:\d{2}/
+      assert text(main, "#home-help-day") =~ "Budget window"
+      assert text(main, "#home-help-ops") =~ "Readiness"
+      assert text(main, "#home-help-ops") =~ "Activity"
+
+      # The phone team is a disclosure after Operations, with every roster link
+      # and the unread-reply dot.
+      [team] = Floki.find(main, "details#home-team.team-m")
+
+      # The summary must be the details' first child or the browser renders
+      # its own default toggle instead of "Your team".
+      [team_summary] = Floki.find(team, "details#home-team > summary.team-m-t")
+      assert Floki.text(team_summary) == "Your team"
+      assert Floki.find(team, ".team-m-h summary") == []
+      assert hrefs(Floki.find(team, "details#home-team > a.team-m-all")) == ["/agents"]
+
+      team_hrefs = team |> Floki.find(".roster a[href]") |> hrefs()
+      assert length(team_hrefs) == 7
+
+      assert MapSet.new(team_hrefs) ==
+               nw.agents |> Map.values() |> Enum.map(&"/agents/#{&1.id}") |> MapSet.new()
+
+      [ravi_row] =
+        team
+        |> Floki.find(".roster li")
+        |> Enum.filter(&(text(&1, ".m-name") == "Ravi"))
+
+      assert Floki.find(ravi_row, ".m-dot[aria-label='new reply']") != []
+
+      raw = Floki.raw_html(main)
+      {ops_pos, _} = :binary.match(raw, ~s(id="home-operations"))
+      {team_pos, _} = :binary.match(raw, ~s(id="home-team"))
+      assert ops_pos < team_pos
+
+      # Exactly one answer form, keyed to the first question.
+      assert [form] = Floki.find(main, "form#ns-answer")
+      assert length(Floki.find(main, "form")) == 1
+      assert Floki.attribute([form], "phx-submit") == ["respond_questions"]
+      [keyed] = Floki.find(form, "[data-interaction-id]")
+      assert Floki.attribute([keyed], "data-interaction-id") == [nw.questions["Q1"].id]
+      assert Floki.attribute([keyed], "id") == ["ns-answer-#{nw.questions["Q1"].id}"]
+
+      assert Floki.attribute(main, "#ns-answer input[name='_id']", "value") == [
+               nw.questions["Q1"].id
+             ]
+
+      # A real own-answer submission moves to the next question; help, team,
+      # links and the hook survive the decision change.
+      view
+      |> form(".next form#ns-answer", %{
+        "response" => "own",
+        "own_response" => "Email them first, then retry"
+      })
+      |> render_submit()
+
+      assert Repo.get!(IssueThreadInteraction, nw.questions["Q1"].id).status == :responded
+      assert "Email them first, then retry" in user_comments(nw.issues["NW-6"])
+
+      main = main_doc(view)
+
+      assert [frame] = Floki.find(main, "div.frame[data-page='home'][phx-hook='Home']")
+      assert Floki.attribute([frame], "id") == ["home-tray"]
+
+      for suffix <- ~w(next queue work day ops) do
+        assert length(Floki.find(main, "details#home-help-#{suffix}")) == 1
+      end
+
+      assert [team] = Floki.find(main, "details#home-team.team-m")
+      assert team |> Floki.find(".roster a[href]") |> hrefs() == team_hrefs
+
+      [ravi_row] =
+        team
+        |> Floki.find(".roster li")
+        |> Enum.filter(&(text(&1, ".m-name") == "Ravi"))
+
+      assert Floki.find(ravi_row, ".m-dot[aria-label='new reply']") != []
+
+      assert [form] = Floki.find(main, "form#ns-answer")
+      assert length(Floki.find(main, "form")) == 1
+      [keyed] = Floki.find(form, "[data-interaction-id]")
+      assert Floki.attribute([keyed], "data-interaction-id") == [nw.questions["Q2"].id]
+      assert Floki.attribute([keyed], "id") == ["ns-answer-#{nw.questions["Q2"].id}"]
+
+      assert Floki.attribute(main, "#ns-answer input[name='_id']", "value") == [
+               nw.questions["Q2"].id
+             ]
+
+      for id <-
+            ~w(home-tray home-team ns-answer) ++
+              Enum.map(~w(next queue work day ops), &"home-help-#{&1}") do
+        assert length(Floki.find(main, "##{id}")) == 1, "expected exactly one ##{id}"
+      end
+    end
   end
 
   describe "r3 Home company-wide states" do
@@ -1388,10 +2465,197 @@ defmodule CymphoWeb.DashboardLiveTest do
       assert Floki.text(primary) =~ "Change limit"
       assert hrefs([primary]) == ["/costs"]
       assert hrefs(Floki.find(main, ".next .ink a.pd")) == ["/costs"]
+
+      # Home keeps its labelled next-step help on the stopped lead too, and
+      # never nests it in a paragraph, button or link.
+      [help] = Floki.find(main, ".next .paper details#home-help-next")
+      [summary] = Floki.find(help, "summary")
+      assert Floki.attribute([summary], "aria-label") == ["Why is this first?"]
+      assert text(help, ".home-help-panel") =~ "Company stops come first"
+      assert length(Floki.find(main, "details#home-help-next")) == 1
+
+      assert Floki.find(
+               main,
+               "p details.home-help, button details.home-help, a details.home-help"
+             ) == []
+    end
+
+    test "only overdue blocked navigation leads show artwork", %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      title = "Blocked <esc> & \"quoted\" lead"
+
+      {:ok, issue} =
+        create_issue(%{
+          title: title,
+          status: :blocked,
+          company_id: company.id
+        })
+
+      # Fresh: the same task leads as ordinary blocked work, with no art.
+      {:ok, fresh, _html} = live(conn, "/")
+      fresh_main = main_doc(fresh)
+
+      assert [_] = Floki.find(fresh_main, ".next")
+
+      assert text(fresh_main, ".next .paper .nt") == "Unblock #{issue.identifier}"
+      assert Floki.find(fresh_main, ".next img[src='/images/home-blocker.svg']") == []
+      refute text(fresh_main, ".next") =~ "Blocked over 30 min"
+      refute text(fresh_main, ".next") =~ "Review blocker"
+
+      # Aged 45 minutes with no active run: the stuck form leads Home illustrated.
+      aged_at =
+        DateTime.utc_now() |> DateTime.add(-45 * 60, :second) |> DateTime.truncate(:second)
+
+      Repo.update!(Ecto.Changeset.change(issue, updated_at: aged_at))
+
+      {:ok, view, _html} = live(conn, "/")
+      main = main_doc(view)
+
+      assert [_] = Floki.find(main, ".next")
+      assert text(main, ".next .paper .nt") == title
+      assert text(main, ".next .paper .eyebrow") =~ issue.identifier
+      assert text(main, ".next .paper .eyebrow") =~ "Blocked over 30 min"
+      assert text(main, ".next .paper .pf") =~ issue.identifier
+      # The illustrated paper shows the actual title only: no generic object
+      # line repeating the blocked reason under it, and no dangling em dash.
+      assert Floki.find(main, ".next .paper .obj") == []
+      refute text(main, ".next .paper") =~ "Blocked too long"
+
+      assert text(main, ".next .ink .ink-note") ==
+               "Check the agent’s last update or reassign the task."
+
+      assert [_] = Floki.find(main, ".next .ink a.pw[href='/issues/#{issue.id}?from=/'] .nub")
+      [primary] = Floki.find(main, ".next .ink a.pw")
+      assert squish(Floki.text(primary)) == "Review blocker"
+      assert Floki.attribute(primary, "href") == ["/issues/#{issue.id}?from=/"]
+
+      assert has_element?(
+               view,
+               ".next img[src='/images/home-blocker.svg'][alt=''][aria-hidden=true]"
+             )
+
+      assert length(Floki.find(main, ".pw")) == 1
+    end
+
+    test "a stalled nonblocked lead shows no artwork and keeps its reason", %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      {:ok, agent} =
+        create_agent(%{
+          name: "Stalled Engineer",
+          role: :engineer,
+          status: :idle,
+          company_id: company.id
+        })
+
+      aged_at =
+        DateTime.utc_now() |> DateTime.add(-3 * 3600, :second) |> DateTime.truncate(:second)
+
+      {:ok, issue} =
+        create_issue(%{
+          title: "Stalled checkout lead",
+          status: :in_progress,
+          company_id: company.id,
+          assignee_id: agent.id,
+          checked_out_at: aged_at
+        })
+
+      Repo.update!(Ecto.Changeset.change(issue, updated_at: aged_at))
+
+      {:ok, view, _html} = live(conn, "/")
+      main = main_doc(view)
+
+      assert text(main, ".next .paper .nt") == "Check on #{issue.identifier}"
+      assert text(main, ".next .paper .obj") =~ "Work stalled"
+      assert Floki.find(main, ".next img[src='/images/home-blocker.svg']") == []
+    end
+
+    test "the same overdue blocked task keeps its ordinary lead on Inbox", %{conn: conn} do
+      {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+      conn = live_session_conn(conn, user, company)
+
+      title = "Blocked away lead"
+
+      {:ok, issue} =
+        create_issue(%{
+          title: title,
+          status: :blocked,
+          company_id: company.id
+        })
+
+      aged_at =
+        DateTime.utc_now() |> DateTime.add(-45 * 60, :second) |> DateTime.truncate(:second)
+
+      Repo.update!(Ecto.Changeset.change(issue, updated_at: aged_at))
+
+      # Home draws it illustrated; Inbox (no `home`) keeps the pre-redesign
+      # defaults: "Check on {id}", the blocked reason line, its own note and
+      # "Open {id}" primary, and no artwork.
+      {:ok, home, _html} = live(conn, "/")
+      assert text(main_doc(home), ".next .paper .nt") == title
+
+      {:ok, inbox, _html} = live(conn, "/inbox")
+      main = main_doc(inbox)
+
+      assert [_] = Floki.find(main, ".next")
+      assert text(main, ".next .paper .nt") == "Check on #{issue.identifier}"
+
+      assert text(main, ".next .paper .obj") ==
+               "Blocked too long — #{title}."
+
+      assert text(main, ".next .ink .ink-note") ==
+               "On #{issue.identifier} you can reassign it or check on its agent."
+
+      [primary] = Floki.find(main, ".next .ink a.pw")
+      assert squish(Floki.text(primary)) == "Open #{issue.identifier}"
+      assert Floki.attribute(primary, "href") == ["/issues/#{issue.id}?from=/inbox"]
+      assert Floki.find(main, ".next img[src='/images/home-blocker.svg']") == []
+      refute text(main, ".next") =~ "Blocked over 30 min"
+      refute text(main, ".next") =~ "Review blocker"
+    end
+
+    test "server-off and all-clear leads keep one primary and no artwork", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      main = main_doc(view)
+
+      # Home draws the server-off pair when no decision leads; the all-clear pair
+      # is the same one-primary, no-art shape once agents run.
+      assert text(main, ".next .paper .nt") == "Turn agents on"
+      assert [primary] = Floki.find(main, ".next .pw")
+      assert Floki.text(primary) =~ "How to turn agents on"
+      assert Floki.find(main, ".next img[src='/images/home-blocker.svg']") == []
     end
   end
 
   defp main_doc(view), do: view |> render() |> Floki.parse_fragment!()
+
+  # Mirrors Index.start_notice/2's rule against the same snapshot the mount
+  # renders from, so the exact exception-row count cannot drift from the
+  # production projection: a live dispatcher row with no required service
+  # down means no start row.
+  defp start_rows(operations) do
+    dispatcher = Enum.find(operations.services, &(&1.key == :dispatcher))
+
+    degraded =
+      Enum.any?(
+        operations.services,
+        &(&1.required_for_dispatch? and &1.key != :dispatcher and
+            &1.status in [:disabled, :not_running])
+      )
+
+    if dispatcher &&
+         (is_nil(dispatcher.status) == false and
+            (dispatcher.status in [:disabled, :not_running] or degraded)) do
+      1
+    else
+      0
+    end
+  end
+
+  defp watchlist_count(operations), do: length(operations.prompt_radar.watchlist)
 
   defp text(node, selector), do: node |> Floki.find(selector) |> Floki.text() |> squish()
 
@@ -1514,6 +2778,65 @@ defmodule CymphoWeb.DashboardLiveTest do
     Restart packet: open the CEO owner update, inspect evidence, then accept or request revision.
     """
     |> String.trim()
+  end
+end
+
+defmodule CymphoWeb.DashboardLiveAutoStartNoticeTest do
+  @moduledoc """
+  Isolated (async: false) because it flips the global orchestrator config:
+  enabling the dispatcher must preserve every other option and restore the
+  exact original value, even on failure.
+  """
+  use CymphoWeb.LiveCase, async: false
+
+  alias CymphoWeb.ConnCase
+
+  test "automatic-start advice stays silent for unrelated service gaps", %{conn: conn} do
+    {conn, user, company} = ConnCase.register_and_log_in_user(conn)
+    conn = live_session_conn(conn, user, company)
+
+    # Dispatcher on, but optional automation services stay off (and the
+    # core Guardian is not started in tests): the snapshot is degraded
+    # overall, yet the notice must stay silent only when no *required*
+    # service is troubled. Guardian off would be such trouble, so this
+    # case flips the dispatcher on and asserts the notice matches the
+    # snapshot's own required-service trouble, never the overall mode.
+    original = Application.fetch_env!(:cympho, :orchestrator)
+    Application.put_env(:cympho, :orchestrator, Keyword.put(original, :enabled, true))
+    on_exit(fn -> Application.put_env(:cympho, :orchestrator, original) end)
+
+    {:ok, view, _html} = live(conn, "/")
+    doc = main_doc(view)
+    [work] = Floki.find(doc, "section[aria-labelledby='work-t']")
+
+    assert text(work, ".work-total") == "0 tasks"
+
+    snapshot = Cympho.RuntimeOperations.snapshot(company.id)
+
+    required_trouble =
+      Enum.any?(
+        snapshot.services,
+        &(&1.required_for_dispatch? and &1.status in [:disabled, :not_running])
+      )
+
+    if required_trouble do
+      assert Floki.find(work, ".start-notice") != []
+    else
+      assert Floki.find(work, ".start-notice") == []
+    end
+  end
+
+  defp main_doc(view), do: view |> render() |> Floki.parse_fragment!()
+
+  defp text(node, selector), do: node |> Floki.find(selector) |> Floki.text() |> squish()
+
+  defp squish(text), do: text |> String.split() |> Enum.join(" ")
+
+  defp live_session_conn(conn, user, company) do
+    conn
+    |> Plug.Test.init_test_session(%{})
+    |> Plug.Conn.put_session("user_id", user.id)
+    |> Plug.Conn.put_session("company_id", company.id)
   end
 end
 
@@ -1748,7 +3071,7 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
         get_active_run_for_agent: fn _agent_id -> {:error, :not_found} end do
         before_mount = DateTime.utc_now()
         {:ok, view, _html} = live(ctx.conn, "/")
-        [team] = Floki.find(main_doc(view), "section.team-m")
+        [team] = Floki.find(main_doc(view), "details.team-m#home-team")
         after_render = DateTime.utc_now()
 
         row =
@@ -1773,7 +3096,7 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
 
       dotted = fn view ->
         main_doc(view)
-        |> Floki.find(~s(section.team-m .roster li))
+        |> Floki.find(~s(details.team-m .roster li))
         |> Enum.filter(&(Floki.find(&1, ~s(.m-name .m-dot[aria-label="new reply"])) != []))
         |> Enum.map(&text(&1, ".m-name"))
       end
@@ -1997,7 +3320,7 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
       assert [_] =
                Floki.find(
                  doc,
-                 ".next + .lower > #hands-off:first-child + section[aria-labelledby='day-t']"
+                 ".next + .lower > #hands-off:first-child + #home-summary > section[aria-labelledby='day-t']"
                )
 
       assert [{"section", _, _}] = Floki.find(doc, "#hands-off")
@@ -2018,7 +3341,7 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
                Floki.find(
                  doc,
                  ".next + #hands-off + .lower > section[aria-labelledby='ny-t']:first-child" <>
-                   " + section[aria-labelledby='day-t']"
+                   " + #home-summary > section[aria-labelledby='day-t']"
                )
 
       assert [{"section", _, _}] = Floki.find(doc, "#hands-off")

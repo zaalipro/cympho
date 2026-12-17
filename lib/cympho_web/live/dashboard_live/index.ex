@@ -26,6 +26,12 @@ defmodule CymphoWeb.DashboardLive.Index do
   @needs_rows 4
   @finished_rows 5
   @home_refresh_ms 300
+  # Operations anchors the tray itself owns exactly once (Issues footer and
+  # Readiness disclosure). Queue/execution projections must not repeat them.
+  @tray_owned_diagnostic_paths [
+    "/operations#runtime-failures",
+    "/operations#owner-signoff-queue"
+  ]
   @agent_events [
     :agent_created,
     :agent_updated,
@@ -142,6 +148,9 @@ defmodule CymphoWeb.DashboardLive.Index do
     {:noreply,
      socket
      |> assign(:recent_activities, activities)
+     # Keep the tray's projected rows in step with the live prepend: the
+     # template renders @ops_activity_rows, not @recent_activities directly.
+     |> assign(:ops_activity_rows, ops_activity_rows(activities))
      |> assign(:flash_activity_id, entry.id)}
   end
 
@@ -365,13 +374,21 @@ defmodule CymphoWeb.DashboardLive.Index do
 
     company = current_company(socket)
 
-    queued =
-      status_count(summary.issue_status_counts, :todo) +
-        status_count(summary.issue_status_counts, :in_review)
+    queued_todo = status_count(summary.issue_status_counts, :todo)
+    queued_in_review = status_count(summary.issue_status_counts, :in_review)
+    queued = queued_todo + queued_in_review
 
     running = status_count(summary.issue_status_counts, :in_progress)
     blocked = status_count(summary.issue_status_counts, :blocked)
     queue_actions = summary |> next_actions(company, operations) |> sort_by_urgency()
+    # Diagnostics are reachable once on Home: the Issues footer owns
+    # /operations#runtime-failures and the Readiness disclosure owns
+    # /operations#owner-signoff-queue, so the setup/later queue drops any
+    # action whose destination is one of those two anchors (the failure is
+    # already an Issues row; the signoff decision is the Next step and the
+    # Readiness row). Everything else keeps its real path.
+    queue_actions =
+      Enum.reject(queue_actions, &(&1 && &1.path in @tray_owned_diagnostic_paths))
 
     socket
     |> assign(:company, company)
@@ -386,8 +403,11 @@ defmodule CymphoWeb.DashboardLive.Index do
     |> assign(:owner_signoff_decision, owner_signoff_decision(operations.owner_signoffs))
     |> assign(:execution_health, execution_health(summary, operations))
     |> assign(:queued_work, queued)
+    |> assign(:queued_todo, queued_todo)
+    |> assign(:queued_in_review, queued_in_review)
     |> assign(:running_work, running)
     |> assign(:blocked_work, blocked)
+    |> assign(:start_notice, start_notice(company, operations.services))
     |> assign(:active_agents, summary.active_agents)
     |> assign(:total_agents, summary.total_agents)
     |> assign(:active_agent_list, summary.active_agent_list)
@@ -397,6 +417,20 @@ defmodule CymphoWeb.DashboardLive.Index do
     |> assign(:bottlenecks, summary.bottlenecks)
     |> assign(:routine_health, summary.routine_health)
     |> assign(:recent_activities, summary.recent_activities)
+    |> assign(:ops_failures, operations.recent_failures || [])
+    |> assign(:ops_guide_gaps, guide_gaps(operations))
+    # Projected once per render so the tray's emptiness checks and row loops
+    # can never disagree with each other.
+    |> assign(
+      :ops_exception_rows,
+      ops_exception_rows(%{
+        start_notice: start_notice(company, operations.services),
+        ops_failures: operations.recent_failures || [],
+        ops_guide_gaps: guide_gaps(operations)
+      })
+    )
+    |> assign(:ops_activity_rows, ops_activity_rows(summary.recent_activities))
+    |> assign(:ops_readiness_checks, ops_readiness_checks(summary.autonomy_readiness))
     |> assign(:recent_inbox, summary.recent_inbox)
     |> assign(:cost_summary, summary.cost_summary)
     |> assign(:runtime_capacity, summary.runtime_capacity)
@@ -407,6 +441,131 @@ defmodule CymphoWeb.DashboardLive.Index do
 
   # The r3 Home (plan P1): the Next step and Needs you in the owner's order, the
   # last 24 hours, the limit line and the phone team block. Company-scoped reads.
+
+  # --- Operations tray (Task 5) -------------------------------------
+  # Presentation only: every row below is projected from assigns the mount
+  # already computed (the runtime snapshot and the dashboard summary). No new
+  # queries — a guide gap is a prompt-radar watchlist entry or a prompt
+  # contract failure, named by its real owner and linked to its Operations
+  # anchor; a readiness check is a signal that is not healthy yet.
+  defp guide_gaps(operations) do
+    radar = Map.get(operations, :prompt_radar) || %{watchlist: []}
+    contract = Map.get(operations, :contract_failures) || %{entries: []}
+
+    from_radar =
+      (radar.watchlist || [])
+      |> Enum.take(8)
+      |> Enum.map(fn entry ->
+        gaps = entry |> Map.get(:top_gaps, []) |> Enum.map(& &1.label) |> Enum.reject(&is_nil/1)
+
+        %{
+          kind: :guide,
+          title: "Guide gaps — #{Map.get(entry, :name)}",
+          detail:
+            case gaps do
+              [] -> Map.get(entry, :summary) || Map.get(entry, :status_label) || ""
+              _ -> Enum.join(gaps, " · ")
+            end,
+          path: "/operations#prompt-drift-radar",
+          action: "Inspect"
+        }
+      end)
+
+    from_contract =
+      (contract.entries || [])
+      |> Enum.take(8)
+      |> Enum.map(fn entry ->
+        %{
+          kind: :contract,
+          title:
+            "Contract gap — #{Map.get(entry, :issue_identifier)} #{Map.get(entry, :issue_title)}",
+          detail: Map.get(entry, :recommendation) || Map.get(entry, :summary) || "",
+          path: "/operations#prompt-contract-health",
+          action: "Inspect"
+        }
+      end)
+
+    from_radar ++ from_contract
+  end
+
+  defp ops_exception_rows(assigns) do
+    start =
+      if assigns[:start_notice] do
+        [
+          %{
+            kind: "start",
+            title: "Automatic starts need attention",
+            detail: start_notice_detail(assigns.start_notice),
+            path: "/operations",
+            action: "Open Operations"
+          }
+        ]
+      else
+        []
+      end
+
+    failures =
+      Enum.map(assigns[:ops_failures] || [], fn failure ->
+        id = Map.get(failure, :issue) && Map.get(failure.issue, :identifier)
+
+        title =
+          cond do
+            is_binary(id) and id != "" -> "Run failed — #{id}"
+            true -> "Run failed — #{Map.get(failure, :title) || "run"}"
+          end
+
+        %{
+          kind: "failure",
+          title: title,
+          detail: Map.get(failure, :hint) || Map.get(failure, :title) || "",
+          path: Map.get(failure, :target_path),
+          action: "Open"
+        }
+      end)
+
+    gaps =
+      Enum.map(assigns[:ops_guide_gaps] || [], fn gap ->
+        %{
+          # guide_gaps/1 tags rows :guide (radar) vs :contract; the tray
+          # carries both kinds so each projection is assertable on its own.
+          kind: to_string(Map.get(gap, :kind, :guide)),
+          title: Map.get(gap, :title),
+          detail: Map.get(gap, :detail),
+          path: Map.get(gap, :path),
+          action: Map.get(gap, :action, "Inspect")
+        }
+      end)
+
+    start ++ failures ++ gaps
+  end
+
+  defp ops_readiness_checks(readiness) do
+    readiness_cards(readiness)
+    |> Enum.reject(&(&1.level == :healthy))
+    |> Enum.map(fn signal ->
+      %{
+        label: signal.label,
+        health_label: signal.health_label,
+        detail: readiness_card_detail(signal),
+        path: signal.path,
+        action: Map.get(signal, :action_label, "Open")
+      }
+    end)
+  end
+
+  defp ops_activity_rows(activities) do
+    activities
+    |> Enum.take(3)
+    |> Enum.map(fn activity ->
+      %{
+        id: activity.id,
+        label: activity_label(activity.action),
+        issue_id: activity.issue_id,
+        at: activity.inserted_at
+      }
+    end)
+  end
+
   defp assign_home(socket) do
     case socket.assigns[:current_company] do
       %{id: company_id} ->
@@ -460,6 +619,22 @@ defmodule CymphoWeb.DashboardLive.Index do
 
   # "07:40 Tue": the ends of Home's 24-hour window.
   defp clock_day(at), do: Calendar.strftime(at, "%H:%M %a")
+
+  # What the automatic-start trouble means and what to do next, without
+  # implying the work already running has stopped.
+  defp start_notice_detail(:disabled),
+    do:
+      "The dispatcher is disabled, so queued tasks will not start on their own. Running work keeps going. Open Operations to turn automatic starts back on."
+
+  defp start_notice_detail(:not_running),
+    do:
+      "A service needed to start tasks is not running, so queued tasks may wait. Running work keeps going. Open Operations to restart it."
+
+  defp start_notice_detail(:degraded),
+    do:
+      "A service needed to start tasks needs attention, so queued tasks may wait. Running work keeps going. Open Operations to fix it."
+
+  defp start_notice_detail(_), do: ""
 
   # The Hands-off band (spec 8.5): the company's open run and the numbers it
   # draws. nil with no open run, so Home is as before. The goal is read
@@ -654,6 +829,39 @@ defmodule CymphoWeb.DashboardLive.Index do
       %{status: ^status, count: count} -> count
       _ -> nil
     end)
+  end
+
+  # Automatic-start trouble from the operations snapshot alone: the
+  # dispatcher itself disabled or not running, then any service the
+  # dispatcher requires. Optional automation gaps never warn here, and a
+  # paused company never borrows the dispatcher's trouble as its own — its
+  # pause is the separate company state Home already leads with.
+  defp start_notice(%{status: "paused"}, _services), do: nil
+  defp start_notice(nil, _services), do: nil
+
+  defp start_notice(_company, services) do
+    dispatcher = Enum.find(services, &(&1.key == :dispatcher))
+
+    cond do
+      is_nil(dispatcher) ->
+        nil
+
+      dispatcher.status == :disabled ->
+        :disabled
+
+      dispatcher.status == :not_running ->
+        :not_running
+
+      Enum.any?(
+        services,
+        &(&1.required_for_dispatch? and &1.key != :dispatcher and
+              &1.status in [:disabled, :not_running])
+      ) ->
+        :degraded
+
+      true ->
+        nil
+    end
   end
 
   defp autonomy_status(%{status: "paused"}), do: :paused
@@ -889,9 +1097,23 @@ defmodule CymphoWeb.DashboardLive.Index do
 
   defp dashboard_ceo_command_candidate(_stage, _flow), do: nil
 
+  # Tray-owned anchors stay reachable once on Home: the Readiness disclosure
+  # already links the signoff queue, so the CEO lane's signoff action keeps
+  # its label but lands on Operations itself (same rule as the
+  # execution-health row and the filtered setup/later queue).
+  # RuntimeOperations emits bare anchors ("#owner-signoff-queue"); normalize
+  # to the full Operations path first, then apply the tray-owned rule.
   defp dashboard_operations_path(nil), do: "/operations"
-  defp dashboard_operations_path("#" <> _ = path), do: "/operations#{path}"
-  defp dashboard_operations_path(path) when is_binary(path), do: path
+
+  defp dashboard_operations_path("#" <> _ = path) do
+    full_path = "/operations#{path}"
+    if full_path in @tray_owned_diagnostic_paths, do: "/operations", else: full_path
+  end
+
+  defp dashboard_operations_path(path) when is_binary(path) do
+    if path in @tray_owned_diagnostic_paths, do: "/operations", else: path
+  end
+
   defp dashboard_operations_path(_path), do: "/operations"
 
   defp owner_signoff_decision(%{entries: [entry | _]}), do: entry
@@ -953,59 +1175,6 @@ defmodule CymphoWeb.DashboardLive.Index do
   end
 
   defp advanced_action_path(_), do: "/operations"
-
-  defp primary_action_badge(%{path: "/operations#owner-signoff-queue"}), do: "Owner decision"
-  defp primary_action_badge(%{tone: :danger}), do: "Fix first"
-  defp primary_action_badge(%{tone: :attention}), do: "Needs setup"
-  defp primary_action_badge(%{tone: :brand}), do: "Ready to run"
-  defp primary_action_badge(_action), do: "Next move"
-
-  # ── Dashboard smart-card components ─────────────────────────────
-  # Compact, glanceable cards: one fact, one action, quiet metadata.
-  # Defined here (not in the shared library) because they are
-  # dashboard-specific.
-
-  attr :action, :map, required: true
-
-  defp needs_you_card(assigns) do
-    assigns = assign(assigns, :advanced_path, advanced_action_path(assigns.action))
-
-    ~H"""
-    <a
-      href={@advanced_path}
-      data-testid="needs-you-card-advanced"
-      class={"ui-advanced-only card-lift group flex min-w-0 flex-col rounded-xl border p-4 transition hover:bg-surface-hover/40 #{next_action_card_class(Map.get(@action, :tone, :ok))}"}
-    >
-      <%!-- A single tone icon: three identical "NEEDS SETUP" chips said
-           nothing worth reading. The badge word stays as the accessible name. --%>
-      <span
-        title={primary_action_badge(@action)}
-        aria-label={primary_action_badge(@action)}
-        class={[
-          "self-start rounded-full border p-1.5",
-          next_action_pill_class(Map.get(@action, :tone, :ok))
-        ]}
-      >
-        <span class={[
-          Map.get(@action, :icon, "hero-information-circle-mini"),
-          "block h-4 w-4"
-        ]}>
-        </span>
-      </span>
-      <p class="mt-2.5 text-sm font-590 leading-5 text-text-primary">
-        {Map.get(@action, :label)}
-      </p>
-      <p class="mt-1 line-clamp-2 text-xs leading-4 text-text-tertiary">
-        {Map.get(@action, :detail)}
-      </p>
-      <span class="mt-auto flex items-center gap-1.5 pt-3 text-xs font-590 text-brand transition group-hover:text-accent-hover">
-        {Map.get(@action, :action, "Open")}
-        <span class="hero-arrow-up-right-mini h-3.5 w-3.5 shrink-0 transition-transform group-hover:translate-x-0.5">
-        </span>
-      </span>
-    </a>
-    """
-  end
 
   attr :ho, :map, required: true, doc: "hands_off/4"
   attr :controls, :boolean, default: false, doc: "the user may control runtime"
@@ -1317,7 +1486,9 @@ defmodule CymphoWeb.DashboardLive.Index do
           ),
         path:
           if(Map.get(owner_signoffs, :count, 0) > 0,
-            do: "/operations#owner-signoff-queue",
+            # The Readiness disclosure owns this anchor (reachable once); the
+            # execution row keeps the count and points at Operations.
+            do: "/operations",
             else: "/operations#review-nudges"
           ),
         tone: if(owner_updates > 0, do: :attention, else: :ok)
@@ -1326,7 +1497,9 @@ defmodule CymphoWeb.DashboardLive.Index do
         label: "Runtime failures",
         value: runtime_failures,
         hint: "Recent failed runs",
-        path: "/operations#runtime-failures",
+        # The Issues footer owns /operations#runtime-failures (reachable
+        # once); this row keeps the count and points at Operations.
+        path: "/operations",
         tone: if(runtime_failures > 0, do: :danger, else: :ok)
       },
       %{
@@ -1595,12 +1768,55 @@ defmodule CymphoWeb.DashboardLive.Index do
   def health_signal_class(:ok), do: "border-border bg-surface/40"
   def health_signal_class(_), do: "border-border bg-surface/40"
 
-  def capacity_percent(%{local_slots: local_slots, total_slots: total_slots})
-      when total_slots > 0 do
-    min(round(local_slots / total_slots * 100), 100)
+  # Utilization is active runs over configured slots. running_runs counts
+  # pending, running and queued runs (see Cympho.Dashboard.runtime_capacity/1),
+  # so the label says so instead of implying only runs in flight. The meter
+  # value is clamped to 0..100 while this raw ratio stays unclamped; with no
+  # slots there is no meter at all (nil), never a divide-by-zero percent.
+  def capacity_used(%{running_runs: runs, total_slots: slots})
+      when is_integer(slots) and slots > 0 do
+    runs = max(runs || 0, 0)
+    min(100, max(0, round(runs / slots * 100)))
   end
 
-  def capacity_percent(_), do: 0
+  def capacity_used(_), do: nil
+
+  def capacity_raw(%{running_runs: runs, total_slots: slots}) do
+    runs = max(runs || 0, 0)
+
+    "#{runs} #{pluralize(runs, "run")}, pending, running or queued, of #{slots} #{pluralize(slots, "slot")}"
+  end
+
+  def capacity_raw(_), do: "0 runs, pending, running or queued, of 0 slots"
+
+  def capacity_pressure(%{level: level}), do: level_label(level)
+  def capacity_pressure(_), do: "Safe"
+
+  defp level_label(:safe), do: "Safe — light for this host"
+  defp level_label(:watch), do: "Watch — keep an eye on this host"
+  defp level_label(:high), do: "High pressure — near this host's capacity"
+  defp level_label(_), do: "Safe — light for this host"
+
+  @work_mark_limit 60
+
+  # One mark per task while the total fits; past that, one proportional
+  # segment per nonempty status (at most three nodes) with exact counts kept
+  # in the group's accessible name. Proportions use flex-grow here so the
+  # segments stay proportional without inline styles.
+  def work_segments(running, queued, blocked) do
+    counts = [running: running, queued: queued, blocked: blocked]
+    total = running + queued + blocked
+
+    if total <= @work_mark_limit do
+      Enum.flat_map(counts, fn {kind, count} ->
+        Enum.map(1..count//1, fn _ -> %{kind: kind, mark: true, weight: 1} end)
+      end)
+    else
+      Enum.flat_map(counts, fn {kind, count} ->
+        if count > 0, do: [%{kind: kind, mark: false, weight: count}], else: []
+      end)
+    end
+  end
 
   def total_issues(counts) do
     Enum.reduce(counts, 0, fn %{count: c}, acc -> acc + c end)

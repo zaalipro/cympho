@@ -2,6 +2,7 @@ import "phoenix_html"
 import {Socket} from "phoenix"
 import {LiveSocket} from "phoenix_live_view"
 import "./monitor_chart"
+import {Home} from "./home"
 import {RoomsHooks, installRooms} from "./rooms"
 
 // Paper & Ink: light/dark/system; tokens in app.css/themes.css, the mode is
@@ -2500,6 +2501,7 @@ const liveSocket = new LiveSocket("/live", Socket, {
     MonitorInterval,
     SetupTokenInput,
     LeaveGuard,
+    Home,
     ...RoomsHooks
   }
 });
