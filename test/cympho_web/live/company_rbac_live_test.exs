@@ -189,6 +189,136 @@ defmodule CymphoWeb.CompanyRBACLiveTest do
     assert_redirect(view, "/")
   end
 
+  describe "task detail comboboxes" do
+    setup do
+      conn = authenticated_conn(%{role: "viewer"})
+      company = current_company()
+
+      {:ok, agent} =
+        Agents.create_agent(%{
+          company_id: company.id,
+          name: "Combobox Agent",
+          role: :engineer,
+          status: :idle
+        })
+
+      {:ok, issue} =
+        Issues.create_issue(%{
+          company_id: company.id,
+          title: "Combobox guard",
+          status: :backlog,
+          priority: :medium,
+          work_mode: :standard
+        })
+
+      %{viewer_conn: conn, company: company, agent: agent, issue: issue}
+    end
+
+    test "a viewer cannot change status, priority, work mode or assignee", %{
+      viewer_conn: conn,
+      agent: agent,
+      issue: issue
+    } do
+      {:ok, view, _html} = live(conn, "/issues/#{issue.id}")
+
+      for {event, selected} <- [
+            {"combobox_status", "todo"},
+            {"combobox_priority", "low"},
+            {"combobox_work_mode", "planning"},
+            {"combobox_assignee", agent.id}
+          ] do
+        html = render_hook(view, event, %{"selected" => selected})
+        assert html =~ "Your company role does not allow that action.", event
+      end
+
+      unchanged = Issues.get_issue!(issue.id)
+      assert unchanged.status == :backlog
+      assert unchanged.priority == :medium
+      assert unchanged.work_mode == :standard
+      assert unchanged.assignee_id == nil
+    end
+
+    test "a viewer cannot unassign a task", %{
+      viewer_conn: conn,
+      agent: agent,
+      issue: issue
+    } do
+      {:ok, issue} = Issues.update_issue(issue, %{assignee_id: agent.id})
+      {:ok, view, _html} = live(conn, "/issues/#{issue.id}")
+
+      html = render_hook(view, "combobox_assignee", %{"selected" => nil})
+
+      assert html =~ "Your company role does not allow that action."
+      assert Issues.get_issue!(issue.id).assignee_id == agent.id
+    end
+
+    test "a member can still change status, priority, work mode and assignee" do
+      conn = authenticated_conn(%{role: "member"})
+      company = current_company()
+
+      {:ok, agent} =
+        Agents.create_agent(%{
+          company_id: company.id,
+          name: "Member Combobox Agent",
+          role: :engineer,
+          status: :idle
+        })
+
+      {:ok, issue} =
+        Issues.create_issue(%{
+          company_id: company.id,
+          title: "Member combobox",
+          status: :backlog,
+          priority: :medium,
+          work_mode: :standard
+        })
+
+      {:ok, view, _html} = live(conn, "/issues/#{issue.id}")
+
+      render_hook(view, "combobox_status", %{"selected" => "todo"})
+      render_hook(view, "combobox_priority", %{"selected" => "low"})
+      render_hook(view, "combobox_work_mode", %{"selected" => "planning"})
+      render_hook(view, "combobox_assignee", %{"selected" => agent.id})
+
+      refute forbidden_flash(view)
+
+      updated = Issues.get_issue!(issue.id)
+      assert updated.status == :todo
+      assert updated.priority == :low
+      assert updated.work_mode == :planning
+      assert updated.assignee_id == agent.id
+
+      render_hook(view, "combobox_assignee", %{"selected" => nil})
+      assert Issues.get_issue!(issue.id).assignee_id == nil
+    end
+
+    test "a viewer can still filter the task list and the board", %{
+      viewer_conn: conn,
+      agent: agent
+    } do
+      {:ok, list, _html} = live(conn, "/issues")
+
+      for {event, selected} <- [
+            {"combobox_status", "todo"},
+            {"combobox_priority", "low"},
+            {"combobox_assignee", agent.id}
+          ] do
+        render_hook(list, event, %{"selected" => selected})
+        refute forbidden_flash(list), event
+      end
+
+      {:ok, board, _html} = live(conn, "/kanban")
+
+      for {event, selected} <- [
+            {"combobox_priority", "low"},
+            {"combobox_assignee", agent.id}
+          ] do
+        render_hook(board, event, %{"selected" => selected})
+        refute forbidden_flash(board), event
+      end
+    end
+  end
+
   defp forbidden_flash(view) do
     view.pid
     |> :sys.get_state()

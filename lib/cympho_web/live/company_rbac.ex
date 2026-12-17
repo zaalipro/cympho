@@ -46,7 +46,10 @@ defmodule CymphoWeb.Live.CompanyRBAC do
   }
 
   @view_write_events %{
-    CymphoWeb.InboxLive.Index => ~w(archive dismiss mark_read mark_unread_read restore)
+    CymphoWeb.InboxLive.Index => ~w(archive dismiss mark_read mark_unread_read restore),
+    # These forward to write handlers by a local call, which skips this hook.
+    CymphoWeb.IssueLive.Show =>
+      ~w(combobox_assignee combobox_priority combobox_status combobox_work_mode)
   }
 
   @admin_events ~w(
