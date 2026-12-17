@@ -45,6 +45,25 @@ defmodule CymphoWeb.IssueLiveTest do
     end
   end
 
+  # The values a JS-command control pushes (`phx-click={JS.push(event, value: …)}`).
+  defp pushed(node) do
+    node
+    |> Floki.attribute("phx-click")
+    |> List.first()
+    |> Jason.decode!()
+    |> Enum.find_value(fn
+      ["push", %{"event" => event} = push] -> {event, Map.get(push, "value", %{})}
+      _op -> nil
+    end)
+  end
+
+  # The sub-task row (`#subtasks li`) whose task reference links to `child`.
+  defp subtask_row(doc, child) do
+    doc
+    |> Floki.find("#subtasks li")
+    |> Enum.find(&(Floki.find(&1, ~s(a.tkt[href="/issues/#{child.id}"])) != []))
+  end
+
   defp unique_project_prefix do
     suffix =
       System.unique_integer([:positive])
@@ -80,9 +99,10 @@ defmodule CymphoWeb.IssueLiveTest do
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
       render_hook(view, "resolve_review_gate", %{"action" => "code_reference"})
 
+      # Outside review the PR form's home is Results (R-A55).
       html =
         view
-        |> element("#simple-pr-form")
+        |> element("#deliverables form#res-pr")
         |> render_submit(%{"url" => "https://github.com/other/app/pull/4"})
 
       assert html =~ "project repository"
@@ -99,11 +119,11 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, issue} = Issues.update_issue(issue, %{project_id: project.id})
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
-      render_hook(view, "resolve_review_gate", %{"action" => "code_reference"})
 
+      # The inspector PR popover's form (R-A60).
       html =
         view
-        |> element("#simple-pr-form")
+        |> element("#pop-pr form#pr-form")
         |> render_submit(%{"url" => "https://github.com/acme/app/pull/4"})
 
       assert html =~ "PR link saved."
@@ -265,6 +285,10 @@ defmodule CymphoWeb.IssueLiveTest do
 
       assert launch_text =~ "List Launch Engineer"
       assert launch_text =~ ~r/(Ready|Review mode|Needs setup|Blocked|No agent)/
+
+      # The link's legacy anchor still exists on the task sheet (R-A67).
+      {:ok, _view, sheet} = live(conn(), "/issues/#{issue.id}")
+      assert [_] = Floki.find(main_doc(sheet), "span.anc#issue-agent-panel")
     end
 
     test "shows an attention queue with concrete next actions", %{current_company: company} do
@@ -542,6 +566,10 @@ defmodule CymphoWeb.IssueLiveTest do
 
       expected_path = "/issues/#{created.id}#issue-ceo-flow-checklist"
       assert {:error, {:live_redirect, %{to: ^expected_path}}} = result
+
+      # The redirect's legacy anchor still exists on the task sheet (R-A67).
+      {:ok, _view, sheet} = live(conn, "/issues/#{created.id}")
+      assert [_] = Floki.find(main_doc(sheet), "span.anc#issue-ceo-flow-checklist")
     end
 
     test "does not queue focused dispatch for thin owner briefs" do
@@ -1051,11 +1079,14 @@ defmodule CymphoWeb.IssueLiveTest do
 
     test "renders issue detail", %{issue: issue} do
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ issue.title
-      assert html =~ issue.description
-      assert html =~ "backlog"
-      assert html =~ "high"
+      assert text(doc, "h1#ttl-h") == issue.title
+      assert text(doc, "#brief .brf-t") == issue.description
+      assert text(doc, "#insp #pv-status") == "Later"
+      assert text(doc, "#insp #pv-priority") == "High"
+      assert [_] = Floki.find(doc, "section#thread")
+      assert [_] = Floki.find(doc, "#thread form#task-composer[phx-submit='add_comment']")
     end
 
     test "rejects a forged cross-company revision diff event", %{issue: issue} do
@@ -1188,6 +1219,8 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, _view, html} = live(conn(), "/issues/#{parent.id}")
 
+      # The Advanced swarm monitor sits in `details#swarm` (F-35).
+      assert [_] = Floki.find(main_doc(html), "details#swarm [data-testid='issue-swarm-panel']")
       assert html =~ ~s(data-testid="issue-swarm-panel")
       assert html =~ ~s(data-testid="issue-swarm-log")
       assert html =~ "Swarm"
@@ -1288,6 +1321,7 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, view, html} = live(conn(), "/issues/#{parent.id}")
 
+      assert [_] = Floki.find(main_doc(html), "details#swarm [data-testid='issue-swarm-panel']")
       assert html =~ "0/1 finished"
 
       worker =
@@ -1318,7 +1352,7 @@ defmodule CymphoWeb.IssueLiveTest do
       assert html =~ "Worker packet closed."
     end
 
-    test "shows linked mission context in the sidebar" do
+    test "shows linked mission context in the inspector" do
       {:ok, project} =
         create_project(%{
           name: "Sidebar Mission Project",
@@ -1344,15 +1378,15 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ ~s(data-testid="issue-mission-context")
-      assert html =~ "Sidebar Mission"
-      assert html =~ "Mission context is attached to this issue inside Sidebar Mission Project"
-      assert html =~ ~s(href="/goals/#{mission.id}")
-      assert html =~ ~s(href="/projects/#{project.id}")
+      assert text(doc, "#insp #pr-goal a[href='/goals/#{mission.id}']") == "Sidebar Mission"
+
+      assert text(doc, "#insp #pr-project a[href='/projects/#{project.id}']") ==
+               "Sidebar Mission Project"
     end
 
-    test "shows floating mission context for unlinked issues" do
+    test "shows no mission rows for unlinked issues" do
       {:ok, issue} =
         create_issue(%{
           title: "Floating detail issue",
@@ -1362,12 +1396,11 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ ~s(data-testid="issue-mission-context")
-      assert html =~ "No goal linked"
-      assert html =~ "Floating"
-      assert html =~ "This work is not tied to a goal yet"
-      assert html =~ ~s(href="/goals")
+      assert [_] = Floki.find(doc, "aside#insp")
+      assert Floki.find(doc, "#insp #pr-goal") == []
+      assert Floki.find(doc, "#insp #pr-project") == []
     end
 
     test "blocked issue without a packet falls back to the latest [blocked] note" do
@@ -1398,13 +1431,14 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ ~s(data-testid="issue-blocker-packet")
-      assert html =~ "Blocked — needs you"
-      assert html =~ "owner-confirmed launch date"
+      # The latest `[blocked]` note is the packet's fallback, in the plate's Why? (R-A57).
+      assert [_] = Floki.find(doc, "#plate button.why-b[aria-controls='why-t']")
+      assert text(doc, "#why-t") =~ "owner-confirmed launch date"
     end
 
-    test "shows owner-readable blocker packet in the sidebar" do
+    test "shows the owner-readable blocker packet in the plate's Why?" do
       {:ok, issue} =
         create_issue(%{
           title: "Blocked with packet",
@@ -1426,14 +1460,18 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ ~s(data-testid="issue-blocker-packet")
-      assert html =~ "Blocked — needs you"
-      assert html =~ "Provider Auth"
-      assert html =~ "Owner adds OPENAI_API_KEY"
-      assert html =~ "Owner configures credentials"
-      assert html =~ "Runtime is paused before spending retries"
-      assert html =~ "Open Operations, confirm provider health"
+      # Needs and next decision for everyone; the other packet fields in Advanced (R-A57).
+      assert [needs, next] = texts(doc, "#why-t li.pk")
+      assert needs =~ "Needs: Owner adds OPENAI_API_KEY"
+      assert next =~ "Next: Owner configures credentials"
+      assert Floki.find(doc, "#why-t li.pk.ui-advanced-only") == []
+
+      advanced = text(doc, "#why-t li.ui-advanced-only")
+      assert advanced =~ "Provider Auth"
+      assert advanced =~ "Runtime is paused before spending retries"
+      assert advanced =~ "Open Operations, confirm provider health"
     end
 
     test "shows focused runtime command for dispatchable issues in review mode" do
@@ -1445,19 +1483,25 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "Focus this issue"
-      assert html =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{issue.id}"
-      assert html =~ "CYMPHO_ORCHESTRATOR_ENABLED=1"
-      assert html =~ ~s(id="issue-focused-runtime-command-#{issue.id}")
-      assert html =~ ~s(phx-hook="CopyToClipboard")
-      assert html =~ "Copy command"
-      assert html =~ ~s(data-testid="start-agent-disabled-reason")
-      assert html =~ "can&#39;t start from here in review mode"
-      assert html =~ "Use the focused command above, or launch from Operations."
+      # The Advanced "…" menu copies the focused run command (F-48).
+      assert [_] = Floki.find(doc, ".ui-advanced-only#task-menu-w[phx-hook='CopyToClipboard']")
+      [copy] = Floki.find(doc, "#task-menu #tm-copy-command[data-copy-text]")
+      assert Floki.text(copy) =~ "Copy run command"
+      [command] = Floki.attribute(copy, "data-copy-text")
+      assert command =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{issue.id}"
+      assert command =~ "CYMPHO_ORCHESTRATOR_ENABLED=1"
+
+      # The task's Step log is filtered to it (R-A66).
+      assert [_] = Floki.find(doc, "#tm-steps[href='/tool-call-traces?issue_id=#{issue.id}']")
+
+      # With runs off the Start picker shows why instead of a form (R-A58).
+      assert text(doc, "#pop-start .pop-err") == "Agent runs are off on this server."
+      assert Floki.find(doc, "#pop-start form#start-f") == []
     end
 
-    test "prioritizes a dispatchable issue from the sidebar" do
+    test "prioritizes a dispatchable issue from the task menu" do
       {:ok, issue} =
         create_issue(%{
           title: "Operator focus issue",
@@ -1467,21 +1511,20 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ "Dispatch focus"
-      assert html =~ "Prioritize for next dispatch"
+      assert Floki.find(main_doc(html), "#insp #pr-next") == []
 
       html =
         view
-        |> element("#issue-agent-panel button", "Prioritize for next dispatch")
+        |> element("#task-menu #tm-run-next", "Run next")
         |> render_click()
 
       assert html =~
                "Issue prioritized for next dispatch. Copy the focused command from the digest or sidebar and start runtime."
 
-      assert html =~ "Operator focus active"
-      assert html =~ "Focus queued"
-      assert html =~ "Dispatch focus is pinned, but autonomous dispatch is disabled."
-      assert html =~ "Start the focused runtime command from the digest or sidebar"
+      doc = main_doc(html)
+      assert text(doc, "#insp #pr-next") =~ "Pinned"
+      assert Floki.find(doc, "#task-menu #tm-run-next") == []
+      assert [_] = Floki.find(doc, "#task-menu #tm-clear-run-next")
 
       updated = Issues.get_issue!(issue.id)
       assert Issues.dispatch_pinned?(updated)
@@ -1562,45 +1605,55 @@ defmodule CymphoWeb.IssueLiveTest do
       assert {:ok, _cto_child} = Issues.prioritize_for_dispatch(cto_child)
 
       {:ok, view, html} = live(conn(), "/issues/#{parent.id}")
+      doc = main_doc(html)
 
-      assert html =~ "Queue runnable sub-issues"
-      assert html =~ ~s(id="issue-delegated-dispatch-control")
-      assert html =~ "Dispatch delegated work"
-      assert html =~ "1 runnable of 3 open child issues will be prioritized."
-      assert html =~ "Open sub-issues"
-      assert html =~ "Open delegated queue"
-      assert html =~ ~s(href="/operations?parent_issue_id=#{parent.id}#delegated-work-queue")
+      assert text(
+               doc,
+               "#subtasks button.ui-advanced-only[phx-value-action='queue_child_dispatch']"
+             ) ==
+               "Queue runnable"
+
+      assert [_] =
+               Floki.find(
+                 doc,
+                 "#tm-queue[href='/operations?parent_issue_id=#{parent.id}#delegated-work-queue']"
+               )
 
       html =
         view
-        |> element("#issue-delegated-dispatch-control button", "Queue runnable sub-issues")
+        |> element("#subtasks button[phx-value-action='queue_child_dispatch']", "Queue runnable")
         |> render_click()
 
       assert html =~
                "Queued 1 runnable sub-issue for focused dispatch. Start runtime from Operations to continue delegated work."
 
-      assert html =~ ~s(id="child-dispatch-focus-#{product_child.id}")
-      assert html =~ ~s(id="child-dispatch-focus-#{cto_child.id}")
-      refute html =~ ~s(id="child-dispatch-focus-#{blocked_child.id}")
-      refute html =~ ~s(id="child-dispatch-focus-#{closed_child.id}")
-      assert html =~ ~s(id="child-copy-focused-command-#{product_child.id}")
-      assert html =~ ~s(id="child-copy-focused-command-#{cto_child.id}")
-      refute html =~ ~s(id="child-copy-focused-command-#{blocked_child.id}")
-      refute html =~ ~s(id="child-copy-focused-command-#{closed_child.id}")
-      assert html =~ ~s(id="child-clear-dispatch-focus-#{product_child.id}")
-      assert html =~ ~s(id="child-clear-dispatch-focus-#{cto_child.id}")
-      refute html =~ ~s(id="child-clear-dispatch-focus-#{blocked_child.id}")
-      refute html =~ ~s(id="child-clear-dispatch-focus-#{closed_child.id}")
-      assert html =~ ~s(id="child-focused-command-text-#{product_child.id}")
-      assert html =~ ~s(id="child-focused-command-text-#{cto_child.id}")
-      refute html =~ ~s(id="child-focused-command-text-#{blocked_child.id}")
-      refute html =~ ~s(id="child-focused-command-text-#{closed_child.id}")
-      assert html =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{product_child.id}"
-      assert html =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{cto_child.id}"
-      refute html =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{blocked_child.id}"
-      refute html =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{closed_child.id}"
-      assert html =~ "Delegated Product Owner"
-      assert html =~ "Delegated CTO Owner"
+      doc = main_doc(html)
+
+      # A pinned direct child: "Focus queued", "Copy command" (its own id) and "Clear" (R-A64).
+      for child <- [product_child, cto_child] do
+        row = subtask_row(doc, child)
+        assert Floki.text(Floki.find(row, "span.tg")) =~ "Focus queued"
+
+        assert [command] =
+                 row
+                 |> Floki.find("button.lnk[data-copy-text]")
+                 |> Floki.attribute("data-copy-text")
+
+        assert command =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{child.id}"
+
+        assert [_] =
+                 Floki.find(
+                   row,
+                   "button[phx-click='clear_child_dispatch_focus'][phx-value-issue-id='#{child.id}']"
+                 )
+      end
+
+      for child <- [blocked_child, closed_child] do
+        row = subtask_row(doc, child)
+        assert Floki.find(row, "span.tg") == []
+        assert Floki.find(row, "button[data-copy-text]") == []
+        assert Floki.find(row, "button[phx-click='clear_child_dispatch_focus']") == []
+      end
 
       product_child = Issues.get_issue!(product_child.id)
       cto_child = Issues.get_issue!(cto_child.id)
@@ -1619,34 +1672,30 @@ defmodule CymphoWeb.IssueLiveTest do
 
       html =
         view
-        |> element("#child-clear-dispatch-focus-#{product_child.id}", "Clear focus")
+        |> element("#subtasks button[phx-value-issue-id='#{product_child.id}']", "Clear")
         |> render_click()
 
       assert html =~ "Dispatch focus cleared for child issue."
-      refute html =~ ~s(id="child-dispatch-focus-#{product_child.id}")
-      refute html =~ ~s(id="child-copy-focused-command-#{product_child.id}")
-      refute html =~ ~s(id="child-clear-dispatch-focus-#{product_child.id}")
-      assert html =~ ~s(id="child-dispatch-focus-#{cto_child.id}")
-      assert html =~ "Queue runnable sub-issues"
+      doc = main_doc(html)
+      assert Floki.find(subtask_row(doc, product_child), "span.tg") == []
+      assert Floki.find(subtask_row(doc, product_child), "button[data-copy-text]") == []
+      assert Floki.text(Floki.find(subtask_row(doc, cto_child), "span.tg")) =~ "Focus queued"
 
       refute product_child.id |> Issues.get_issue!() |> Issues.dispatch_pinned?()
       assert cto_child.id |> Issues.get_issue!() |> Issues.dispatch_pinned?()
 
       html =
         view
-        |> element("#issue-digest-actions button", "Queue runnable sub-issues")
+        |> element("#subtasks button[phx-value-action='queue_child_dispatch']", "Queue runnable")
         |> render_click()
 
       assert html =~ "Queued 1 runnable sub-issue for focused dispatch."
-      assert html =~ "No runnable sub-issues"
-      assert html =~ "Open child work is already focused or blocked by active dependencies."
-      assert html =~ ~s(id="issue-delegated-dispatch-control")
+      assert product_child.id |> Issues.get_issue!() |> Issues.dispatch_pinned?()
 
-      assert has_element?(
-               view,
-               "#issue-digest-actions button[disabled]",
-               "No runnable sub-issues"
-             )
+      # Nothing left to queue: the open children are focused or blocked.
+      assert view
+             |> element("#subtasks button[phx-value-action='queue_child_dispatch']")
+             |> render_click() =~ "No runnable sub-issues need dispatch."
     end
 
     test "shows assigned agent runtime readiness on issue detail" do
@@ -1675,20 +1724,32 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "Agent readiness"
-      assert html =~ "CEO"
-      assert html =~ "Review mode"
-      assert html =~ "Claude Code · 2 local CLI slots"
-      assert html =~ ~r/>\s*Runs on\s*<\/dt>/
-      refute html =~ ~r/>\s*Profile\s*<\/dt>/
-      assert html =~ "Claude Code · cheap-ceo-model"
-      assert html =~ "cz"
-      assert html =~ "cheap-ceo-model"
-      assert html =~ "ANTHROPIC_API_KEY"
-      assert html =~ "Prior adapter health: Degraded"
-      assert html =~ "Recent adapter failures: 3"
-      assert html =~ "Open agent config"
+      # The Advanced Ready row lists what is not ready, each with its fix (R-A59).
+      assert [_] = Floki.find(doc, "#insp #pr-ready.ui-advanced-only #pv-ready")
+      ready = texts(doc, "#rdy-l li")
+
+      assert "Execution mode: Review mode only. Agents will not auto-dispatch. Open service gates" in ready
+
+      assert [_] = Floki.find(doc, "#rdy-l a[href='/operations#runtime-services']")
+
+      # The plate's Advanced Why? carries the first of them with its Fix link (F-51).
+      [fix_line] =
+        doc
+        |> Floki.find("#why-t li.ui-advanced-only")
+        |> Enum.filter(&(Floki.find(&1, "a") != []))
+
+      assert text(fix_line, "a") == "Fix"
+
+      first_blocker =
+        fix_line
+        |> Floki.text()
+        |> String.split()
+        |> Enum.join(" ")
+        |> String.replace_suffix(" Fix", "")
+
+      assert Enum.any?(ready, &String.starts_with?(&1, first_blocker))
     end
 
     test "shows a local CEO launch preview before provider dispatch" do
@@ -1711,75 +1772,43 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "CEO flow"
-      assert html =~ "Owner request loop"
-      assert html =~ "Owner request captured"
-      assert html =~ "Routed to CEO Preview in the CEO lane."
-      assert html =~ "CEO flow snapshot"
-      assert html =~ ~s(data-testid="issue-ceo-flow-snapshot")
-      assert html =~ "Launch needed"
+      # The launch preview's brief is copied from the "…" menu (R-A64).
+      [copy] = Floki.find(doc, "#task-menu-w[phx-hook='CopyToClipboard'] #tm-copy-brief")
+      assert Floki.text(copy) =~ "Copy CEO brief"
+      [brief] = Floki.attribute(copy, "data-copy-text")
+      assert brief =~ "CEO launch brief"
+      assert brief =~ "Target: CEO Preview · Process"
+      assert brief =~ "Review mode is active; copy the focused command"
+      assert brief =~ "Focused command: "
+      assert brief =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{issue.id}"
+      assert brief =~ "[owner_update]"
+      assert brief =~ "[handoff]"
+      assert brief =~ "[blocked]"
+      assert brief =~ "2-5 scoped sub-issues"
+      assert brief =~ "evidence required"
+      assert brief =~ "verification required"
+      assert brief =~ "definition of done"
+      assert brief =~ "No description supplied."
+      assert brief =~ "No provider call"
 
-      assert html =~
-               "Start the first CEO turn and require an owner update, handoff, or blocker before delivery proceeds."
+      # The draft buttons became the composer's Templates (F-50 → F-42).
+      scope = "task:#{issue.id}"
 
-      assert html =~ ~s(href="#issue-ceo-flow-checklist")
-      assert html =~ "Open CEO checklist"
-      assert html =~ "Launch CEO turn"
-      assert html =~ "Launch needed"
-      assert html =~ "Waiting for owner signal"
-      assert html =~ "Decision pending"
-      assert html =~ "CEO launch preview"
-      assert html =~ "Local dry-run"
-      assert html =~ "CEO Preview · Process"
-      assert html =~ "Review mode"
-      assert html =~ "Review mode is active; copy the focused command"
-      assert html =~ "Next setup action"
-      assert html =~ "Execution mode"
-      assert html =~ "Open service gates"
-      assert html =~ ~s(href="/operations#runtime-services")
-      assert html =~ "[owner_update]"
-      assert html =~ "[handoff]"
-      assert html =~ "[blocked]"
-      assert html =~ "2-5 scoped sub-issues"
-      assert html =~ "evidence required"
-      assert html =~ "verification required"
-      assert html =~ "definition of done"
-      assert html =~ "No provider call"
-      assert html =~ ~s(phx-hook="CopyToClipboard")
-      assert html =~ "Copy CEO brief"
-      assert html =~ "CEO launch brief"
-      assert html =~ "Focused command:"
-      assert html =~ "No description supplied."
-      assert html =~ "Draft owner update"
-      assert html =~ "Draft handoff"
-      assert html =~ "Draft blocker"
-
-      html =
+      for {key, expected} <- [
+            {"owner_update", "Owner decision needed:"},
+            {"handoff", "Next owner:"},
+            {"blocked", "Attempted fix:"}
+          ] do
         view
-        |> element("#issue-ceo-launch-preview button[phx-value-template='owner_update']")
+        |> element("#pop-tpl button[phx-click*='\"template\":\"#{key}\"']")
         |> render_click()
 
-      assert html =~ "[owner_update] What happened:"
-      assert html =~ "Business status:"
-      assert html =~ "Owner decision needed:"
-
-      html =
-        view
-        |> element("#issue-ceo-launch-preview button[phx-value-template='handoff']")
-        |> render_click()
-
-      assert html =~ "[handoff] What happened:"
-      assert html =~ "Next owner:"
-
-      html =
-        view
-        |> element("#issue-ceo-launch-preview button[phx-value-template='blocked']")
-        |> render_click()
-
-      assert html =~ "[blocked] Cause:"
-      assert html =~ "Attempted fix:"
-      assert html =~ "Needs:"
+        assert_push_event(view, "composer:fill", %{scope: ^scope, text: text})
+        assert text =~ "[#{key}]"
+        assert text =~ expected
+      end
     end
 
     test "shows CEO setup blocker on issue detail when no CEO agent exists" do
@@ -1792,66 +1821,15 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "CEO flow"
-      assert html =~ "Routed to the CEO lane"
-      assert html =~ "CEO launch preview"
-      assert html =~ "No agent"
-      assert html =~ "No idle eligible CEO is available"
-      assert html =~ "Next setup action"
-      assert html =~ "Dispatch eligibility"
-      assert html =~ "eligible CEO"
-      assert html =~ "Add CEO agent"
-      assert html =~ ~s(href="/agents/new")
-      assert html =~ "Waiting for first CEO turn"
-    end
+      assert text(doc, "#plate .pt b") == "Nobody owns this task"
+      assert text(doc, "#insp #pv-ready") == "No agent"
 
-    test "shows CEO outcome card from the latest owner update" do
-      {:ok, ceo} =
-        create_agent(%{
-          name: "CEO Outcome",
-          role: :ceo,
-          status: :idle,
-          adapter: :process,
-          config: %{"command" => "echo", "model" => "custom"}
-        })
+      assert text(doc, "#rdy-l li") =~
+               "Dispatch eligibility: Add or free an eligible CEO before this task can dispatch."
 
-      {:ok, issue} =
-        create_issue(%{
-          title: "CEO outcome issue",
-          status: :in_progress,
-          priority: :high,
-          assignee_id: ceo.id,
-          assigned_role: "ceo"
-        })
-
-      {:ok, _comment} =
-        Comments.create_comment(%{
-          body:
-            "[owner_update] What happened: strategy is framed. Business status: not shipped. Current state: ready to delegate. Next decision: hand off implementation. Owner decision needed: none.",
-          author_type: "agent",
-          author_id: ceo.id,
-          issue_id: issue.id
-        })
-
-      {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
-
-      assert html =~ "CEO flow"
-      assert html =~ "CEO flow snapshot"
-      assert html =~ "CEO turn completed"
-      assert html =~ "Owner update captured"
-
-      assert html =~
-               "Review the CEO owner update, then accept it, request revision, or keep delegated work moving."
-
-      assert html =~ "Owner decision ready"
-      assert html =~ "CEO outcome"
-      assert html =~ "Owner update"
-      assert html =~ "CEO left an owner-facing status update"
-      assert html =~ "strategy is framed"
-      assert html =~ "Use this update as the current business status"
-      assert html =~ "Open Operations monitor"
-      assert html =~ ~s(href="/operations#ceo-outcome-monitor")
+      assert text(doc, "#rdy-l a[href='/agents/new']") == "Add CEO agent"
     end
 
     test "accepts and closes CEO owner-verification handbacks from the digest" do
@@ -1903,18 +1881,23 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ "Accept and close"
-      assert html =~ "owner verification"
+      # The sign-off card holds the page's one primary (§A.4.4).
+      assert [_] = Floki.find(main_doc(html), "section#dc-signoff")
+      assert [pw] = Floki.find(main_doc(html), ".pw")
+      assert Floki.text(pw) =~ "Accept and close"
 
       html =
         view
-        |> element("#issue-digest-actions button", "Accept and close")
+        |> element("#dc-signoff .pw", "Accept and close")
         |> render_click()
 
       assert html =~ "Owner verification accepted and issue closed."
       assert Issues.get_issue!(issue.id).status == :done
-      assert html =~ "Closed"
-      assert html =~ "owner accepted the CEO verification update"
+
+      doc = main_doc(html)
+      assert text(doc, "#plate .pt b") == "Done"
+      assert Floki.find(doc, "#dc-signoff") == []
+      assert text(doc, "#thread") =~ "owner accepted the CEO verification update"
     end
 
     test "requests CEO owner-verification revisions from the digest" do
@@ -1966,12 +1949,15 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ "Accept and close"
-      assert html =~ "Request revision"
+      # Request revision asks first (S10 inline confirm); only Yes reaches the server.
+      doc = main_doc(html)
+      assert text(doc, "#dc-signoff #dc-revise-t") == "Request revision"
+      assert Floki.find(doc, "#dc-signoff [data-confirm]") == []
+      assert pushed(hd(Floki.find(doc, "#dc-revise-t"))) == nil
 
       html =
         view
-        |> element("#issue-digest-actions button", "Request revision")
+        |> element("#dc-revise-c button.ic-y")
         |> render_click()
 
       assert html =~ "Owner revision requested"
@@ -1988,7 +1974,7 @@ defmodule CymphoWeb.IssueLiveTest do
              )
     end
 
-    test "shows CEO outcome card when the latest CEO run needs attention" do
+    test "relaunches a CEO task whose latest run failed from the task menu" do
       {:ok, ceo} =
         create_agent(%{
           name: "CEO Needs Attention",
@@ -2001,63 +1987,50 @@ defmodule CymphoWeb.IssueLiveTest do
       {:ok, issue} =
         create_issue(%{
           title: "CEO failed runtime issue",
+          # A decision-grade brief: a thin one holds the run command.
+          description: """
+          Goal: recover the failed CEO runtime.
+          Context: the provider key is missing on this server.
+          Constraints / risks: must not change other agents' setup.
+          Definition of done: CEO run completes with an owner update.
+          CEO first output: owner update once the run succeeds.
+          Evidence to inspect after the run: the run log and verification notes.
+          """,
           status: :blocked,
           priority: :critical,
           assigned_role: "ceo"
         })
 
-      Repo.insert!(%Run{
-        agent_id: ceo.id,
-        issue_id: issue.id,
-        company_id: issue.company_id,
-        status: "failed",
-        adapter: "process",
-        error_reason: "OPENAI_API_KEY not set"
-      })
+      run =
+        Repo.insert!(%Run{
+          agent_id: ceo.id,
+          issue_id: issue.id,
+          company_id: issue.company_id,
+          status: "failed",
+          adapter: "process",
+          error_reason: "OPENAI_API_KEY not set"
+        })
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "CEO flow"
-      assert html =~ "CEO flow checklist"
-      assert html =~ "Runtime needs attention"
-      assert html =~ "Owner signal blocked"
-      assert html =~ "Decision blocked"
-      assert html =~ "CEO outcome"
-      assert html =~ "Needs attention"
-      assert html =~ "CEO runtime needs attention"
-      assert html =~ "Failed · OPENAI_API_KEY not set"
-      assert html =~ "Fix the runtime/provider issue, then relaunch from the focused command."
-      assert html =~ "Focused relaunch command"
-      assert html =~ "Fix the feedback above, then restart runtime focused on this issue."
-      assert html =~ "Setup still needs"
-      assert html =~ "Execution mode"
-      assert html =~ "Open service gates"
-      assert html =~ ~s(href="/operations#runtime-services")
-      assert html =~ "Reopen and prioritize relaunch"
-      assert html =~ ~s(id="issue-ceo-outcome-focused-command-#{issue.id}")
-      assert html =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{issue.id}"
-      assert html =~ "Open Operations monitor"
-
-      assert has_element?(
-               view,
-               "#issue-ceo-flow-checklist button",
-               "Reopen and prioritize relaunch"
-             )
+      # The failure reads in its run row; the focused command is one copy away.
+      assert text(doc, "#insp #run-#{run.id} .rd") =~ "OPENAI_API_KEY not set"
+      [command] = doc |> Floki.find("#tm-copy-command") |> Floki.attribute("data-copy-text")
+      assert command =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{issue.id}"
 
       html =
         view
-        |> element(
-          "#issue-ceo-outcome-focused-command-#{issue.id} button",
-          "Reopen and prioritize relaunch"
-        )
+        |> element("#task-menu #tm-relaunch", "Reopen and run next")
         |> render_click()
 
       assert html =~
                "Issue queued for focused relaunch. Copy the focused command from this issue page and start runtime."
 
-      assert html =~ "Relaunch focus queued"
-      assert html =~ "Setup still needs"
-      assert html =~ "Execution mode"
+      doc = main_doc(html)
+      assert text(doc, "#insp #pr-next") =~ "Pinned"
+      assert Floki.find(doc, "#task-menu #tm-relaunch") == []
+      assert [_] = Floki.find(doc, "#task-menu #tm-clear-run-next")
 
       updated = Issues.get_issue!(issue.id)
       assert updated.status == :todo
@@ -2077,7 +2050,15 @@ defmodule CymphoWeb.IssueLiveTest do
       {:ok, issue} =
         create_issue(%{
           title: "CEO needs first runtime pass",
-          description: "Owner asks CEO to define the execution plan.",
+          # A decision-grade brief: a thin one holds Run next.
+          description: """
+          Goal: owner asks CEO to define the execution plan.
+          Context: the project has no plan yet.
+          Constraints / risks: must not start delivery before the plan.
+          Definition of done: CEO creates a plan or handoff with acceptance criteria.
+          CEO first output: handoff if execution is needed.
+          Evidence to inspect after the run: scoped child issues and verification notes.
+          """,
           status: :todo,
           priority: :high,
           assignee_id: ceo.id,
@@ -2085,64 +2066,45 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "Start runtime first"
-      assert html =~ "Launch needed"
-      assert html =~ "Assigned, but runtime has not started yet."
-      assert html =~ "Open the Operations launch checklist"
-      assert html =~ "first output must be `[owner_update]`, `[handoff]`, or `[blocked]`"
-      assert html =~ ~s(id="issue-digest-actions")
-      assert html =~ ~s(phx-hook="CopyToClipboard")
-      assert html =~ "Queue focused dispatch"
-      assert html =~ ~s(phx-click="prioritize_dispatch")
-      assert html =~ "Copy focused command"
-      assert html =~ ~s(data-copy-label="Copy focused command")
-      assert html =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{issue.id}"
-      assert html =~ "Open launch checklist"
-      assert html =~ ~s(href="/operations#runtime-launch-checklist")
-      assert html =~ "CEO first turn"
-      assert html =~ "CEO has not produced the first owner-facing signal yet."
-      assert html =~ "Start the CEO turn before assigning delivery."
-      assert html =~ "no runtime evidence yet"
-      assert html =~ "Runtime launch needed"
+      # P14: launch comes first; nothing asks for evidence yet (no card, no primary).
+      assert text(doc, "#plate .pt b") == "CEO hasn't started"
+      assert text(doc, "#plate .pt .p2") == "agent runs are off"
+      simple = texts(doc, "#why-t li.ui-simple-only")
+      assert "Agent runs are off here" in simple
+      refute Enum.any?(simple, &(&1 =~ "needed to close"))
+      assert Floki.find(doc, ".dc") == []
+      assert Floki.find(doc, ".pw") == []
 
-      assert html =~
-               "Start runtime from the digest, sidebar, or Operations before adding delivery notes or artifacts."
-
-      refute html =~
-               "Start focused dispatch from Operations before adding delivery notes or artifacts."
-
-      refute html =~ "Auto-nudges"
-      refute html =~ "Add completion note"
-      refute html =~ "Nudge delivery owner"
+      [command] = doc |> Floki.find("#tm-copy-command") |> Floki.attribute("data-copy-text")
+      assert command =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{issue.id}"
 
       html =
         view
-        |> element("#issue-digest-actions button[phx-click='prioritize_dispatch']")
+        |> element("#task-menu #tm-run-next", "Run next")
         |> render_click()
 
       assert html =~
                "Issue prioritized for next dispatch. Copy the focused command from the digest or sidebar and start runtime."
 
-      assert html =~ "Operator focus active"
-      assert html =~ "Focus queued"
-      assert html =~ "Focused dispatch is queued. Copy the focused command or start runtime"
-      assert html =~ "Focused dispatch is already queued for this issue."
-      assert html =~ "Focused dispatch is already queued; copy the command or start runtime."
-      assert has_element?(view, "#issue-digest-actions button[disabled]", "Focus queued")
-      assert html =~ "Clear focus"
+      doc = main_doc(html)
+      assert "Pinned to run next" in texts(doc, "#why-t li.ui-advanced-only")
+      assert text(doc, "#insp #pr-next") =~ "Pinned"
+      assert Floki.find(doc, "#task-menu #tm-run-next") == []
 
       updated = Issues.get_issue!(issue.id)
       assert Issues.dispatch_pinned?(updated)
 
       html =
         view
-        |> element("button[phx-click='clear_dispatch_focus']", "Clear focus")
+        |> element("#task-menu #tm-clear-run-next", "Clear run next")
         |> render_click()
 
       assert html =~ "Dispatch focus cleared."
-      assert html =~ "Queue focused dispatch"
-      refute html =~ "Operator focus active"
+      doc = main_doc(html)
+      assert [_] = Floki.find(doc, "#task-menu #tm-run-next")
+      assert Floki.find(doc, "#insp #pr-next") == []
 
       updated = Issues.get_issue!(issue.id)
       refute Issues.dispatch_pinned?(updated)
@@ -2168,11 +2130,17 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "CEO launch preview"
-      assert html =~ "Next setup action"
-      assert html =~ "Agrenting API key"
-      assert html =~ "Pick how this agent runs."
+      assert "Agrenting API key: Add AGRENTING_API_KEY as a secret or runtime env var. Add secret" in texts(
+               doc,
+               "#rdy-l li"
+             )
+
+      [fix] = Floki.find(doc, "#why-t li.ui-advanced-only a")
+      assert Floki.text(fix) == "Fix"
+      [href] = Floki.attribute(fix, "href")
+      assert href =~ "/settings/secrets?key=AGRENTING_API_KEY"
       refute html =~ "test-api-key"
     end
 
@@ -2195,14 +2163,21 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
+      config_href = "/agents/#{agent.id}?tab=configuration#agent-process-command"
 
-      assert html =~ "Agent preflight"
-      assert html =~ "Blocked"
-      assert html =~ "Command"
-      assert html =~ "__missing_cympho_test_command__ was not found"
-      assert html =~ "Execution mode"
-      assert html =~ "Edit command"
-      assert html =~ "/agents/#{agent.id}?tab=configuration#agent-process-command"
+      assert text(doc, "#insp #pv-ready") == "Blocked"
+
+      assert text(doc, "#rdy-l li") =~
+               "Command: __missing_cympho_test_command__ was not found"
+
+      assert text(doc, ~s(#rdy-l a[href="#{config_href}"])) == "Edit command"
+
+      # The first blocker leads the plate's Advanced Why? with its Fix link (F-51).
+      assert text(doc, "#why-t li.ui-advanced-only") =~
+               "Command: __missing_cympho_test_command__ was not found"
+
+      assert text(doc, ~s(#why-t a[href="#{config_href}"])) == "Fix"
     end
 
     test "shows paused company runtime as the issue launch blocker", %{
@@ -2234,19 +2209,21 @@ defmodule CymphoWeb.IssueLiveTest do
           assigned_role: "engineer"
         })
 
-      {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
+      {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "Agent preflight"
-      assert html =~ "Paused"
-      assert html =~ "Runtime paused"
-      assert html =~ "operator hold"
-      assert html =~ "Resume the team"
-      assert html =~ "Turn the team back on to start."
+      # P14 (runs are off in tests, so that reason leads the rest); the Why? names the pause.
+      assert text(doc, "#plate .pt b") == "Paused Company Engineer hasn't started"
+      assert "Work is paused for the company" in texts(doc, "#why-t li.ui-simple-only")
+      assert "Company runtime paused" in texts(doc, "#why-t li.ui-advanced-only")
 
-      assert html =~
-               "Your agents are paused. Resume them before starting anything new."
+      assert text(doc, "#insp #pv-ready") == "Paused"
+      assert text(doc, "#rdy-l li") =~ "Company runtime is paused: operator hold."
+      assert text(doc, "#rdy-l a[href='/operations']") == "Resume the team"
 
-      assert has_element?(view, "button[disabled]", "Start agent")
+      # Nothing can be started while the company is paused (R-A58).
+      assert text(doc, "#pop-start .pop-err") == "Work is paused for the company."
+      assert Floki.find(doc, "#pop-start form#start-f") == []
     end
 
     test "shows dispatch eligibility blocker for busy assigned agent on issue detail" do
@@ -2256,7 +2233,8 @@ defmodule CymphoWeb.IssueLiveTest do
           role: :engineer,
           status: :running,
           adapter: :process,
-          config: %{"command" => "echo", "model" => "custom"}
+          config: %{"command" => "echo", "model" => "custom"},
+          max_concurrent_jobs: 1
         })
 
       {:ok, issue} =
@@ -2268,13 +2246,33 @@ defmodule CymphoWeb.IssueLiveTest do
           assigned_role: "engineer"
         })
 
-      {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      # Its one slot is taken by another task in progress.
+      {:ok, busy} =
+        create_issue(%{
+          title: "Busy agent current task",
+          status: :in_progress,
+          priority: :high,
+          assignee_id: agent.id
+        })
 
-      assert html =~ "Agent preflight"
-      assert html =~ "No agent"
-      assert html =~ "Dispatch eligibility"
-      assert html =~ "Busy Runtime Agent is running"
-      assert html =~ "return idle"
+      {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
+
+      # P14 (runs are off in tests, so that reason leads the rest); Why? names
+      # the task that holds the slot, in both modes.
+      assert text(doc, "#plate .pt b") == "Busy Runtime Agent hasn't started"
+      assert is_binary(busy.identifier)
+
+      assert "Busy Runtime Agent's one task slot is taken by #{busy.identifier}" in texts(
+               doc,
+               "#why-t li"
+             )
+
+      advanced = texts(doc, "#why-t li.ui-advanced-only")
+      assert Enum.any?(advanced, &(&1 =~ "Dispatch eligibility: Wait for Busy Runtime Agent"))
+
+      assert text(doc, "#insp #pv-ready") == "No agent"
+      assert text(doc, "#rdy-l li") =~ "Busy Runtime Agent to return idle"
     end
 
     test "shows thin delivery brief warning on issue detail" do
@@ -2299,30 +2297,32 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ ~s(id="issue-description")
-      assert html =~ "Agent preflight"
-      assert html =~ "Needs config"
-      assert html =~ "Delivery brief"
-      assert html =~ "Too thin for delivery"
-      assert html =~ "Acceptance criteria"
-      assert html =~ "Edit issue brief"
-      assert html =~ "/issues/#{issue.id}#issue-description"
-      assert html =~ "The brief needs more detail"
-      assert html =~ "Copy template"
-      assert html =~ "Use template"
+      # The thin brief shows in the Ready row with a link back to the brief.
+      assert text(main_doc(html), "#rdy-l li") =~ "Delivery brief: Too thin for delivery"
+
+      assert [_] =
+               Floki.find(
+                 main_doc(html),
+                 "#rdy-l a[href='/issues/#{issue.id}#issue-description']"
+               )
+
+      view |> element("#brief .brf-t") |> render_click()
 
       html =
         view
-        |> element("#issue-delivery-brief-repair button", "Use template")
+        |> element("form#bed button.ui-advanced-only", "Use template")
         |> render_click()
 
       assert html =~ "Template loaded into the description editor."
       assert html =~ ~s(phx-submit="save_description")
-      assert textarea_value(html, "textarea[name='description']") =~ "Delivery goal:"
-      assert textarea_value(html, "textarea[name='description']") =~ "Acceptance criteria:"
-      assert textarea_value(html, "textarea[name='description']") =~ "Evidence required:"
-      assert textarea_value(html, "textarea[name='description']") =~ "Verification required:"
-      assert textarea_value(html, "textarea[name='description']") =~ "Definition of done:"
+      assert textarea_value(html, "#bed textarea[name='description']") =~ "Delivery goal:"
+      assert textarea_value(html, "#bed textarea[name='description']") =~ "Acceptance criteria:"
+      assert textarea_value(html, "#bed textarea[name='description']") =~ "Evidence required:"
+
+      assert textarea_value(html, "#bed textarea[name='description']") =~
+               "Verification required:"
+
+      assert textarea_value(html, "#bed textarea[name='description']") =~ "Definition of done:"
     end
 
     test "shows simple workspace isolation setup action on issue detail" do
@@ -2376,21 +2376,20 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
+      workspace_href = "/workspaces/#{project_workspace.id}"
 
-      assert html =~ ~s(id="issue-simple-preflight-action")
-      assert html =~ "No safe place to work"
-      assert html =~ "Workspace isolation"
-      assert html =~ "Give it its own copy of the code."
+      # The Ready row and the plate's Advanced Why? carry the isolation fix (F-51, R-A59).
+      assert text(doc, "#rdy-l li") =~ "Workspace isolation:"
+      assert text(doc, ~s(#rdy-l a[href="#{workspace_href}"])) == "Open workspace"
+      assert text(doc, "#why-t li.ui-advanced-only") =~ "Workspace isolation:"
+      assert text(doc, ~s(#why-t a[href="#{workspace_href}"])) == "Fix"
 
       if Cympho.Adapters.LocalSandbox.required?() do
-        assert html =~ "This issue inherits a workspace from its project."
-        assert html =~ "Archive that workspace, or assign a remote agent."
+        assert html =~ "This task inherits a workspace from its project."
       else
-        assert html =~ "Shared UI checkout"
+        assert text(doc, "#rdy-l li") =~ "Shared UI checkout"
       end
-
-      assert html =~ "/workspaces/#{project_workspace.id}"
-      assert html =~ "Open workspace"
     end
 
     test "shows delivery brief repair for an assigned repo agent without assigned role" do
@@ -2414,21 +2413,19 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ "Agent preflight"
-      assert html =~ "Delivery brief"
-      assert html =~ "Too thin for delivery"
-      assert html =~ "The brief needs more detail"
-      assert html =~ "Use template"
+      assert text(main_doc(html), "#rdy-l li") =~ "Delivery brief: Too thin for delivery"
+
+      view |> element("#brief .brf-t") |> render_click()
 
       html =
         view
-        |> element("#issue-delivery-brief-repair button", "Use template")
+        |> element("form#bed button.ui-advanced-only", "Use template")
         |> render_click()
 
       assert html =~ "Template loaded into the description editor."
-      assert textarea_value(html, "textarea[name='description']") =~ "Acceptance criteria:"
-      assert textarea_value(html, "textarea[name='description']") =~ "Evidence required:"
-      assert textarea_value(html, "textarea[name='description']") =~ "Definition of done:"
+      assert textarea_value(html, "#bed textarea[name='description']") =~ "Acceptance criteria:"
+      assert textarea_value(html, "#bed textarea[name='description']") =~ "Evidence required:"
+      assert textarea_value(html, "#bed textarea[name='description']") =~ "Definition of done:"
     end
 
     test "shows auto-route readiness and delivery repair for unassigned repo issue" do
@@ -2450,46 +2447,42 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "Auto-route readiness"
-      assert html =~ "Auto Route Engineer"
-      assert html =~ "routed by dispatcher"
-      assert html =~ "Delivery brief"
-      assert html =~ "Too thin for delivery"
-      assert html =~ "The brief needs more detail"
-      assert html =~ "Use template"
+      # The Ready row says where the dispatcher would route it (R-A59).
+      ready = texts(doc, "#rdy-l li")
+      assert "Routes to Auto Route Engineer" in ready
+      assert Enum.any?(ready, &(&1 =~ "Delivery brief: Too thin for delivery"))
+
+      view |> element("#brief .brf-t") |> render_click()
 
       html =
         view
-        |> element("#issue-delivery-brief-repair button", "Use template")
+        |> element("form#bed button.ui-advanced-only", "Use template")
         |> render_click()
 
       assert html =~ "Template loaded into the description editor."
-      assert textarea_value(html, "textarea[name='description']") =~ "Acceptance criteria:"
-      assert textarea_value(html, "textarea[name='description']") =~ "Evidence required:"
-      assert textarea_value(html, "textarea[name='description']") =~ "Verification required:"
-      assert textarea_value(html, "textarea[name='description']") =~ "Definition of done:"
+      assert textarea_value(html, "#bed textarea[name='description']") =~ "Acceptance criteria:"
+      assert textarea_value(html, "#bed textarea[name='description']") =~ "Evidence required:"
+
+      assert textarea_value(html, "#bed textarea[name='description']") =~
+               "Verification required:"
+
+      assert textarea_value(html, "#bed textarea[name='description']") =~ "Definition of done:"
     end
 
     test "renders comments section", %{issue: issue} do
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ ~s(aria-label="Comment templates")
-      assert html =~ ~s(aria-label="Send comment")
-      assert html =~ "Owner update"
-      assert html =~ "Delivery"
-      assert html =~ "Blocked"
-    end
-
-    test "comment composer sticks above fixed mobile nav", %{issue: issue} do
-      {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
-
-      attrs = element_attrs(html, "#issue-comments")
-      class = Map.get(attrs, "class", "")
-
-      assert class =~ "sticky-above-mobile-nav"
-      assert class =~ "sticky"
-      refute class =~ "bottom-0"
+      assert [_] = Floki.find(doc, "#thread form#task-composer[data-scope='task:#{issue.id}']")
+      assert text(doc, "#task-composer button.snd[type='submit']") == "Post"
+      assert [_] = Floki.find(doc, "#task-composer #tpl-b.ui-advanced-only")
+      assert [_] = Floki.find(doc, "#pop-tpl[role='menu'][aria-label='Comment templates']")
+      labels = doc |> texts("#pop-tpl button.po")
+      assert Enum.any?(labels, &String.starts_with?(&1, "Owner update"))
+      assert Enum.any?(labels, &String.starts_with?(&1, "Delivery"))
+      assert Enum.any?(labels, &String.starts_with?(&1, "Blocked"))
     end
 
     test "shows existing comments", %{issue: issue} do
@@ -2502,156 +2495,12 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "Test comment body"
-      assert html =~ "test-author"
-      assert html =~ "Owner input"
-    end
-
-    test "renders execution brief and per-agent contribution cards", %{issue: issue} do
-      {:ok, agent} =
-        create_agent(%{
-          name: "Runtime Agent",
-          role: :engineer,
-          status: :idle,
-          adapter: :process,
-          config: %{"command" => "echo"}
-        })
-
-      {:ok, issue} = Issues.update_issue(issue, %{assignee_id: agent.id})
-
-      {:ok, _comment} =
-        Comments.create_comment(%{
-          body: "Implemented the smoke path and verified the LiveView renders.",
-          author_type: "agent",
-          author_id: agent.id,
-          issue_id: issue.id
-        })
-
-      Repo.insert!(%Run{
-        agent_id: agent.id,
-        issue_id: issue.id,
-        company_id: issue.company_id,
-        status: "completed",
-        adapter: "claude_code",
-        continuation_summary: "Tests passed for the smoke path."
-      })
-
-      {:ok, _work_product} =
-        WorkProducts.create_work_product(%{
-          issue_id: issue.id,
-          created_by_agent_id: agent.id,
-          kind: "code_change",
-          title: "Smoke implementation",
-          description: "Changed the issue detail page and added coverage."
-        })
-
-      {:ok, _child_issue} =
-        create_issue(%{
-          title: "Follow-up smoke subtask",
-          description: "Subtask created by the runtime agent.",
-          status: :todo,
-          priority: :medium,
-          parent_id: issue.id,
-          assigned_role: "engineer",
-          created_by_agent_id: agent.id
-        })
-
-      {:ok, ready_child} =
-        create_issue(%{
-          title: "Review-ready implementation slice",
-          description: "Engineer finished the slice and wants CTO review.",
-          status: :in_review,
-          priority: :high,
-          parent_id: issue.id,
-          assignee_id: agent.id,
-          assigned_role: "engineer",
-          created_by_agent_id: agent.id
-        })
-
-      {:ok, _child_comment} =
-        Comments.create_comment(%{
-          body: "[delivery] Implemented the delegated slice and attached evidence.",
-          author_type: "agent",
-          author_id: agent.id,
-          issue_id: ready_child.id
-        })
-
-      Repo.insert!(%Run{
-        agent_id: agent.id,
-        issue_id: ready_child.id,
-        company_id: ready_child.company_id,
-        status: "completed",
-        adapter: "claude_code",
-        continuation_summary: "Child slice checks passed."
-      })
-
-      {:ok, _child_work_product} =
-        WorkProducts.create_work_product(%{
-          issue_id: ready_child.id,
-          created_by_agent_id: agent.id,
-          kind: "code_change",
-          title: "Child implementation diff",
-          description: "Evidence for the child issue."
-        })
-
-      {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
-
-      assert html =~ "Executive digest"
-      assert html =~ "Coordinating work"
-      assert html =~ "Next action"
-      assert html =~ "Latest signal"
-      assert html =~ "What happened so far"
-      assert html =~ "Compact operational memory"
-      assert html =~ "Actions taken"
-      assert html =~ "Files / artifacts"
-      assert html =~ "What happened"
-      assert html =~ "Current state"
-      assert html =~ "Next decision"
-      assert html =~ "Comment mix"
-      assert html =~ "Role run summaries"
-      assert html =~ "Engineer delivery"
-      assert html =~ "CTO review"
-      assert html =~ "CEO owner update"
-      assert html =~ "Runtime evidence"
-      assert html =~ "Delivery"
-      assert html =~ "Agent-by-agent ledger"
-      assert html =~ "What each role has contributed"
-      assert html =~ "Review readiness"
-      assert html =~ "CTO/CEO review decision"
-      assert html =~ "blocking CTO/CEO approval"
-      assert html =~ "Contract audit"
-      assert html =~ "Satisfied by Runtime Agent"
-      assert html =~ "Evidence coverage"
-      assert html =~ "Execution brief"
-      assert html =~ "Handoff lane"
-      assert html =~ "Current signal"
-      assert html =~ "Runtime complete"
-      assert html =~ "Runtime run ledger"
-      assert html =~ "Owner decision packet"
-      assert html =~ "Decision requested"
-      assert html =~ "Evidence to trust"
-      assert html =~ "Risk / gaps"
-      assert html =~ "Next owner"
-      assert html =~ "Runtime Agent"
-      assert html =~ "Follow 2 open delegated sub-issues"
-      assert html =~ "Owner update"
-      assert html =~ "Work narrative"
-      assert html =~ "Owner request"
-      assert html =~ "Engineering work"
-      assert html =~ "Delegation map"
-      assert html =~ "CTO review queue"
-      assert html =~ "CEO owner update readiness"
-      assert html =~ "Ready for CTO"
-      assert html =~ "Missing evidence"
-      assert html =~ "Review-ready implementation slice"
-      assert html =~ "Agent contributions"
-      assert html =~ "Runtime Agent"
-      assert html =~ "Implemented the smoke path"
-      assert html =~ "Smoke implementation"
-      assert html =~ "Delegated"
-      assert html =~ "Follow-up smoke subtask"
-      assert html =~ "Code work exists but no PR link is set."
+      [message] = Floki.find(doc, "#thread li.tm")
+      assert text(message, ".mb") == "Test comment body"
+      # An author id that is not a known user reads as "Someone".
+      assert text(message, ".mh b") == "Someone"
     end
 
     test "shows runtime run ledger with latest run status and detail", %{issue: issue} do
@@ -2675,6 +2524,7 @@ defmodule CymphoWeb.IssueLiveTest do
           continuation_summary: "CEO summarized the operating plan.",
           started_at: DateTime.add(now, -180, :second),
           completed_at: DateTime.add(now, -120, :second),
+          inserted_at: DateTime.add(now, -180, :second),
           input_tokens: 12_000,
           output_tokens: 1_500
         })
@@ -2689,7 +2539,8 @@ defmodule CymphoWeb.IssueLiveTest do
           error_reason: "Provider rejected the request.",
           log_excerpt: "HTTP 401",
           started_at: DateTime.add(now, -90, :second),
-          completed_at: DateTime.add(now, -80, :second)
+          completed_at: DateTime.add(now, -80, :second),
+          inserted_at: DateTime.add(now, -90, :second)
         })
 
       running =
@@ -2700,29 +2551,39 @@ defmodule CymphoWeb.IssueLiveTest do
           status: "running",
           adapter: "claude_code",
           workspace_path: "/tmp/cympho-ceo-run",
-          started_at: DateTime.add(now, -30, :second)
+          started_at: DateTime.add(now, -30, :second),
+          inserted_at: DateTime.add(now, -30, :second)
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "Runtime run ledger"
-      assert html =~ ~s(id="runtime-run-ledger-#{running.id}")
-      assert html =~ ~s(id="runtime-run-ledger-#{failed.id}")
-      assert html =~ ~s(id="runtime-run-ledger-#{completed.id}")
-      assert html =~ "Running"
-      assert html =~ "Failed"
-      assert html =~ "Completed"
-      assert html =~ "CEO Runtime"
-      assert html =~ "claude code"
-      assert html =~ "Runtime is still in flight."
-      assert html =~ "Provider rejected the request."
-      assert html =~ "CEO summarized the operating plan."
-      assert html =~ "/tmp/cympho-ceo-run"
-      assert html =~ "12,000 in"
-      assert html =~ "1,500 out"
+      # The Advanced run list: numbered from the total, oldest first, each row expandable.
+      assert ["run-#{completed.id}", "run-#{failed.id}", "run-#{running.id}"] ==
+               doc
+               |> Floki.find("#pr-runs.ui-advanced-only .rl details.run2")
+               |> Enum.flat_map(&Floki.attribute(&1, "id"))
 
-      assert html =~ "1m 0s"
-      assert html =~ "10s"
+      assert text(doc, "#run-#{completed.id} summary") =~ "Run 1"
+      assert text(doc, "#run-#{completed.id} summary .rdu") == "1 min"
+      assert text(doc, "#run-#{completed.id} .rd") =~ "CEO Runtime · claude_code"
+      assert text(doc, "#run-#{completed.id} .rd") =~ "12.0k in · 1.5k out tokens"
+      assert text(doc, "#run-#{completed.id} .rd") =~ "CEO summarized the operating plan."
+      assert [_] = Floki.find(doc, "#run-#{completed.id} summary use[href='#g-done']")
+
+      # A failed run explains itself through the normalised adapter error (R-A65).
+      assert text(doc, "#run-#{failed.id} .rd") =~ "Auth failed · Provider authentication failed"
+      assert text(doc, "#run-#{failed.id} details.rd-x pre") == "HTTP 401"
+      assert [_] = Floki.find(doc, "#run-#{failed.id} summary use[href='#g-stop']")
+
+      assert text(doc, "#run-#{running.id} summary") =~ "Run 3"
+      assert text(doc, "#run-#{running.id} summary .rdu") == "working"
+
+      # A running run is the only "working" on the page (P3).
+      assert text(doc, "#plate .pt b") == "CEO Runtime is working"
+
+      # Simple shows the count only.
+      assert text(doc, "#pr-runs-s.ui-simple-only") =~ "3 runs"
     end
 
     test "keeps long runtime ledgers bounded and shows the true total", %{issue: issue} do
@@ -2759,17 +2620,25 @@ defmodule CymphoWeb.IssueLiveTest do
       newest = List.last(runs)
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "Runtime run ledger"
-      assert html =~ "Latest 5 of 55 runs"
-      assert html =~ "Showing the newest entries keeps long-running issues responsive."
-      assert html =~ ~s(id="runtime-run-ledger-#{newest.id}")
-      assert html =~ "bounded-run-55"
-      refute html =~ ~s(id="runtime-run-ledger-#{oldest.id}")
+      # The newest five, then the rest of the loaded runs folded, then the true total (R-A65).
+      assert length(Floki.find(doc, "#pr-runs > dd > ul.rl > li")) == 5
+      assert text(doc, "#pr-runs #run-#{newest.id} summary") =~ "Run 55"
+      assert text(doc, "#run-#{newest.id} .rd") =~ "bounded-run-55"
+      assert text(doc, "#runs-more.rl-more > summary") == "45 earlier runs"
+      assert length(Floki.find(doc, "#runs-more ul.rl > li")) == 45
+      assert "Showing 50 of 55" in texts(doc, "#pr-runs p.mono")
+      assert Floki.find(doc, "#run-#{oldest.id}") == []
       refute html =~ "bounded-run-01"
+
+      # Simple: the total, and no minutes while the history is cut.
+      assert text(doc, "#pr-runs-s") == "Runs 55 runs"
     end
 
-    test "shows CEO flow checklist for CEO-owned issues", %{issue: issue} do
+    test "copies the CEO launch packet and queues the CEO run from the task menu", %{
+      issue: issue
+    } do
       {:ok, ceo} =
         create_agent(%{
           name: "Checklist CEO",
@@ -2794,75 +2663,37 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "CEO flow checklist"
-      assert html =~ ~s(data-testid="issue-ceo-flow-checklist")
-      assert html =~ "CEO launch packet"
-      assert html =~ ~s(data-testid="issue-ceo-launch-packet")
-      assert html =~ "Ready to launch"
+      # The launch packet is copied from the "…" menu (R-A64).
+      [packet] = doc |> Floki.find("#tm-copy-packet") |> Floki.attribute("data-copy-text")
+      assert packet =~ "CEO launch packet"
+      assert packet =~ "Owner brief readiness: Ready for CEO launch (6/6 signals)"
+      assert packet =~ "First-turn contract: Return `[owner_update]`, `[handoff]`, or `[blocked]`"
+      assert packet =~ "Observe after launch"
+      assert packet =~ "Focused command: "
+      assert packet =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{issue.id}"
+      refute packet =~ "Brief repair scaffold:"
 
-      assert html =~
-               "Queue focus if needed, run the focused command, then require the CEO to leave `[owner_update]`, `[handoff]`, or `[blocked]`."
-
-      assert html =~ "Owner brief readiness"
-      assert html =~ "Ready for CEO launch (6/6 signals)"
-      assert html =~ "First-turn contract"
-      assert html =~ "Focused command"
-      assert html =~ "Copy packet"
-      assert html =~ "Copy command"
-      refute html =~ "Owner brief repair"
-      assert html =~ "Owner brief readiness: Ready for CEO launch (6/6 signals)"
-      assert html =~ "First-turn contract: Return `[owner_update]`, `[handoff]`, or `[blocked]`"
-      assert html =~ "Observe after launch"
-      assert html =~ "Runtime result"
-      assert html =~ "Watch for a completed or failed CEO run before judging the flow."
-      assert html =~ "CEO signal"
-      assert html =~ "First useful output must be `[owner_update]`, `[handoff]`, or `[blocked]`."
-      assert html =~ "Delegated work"
-      assert html =~ "Owner decision"
-      assert html =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{issue.id}"
-      assert html =~ "Issue defined"
-      assert html =~ "Brief readiness"
-      assert html =~ "6/6 signals"
-      assert html =~ "All launch signals are present."
-      assert html =~ "CEO assigned"
-      assert html =~ "Checklist CEO"
-      assert html =~ "Runtime launch"
-      assert html =~ "Launch needed"
-      assert html =~ "No CEO runtime has started yet."
-      assert html =~ "CEO outcome"
-      assert html =~ "Awaiting signal"
-
-      assert html =~
-               "First useful CEO result should be `[owner_update]`, `[handoff]`, or `[blocked]`."
-
-      assert html =~ "Owner signoff"
-      assert html =~ "Owner signoff starts after a CEO owner update is posted."
-      assert html =~ "Queue focused CEO run"
-
-      command_attrs =
-        element_attrs(html, "#issue-ceo-launch-packet button[data-copy-label='Copy command']")
-
-      assert command_attrs["data-copy-text"] =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{issue.id}"
-      assert command_attrs["data-copy-text"] =~ "mise exec -- mix phx.server"
+      [command] = doc |> Floki.find("#tm-copy-command") |> Floki.attribute("data-copy-text")
+      assert command =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID=#{issue.id}"
+      assert command =~ "mise exec -- mix phx.server"
 
       html =
         view
-        |> element("#issue-ceo-flow-checklist button", "Queue focused CEO run")
+        |> element("#task-menu #tm-run-next", "Run next")
         |> render_click()
 
       assert html =~
                "Issue prioritized for next dispatch. Copy the focused command from the digest or sidebar and start runtime."
 
-      assert html =~ "Focus queued"
-      assert html =~ "Focus is queued. Start the focused runtime command below"
-      assert html =~ "then watch for `[owner_update]`, `[handoff]`, or `[blocked]`"
+      assert text(main_doc(html), "#insp #pr-next") =~ "Pinned"
 
       updated = Issues.get_issue!(issue.id)
       assert Issues.dispatch_pinned?(updated)
     end
 
-    test "CEO flow checklist holds thin briefs before runtime launch", %{issue: issue} do
+    test "a thin CEO brief's launch packet text hides the focused command", %{issue: issue} do
       {:ok, ceo} =
         create_agent(%{
           name: "Thin Brief CEO",
@@ -2881,97 +2712,38 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ "CEO flow checklist"
-      assert html =~ "CEO launch packet"
-      assert html =~ "Needs operator check"
-      assert html =~ "Needs more detail (0/6 signals)"
-      assert html =~ "Owner brief readiness: Needs more detail (0/6 signals)"
-      assert html =~ "Complete the owner brief before launching CEO runtime"
-      assert html =~ "Observe after launch"
-      assert html =~ "Brief repair"
-      assert html =~ "Launch gate"
-      assert html =~ "Needs attention"
-      assert html =~ "Brief readiness"
-      assert html =~ "0/6 signals"
-      assert html =~ "Outcome: Name the owner-visible result"
-      assert html =~ "Complete the owner brief signals before launching CEO runtime."
-      assert html =~ "The brief needs more detail"
-      assert html =~ "Copy template"
-      assert html =~ "Use template"
-      assert html =~ "Brief repair scaffold:"
-      assert html =~ "Constraints / risks:"
-      assert html =~ "Focused command: hidden until the owner brief is decision-grade."
-      assert has_element?(view, "#issue-ceo-launch-packet button", "Copy packet")
-      assert has_element?(view, "#issue-ceo-brief-repair button", "Use template")
-      refute has_element?(view, "#issue-ceo-launch-packet button", "Copy command")
-      refute has_element?(view, "#issue-ceo-launch-packet code")
-      refute has_element?(view, "#issue-ceo-flow-checklist button", "Queue focused CEO run")
+      [packet] =
+        html |> main_doc() |> Floki.find("#tm-copy-packet") |> Floki.attribute("data-copy-text")
+
+      assert packet =~ "Owner brief readiness: Needs more detail (0/6 signals)"
+      assert packet =~ "Complete the owner brief before launching CEO runtime"
+      assert packet =~ "Brief repair scaffold:"
+      assert packet =~ "Constraints / risks:"
+      assert packet =~ "Focused command: hidden until the owner brief is decision-grade."
+      refute packet =~ "CYMPHO_DISPATCH_ONLY_ISSUE_ID"
+
+      # The "…" menu holds the run with it: no Run next, no Copy run command.
+      refute has_element?(view, "#tm-copy-command")
+      refute has_element?(view, "#tm-run-next")
+
+      # The brief editor's "Use template" loads the owner scaffold (F-37).
+      view |> element("#brief .brf-t") |> render_click()
 
       html =
         view
-        |> element("#issue-ceo-brief-repair button", "Use template")
+        |> element("form#bed button.ui-advanced-only", "Use template")
         |> render_click()
 
       assert html =~ ~s(phx-submit="save_description")
       assert html =~ "Template loaded into the description editor."
-      assert html =~ "Goal: &lt;the business outcome the owner wants&gt;"
+      description = textarea_value(html, "#bed textarea[name='description']")
+      assert description =~ "Goal: &lt;the business outcome the owner wants&gt;"
 
-      assert html =~
+      assert description =~
                "Constraints / risks: &lt;deadline, budget, known risk, or thing the CEO must not do&gt;"
     end
 
-    test "CEO flow checklist recognizes owner update signoff state", %{issue: issue} do
-      {:ok, ceo} =
-        create_agent(%{
-          name: "Signoff CEO",
-          role: :ceo,
-          status: :idle
-        })
-
-      {:ok, issue} =
-        Issues.update_issue(issue, %{
-          status: :blocked,
-          assigned_role: "ceo",
-          assignee_id: ceo.id
-        })
-
-      Repo.insert!(%Run{
-        agent_id: ceo.id,
-        issue_id: issue.id,
-        company_id: issue.company_id,
-        status: "completed",
-        adapter: "claude_code",
-        continuation_summary: "CEO owner update produced."
-      })
-
-      {:ok, _comment} =
-        Comments.create_comment(%{
-          body:
-            "[owner_update] What happened: CEO verified the plan. Business status: not shipped. Current state: waiting on owner acceptance. Next decision: owner accepts or requests revision. Owner decision needed: accept.",
-          author_type: "agent",
-          author_id: ceo.id,
-          issue_id: issue.id
-        })
-
-      {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
-
-      assert html =~ "CEO flow checklist"
-      assert html =~ "CEO flow snapshot"
-      assert html =~ "Owner update captured"
-      assert html =~ "Runtime launch"
-      assert html =~ "Completed"
-      assert html =~ "CEO outcome"
-      assert html =~ "Owner signal"
-      assert html =~ "Owner signoff"
-      assert html =~ "Owner review"
-
-      assert html =~
-               "CEO update exists and the issue is blocked for owner acceptance or revision."
-
-      assert html =~ "Owner should accept the CEO update or request revision."
-    end
-
-    test "shows pending agent wake in the handoff lane", %{issue: issue} do
+    test "shows a pending agent wake in the inspector", %{issue: issue} do
       {:ok, ceo} =
         create_agent(%{
           name: "CEO",
@@ -2992,10 +2764,7 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ "Handoff lane"
-      assert html =~ "Waiting on agent"
-      assert html =~ "Wake queued for CEO"
-      assert html =~ "Manual dispatch"
+      assert text(main_doc(html), "#insp #pr-wake.ui-advanced-only dd") =~ "Queued since"
     end
 
     test "hides stale pending wake badge on completed issues", %{issue: issue} do
@@ -3019,12 +2788,12 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
 
-      refute html =~ "Waiting on Done CEO"
-      refute html =~ "Wake queued for Done CEO"
+      assert [_] = Floki.find(main_doc(html), "#insp")
+      assert Floki.find(main_doc(html), "#insp #pr-wake") == []
     end
 
     test "shows direct sub-issues", %{issue: issue} do
-      {:ok, _child} =
+      {:ok, child} =
         create_issue(%{
           title: "Child execution task",
           description: "Engineer-owned acceptance criteria",
@@ -3034,64 +2803,17 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "Sub-issues"
-      assert html =~ "Child execution task"
-      assert html =~ "Engineer-owned acceptance criteria"
+      # Each child is a task reference (S4); its brief lives on its own sheet (N2).
+      assert text(doc, "#subtasks h2 .mono") == "1 open"
+      row = subtask_row(doc, child)
+      assert text(row, "a.tkt .tk-t") == "Child execution task"
+      assert text(row, "a.tkt .tk-st") == "To do"
     end
 
-    test "shows delegated child execution contract", %{issue: issue} do
-      {:ok, _child} =
-        create_issue(%{
-          title: "Implement invite handoff",
-          description: """
-          Build the invite handoff path.
-
-          ## Execution brief
-
-          Parent issue: #{issue.identifier || "CYM-1"} - #{issue.title}
-          Target role: Engineer
-
-          **Acceptance criteria**
-          - User can complete invite flow
-          - Audit trail records inviter
-
-          **Dependencies**
-          - (none)
-
-          **Evidence required**
-          - PR and work product link
-
-          **Verification required**
-          - mix test test/cympho_web/live/invite_flow_test.exs
-
-          **Definition of done**
-          - CTO can review from parent issue
-          """,
-          status: :todo,
-          priority: :medium,
-          parent_id: issue.id,
-          monitor_state: %{"estimated_minutes" => 45}
-        })
-
-      {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
-
-      assert html =~ "Implement invite handoff"
-      assert html =~ "Build the invite handoff path."
-      assert html =~ "Execution contract"
-      assert html =~ "~45m"
-      assert html =~ "Acceptance"
-      assert html =~ "User can complete invite flow +1"
-      assert html =~ "Evidence"
-      assert html =~ "PR and work product link"
-      assert html =~ "Verification"
-      assert html =~ "mix test test/cympho_web/live/invite_flow_test.exs"
-      assert html =~ "Done"
-      assert html =~ "CTO can review from parent issue"
-    end
-
-    test "renders work products in the activity timeline", %{issue: issue} do
-      {:ok, _work_product} =
+    test "renders work products in Results", %{issue: issue} do
+      {:ok, work_product} =
         WorkProducts.create_work_product(%{
           issue_id: issue.id,
           kind: "code_change",
@@ -3100,13 +2822,16 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "Work product"
-      assert html =~ "Implementation diff"
-      assert html =~ "Changed the LiveView and added tests."
+      # A result without a link opens in place (F-26).
+      result = "#deliverables details#deliverable-#{work_product.id}"
+      assert text(doc, result <> " summary b") == "Implementation diff"
+      assert text(doc, result <> " summary .mono") =~ "Code change"
+      assert text(doc, result <> " .res-b") == "Changed the LiveView and added tests."
     end
 
-    test "shows failed run reason in the activity timeline", %{issue: issue} do
+    test "shows an older failed run's reason in the folded run list", %{issue: issue} do
       {:ok, agent} =
         create_agent(%{
           name: "Runtime Agent",
@@ -3116,138 +2841,77 @@ defmodule CymphoWeb.IssueLiveTest do
           config: %{"command" => "echo"}
         })
 
-      Repo.insert!(%Run{
-        agent_id: agent.id,
-        issue_id: issue.id,
-        company_id: issue.company_id,
-        status: "failed",
-        adapter: "claude_code",
-        error_reason: "Adapter command exited with code 1",
-        log_excerpt: "missing provider configuration"
-      })
+      base_time = ~U[2026-01-01 00:00:00Z]
+
+      failed =
+        Repo.insert!(%Run{
+          agent_id: agent.id,
+          issue_id: issue.id,
+          company_id: issue.company_id,
+          status: "failed",
+          adapter: "claude_code",
+          error_reason: "Adapter command exited with code 1",
+          log_excerpt: "missing provider configuration",
+          inserted_at: base_time,
+          updated_at: base_time
+        })
+
+      # Five newer runs push the failed one out of the visible five (R-A65).
+      for index <- 1..5 do
+        timestamp = DateTime.add(base_time, index, :minute)
+
+        Repo.insert!(%Run{
+          agent_id: agent.id,
+          issue_id: issue.id,
+          company_id: issue.company_id,
+          status: "completed",
+          adapter: "claude_code",
+          inserted_at: timestamp,
+          updated_at: timestamp
+        })
+      end
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "Executive digest"
-      assert html =~ "Needs attention"
-      assert html =~ "Latest blocker"
-      assert html =~ "Missing credentials"
-      assert html =~ "Credentials missing"
-      assert html =~ "Adapter command exited with code 1"
-      assert html =~ "missing provider configuration"
+      assert text(doc, "#runs-more > summary") == "1 earlier run"
+      row = "#runs-more details.run2#run-#{failed.id}"
+      assert text(doc, row <> " summary") =~ "Run 1"
+      diagnostics = text(doc, row <> " .rd")
+      assert diagnostics =~ "Missing credentials · Credentials missing"
+      assert diagnostics =~ "The adapter could not find the provider credentials it needs to run."
+      assert diagnostics =~ "Add the API key through agent runtime environment"
+      assert text(doc, row <> " details.rd-x > summary") == "Adapter details"
+      assert text(doc, row <> " details.rd-x pre") == "missing provider configuration"
     end
 
-    test "filters activity timeline from signal to runs", %{issue: issue} do
-      {:ok, agent} =
-        create_agent(%{
-          name: "Noise Filter Agent",
-          role: :engineer,
-          status: :idle,
-          adapter: :process,
-          config: %{"command" => "echo"}
-        })
-
-      {:ok, comment} =
-        Comments.create_comment(%{
-          body: "[owner_update] Owner-visible agent note",
-          author_type: "agent",
-          author_id: agent.id,
-          issue_id: issue.id
-        })
-
-      {:ok, routine_comment} =
-        Comments.create_comment(%{
-          body: "Still reading through context.",
-          author_type: "agent",
-          author_id: agent.id,
-          issue_id: issue.id
-        })
+    test "a run without timing does not repeat its number", %{issue: issue} do
+      {:ok, agent} = create_agent(%{name: "Untimed Agent", role: :engineer, status: :idle})
 
       run =
         Repo.insert!(%Run{
           agent_id: agent.id,
           issue_id: issue.id,
           company_id: issue.company_id,
-          status: "completed",
-          adapter: "process",
-          continuation_summary: "Completed run with owner-visible summary"
+          status: "failed",
+          adapter: "claude_code",
+          error_reason: "Adapter command exited with code 1"
         })
 
-      quiet_run =
-        Repo.insert!(%Run{
-          agent_id: agent.id,
-          issue_id: issue.id,
-          company_id: issue.company_id,
-          status: "completed",
-          adapter: "process"
-        })
+      {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
 
-      {:ok, work_product} =
-        WorkProducts.create_work_product(%{
-          issue_id: issue.id,
-          created_by_agent_id: agent.id,
-          kind: "code_change",
-          title: "Signal artifact",
-          description: "A useful artifact remains visible in signal."
-        })
-
-      {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
-
-      assert html =~ "Signal"
-      assert html =~ "Showing 3 signal events · 2 routine events hidden"
-      assert html =~ "Signal mode keeps tagged comments"
-      assert html =~ "Owner-visible agent note"
-      assert html =~ "Completed run with owner-visible summary"
-      assert html =~ "Signal artifact"
-      assert html =~ "Thread rollup"
-      assert html =~ "folding 1 routine note"
-      assert html =~ "Comments and All preserve the full audit trail"
-      assert html =~ "entry-run-#{run.id}"
-      refute html =~ "entry-run-#{quiet_run.id}"
-      refute html =~ "entry-comment-#{routine_comment.id}"
-
-      html =
-        view
-        |> element("#issue-executive-digest button[phx-value-filter='all']", "Open raw timeline")
-        |> render_click()
-
-      assert html =~ "entry-run-#{run.id}"
-      assert html =~ "entry-run-#{quiet_run.id}"
-      assert html =~ "entry-comment-#{routine_comment.id}"
-      assert html =~ "Still reading through context."
-
-      html =
-        view
-        |> element("button[phx-value-filter='runs']")
-        |> render_click()
-
-      assert html =~ "entry-run-#{run.id}"
-      assert html =~ "entry-run-#{quiet_run.id}"
-      assert html =~ "Completed run with owner-visible summary"
-      refute html =~ "entry-comment-#{comment.id}"
-      refute html =~ "entry-comment-#{routine_comment.id}"
-      refute html =~ "entry-work_product-#{work_product.id}"
-
-      html =
-        view
-        |> element("button[phx-value-filter='comments']")
-        |> render_click()
-
-      assert html =~ "entry-comment-#{comment.id}"
-      assert html =~ "entry-comment-#{routine_comment.id}"
-      assert html =~ "Still reading through context."
+      assert text(main_doc(html), "#run-#{run.id} summary") =~ "Run 1"
+      refute text(main_doc(html), "#run-#{run.id} summary .rdu") == "Run 1"
     end
 
     test "comment form accepts input", %{issue: issue} do
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
+      assert has_element?(view, "#thread form#task-composer textarea[name='comment[body]']")
+
       form =
-        form(view, "#comment-form", %{
-          "comment" => %{
-            "author_type" => "user",
-            "author_id" => "new-author",
-            "body" => "New comment body"
-          }
+        form(view, "#task-composer", %{
+          "comment" => %{"body" => "New comment body"}
         })
 
       assert form
@@ -3256,16 +2920,18 @@ defmodule CymphoWeb.IssueLiveTest do
     test "comment templates prefill tagged owner-readable comments", %{issue: issue} do
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
-      html =
-        view
-        |> element("button[phx-value-template='delivery']")
-        |> render_click()
+      # The Templates pop fills the composer through its hook (§S6).
+      view
+      |> element(~s(#pop-tpl button[phx-click*='"template":"delivery"']), "Delivery")
+      |> render_click()
 
-      assert html =~ "[delivery]"
-      assert html =~ "What happened:"
-      assert html =~ "Files changed:"
-      assert html =~ "Verification:"
-      assert html =~ "Risks:"
+      scope = "task:#{issue.id}"
+      assert_push_event(view, "composer:fill", %{scope: ^scope, text: text})
+      assert text =~ "[delivery]"
+      assert text =~ "What happened:"
+      assert text =~ "Files changed:"
+      assert text =~ "Verification:"
+      assert text =~ "Risks:"
     end
 
     test "resolve review gates loads delivery guidance", %{issue: issue} do
@@ -3277,26 +2943,16 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ "Digest actions"
-      assert html =~ "Open raw timeline"
-      assert html =~ "Resolve review gates"
-      assert html =~ "Completion contract"
-      assert html =~ "Engineer / delivery owner"
-      assert html =~ "CTO / reviewer"
-      assert html =~ "CEO / owner liaison"
-      assert html =~ "Add completion note"
-      assert html =~ "Attach work product"
-      assert html =~ "Why this action?"
-      assert html =~ "Shown because the Agent completion note gate is blocking this issue."
-      assert html =~ "Signal view hides repetitive routine notes"
+      # The blocking gates are listed under To close (Advanced, F-39).
+      assert text(main_doc(html), "#insp #pr-close.ui-advanced-only #tc-l") =~
+               "Agent completion note"
 
-      html =
-        view
-        |> element("#issue-executive-digest button[phx-value-action='delivery_note']")
-        |> render_click()
+      html = render_click(view, "resolve_review_gate", %{"action" => "delivery_note"})
 
       assert html =~ "Delivery comment template loaded"
-      assert html =~ "[delivery] What happened"
+      scope = "task:#{issue.id}"
+      assert_push_event(view, "composer:fill", %{scope: ^scope, text: text})
+      assert text =~ "[delivery] What happened"
     end
 
     test "resolve review gates attaches work product evidence", %{issue: issue} do
@@ -3306,23 +2962,21 @@ defmodule CymphoWeb.IssueLiveTest do
           status: :in_progress
         })
 
-      {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
+      {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ "Resolve review gates"
-      assert html =~ "Attach work product"
-
+      # Outside review the "Attach result" pill opens the Results form (R-A55).
       html =
         view
-        |> element("#issue-executive-digest button[phx-value-action='work_product']")
+        |> element("#deliverables #res-attach", "Attach result")
         |> render_click()
 
       assert html =~ "Work product form opened"
-      assert html =~ ~s(id="issue-work-product-form")
-      assert html =~ "Attach artifact evidence"
+      assert [_] = Floki.find(main_doc(html), "#deliverables #issue-work-product-form")
+      assert [_] = Floki.find(main_doc(html), "#deliverables form#attach-result")
 
       html =
         view
-        |> form("#work-product-form", %{
+        |> form("#attach-result", %{
           "work_product" => %{
             "title" => "Manual Evidence Bundle",
             "kind" => "url",
@@ -3333,8 +2987,11 @@ defmodule CymphoWeb.IssueLiveTest do
         |> render_submit()
 
       assert html =~ "Work product attached"
-      assert html =~ "Manual Evidence Bundle"
-      refute html =~ "Attach a work product with"
+      doc = main_doc(html)
+      assert Floki.find(doc, "form#attach-result") == []
+
+      assert text(doc, "#deliverables a.res-r[href='https://example.com/review-notes'] b") ==
+               "Manual Evidence Bundle"
 
       [work_product] = WorkProducts.list_work_products(issue.id)
       assert work_product.title == "Manual Evidence Bundle"
@@ -3360,28 +3017,18 @@ defmodule CymphoWeb.IssueLiveTest do
           assigned_role: "engineer"
         })
 
-      {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
+      {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ "Auto-nudges"
-      assert html =~ "Digest actions"
-      assert html =~ "Delivery Agent"
-      assert html =~ "Nudge delivery owner"
-
-      assert html =~
-               "Shown because Delivery Agent is the best available owner for missing digest evidence."
-
-      assert html =~ "Queue Delivery Agent with the missing evidence request."
-
+      # The To close row's Ask pill queues the review nudge (F-38, F-39).
       html =
         view
         |> element(
-          "#issue-executive-digest button[phx-value-key='delivery:#{issue.id}:#{engineer.id}']"
+          "#insp #tc-l li:first-child button[phx-click='queue_review_nudge'][phx-value-key='delivery:#{issue.id}:#{engineer.id}']",
+          "Ask Delivery Agent"
         )
         |> render_click()
 
       assert html =~ "Auto-nudge queued for Delivery Agent"
-      assert html =~ "Queued"
-      assert html =~ "Ask for one tagged delivery note"
 
       updated = Issues.get_issue!(issue.id)
       assert updated.assignee_id == engineer.id
@@ -3429,29 +3076,25 @@ defmodule CymphoWeb.IssueLiveTest do
           description: "Evidence exists, but the delivery comment needs the contract fields."
         })
 
-      {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
+      {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ "Completion contract"
-      assert html =~ "Nudge delivery contract"
-      assert html =~ "Verification"
-
+      # A contract gap sits under To close with its Ask pill (F-38).
       html =
         view
         |> element(
-          "#issue-executive-digest button[phx-value-contract='delivery_contract']",
-          "Nudge delivery contract"
+          "#insp #tc-l button[phx-click='queue_contract_nudge'][phx-value-contract='delivery_contract']",
+          "Ask Delivery Agent"
         )
         |> render_click()
 
       assert html =~ "Contract nudge queued for Delivery Agent"
-      assert html =~ "Pending nudge for Delivery Agent"
 
       assert [wake] = Wakes.list_review_nudges([issue.id])
       assert wake.metadata["contract_key"] == "delivery_contract"
       assert "contract_delivery_contract" in wake.metadata["blocker_keys"]
     end
 
-    test "queues PR quality nudge from the issue sidebar", %{issue: issue} do
+    test "queues PR quality nudge from the PR popover", %{issue: issue} do
       {:ok, project} =
         create_project(%{
           name: "PR quality sidebar project",
@@ -3489,18 +3132,25 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "Needs PR fixes"
-      assert html =~ "Nudge agent to fix PR"
-      assert html =~ "PR repair packet"
-      assert html =~ "Expected branch"
-      assert html =~ "Expected title"
-      assert html =~ "gh pr edit https://github.com/acme/app/pull/42"
-      assert html =~ "PR body template"
+      # The PR popover shows quality, gaps and the repair packet (R-A60).
+      assert text(doc, "#insp #pv-pr #pr-l") == "PR #42"
+      assert text(doc, "#pop-pr .pr-q") =~ "Needs PR fixes"
+      assert text(doc, "#pop-pr .pr-q") =~ "2 PR contract gaps need fixes."
+      assert "Branch name: Expected branch to include CYM-7." in texts(doc, "#pop-pr ul.pr-g li")
+      repair = text(doc, "#pop-pr details#pr-repair")
+      assert repair =~ "Repair packet"
+      assert repair =~ "Branch"
+      assert repair =~ "Title"
+      assert repair =~ "gh pr edit https://github.com/acme/app/pull/42"
 
       html =
         view
-        |> element("#issue-github-pr button[phx-value-contract='pr_quality']")
+        |> element(
+          "#pop-pr #pr-ask[phx-value-contract='pr_quality']",
+          "Ask PR Repair Agent to fix"
+        )
         |> render_click()
 
       assert html =~ "Contract nudge queued for PR Repair Agent"
@@ -3562,13 +3212,12 @@ defmodule CymphoWeb.IssueLiveTest do
           description: "Evidence for review."
         })
 
-      {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
-
-      assert html =~ "Nudge CTO review"
+      {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
       view
       |> element(
-        "#issue-executive-digest button[phx-value-key='cto_review:#{issue.id}:#{cto.id}']"
+        "#insp #tc-l button[phx-click='queue_review_nudge'][phx-value-key='cto_review:#{issue.id}:#{cto.id}']",
+        "Ask Review Captain"
       )
       |> render_click()
 
@@ -3586,54 +3235,12 @@ defmodule CymphoWeb.IssueLiveTest do
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
 
       assert [] = Wakes.list_review_nudges([issue.id])
-      assert html =~ "Review nudges satisfied"
-      assert html =~ "Cleared"
-      assert html =~ "CTO/CEO review decision"
-    end
 
-    test "next owner strip points missing artifact work at assignee", %{issue: issue} do
-      {:ok, agent} =
-        create_agent(%{
-          name: "Evidence Owner",
-          role: :engineer,
-          status: :idle,
-          adapter: :process,
-          config: %{"command" => "echo"}
-        })
-
-      {:ok, issue} =
-        Issues.update_issue(issue, %{
-          description: "Owner request is clear.",
-          status: :in_progress,
-          assignee_id: agent.id
-        })
-
-      {:ok, _comment} =
-        Comments.create_comment(%{
-          body:
-            "[delivery] What happened: delivered reviewable work. Files changed: reviewable evidence. Evidence produced: reviewable evidence artifact and completed runtime. Verification: runtime passed. Risks: none known. Current state: ready for review. Next decision: CTO review. Restart packet: CTO should inspect the reviewable evidence artifact and completed runtime.",
-          author_type: "agent",
-          author_id: agent.id,
-          issue_id: issue.id
-        })
-
-      Repo.insert!(%Run{
-        agent_id: agent.id,
-        issue_id: issue.id,
-        company_id: issue.company_id,
-        status: "completed",
-        adapter: "process",
-        continuation_summary: "Verification passed."
-      })
-
-      {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
-
-      assert html =~ "Next owner"
-      assert html =~ "Evidence Owner"
-      assert html =~ "Engineer"
-      assert html =~ "Work product"
-      assert html =~ "Attach work product"
-      assert html =~ "should attach a work product"
+      # The cleared nudge is one system line in the task thread (F-41).
+      assert Enum.any?(
+               texts(main_doc(html), "#thread li.tm.sys"),
+               &(&1 =~ "Auto-nudge satisfied")
+             )
     end
 
     test "review gate query opens work product resolver", %{issue: issue} do
@@ -3644,11 +3251,13 @@ defmodule CymphoWeb.IssueLiveTest do
         })
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}?gate=work_product")
+      doc = main_doc(html)
 
       assert html =~ "Work product form opened"
-      assert html =~ ~s(id="issue-work-product-form")
       assert html =~ ~s(data-clean-url="/issues/#{issue.id}#issue-work-product-form")
-      assert html =~ "Attach artifact evidence"
+      # The legacy anchor sits at the attach form's home (R-A67).
+      assert [_] = Floki.find(doc, "#deliverables #issue-work-product-form")
+      assert [_] = Floki.find(doc, "#deliverables form#attach-result")
     end
 
     test "review gate query preloads comment resolver", %{issue: issue} do
@@ -3658,11 +3267,15 @@ defmodule CymphoWeb.IssueLiveTest do
           status: :in_progress
         })
 
-      {:ok, _view, html} = live(conn(), "/issues/#{issue.id}?gate=delivery_note")
+      {:ok, view, html} = live(conn(), "/issues/#{issue.id}?gate=delivery_note")
 
       assert html =~ "Delivery comment template loaded"
       assert html =~ ~s(data-clean-url="/issues/#{issue.id}#issue-comments")
-      assert html =~ "[delivery] What happened"
+      assert [_] = Floki.find(main_doc(html), "#thread #issue-comments")
+
+      scope = "task:#{issue.id}"
+      assert_push_event(view, "composer:fill", %{scope: ^scope, text: text})
+      assert text =~ "[delivery] What happened"
     end
 
     test "resolve review gates loads review guidance when only approval is missing", %{
@@ -3721,20 +3334,23 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ "Resolve review gates"
-      assert html =~ "Next owner"
-      assert html =~ "Review Captain"
-      assert html =~ "CTO"
-      assert html =~ "CTO/CEO review decision"
-      assert html =~ "Add review comment"
+      # Only the review decision is left (its gate and its contract gap); both Ask
+      # pills name the reviewer (F-38, F-39).
+      assert ["CTO/CEO review decision Ask Review Captain", "Review decision Ask Review Captain"] ==
+               texts(main_doc(html), "#insp #tc-l li")
 
-      html =
-        view
-        |> element("#issue-next-owner button[phx-value-action='review_comment']")
-        |> render_click()
+      assert [_] =
+               Floki.find(
+                 main_doc(html),
+                 "#tc-l button[phx-click='queue_review_nudge'][phx-value-key^='cto_review:']"
+               )
+
+      html = render_click(view, "resolve_review_gate", %{"action" => "review_comment"})
 
       assert html =~ "Review comment template loaded"
-      assert html =~ "[review] Verdict"
+      scope = "task:#{issue.id}"
+      assert_push_event(view, "composer:fill", %{scope: ^scope, text: text})
+      assert text =~ "[review] Verdict"
     end
 
     test "comment form submits with server-side owner defaults", %{issue: issue} do
@@ -3742,7 +3358,7 @@ defmodule CymphoWeb.IssueLiveTest do
       current_user_id = :sys.get_state(view.pid).socket.assigns.current_user.id
 
       view
-      |> form("#comment-form", %{
+      |> form("#task-composer", %{
         "comment" => %{
           "body" => "[owner_update] What happened: owner posted a status update."
         }
@@ -3785,19 +3401,22 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ "Agents"
-      assert html =~ "Pause just this issue if a run gets stuck."
-      assert html =~ ~s(aria-label="Pause agents")
+      # Admin menu items; Pause asks first (S10), Resume does not.
+      doc = main_doc(html)
+      assert text(doc, "#task-menu #tm-pause-t") == "Pause task"
+      assert Floki.find(doc, "#task-menu #tm-resume") == []
+      assert pushed(hd(Floki.find(doc, "#tm-pause-t"))) == nil
 
       html =
         view
-        |> element("button[phx-click='pause_issue_runtime']")
+        |> element("#tm-pause-c button.ic-y")
         |> render_click()
 
       assert html =~ "Issue paused"
-      assert html =~ "Paused"
-      assert html =~ "Paused — nothing new starts until you resume."
-      assert html =~ ~s(aria-label="Resume agents")
+      doc = main_doc(html)
+      assert text(doc, "#plate .pt") == "Paused · no new runs"
+      assert [_] = Floki.find(doc, "#plate .tav use[href='#i-pause']")
+      assert Floki.find(doc, "#task-menu #tm-pause") == []
       assert Issues.issue_runtime_paused?(Issues.get_issue!(issue.id))
 
       {events, _total} =
@@ -3811,10 +3430,11 @@ defmodule CymphoWeb.IssueLiveTest do
 
       html =
         view
-        |> element("button[phx-click='resume_issue_runtime']")
+        |> element("#task-menu #tm-resume", "Resume task")
         |> render_click()
 
       assert html =~ "Issue resumed"
+      refute text(main_doc(html), "#plate .pt") =~ "Paused"
       refute Issues.issue_runtime_paused?(Issues.get_issue!(issue.id))
 
       {events, _total} =
@@ -3832,25 +3452,32 @@ defmodule CymphoWeb.IssueLiveTest do
     test "shows edit button for title", %{issue: issue} do
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ "start_editing"
-      assert html =~ ~s(field="title")
+      assert [button] =
+               Floki.find(
+                 main_doc(html),
+                 "h1#ttl-h button.ttl-b[phx-click='start_editing'][phx-value-field='title']"
+               )
+
+      assert Floki.text(button) =~ issue.title
     end
 
     test "enters edit mode and saves title", %{issue: issue} do
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
       view
-      |> element("button[phx-click='start_editing'][phx-value-field='title']")
+      |> element("button.ttl-b")
       |> render_click()
 
-      assert render(view) =~ "Save"
-      assert render(view) =~ "Cancel"
+      doc = main_doc(view)
+      assert [_] = Floki.find(doc, "form#ttl-f input#ttl-i[name='title']")
+      assert text(doc, "form#ttl-f button[type='submit']") == "Save"
+      assert text(doc, "form#ttl-f button[phx-click='cancel_editing']") == "Cancel"
 
       view
-      |> form("form[phx-submit='save_title']", %{"title" => "Updated Title"})
+      |> form("form#ttl-f", %{"title" => "Updated Title"})
       |> render_submit()
 
-      assert render(view) =~ "Updated Title"
+      assert text(main_doc(view), "h1#ttl-h") == "Updated Title"
       assert render(view) =~ "Title updated"
     end
 
@@ -3858,11 +3485,11 @@ defmodule CymphoWeb.IssueLiveTest do
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
       view
-      |> element("button[phx-click='start_editing'][phx-value-field='title']")
+      |> element("button.ttl-b")
       |> render_click()
 
       view
-      |> form("form[phx-submit='save_title']", %{"title" => "   "})
+      |> form("form#ttl-f", %{"title" => "   "})
       |> render_submit()
 
       assert render(view) =~ "Title cannot be empty"
@@ -3872,15 +3499,16 @@ defmodule CymphoWeb.IssueLiveTest do
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
       view
-      |> element("button[phx-click='start_editing'][phx-value-field='title']")
+      |> element("button.ttl-b")
       |> render_click()
 
-      assert render(view) =~ "Cancel"
+      assert has_element?(view, "form#ttl-f")
 
       view
-      |> element("button[phx-click='cancel_editing']")
+      |> element("form#ttl-f button[phx-click='cancel_editing']", "Cancel")
       |> render_click()
 
+      refute has_element?(view, "form#ttl-f")
       refute render(view) =~ ~s(phx-submit="save_title")
     end
   end
@@ -3888,10 +3516,11 @@ defmodule CymphoWeb.IssueLiveTest do
   describe "Show - Inline Description Edit" do
     test "opens description editor from edit query param", %{issue: issue} do
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}?edit=description")
+      doc = main_doc(html)
 
-      assert html =~ ~s(phx-submit="save_description")
-      assert html =~ "Test description for the issue"
-      refute html =~ ~s(phx-click="start_editing" phx-value-field="description")
+      assert [_] = Floki.find(doc, "#brief form#bed[phx-submit='save_description']")
+      assert textarea_value(html, "#bed textarea#bed-i") == "Test description for the issue"
+      assert Floki.find(doc, "#brief .brf-t") == []
     end
 
     test "opens owner brief repair scaffold from query param", %{issue: issue} do
@@ -3900,9 +3529,9 @@ defmodule CymphoWeb.IssueLiveTest do
       {:ok, _view, html} =
         live(conn(), "/issues/#{issue.id}?edit=description&repair=owner_brief")
 
-      assert html =~ ~s(phx-submit="save_description")
+      assert [_] = Floki.find(main_doc(html), "form#bed[phx-submit='save_description']")
 
-      description = textarea_value(html, "textarea[name='description']")
+      description = textarea_value(html, "#bed textarea[name='description']")
       assert description =~ "Goal: Improve onboarding quality"
       assert description =~ "Definition of done:"
       assert description =~ "CEO first output (`[owner_update]`, `[handoff]`, or `[blocked]`):"
@@ -3931,7 +3560,7 @@ defmodule CymphoWeb.IssueLiveTest do
 
       assert {:error, {:live_redirect, %{to: ^return_to}}} =
                view
-               |> form("form[phx-submit='save_description']", %{"description" => description})
+               |> form("form#bed", %{"description" => description})
                |> render_submit()
 
       assert {:ok, updated} = Issues.get_issue(issue.id)
@@ -3949,7 +3578,7 @@ defmodule CymphoWeb.IssueLiveTest do
 
       html =
         view
-        |> form("form[phx-submit='save_description']", %{
+        |> form("form#bed", %{
           "description" => "Updated description without unsafe redirect"
         })
         |> render_submit()
@@ -3965,39 +3594,49 @@ defmodule CymphoWeb.IssueLiveTest do
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
       view
-      |> element("button[phx-click='start_editing'][phx-value-field='description']")
+      |> element("#brief p.brf-t[phx-click='start_editing'][phx-value-field='description']")
       |> render_click()
 
-      assert render(view) =~ ~s(phx-submit="save_description")
+      assert has_element?(view, "#brief form#bed[phx-submit='save_description']")
 
       view
-      |> form("form[phx-submit='save_description']", %{"description" => "New description"})
+      |> form("form#bed", %{"description" => "New description"})
       |> render_submit()
 
-      assert render(view) =~ "New description"
+      assert text(main_doc(view), "#brief .brf-t") == "New description"
       assert render(view) =~ "Description updated"
     end
   end
 
-  describe "Show - Status Combobox" do
-    test "shows status combobox with valid transitions", %{issue: issue} do
+  describe "Show - Status popover" do
+    test "shows status popover with valid transitions", %{issue: issue} do
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      options = Floki.find(main_doc(html), "#insp #pop-status button.po")
 
-      assert html =~ "combobox_status"
+      # The current status first (it only closes), then the moves backlog allows.
+      assert [current | moves] = options
+      assert Floki.attribute(current, "aria-selected") == ["true"]
+      assert pushed(current) == nil
+
+      statuses = Enum.map(moves, &pushed/1)
+      assert Enum.all?(statuses, &match?({"update_status", %{"status" => _}}, &1))
+      statuses = Enum.map(statuses, fn {_event, %{"status" => status}} -> status end)
       # backlog can transition to todo, in_progress, blocked
-      assert html =~ ~s(data-combobox-id="todo")
-      assert html =~ ~s(data-combobox-id="in_progress")
-      assert html =~ ~s(data-combobox-id="blocked")
+      assert "todo" in statuses
+      assert "in_progress" in statuses
+      assert "blocked" in statuses
+      refute "done" in statuses
     end
 
     test "valid status transition succeeds", %{issue: issue} do
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
       view
-      |> element("#issue-status-combobox")
-      |> render_hook("combobox_status", %{"selected" => "todo"})
+      |> element("#pop-status button.po", "To do")
+      |> render_click()
 
       assert render(view) =~ "Status updated to todo"
+      assert text(main_doc(view), "#insp #pv-status") == "To do"
 
       updated = Issues.get_issue!(issue.id)
       assert updated.status == :todo
@@ -4014,9 +3653,7 @@ defmodule CymphoWeb.IssueLiveTest do
       # backlog -> done is not a valid direct transition
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
-      view
-      |> element("#issue-status-combobox")
-      |> render_hook("combobox_status", %{"selected" => "done"})
+      render_click(view, "update_status", %{"status" => "done"})
 
       assert render(view) =~ "Invalid transition"
     end
@@ -4032,9 +3669,7 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
-      view
-      |> element("#issue-status-combobox")
-      |> render_hook("combobox_status", %{"selected" => "in_review"})
+      render_click(view, "update_status", %{"status" => "in_review"})
 
       html = render(view)
       assert html =~ "Review gates blocking status change"
@@ -4090,9 +3725,7 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
-      view
-      |> element("#issue-status-combobox")
-      |> render_hook("combobox_status", %{"selected" => "in_review"})
+      render_click(view, "update_status", %{"status" => "in_review"})
 
       assert render(view) =~ "Status updated to in_review"
       assert Issues.get_issue!(issue.id).status == :in_review
@@ -4145,9 +3778,7 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
-      view
-      |> element("#issue-status-combobox")
-      |> render_hook("combobox_status", %{"selected" => "done"})
+      render_click(view, "update_status", %{"status" => "done"})
 
       html = render(view)
       assert html =~ "Approval gates blocking closure"
@@ -4156,36 +3787,51 @@ defmodule CymphoWeb.IssueLiveTest do
     end
   end
 
-  describe "Show - Priority Combobox" do
-    test "shows priority combobox", %{issue: issue} do
+  describe "Show - Priority popover" do
+    test "shows priority popover", %{issue: issue} do
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
 
-      assert html =~ "combobox_priority"
-      assert html =~ ~s(data-combobox-id="low")
-      assert html =~ ~s(data-combobox-id="medium")
-      assert html =~ ~s(data-combobox-id="high")
+      priorities =
+        html
+        |> main_doc()
+        |> Floki.find("#insp #pop-priority button.po")
+        |> Enum.map(&pushed/1)
+        |> Enum.flat_map(fn
+          {"update_priority", %{"priority" => priority}} -> [priority]
+          nil -> []
+        end)
+
+      # Every level but the current one (high) pushes update_priority.
+      assert Enum.sort(priorities) == ["critical", "low", "medium"]
     end
 
     test "priority change succeeds", %{issue: issue} do
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
       view
-      |> element("#issue-priority-combobox")
-      |> render_hook("combobox_priority", %{"selected" => "low"})
+      |> element("#pop-priority button.po", "Low")
+      |> render_click()
 
       assert render(view) =~ "Priority updated"
+      assert text(main_doc(view), "#insp #pv-priority") == "Low"
 
       updated = Issues.get_issue!(issue.id)
       assert updated.priority == :low
     end
   end
 
-  describe "Show - Assignee Management" do
-    test "shows assignee combobox when no assignee", %{issue: issue} do
+  describe "Show - Owner" do
+    test "shows the owner popover when no assignee", %{issue: issue} do
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "combobox_assignee"
-      assert html =~ "Unassigned"
+      # P10: nobody owns it; "Choose owner" opens the Owner popover (R-A68).
+      assert text(doc, "#plate .pt b") == "Nobody owns this task"
+      [choose] = Floki.find(doc, "#plate button.why-b.act[aria-controls='pop-owner']")
+      assert Floki.text(choose) =~ "Choose owner"
+      assert text(doc, "#insp #pv-owner") == "Nobody"
+      assert [_] = Floki.find(doc, "#pop-owner form.pop-s[phx-change='search_assignee']")
+      assert [_] = Floki.find(doc, "#pop-owner button.po[aria-selected='true']")
     end
 
     test "assigns an agent to the issue", %{issue: issue} do
@@ -4199,12 +3845,12 @@ defmodule CymphoWeb.IssueLiveTest do
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
       view
-      |> element("#issue-assignee-combobox")
-      |> render_hook("combobox_assignee", %{"selected" => agent.id})
+      |> element("#pop-owner button.po", "Test Agent")
+      |> render_click()
 
       html = render(view)
-      assert html =~ "Test Agent"
       assert html =~ "Assignee updated"
+      assert text(main_doc(html), "#insp #pv-owner") == "Test Agent"
 
       updated = Issues.get_issue!(issue.id)
       assert updated.assignee_id == agent.id
@@ -4222,15 +3868,15 @@ defmodule CymphoWeb.IssueLiveTest do
 
       {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
-      html = render(view)
-      assert html =~ "Remove Me"
+      assert text(main_doc(view), "#insp #pv-owner") == "Remove Me"
 
       view
-      |> element("#issue-assignee-combobox")
-      |> render_hook("combobox_assignee", %{"selected" => nil})
+      |> element("#pop-owner button.po", "Nobody")
+      |> render_click()
 
       html = render(view)
       assert html =~ "Assignee removed"
+      assert text(main_doc(html), "#insp #pv-owner") == "Nobody"
 
       updated = Issues.get_issue!(issue.id)
       assert updated.assignee_id == nil
@@ -4247,92 +3893,28 @@ defmodule CymphoWeb.IssueLiveTest do
       {:ok, _} = Issues.update_issue(issue, %{assignee_id: agent.id})
 
       {:ok, _view, html} = live(conn(), "/issues/#{issue.id}")
+      doc = main_doc(html)
 
-      assert html =~ "Busy Agent"
+      assert text(doc, "#insp #pv-owner") == "Busy Agent"
+      # The owner's availability word in the Owner popover.
+      [option] = Floki.find(doc, "#pop-owner button.po[aria-selected='true']")
+      assert text(option, "small") == "Working"
     end
   end
 
-  # These <details> ignore `open` on patch, so a reader's toggle survives live
-  # updates; their `open` comes from the data, rendered again as data-open, and
-  # the ServerOpen hook (assets/js/app.js) follows it when that state changes.
-  describe "Show - disclosures that follow their state" do
-    test "the CEO checklist and the run ledger open when a run fails", %{issue: issue} do
-      {:ok, ceo} = create_agent(%{name: "Disclosure CEO", role: :ceo, status: :idle})
-
-      {:ok, issue} =
-        Issues.update_issue(issue, %{
-          title: "Improve onboarding activation",
-          description: """
-          Goal: improve onboarding activation.
-          Context: setup drops after project creation.
-          Constraints / risks: must not slow first project creation.
-          Definition of done: CEO creates a plan or handoff with acceptance criteria.
-          CEO first output (`[owner_update]`, `[handoff]`, or `[blocked]`): handoff if execution is needed.
-          Evidence to inspect after the run: scoped child issues and verification notes.
-          """,
-          status: :todo,
-          assigned_role: "ceo",
-          assignee_id: ceo.id
-        })
-
+  describe "Show - PR row" do
+    test "the PR row reads the PR once it is set", %{issue: issue} do
       {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
 
-      for selector <- ["#issue-ceo-flow-checklist", "#brief-run-ledger"] do
-        assert %{"phx-hook" => "ServerOpen", "data-open" => "false"} =
-                 element_attrs(html, selector)
-      end
-
-      Repo.insert!(%Run{
-        agent_id: ceo.id,
-        issue_id: issue.id,
-        company_id: issue.company_id,
-        status: "failed",
-        adapter: "claude_code"
-      })
-
-      send(view.pid, {:issue_updated, issue})
-      html = render(view)
-
-      for selector <- ["#issue-ceo-flow-checklist", "#brief-run-ledger"] do
-        assert %{"data-open" => "true"} = element_attrs(html, selector)
-      end
-    end
-
-    test "the CTO review queue opens when a sub-issue is blocked", %{issue: issue} do
-      {:ok, child} =
-        create_issue(%{
-          title: "Delegated slice",
-          description: "A slice of the parent.",
-          status: :todo,
-          priority: :medium,
-          parent_id: issue.id
-        })
-
-      {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
-
-      assert %{"phx-hook" => "ServerOpen", "data-open" => "false"} =
-               element_attrs(html, "#brief-review-queue")
-
-      {:ok, child} = Issues.update_issue(child, %{status: :blocked})
-      send(view.pid, {:issue_updated, child})
-
-      assert %{"data-open" => "true"} = element_attrs(render(view), "#brief-review-queue")
-    end
-
-    test "the GitHub PR panel opens when a PR is set", %{issue: issue} do
-      {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
-
-      assert %{"phx-hook" => "ServerOpen", "data-open" => "false"} =
-               element_attrs(html, "#issue-github-pr")
+      assert text(main_doc(html), "#insp #pr-pr.ui-advanced-only #pr-l") == "Set"
 
       html =
         view
-        |> form("#issue-github-pr form[phx-submit='update_github_pr_number']", %{
-          github_pr_number: "123"
-        })
-        |> render_submit()
+        |> element("#pop-pr form#pr-form")
+        |> render_submit(%{"url" => "123"})
 
-      assert %{"data-open" => "true"} = element_attrs(html, "#issue-github-pr")
+      assert text(main_doc(html), "#insp #pv-pr #pr-l") == "PR #123"
+      assert Issues.get_issue!(issue.id).github_pr_number == 123
     end
   end
 

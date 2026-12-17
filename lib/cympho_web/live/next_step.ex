@@ -64,7 +64,31 @@ defmodule CymphoWeb.NextStep do
   The answer of a Next-step question form: the chosen option, or the own
   answer when the own row (or no row) is chosen. `{:ok, interaction_id, text}`
   or `{:error, :empty}`.
+
+  The task page's stepped form posts `answers[i][response]`,
+  `answers[i][own_response]` and `answers[i][q]` per question: every step
+  needs an answer; one answer is its text, several become
+  `"question — answer"` lines.
   """
+  def answer_from_params(%{"_id" => id, "answers" => %{} = answers}) when is_binary(id) do
+    texts =
+      answers
+      |> Enum.flat_map(fn {key, step} ->
+        case Integer.parse(to_string(key)) do
+          {i, ""} when is_map(step) -> [{i, step}]
+          _ -> []
+        end
+      end)
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.map(fn {i, step} -> {question(step, i), step_answer(step)} end)
+
+    cond do
+      texts == [] or Enum.any?(texts, &(elem(&1, 1) == "")) -> {:error, :empty}
+      match?([_], texts) -> {:ok, id, texts |> hd() |> elem(1)}
+      true -> {:ok, id, Enum.map_join(texts, "\n", fn {q, a} -> "#{q} — #{a}" end)}
+    end
+  end
+
   def answer_from_params(%{"_id" => id} = params) when is_binary(id) do
     text =
       case params["response"] do
@@ -79,6 +103,23 @@ defmodule CymphoWeb.NextStep do
   end
 
   def answer_from_params(_params), do: {:error, :empty}
+
+  defp step_answer(step) do
+    case Map.get(step, "response") do
+      choice when choice in [nil, "", "own"] -> trimmed(Map.get(step, "own_response"))
+      choice -> trimmed(choice)
+    end
+  end
+
+  defp question(step, i) do
+    case trimmed(Map.get(step, "q")) do
+      "" -> "Question #{i + 1}"
+      q -> q
+    end
+  end
+
+  defp trimmed(text) when is_binary(text), do: String.trim(text)
+  defp trimmed(_text), do: ""
 
   ## ── The pair ──────────────────────────────────────────────────
 
@@ -576,7 +617,7 @@ defmodule CymphoWeb.NextStep do
     {lead, rest} = split_summary(item.summary)
     waiting? = issue != nil and is_nil(issue.assignee_id)
     id = issue && identifier(issue)
-    agent_href = with_from("/agents/#{agent.id}", from)
+    agent_href = with_from("/agents/#{agent.id}?tab=dashboard", from)
 
     %{
       title: item.title,
@@ -808,7 +849,10 @@ defmodule CymphoWeb.NextStep do
 
   defp with_from(nil, _from), do: nil
   defp with_from(path, nil), do: path
-  defp with_from(path, from), do: path <> "?from=" <> from
+
+  defp with_from(path, from) do
+    path <> if(String.contains?(path, "?"), do: "&from=", else: "?from=") <> from
+  end
 
   defp humanize(value), do: value |> to_string() |> String.replace("_", " ")
 

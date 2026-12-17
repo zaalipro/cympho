@@ -802,7 +802,7 @@ defmodule Cympho.OwnerAttentionTest do
       assert item.title == "Resume Attention Agent"
       assert item.summary == "Attention Agent stopped after 3 failed attempts — timed out."
       assert item.severity == :critical
-      assert item.target_path == "/agents/#{context.agent.id}"
+      assert item.target_path == "/agents/#{context.agent.id}?tab=dashboard"
       assert Enum.map(item.runs, & &1.status) == ["failed", "failed", "timed_out"]
       assert OwnerAttention.unresolved_count(context.company.id, context.user) == length(items)
 

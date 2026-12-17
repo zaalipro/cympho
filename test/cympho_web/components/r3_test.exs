@@ -252,6 +252,85 @@ defmodule CymphoWeb.Components.R3Test do
       assert [tray] = Floki.find(html, ".tray")
       assert classes(tray) == ["lower", "tray"]
     end
+
+    test "deep page_frame renders header_end in .ctx-end after Back and before the phone tools" do
+      assigns = %{}
+
+      html =
+        doc(~H"""
+        <.page_frame
+          page="task"
+          kind={:deep}
+          parent={{"/issues", "Tasks"}}
+          current="LLM-7"
+          from={{"/", "Home"}}
+        >
+          <:header_end><button id="task-menu-b" type="button">…</button></:header_end>
+          <p>body</p>
+        </.page_frame>
+        """)
+
+      assert [header] = Floki.find(html, "header.ctx[data-ctx='deep']")
+      assert Floki.find(header, ".ctx-end button#task-menu-b") != []
+
+      order =
+        header
+        |> elements()
+        |> Enum.map(&(&1 |> attr_of("class") |> String.split() |> hd()))
+
+      assert order == ["from", "crumb", "ret", "ctx-end", "ctx-tools"]
+    end
+
+    test "a deep page without header_end has no .ctx-end" do
+      assert Floki.find(deep(nil), ".ctx-end") == []
+    end
+
+    test "page_frame tray={false} renders the body straight in the frame" do
+      assigns = %{}
+
+      html =
+        doc(~H"""
+        <.page_frame
+          page="agent-chat"
+          kind={:deep}
+          parent={{"/agents", "Team"}}
+          current="CEO"
+          tray={false}
+        >
+          <div class="room">body</div>
+        </.page_frame>
+        """)
+
+      assert Floki.find(html, ".tray") == []
+      assert [frame] = Floki.find(html, ".frame")
+      assert Enum.map(elements(frame), &elem(&1, 0)) == ["header", "div"]
+      assert Floki.find(html, ".frame > .room") != []
+    end
+
+    test "parent_mono sets the parent label in mono; the default stays plain text" do
+      assigns = %{}
+
+      html =
+        doc(~H"""
+        <.page_frame
+          page="agent-chat"
+          kind={:deep}
+          parent={{"/issues/1", "LLM-7"}}
+          parent_mono
+          current="CEO"
+        >
+          <p>body</p>
+        </.page_frame>
+        """)
+
+      assert [back] = Floki.find(html, ".crumb a.back")
+      assert attr_of(back, "href") == "/issues/1"
+      assert Floki.text(Floki.find(back, "span.mono")) == "LLM-7"
+
+      plain = Floki.find(deep(nil), ".crumb a.back")
+      assert Floki.find(plain, "span") == []
+      assert String.trim(Floki.text(plain)) == "Tasks"
+    end
   end
 
   describe "tick_meter" do
@@ -334,6 +413,30 @@ defmodule CymphoWeb.Components.R3Test do
       assert Floki.text(html) =~ "Paused"
       assert Floki.find(html, "svg.g") != []
     end
+
+    test "status_glyph :progress uses g-half without spin" do
+      html = doc(render_component(&status_glyph/1, kind: :progress))
+      [svg] = Floki.find(html, "svg")
+      assert classes(svg) == ["c-work", "g"]
+      assert attr_of(hd(Floki.find(svg, "use")), "href") == "#g-half"
+
+      word = doc(render_component(&status_word/1, kind: :progress, word: "In progress"))
+      assert Floki.text(word) =~ "In progress"
+      refute attr_of(hd(Floki.find(word, "svg")), "class") =~ "spin"
+    end
+
+    test "status_glyph takes extra classes" do
+      html = doc(render_component(&status_glyph/1, kind: :done, class: "tk-g"))
+      assert classes(hd(Floki.find(html, "svg"))) == ["c-done", "g", "tk-g"]
+    end
+
+    test "the sprite has g-half, a still half disc" do
+      html = doc(render_component(&r3_sprite/1, %{}))
+      assert [symbol] = Floki.find(html, "symbol#g-half")
+      assert attr_of(symbol, "viewbox") == "0 0 12 12"
+      assert [path] = Floki.find(symbol, "path")
+      assert attr_of(path, "fill") == "currentColor"
+    end
   end
 
   describe "segmented" do
@@ -355,6 +458,22 @@ defmodule CymphoWeb.Components.R3Test do
       assert [current] = Floki.find(nav, "a[aria-current]")
       assert attr_of(current, "aria-current") == "page"
       assert String.trim(Floki.text(current)) == "All"
+    end
+
+    test "an item with shortcut carries data-room-shortcut; the others do not" do
+      assigns = %{}
+
+      html =
+        doc(~H"""
+        <.segmented label="Mira">
+          <:item navigate="/agents/1" shortcut>Chat</:item>
+          <:item patch="/agents/1?tab=dashboard" current>Overview</:item>
+        </.segmented>
+        """)
+
+      assert [chat] = Floki.find(html, "nav.seg a[data-room-shortcut]")
+      assert attr_of(chat, "href") == "/agents/1"
+      assert length(Floki.find(html, "nav.seg a")) == 2
     end
   end
 
@@ -454,6 +573,7 @@ defmodule CymphoWeb.Components.R3Test do
       assert Floki.text(Floki.find(li, ".m-name")) == "Mira"
       assert classes(hd(Floki.find(li, ".m-word"))) == ["c-stop", "m-word"]
       assert Floki.text(Floki.find(li, ".fy")) == "1 for you"
+      assert Floki.attribute(li, ".fy", "title") == ["1 for you"]
 
       quiet =
         doc(
@@ -462,6 +582,41 @@ defmodule CymphoWeb.Components.R3Test do
 
       assert Floki.find(quiet, "li.pin") == []
       assert Floki.find(quiet, ".fy") == []
+    end
+
+    test "team_row shows the unread dot inside the name only when unread" do
+      row = fn unread ->
+        doc(
+          render_component(&team_row/1,
+            name: "CEO",
+            href: "/agents/1",
+            kind: :idle,
+            word: "Idle",
+            unread: unread
+          )
+        )
+      end
+
+      html = row.(true)
+      assert [dot] = Floki.find(html, ".m-name > span.m-dot")
+      assert attr_of(dot, "aria-label") == "new reply"
+      assert Floki.text(Floki.find(html, ".m-name")) == "CEO"
+      # the four grid cells stay: glyph, name, word, for-you placeholder
+      assert length(elements(hd(Floki.find(html, "a.mate")))) == 4
+
+      assert Floki.find(row.(false), ".m-dot") == []
+    end
+
+    test "team_row keeps the client-set aria-current across rail patches" do
+      html =
+        doc(
+          render_component(&team_row/1, name: "CEO", href: "/agents/1", kind: :idle, word: "Idle")
+        )
+
+      assert [mate] = Floki.find(html, "a.mate")
+      mounted = attr_of(mate, "phx-mounted")
+      assert mounted =~ "ignore_attrs"
+      assert mounted =~ "aria-current"
     end
 
     test "now_capsule animates only while working" do

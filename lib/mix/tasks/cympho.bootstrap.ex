@@ -130,6 +130,8 @@ defmodule Mix.Tasks.Cympho.Bootstrap do
   end
 
   defp ensure_repo_started do
+    # No chat dispatcher: its boot sweep fails a running server's chat turns.
+    Application.put_env(:cympho, :start_chat_dispatcher?, false)
     Mix.Task.run("app.start", [])
   end
 end

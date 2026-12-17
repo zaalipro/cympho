@@ -534,7 +534,7 @@ defmodule CymphoWeb.AgentLiveTest do
     # v7 §1.7: a handler's flash is the existing message; the page shows it under its header.
     test "an Agent page handler's error flash is shown", %{conn: conn} do
       {:ok, agent} = create_agent(%{name: "Flash Agent", role: :engineer, status: :idle})
-      {:ok, view, _html} = live(conn, "/agents/#{agent.id}")
+      {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
 
       render_click(view, "apply_instruction_patch", %{"patch" => "no-such-patch"})
 
@@ -635,7 +635,7 @@ defmodule CymphoWeb.AgentLiveTest do
 
       on_exit(fn -> _ = AgentHeartbeat.stop_for_agent(agent.id) end)
 
-      {:ok, view, html} = live(conn, "/agents/#{agent.id}")
+      {:ok, view, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
 
       assert html =~ ~s(aria-label="Run heartbeat")
       assert html =~ ~s(phx-click="run_heartbeat")
@@ -660,7 +660,7 @@ defmodule CymphoWeb.AgentLiveTest do
           status: :paused
         })
 
-      {:ok, view, html} = live(conn, "/agents/#{agent.id}")
+      {:ok, view, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
 
       assert html =~ ~s(aria-label="Resume this agent before running heartbeat")
       assert html =~ "Resume this agent before running heartbeat"
@@ -697,7 +697,7 @@ defmodule CymphoWeb.AgentLiveTest do
           assignee_id: agent.id
         })
 
-      {:ok, _view, html} = live(conn, "/agents/#{agent.id}")
+      {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
 
       assert html =~ "Agent Overview"
       assert html =~ "agent-overview"
@@ -733,7 +733,7 @@ defmodule CymphoWeb.AgentLiveTest do
           source: "prompt_tuning"
         })
 
-      {:ok, _view, html} = live(conn, "/agents/#{agent.id}")
+      {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
 
       assert html =~ ~s(data-testid="prompt-tuning-canary")
       assert html =~ "Prompt canary"
@@ -776,7 +776,7 @@ defmodule CymphoWeb.AgentLiveTest do
         completed_at: now
       })
 
-      {:ok, _view, html} = live(conn, "/agents/#{agent.id}")
+      {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
 
       assert html =~ "Prompt canary"
       assert html =~ "Validated"
@@ -898,7 +898,7 @@ defmodule CymphoWeb.AgentLiveTest do
           max_concurrent_jobs: 5
         })
 
-      {:ok, _view, html} = live(conn, "/agents/#{agent.id}")
+      {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
       assert html =~ "Max jobs"
       assert html =~ "5"
     end
@@ -2624,8 +2624,13 @@ defmodule CymphoWeb.AgentLiveTest do
           health_status: :healthy
         })
 
-      {:ok, _view, html} = live(conn, "/agents/#{agent.id}")
-      assert html =~ "Healthy"
+      {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
+
+      assert html
+             |> Floki.parse_document!()
+             |> Floki.find("#agent-tech-details dl.kv dd")
+             |> Floki.text() =~
+               "Healthy"
     end
 
     test "shows degraded health status", %{conn: conn} do
@@ -2637,8 +2642,13 @@ defmodule CymphoWeb.AgentLiveTest do
           health_status: :degraded
         })
 
-      {:ok, _view, html} = live(conn, "/agents/#{agent.id}")
-      assert html =~ "Degraded"
+      {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
+
+      assert html
+             |> Floki.parse_document!()
+             |> Floki.find("#agent-tech-details dl.kv dd")
+             |> Floki.text() =~
+               "Degraded"
     end
 
     test "shows unavailable health status", %{conn: conn} do
@@ -2650,8 +2660,13 @@ defmodule CymphoWeb.AgentLiveTest do
           health_status: :unavailable
         })
 
-      {:ok, _view, html} = live(conn, "/agents/#{agent.id}")
-      assert html =~ "Unavailable"
+      {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
+
+      assert html
+             |> Floki.parse_document!()
+             |> Floki.find("#agent-tech-details dl.kv dd")
+             |> Floki.text() =~
+               "Unavailable"
     end
   end
 
@@ -2758,7 +2773,9 @@ defmodule CymphoWeb.AgentLiveTest do
       assert [pw] = Floki.find(doc, ".pw")
       assert Floki.attribute(pw, "phx-click") == ["resume_agent"]
       assert Floki.attribute(pw, "phx-value-id") == [mira.id]
-      assert Floki.find(doc, ~s(.next a[href="/agents/#{mira.id}?from=/agents"])) != []
+
+      assert Floki.find(doc, ~s(.next a[href="/agents/#{mira.id}?tab=dashboard&from=/agents"])) !=
+               []
     end
 
     test "Hire sits in the header", %{conn: conn} do
@@ -2966,7 +2983,7 @@ defmodule CymphoWeb.AgentLiveTest do
 
     test "the header says who Mira is and why she stopped", %{conn: conn, nw: nw} do
       mira = nw.agents["Mira"]
-      {:ok, view, _html} = live(conn, "/agents/#{mira.id}")
+      {:ok, view, _html} = live(conn, "/agents/#{mira.id}?tab=dashboard")
       doc = r3_doc(view)
 
       assert r3_text(doc, "h1") == "Mira"
@@ -2986,6 +3003,7 @@ defmodule CymphoWeb.AgentLiveTest do
 
       assert Floki.attribute(doc, ".agent-h .seg a", "href") == [
                "/agents/#{mira.id}",
+               "/agents/#{mira.id}?tab=dashboard",
                "/agents/#{mira.id}?tab=configuration",
                "/agents/#{mira.id}?tab=runs"
              ]
@@ -3005,7 +3023,7 @@ defmodule CymphoWeb.AgentLiveTest do
 
     test "Back to Home stays while the tabs change", %{conn: conn, nw: nw} do
       mira = nw.agents["Mira"]
-      {:ok, view, _html} = live(conn, "/agents/#{mira.id}?from=/")
+      {:ok, view, _html} = live(conn, "/agents/#{mira.id}?tab=dashboard&from=/")
 
       view |> element(".agent-h .seg a", "Setup") |> render_click()
       assert r3_text(r3_doc(view), ".agent-h .seg a[aria-current]") == "Setup"
@@ -3018,7 +3036,7 @@ defmodule CymphoWeb.AgentLiveTest do
       assert r3_text(r3_doc(view), ".ctx .ret") == "Back to Home"
 
       # Opened without one, the tabs add no Back link.
-      {:ok, view, _html} = live(conn, "/agents/#{mira.id}")
+      {:ok, view, _html} = live(conn, "/agents/#{mira.id}?tab=dashboard")
       view |> element(".agent-h .seg a", "Setup") |> render_click()
       assert Floki.find(r3_doc(view), ".ctx .ret") == []
     end
@@ -3030,11 +3048,12 @@ defmodule CymphoWeb.AgentLiveTest do
       mira = nw.agents["Mira"]
       base = "/agents/#{mira.id}"
       run = nw.runs[7]
-      {:ok, view, _html} = live(conn, base <> "?from=/")
+      {:ok, view, _html} = live(conn, base <> "?tab=dashboard&from=/")
       doc = r3_doc(view)
 
       assert Floki.attribute(doc, ".agent-h .seg a", "href") == [
                base <> "?from=%2F",
+               base <> "?tab=dashboard&from=%2F",
                base <> "?tab=configuration&from=%2F",
                base <> "?tab=runs&from=%2F"
              ]
@@ -3066,18 +3085,22 @@ defmodule CymphoWeb.AgentLiveTest do
           status: :error
         })
 
-      {:ok, view, _html} = live(conn, "/agents/#{broken.id}?from=/")
+      {:ok, view, _html} = live(conn, "/agents/#{broken.id}?tab=dashboard&from=/")
 
       assert Floki.attribute(r3_doc(view), ~s(.next a.pd[data-phx-link="patch"]), "href") == [
                "/agents/#{broken.id}?tab=runs&from=%2F"
              ]
 
       # Absent or refused, the links carry none.
-      for query <- ["", "?from=" <> URI.encode_www_form("//evil.example/x")] do
+      for query <- [
+            "?tab=dashboard",
+            "?tab=dashboard&from=" <> URI.encode_www_form("//evil.example/x")
+          ] do
         {:ok, view, _html} = live(conn, base <> query)
 
         assert Floki.attribute(r3_doc(view), ".agent-h .seg a", "href") == [
                  base,
+                 base <> "?tab=dashboard",
                  base <> "?tab=configuration",
                  base <> "?tab=runs"
                ]
@@ -3095,7 +3118,7 @@ defmodule CymphoWeb.AgentLiveTest do
       {:ok, _revision} = Agents.create_config_revision(mira, %{source: "prompt_tuning"})
       own = ~s(a[data-phx-link="redirect"][href^="#{base}?"])
       patch = ~s(a[data-phx-link="patch"][href^="#{base}?"])
-      {:ok, view, _html} = live(conn, base <> "?from=/")
+      {:ok, view, _html} = live(conn, base <> "?tab=dashboard&from=/")
 
       links = fn selector ->
         view
@@ -3129,7 +3152,7 @@ defmodule CymphoWeb.AgentLiveTest do
             {"Open guide", base <> "?tab=configuration&from=%2F"},
             {"Open runtime", base <> "?tab=configuration&from=%2F"}
           ] do
-        {:ok, view, _html} = live(conn, base <> "?from=/")
+        {:ok, view, _html} = live(conn, base <> "?tab=dashboard&from=/")
         view |> element(patch, label) |> render_click()
         assert_patch(view, to)
         assert r3_text(r3_doc(view), ".ctx .ret") == "Back to Home"
@@ -3142,7 +3165,7 @@ defmodule CymphoWeb.AgentLiveTest do
     } do
       ada = nw.agents["Ada"]
       before = OwnerAttention.counts(nw.company.id, nw.user)
-      {:ok, view, _html} = live(conn, "/agents/#{ada.id}")
+      {:ok, view, _html} = live(conn, "/agents/#{ada.id}?tab=dashboard")
 
       render_click(view, "pause_agent", %{})
 
@@ -3213,7 +3236,7 @@ defmodule CymphoWeb.AgentLiveTest do
       assert setup_name(view) == ["Ada Byron"]
 
       # The header's patches, and the browser's Back and Forward, run handle_params too.
-      for query <- ["", "?tab=runs", "?tab=skills", "?tab=configuration"] do
+      for query <- ["", "?tab=dashboard", "?tab=runs", "?tab=skills", "?tab=configuration"] do
         render_patch(view, base <> query)
       end
 
@@ -3228,7 +3251,8 @@ defmodule CymphoWeb.AgentLiveTest do
       base = "/agents/#{ada.id}"
 
       for {query, label} <- [
-            {"", "Overview"},
+            {"", "Chat"},
+            {"?tab=dashboard", "Overview"},
             {"?tab=runs", "History"},
             {"?tab=configuration", "Setup"}
           ],
@@ -3364,7 +3388,7 @@ defmodule CymphoWeb.AgentLiveTest do
     } do
       mira = nw.agents["Mira"]
       nw10 = nw.issues["NW-10"]
-      {:ok, view, _html} = live(conn, "/agents/#{mira.id}")
+      {:ok, view, _html} = live(conn, "/agents/#{mira.id}?tab=dashboard")
       doc = r3_doc(view)
 
       assert r3_text(doc, ".next .paper .nt") == "Resume Mira"
@@ -3397,7 +3421,7 @@ defmodule CymphoWeb.AgentLiveTest do
       mira = nw.agents["Mira"]
       company_id = nw.company.id
       :ok = OwnerAttention.subscribe(company_id)
-      {:ok, view, _html} = live(conn, "/agents/#{mira.id}")
+      {:ok, view, _html} = live(conn, "/agents/#{mira.id}?tab=dashboard")
 
       render_click(view, "resume_agent", %{"id" => mira.id})
 
@@ -3416,7 +3440,7 @@ defmodule CymphoWeb.AgentLiveTest do
       nw: nw
     } do
       ada = nw.agents["Ada"]
-      {:ok, view, _html} = live(conn, "/agents/#{ada.id}")
+      {:ok, view, _html} = live(conn, "/agents/#{ada.id}?tab=dashboard")
 
       tech_id = fn ->
         view |> r3_doc() |> Floki.find("details.card.tech") |> Floki.attribute("id")
@@ -3432,7 +3456,7 @@ defmodule CymphoWeb.AgentLiveTest do
 
     test "a member cannot resume an agent", %{nw: nw} do
       mira = nw.agents["Mira"]
-      {:ok, view, _html} = live(r3_member_conn(nw.company), "/agents/#{mira.id}")
+      {:ok, view, _html} = live(r3_member_conn(nw.company), "/agents/#{mira.id}?tab=dashboard")
 
       render_click(view, "resume_agent", %{"id" => mira.id})
 
@@ -3445,7 +3469,7 @@ defmodule CymphoWeb.AgentLiveTest do
     } do
       stub_codex_on_path!()
       mira = nw.agents["Mira"]
-      {:ok, view, html} = live(conn, "/agents/#{mira.id}")
+      {:ok, view, html} = live(conn, "/agents/#{mira.id}?tab=dashboard")
       doc = r3_doc(view)
       aside = r3_text(doc, "aside.gl")
 
@@ -3481,7 +3505,7 @@ defmodule CymphoWeb.AgentLiveTest do
         })
       end
 
-      {:ok, view, _html} = live(conn, "/agents/#{nw.agents["Mira"].id}")
+      {:ok, view, _html} = live(conn, "/agents/#{nw.agents["Mira"].id}?tab=dashboard")
       doc = r3_doc(view)
 
       assert r3_text(doc, "aside.gl .hero") == "$19.40 last 30 days"
@@ -3490,7 +3514,7 @@ defmodule CymphoWeb.AgentLiveTest do
 
     test "recent runs open the run, then the earlier spend on the task", %{conn: conn, nw: nw} do
       mira = nw.agents["Mira"]
-      {:ok, view, _html} = live(conn, "/agents/#{mira.id}")
+      {:ok, view, _html} = live(conn, "/agents/#{mira.id}?tab=dashboard")
       doc = r3_doc(view)
 
       assert r3_text(doc, "#rr-t") == "Recent runs / NW-10"
@@ -3527,7 +3551,7 @@ defmodule CymphoWeb.AgentLiveTest do
 
     test "Ravi's question is his Next step and is answered here", %{conn: conn, nw: nw} do
       ravi = nw.agents["Ravi"]
-      {:ok, view, _html} = live(conn, "/agents/#{ravi.id}")
+      {:ok, view, _html} = live(conn, "/agents/#{ravi.id}?tab=dashboard")
       doc = r3_doc(view)
 
       assert r3_text(doc, ".next .paper .nt") == "Answer Ravi's question"
@@ -3544,7 +3568,7 @@ defmodule CymphoWeb.AgentLiveTest do
     end
 
     test "the Next step follows a question answered elsewhere", %{conn: conn, nw: nw} do
-      {:ok, view, _html} = live(conn, "/agents/#{nw.agents["Ravi"].id}")
+      {:ok, view, _html} = live(conn, "/agents/#{nw.agents["Ravi"].id}?tab=dashboard")
       assert r3_text(r3_doc(view), ".next .paper .nt") == "Answer Ravi's question"
 
       {:ok, _} =
@@ -3561,7 +3585,7 @@ defmodule CymphoWeb.AgentLiveTest do
 
     test "an answer to another company's question is refused", %{conn: conn, nw: nw} do
       other = R3Fixtures.northwind!()
-      {:ok, view, _html} = live(conn, "/agents/#{nw.agents["Ravi"].id}")
+      {:ok, view, _html} = live(conn, "/agents/#{nw.agents["Ravi"].id}?tab=dashboard")
 
       render_submit(view, "respond_questions", %{
         "_id" => other.questions["Q1"].id,
@@ -3572,7 +3596,7 @@ defmodule CymphoWeb.AgentLiveTest do
     end
 
     test "Theo is working, and his hire request waits on a vote", %{conn: conn, nw: nw} do
-      {:ok, view, _html} = live(conn, "/agents/#{nw.agents["Theo"].id}")
+      {:ok, view, _html} = live(conn, "/agents/#{nw.agents["Theo"].id}?tab=dashboard")
       doc = r3_doc(view)
 
       assert r3_text(doc, ".agent-h .sp") == "Working"
@@ -3588,7 +3612,7 @@ defmodule CymphoWeb.AgentLiveTest do
       conn: conn,
       nw: nw
     } do
-      {:ok, view, _html} = live(conn, "/agents/#{nw.agents["Ada"].id}")
+      {:ok, view, _html} = live(conn, "/agents/#{nw.agents["Ada"].id}?tab=dashboard")
 
       assert r3_text(r3_doc(view), ".next .paper .nt") == "Turn agents on"
     end
@@ -3602,7 +3626,7 @@ defmodule CymphoWeb.AgentLiveTest do
           status: :error
         })
 
-      {:ok, view, _html} = live(conn, "/agents/#{broken.id}")
+      {:ok, view, _html} = live(conn, "/agents/#{broken.id}?tab=dashboard")
       doc = r3_doc(view)
 
       assert r3_text(doc, ".agent-h .sp") == "Stopped"
@@ -3614,7 +3638,7 @@ defmodule CymphoWeb.AgentLiveTest do
       conn: conn,
       nw: nw
     } do
-      {:ok, view, _html} = live(conn, "/agents/#{nw.agents["Mira"].id}")
+      {:ok, view, _html} = live(conn, "/agents/#{nw.agents["Mira"].id}?tab=dashboard")
       doc = r3_doc(view)
 
       assert Floki.find(doc, "details.tech[open]") == []

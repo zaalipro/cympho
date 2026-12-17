@@ -203,7 +203,13 @@ defmodule CymphoWeb.Components.NavRail do
       <.inbox_count
         :if={@dest.key == "inbox"}
         count={@count}
-      /><span class="sel" aria-hidden="true"></span>
+      /><span
+        :if={@dest.key == "team"}
+        class="tdot hidden"
+        data-nav-badge="team"
+        aria-hidden="true"
+      >
+      </span><span class="sel" aria-hidden="true"></span>
     </.link>
     """
   end

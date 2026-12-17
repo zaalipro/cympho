@@ -470,7 +470,7 @@ defmodule CymphoWeb.AgentSetupLiveTest do
 
       agent = codex!(%{"model" => "gpt-5.4-mini"}, %{"env" => %{"OPENAI_API_KEY" => "k"}})
 
-      {:ok, _view, html} = live(conn, "/agents/#{agent.id}")
+      {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
       assert html =~ "Codex is set up and ready to run."
       assert html =~ "Change in Setup"
       refute html =~ "Fix in Setup"
@@ -563,7 +563,7 @@ defmodule CymphoWeb.AgentSetupLiveTest do
     test "a Native agent without a key reads as before", %{conn: conn} do
       agent = native!()
 
-      {:ok, _view, html} = live(conn, "/agents/#{agent.id}")
+      {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
       assert html =~ "Native agent needs 1 thing fixed before it can run on its own."
       assert html =~ "Fix in Setup"
       assert html =~ "tab=configuration#agent-runtime-profile"
@@ -841,7 +841,7 @@ defmodule CymphoWeb.AgentSetupLiveTest do
       overview_terms =
         &(&1 |> Floki.find(".gl-sec dl.kv dt") |> Enum.map(fn dt -> Floki.text(dt) end))
 
-      {:ok, view, _html} = live(conn, "/agents/#{agent.id}")
+      {:ok, view, _html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
       refute "Key" in overview_terms.(doc(view))
 
       d = view |> render_click("set_tab", %{"tab" => "configuration"}) |> doc()
@@ -851,7 +851,7 @@ defmodule CymphoWeb.AgentSetupLiveTest do
       # A company secret with a value is found.
       put_secret(company, "CO_API_KEY")
       other = native!(%{"api_key_secret" => "CO_API_KEY"})
-      {:ok, view, _html} = live(conn, "/agents/#{other.id}")
+      {:ok, view, _html} = live(conn, "/agents/#{other.id}?tab=dashboard")
       assert "Key" in overview_terms.(doc(view))
 
       d = view |> render_click("set_tab", %{"tab" => "configuration"}) |> doc()
@@ -919,7 +919,7 @@ defmodule CymphoWeb.AgentSetupLiveTest do
       assert saved(agent).config["api_key_secret"] == "LLMOTIONS_API_KEY"
 
       # The Overview names the key the run sends.
-      {:ok, _overview, html} = live(conn, "/agents/#{agent.id}")
+      {:ok, _overview, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
       assert text(doc(html), ".kv") =~ "LLMOTIONS_API_KEY"
 
       save(view, %{"agent" => %{"h" => %{"api_key_secret" => ""}}})
@@ -934,7 +934,7 @@ defmodule CymphoWeb.AgentSetupLiveTest do
           "env" => %{"ENV_ONLY_KEY" => "sk-env"}
         })
 
-      {:ok, _overview, html} = live(conn, "/agents/#{agent.id}")
+      {:ok, _overview, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
       refute text(doc(html), ".kv") =~ "ENV_ONLY_KEY"
     end
 

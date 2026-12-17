@@ -578,7 +578,9 @@ defmodule Mix.Tasks.Cympho.Compare do
     gaps =
       with_compare_log_level(json?, fn ->
         # `app.start` boots the full OTP tree (Repo, supervisors, scheduler,
-        # adapters), which we need for Process.whereis/1 checks below.
+        # adapters), which we need for Process.whereis/1 checks below. Not the
+        # chat dispatcher: its boot sweep fails a running server's chat turns.
+        Application.put_env(:cympho, :start_chat_dispatcher?, false)
         Mix.Task.run("app.start", [])
 
         results =
@@ -952,8 +954,7 @@ defmodule Mix.Tasks.Cympho.Compare do
     issues_source = source_for(Cympho.Issues)
     dispatcher_source = source_for(Cympho.Orchestrator.Dispatcher)
     heartbeat_source = source_for(Cympho.AgentHeartbeat)
-    header_source = source_for(CymphoWeb.IssueLive.Show.Header)
-    sidebar_source = source_for(CymphoWeb.IssueLive.Show.Sidebar)
+    sheet_source = source_for(CymphoWeb.IssueLive.Sheet)
     show_source = source_for(CymphoWeb.IssueLive.Show)
     audit_event_source = source_for(Cympho.AuditTrail.AuditEvent)
 
@@ -971,10 +972,9 @@ defmodule Mix.Tasks.Cympho.Compare do
       String.contains?(dispatcher_source, ":operator_issue_pause"),
       String.contains?(dispatcher_source, "{:error, :issue_runtime_paused}"),
       String.contains?(heartbeat_source, "issue_runtime"),
-      String.contains?(header_source, "issue_runtime_paused?(@issue)"),
-      String.contains?(sidebar_source, "pause_issue_runtime"),
-      String.contains?(sidebar_source, "resume_issue_runtime"),
-      String.contains?(sidebar_source, "issue_runtime_control_detail"),
+      String.contains?(sheet_source, "issue_runtime_paused?("),
+      String.contains?(sheet_source, "\"pause_issue_runtime\""),
+      String.contains?(sheet_source, "\"resume_issue_runtime\""),
       String.contains?(show_source, "record_issue_runtime_audit"),
       String.contains?(show_source, "issue_runtime_paused"),
       String.contains?(show_source, "issue_runtime_resumed"),
@@ -2096,7 +2096,8 @@ defmodule Mix.Tasks.Cympho.Compare do
   def check_bounded_run_observability do
     heartbeat_source = source_for(Cympho.HeartbeatEngine)
     issue_live_source = source_for(CymphoWeb.IssueLive.Show)
-    execution_brief_source = source_for(CymphoWeb.IssueLive.Show.ExecutionBrief)
+    sheet_source = source_for(CymphoWeb.IssueLive.Sheet)
+    inspector_source = source_for(CymphoWeb.IssueLive.Sheet.Inspector)
 
     checks = [
       module_with_fun?(Cympho.HeartbeatEngine, :list_runs_for_issue, 2),
@@ -2106,8 +2107,9 @@ defmodule Mix.Tasks.Cympho.Compare do
       String.contains?(heartbeat_source, "@max_issue_run_limit 200"),
       String.contains?(issue_live_source, "load_issue_run_history"),
       String.contains?(issue_live_source, "run_history"),
-      String.contains?(execution_brief_source, "run_history[:total]"),
-      String.contains?(execution_brief_source, "normalize_run_history(")
+      String.contains?(sheet_source, "assigns[:run_history]"),
+      String.contains?(sheet_source, "total: ctx.total"),
+      String.contains?(inspector_source, "Showing {@runs.shown} of {@runs.total}")
     ]
 
     if Enum.all?(checks) do

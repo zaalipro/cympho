@@ -1767,6 +1767,27 @@ defmodule CymphoWeb.DashboardLiveGoalRunTest do
                )
       end
     end
+
+    test "a chat reply lights the row's dot live, before the 30 s refresh", ctx do
+      %{company: company, user: user, engineer: engineer} = ctx
+
+      dotted = fn view ->
+        main_doc(view)
+        |> Floki.find(~s(section.team-m .roster li))
+        |> Enum.filter(&(Floki.find(&1, ~s(.m-name .m-dot[aria-label="new reply"])) != []))
+        |> Enum.map(&text(&1, ".m-name"))
+      end
+
+      {:ok, view, _html} = live(ctx.conn, "/")
+      assert dotted.(view) == []
+
+      {:ok, question} = Cympho.Chat.send_message(company.id, engineer, user, "How is it going?")
+      turn_id = Ecto.UUID.generate()
+      [_] = Cympho.Chat.claim([question.id], turn_id)
+      {:ok, _reply} = Cympho.Chat.complete_turn(turn_id, %{body: "On track."})
+
+      wait_until(fn -> assert dotted.(view) == [engineer.name] end)
+    end
   end
 
   describe "the Hands-off band" do

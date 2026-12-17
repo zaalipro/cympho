@@ -2,6 +2,7 @@ import "phoenix_html"
 import {Socket} from "phoenix"
 import {LiveSocket} from "phoenix_live_view"
 import "./monitor_chart"
+import {RoomsHooks, installRooms} from "./rooms"
 
 // Paper & Ink: light/dark/system; tokens in app.css/themes.css, the mode is
 // <html data-mode> (see the phx:set-theme listener). This noop preserves the
@@ -445,6 +446,17 @@ function highlightActiveNav() {
     if (currentKey === '/settings') el.setAttribute('aria-current', 'page');
     else el.removeAttribute('aria-current');
   });
+
+  markCurrentMate(path);
+}
+
+// The rail's team list (TeamRailLive) lifts the row of the room you are in
+// (/agents/<id>); its rows keep this client mark across the list's patches.
+function markCurrentMate(path) {
+  document.querySelectorAll('.roster a.mate').forEach((el) => {
+    if (el.getAttribute('href') === path) el.setAttribute('aria-current', 'page');
+    else el.removeAttribute('aria-current');
+  });
 }
 
 // Command palette search filter
@@ -503,9 +515,10 @@ const GOTO_KEYS = {
 
 const ADVANCED_ONLY_GOTO_KEYS = new Set(['g']);
 
-// The page's one primary sits on the Next step's resolution card (S2); act only when there is exactly one.
+// The page's one primary sits on the Next step's resolution card (S2) or the
+// task sheet's decision card (.dc); act only when there is exactly one.
 function nextStepPrimary() {
-  const primaries = document.querySelectorAll('#main-content .next .ink .pw:not([disabled])');
+  const primaries = document.querySelectorAll('#main-content :is(.next .ink, .dc) .pw:not([disabled])');
   return primaries.length === 1 ? primaries[0] : null;
 }
 
@@ -557,13 +570,18 @@ function handleKeydown(e) {
     return;
   }
 
-  // Cmd/Ctrl+Enter presses the Next step's one primary (the ⌘↵ hint on its
-  // resolution card), also from the answer field inside that card.
+  // Cmd/Ctrl+Enter presses the page's one primary (the ⌘↵ hint on its card),
+  // also from a field of the form that holds it; a field of another form keeps
+  // the keys (a Rooms composer submits itself through its hook).
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.shiftKey && !e.altKey &&
-      !target.closest?.('#quick-create-modal, #command-palette') && nextStepPrimary()) {
-    e.preventDefault();
-    nextStepPrimary()?.click();
-    return;
+      !target.closest?.('#quick-create-modal, #command-palette')) {
+    const pw = nextStepPrimary();
+    const f = target.closest?.('form');
+    if (pw && (!isInput || !f || f.contains(pw))) {
+      e.preventDefault();
+      nextStepPrimary()?.click();
+      return;
+    }
   }
 
   // Plain-key shortcuts must not fire while the user is typing. Modified
@@ -607,6 +625,17 @@ function handleKeydown(e) {
     clearTimeout(gotoTimer);
     gotoTimer = setTimeout(() => { gotoBuffer = ''; }, 1000);
     return;
+  }
+
+  // M opens the private chat: the task's Private chat pill, the room's
+  // composer, or the agent page's Chat segment ([data-room-shortcut]).
+  if (plainShortcut(e, 'm')) {
+    const t = document.querySelector('[data-room-shortcut]');
+    if (t) {
+      e.preventDefault();
+      if (t.tagName === 'A') t.click(); else t.focus();
+      return;
+    }
   }
 
   if (plainShortcut(e, 'v') && toggleDensityView()) {
@@ -1117,7 +1146,7 @@ document.addEventListener('click', (e) => {
 
 // The <details> menus a LiveView renders ignore `open` on patch, so a live
 // update leaves them open; picking one of their items closes them instead.
-const LIVE_MENUS = 'details.cympho-menu, details.bc-mv, details.ob-acct';
+const LIVE_MENUS = 'details.cympho-menu, details.bc-mv, details.ob-acct, details.sg-more';
 // With the rail's company switch and account menus (root layout) and the "?"
 // help popovers, these close on an outside click, on Escape and on a live
 // navigation.
@@ -1187,6 +1216,14 @@ window.addEventListener('phx:set-theme', (e) => {
 // always-present [data-nav-badge="inbox"] node (its [data-badge-num] holds the number).
 window.addEventListener('phx:nav_badges', (e) => {
   updateNavBadgeNodes('inbox', Number(e.detail?.inbox ?? 0));
+});
+
+// TeamRailLive pushes `team_dot` on every load: the phone Team tab's dot shows
+// while any teammate has a reply you have not read. A load also redraws the
+// rows, so the current room's row is marked again.
+window.addEventListener('phx:team_dot', (e) => {
+  document.querySelectorAll('[data-nav-badge="team"]').forEach((el) => el.classList.toggle('hidden', !e.detail?.on));
+  markCurrentMate(window.location.pathname);
 });
 
 function updateNavBadgeNodes(key, rawCount) {
@@ -2462,10 +2499,12 @@ const liveSocket = new LiveSocket("/live", Socket, {
     ServerOpen,
     MonitorInterval,
     SetupTokenInput,
-    LeaveGuard
+    LeaveGuard,
+    ...RoomsHooks
   }
 });
 
+installRooms();
 liveSocket.connect();
 window.liveSocket = liveSocket;
 

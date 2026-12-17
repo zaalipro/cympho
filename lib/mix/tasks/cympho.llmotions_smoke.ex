@@ -72,6 +72,8 @@ defmodule Mix.Tasks.Cympho.LlmotionsSmoke do
   end
 
   defp run_quietly(args) do
+    # No chat dispatcher: its boot sweep fails a running server's chat turns.
+    Application.put_env(:cympho, :start_chat_dispatcher?, false)
     Mix.Task.run("app.start", [])
 
     {opts, _args, invalid} = OptionParser.parse(args, switches: @switches, aliases: @aliases)

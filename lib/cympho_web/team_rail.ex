@@ -5,6 +5,7 @@ defmodule CymphoWeb.TeamRail do
   """
 
   alias Cympho.Agents
+  alias Cympho.Chat
   alias Cympho.Costs
   alias Cympho.HeartbeatEngine
   alias Cympho.OwnerAttention
@@ -21,6 +22,9 @@ defmodule CymphoWeb.TeamRail do
   `detail: true` adds what a Working agent is doing from that selected run's
   preloaded issue and `started_at`; the rail does not show it, Home's phone team
   block does.
+
+  `unread` is true while the user has a private chat reply from that agent
+  they have not opened (`Chat.unread_agent_ids/2`); always false without a user.
   """
   def rows(company_id, user, opts \\ [])
 
@@ -28,10 +32,11 @@ defmodule CymphoWeb.TeamRail do
     counts = for_you_counts(company_id, user)
     detail? = Keyword.get(opts, :detail, false)
     runs = HeartbeatEngine.latest_runs_by_agent(company_id)
+    unread = Chat.unread_agent_ids(company_id, user && user.id)
 
     company_id
     |> Agents.list_for_sidebar()
-    |> Enum.map(&row(&1, Map.get(counts, &1.id, 0), runs[&1.id], detail?))
+    |> Enum.map(&row(&1, Map.get(counts, &1.id, 0), runs[&1.id], detail?, unread))
     |> Enum.sort_by(&{rank(&1), String.downcase(&1.name)})
   end
 
@@ -87,7 +92,7 @@ defmodule CymphoWeb.TeamRail do
 
   def spend(_company_id), do: nil
 
-  defp row(agent, for_you, run, detail?) do
+  defp row(agent, for_you, run, detail?, unread) do
     running? = agent.status != :terminated and match?(%{status: "running"}, run)
     {kind, word} = Parts.status(agent, running?)
 
@@ -99,6 +104,7 @@ defmodule CymphoWeb.TeamRail do
       word: word,
       for_you: for_you,
       pin: kind == :stopped,
+      unread: MapSet.member?(unread, agent.id),
       detail: if(detail? and kind == :working and running?, do: working_detail(run))
     }
   end

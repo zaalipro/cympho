@@ -72,6 +72,7 @@ defmodule Cympho.Application do
       Cympho.Telemetry.Metrics,
       monitor_sampler_child(),
       Cympho.Orchestrator.Dispatcher,
+      chat_dispatcher_child(),
       backlog_planner_child(),
       oversight_patrol_child(),
       decisions_executor_child(),
@@ -158,6 +159,15 @@ defmodule Cympho.Application do
   defp scheduler_child do
     if Application.get_env(:cympho, :start_scheduler?, true) do
       Cympho.Scheduler
+    end
+  end
+
+  # The chat dispatcher fails stale `reading` chat rows at boot and runs chat
+  # turns. Same DB-query / sandbox constraint as the others; tests opt in via
+  # `start_supervised`.
+  defp chat_dispatcher_child do
+    if Application.get_env(:cympho, :start_chat_dispatcher?, true) do
+      Cympho.Chat.Dispatcher
     end
   end
 

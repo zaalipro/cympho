@@ -1,6 +1,7 @@
 defmodule CymphoWeb.DashboardLive.Index do
   use CymphoWeb, :live_view
   alias Cympho.Agents
+  alias Cympho.Chat
   alias Cympho.CompanyRBAC
   alias Cympho.Costs
   alias Cympho.Dashboard
@@ -63,6 +64,12 @@ defmodule CymphoWeb.DashboardLive.Index do
 
       # The Hands-off band follows its run: start, pause, resume, end.
       GoalRuns.subscribe(socket.assigns.current_company.id)
+
+      # The phone team block's unread-reply dot follows the user's private chat.
+      Chat.subscribe(
+        socket.assigns.current_company.id,
+        socket.assigns[:current_user] && socket.assigns.current_user.id
+      )
     end
 
     socket =
@@ -103,6 +110,10 @@ defmodule CymphoWeb.DashboardLive.Index do
     do: {:noreply, schedule_home(socket)}
 
   def handle_info({:goal_run_changed, _run_id}, socket),
+    do: {:noreply, schedule_home(socket)}
+
+  # A reply lights a team row's dot; reading it clears the dot.
+  def handle_info({:agent_chat, _change}, socket),
     do: {:noreply, schedule_home(socket)}
 
   def handle_info({:company_paused, _company}, socket),

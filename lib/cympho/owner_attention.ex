@@ -645,7 +645,7 @@ defmodule Cympho.OwnerAttention do
         runs: streak |> Enum.take(3) |> Enum.reverse(),
         title: "Resume #{agent.name}",
         summary: paused_agent_summary(agent, streak),
-        target_path: "/agents/#{agent.id}",
+        target_path: "/agents/#{agent.id}?tab=dashboard",
         target_label: "Open #{agent.name}",
         diagnostic: agent.pause_reason,
         severity: :critical,

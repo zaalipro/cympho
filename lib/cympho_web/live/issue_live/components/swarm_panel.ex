@@ -560,7 +560,7 @@ defmodule CymphoWeb.IssueLive.Show.SwarmPanel do
 
   defp parent_steps(issue, worker_done, worker_total, cto) do
     workers_complete? = worker_total > 0 and worker_done >= worker_total
-    cto_complete? = cto && closed?(cto)
+    cto_complete? = cto != nil and closed?(cto)
 
     [
       %{

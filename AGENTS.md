@@ -80,6 +80,7 @@ The Claude Code adapters source `$HOME/.cld` before checking or invoking the com
 - `Cympho.Issues.AutoAssignmentReassigner` — reassigns queued issues when agents go idle
 - `Cympho.Notifications.NotificationSupervisor`
 - `Cympho.Orchestrator.Dispatcher` — dispatches agent runs
+- `Cympho.Chat.Dispatcher` — runs private-chat turns, one worker per agent (not started when `:start_chat_dispatcher?` is false, as in test)
 - `Cympho.HeartbeatEngine.Watchdog` — timer-based liveness watchdog
 - `Cympho.BoardApprovals.BoardApprovalActionExecutor`
 - `Cympho.Scheduler` (Quantum cron jobs)
@@ -102,7 +103,7 @@ After boot, `Cympho.Adapters.Registry.register_builtin/0` and `Cympho.RoutineTri
 5. **Heartbeat Engine** (`Cympho.HeartbeatEngine`) — wakeup queue, watchdog, budget checks, secret injection, run tracking.
 6. **Agent Runner** (`Cympho.AgentRunner`) — executes agent tasks (mock available for tests).
 
-Supporting contexts under `lib/cympho/`: `Decisions`, `Inbox`, `BoardApprovals`, `ExecutionPolicies`, `WorkProducts`, `ToolCallTraces`, `Wakes`, `Goals`, `Projects`, `Routines`, `RoutineTriggers`, `Workspaces`, `Skills`, `Plugins`, `Secrets`, `Budgets`, `Activities`, `Documents`, `Attachments`, `Labels`, `RecentSearches`, `IssueReadStates`, `GovernanceAuditLogs`, `PrincipalPermissions`, `Companies`, `Users`.
+Supporting contexts under `lib/cympho/`: `Decisions`, `Inbox`, `Chat`, `BoardApprovals`, `ExecutionPolicies`, `WorkProducts`, `ToolCallTraces`, `Wakes`, `Goals`, `Projects`, `Routines`, `RoutineTriggers`, `Workspaces`, `Skills`, `Plugins`, `Secrets`, `Budgets`, `Activities`, `Documents`, `Attachments`, `Labels`, `RecentSearches`, `IssueReadStates`, `GovernanceAuditLogs`, `PrincipalPermissions`, `Companies`, `Users`.
 
 ### Multi-Tenancy
 
@@ -127,6 +128,7 @@ Company-based. Most schemas have a `company_id` FK. `CymphoWeb.UserAuth` (LiveVi
 - **Governance**: Board approvals with voting, execution policies, decisions, decision reversals, audit logs, principal permissions.
 - **Decisions** (`Cympho.Decisions`): governance decision events with reversal support, scoped per company on `company:{id}:decisions`.
 - **Inbox** (`Cympho.Inbox`): per-agent unread/dismissed/archived state, broadcast on `inbox:{agent_id}`.
+- **Personal chat** (`Cympho.Chat`): private per (company, agent, user) messages in `agent_chat_messages`, answered by a read-only, records-only chat turn (Native and OpenAI-chat runtimes in v1), cost recorded without a task; never touches tasks or the Inbox on its own (only the user's "Post on task" and "New task" reach tasks). The Room is the Chat segment of `/agents/:id` (`CymphoWeb.AgentLive.Room`).
 - **Agent Actions** (`Cympho.AgentActions`): parses a `cympho-actions` JSON block from agent responses to drive side effects (`create_issue`, `submit_review`, `approve_issue`, `request_changes`, `block_issue`, `comment`, `attach_work_product`, `set_pr_url`, `handoff`).
 - **Auto-Assignment** (`Cympho.Issues.AutoAssignmentReassigner`): supervised GenServer that reassigns queued issues when agents go idle.
 - **Rate Limiting** (`Cympho.RateLimiting`): per-socket token bucket (10 events/sec), broadcast dedup (~500 ms window), IP-based connection throttling, and failed-login throttling (`LoginRateLimiter`, 10 failures per 5 min per client IP). All routed through GenServers — no public ETS handles.
@@ -141,7 +143,7 @@ Company-based. Most schemas have a `company_id` FK. `CymphoWeb.UserAuth` (LiveVi
 
 ### Design System
 
-Paper & Ink (r3): Light, Dark and System modes (System is the default), stored per user in `users.theme` and stamped as `data-mode` on `<html>`. Tokens live in `assets/css/app.css` (`:root`, light) and `assets/css/themes.css` (the dark block, written twice and kept identical); shell and component styles in `assets/css/r3.css`, page rules in `assets/css/r3-pages/`; no colour literals outside the token blocks (`test/cympho_web/r3_css_contract_test.exs`). The root layout draws the one shell: the n2 rail (six destinations, the live team list `CymphoWeb.TeamRailLive`), and on phones a top bar and a tab bar. Shared function components are `CymphoWeb.Components.R3` (`page_frame/1` with breadcrumb and Back on deep pages, `form_pair/1`, `list_row/1`) and `CymphoWeb.NextStep`; every page renders in `page_frame/1` (Settings sections via `settings_layout/1`). A page that asks the owner to decide opens with one Next step (a company stop first, then problems, questions, reviews, approvals) whose resolution card holds the page's only primary button; a form is a `form_pair/1` whose ink card holds its submit. Inter and JetBrains Mono. Kanban drag-and-drop via SortableJS.
+Paper & Ink (r3): Light, Dark and System modes (System is the default), stored per user in `users.theme` and stamped as `data-mode` on `<html>`. Tokens live in `assets/css/app.css` (`:root`, light) and `assets/css/themes.css` (the dark block, written twice and kept identical); shell and component styles in `assets/css/r3.css`, page rules in `assets/css/r3-pages/`; no colour literals outside the token blocks (`test/cympho_web/r3_css_contract_test.exs`). The root layout draws the one shell: the n2 rail (six destinations, the live team list `CymphoWeb.TeamRailLive`), and on phones a top bar and a tab bar. Shared function components are `CymphoWeb.Components.R3` (`page_frame/1` with breadcrumb and Back on deep pages, `form_pair/1`, `list_row/1`), `CymphoWeb.Components.Rooms` (the shared Rooms primitives of the task page and the agent Room, styled by `r3-pages/rooms.css` and `r3-pages/room.css`) and `CymphoWeb.NextStep`; every page renders in `page_frame/1` (Settings sections via `settings_layout/1`). A page that asks the owner to decide opens with one Next step (a company stop first, then problems, questions, reviews, approvals) whose resolution card holds the page's only primary button; a form is a `form_pair/1` whose ink card holds its submit. Inter and JetBrains Mono. Kanban drag-and-drop via SortableJS.
 
 ## Conventions
 

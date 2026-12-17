@@ -265,7 +265,7 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
     refused = "A spending limit stops"
 
     # Neither tab reports Ready while dispatch refuses the agent.
-    {:ok, _view, html} = live(conn, "/agents/#{agent.id}")
+    {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
     assert html =~ refused
     assert html =~ "tab=configuration#agent-billing"
     refute html =~ ready
@@ -286,7 +286,7 @@ defmodule Cympho.T1Review.Accounting3RefusalRemedyTest do
     refute html =~ refused
     refute html =~ "company hard stop of 100 USD (monthly)"
 
-    {:ok, _view, html} = live(conn, "/agents/#{agent.id}")
+    {:ok, _view, html} = live(conn, "/agents/#{agent.id}?tab=dashboard")
     assert html =~ ready
     refute html =~ refused
   end

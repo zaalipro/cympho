@@ -50,10 +50,14 @@ defmodule CymphoWeb.WorkModeLiveTest do
     {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
 
     assert html =~ "Begin with"
-    assert has_element?(view, "[data-testid='issue-work-mode-control']")
-    assert has_element?(view, "[data-testid='issue-work-mode-control'] + .ui-advanced-only")
+    # The "Begin with" row is an Advanced-only inspector row with its options pop.
+    assert has_element?(view, "#insp #pr-work_mode.ui-advanced-only #pop-work_mode")
 
-    html = render_hook(view, "combobox_work_mode", %{"selected" => "ask"})
+    for word <- ["Start work", "Plan first", "Ask me first"] do
+      assert has_element?(view, "#pop-work_mode button.po[role='option']", word)
+    end
+
+    html = view |> element("#pop-work_mode button.po", "Ask me first") |> render_click()
     assert html =~ "Work mode updated"
     assert Issues.get_issue!(issue.id).work_mode == :ask
 

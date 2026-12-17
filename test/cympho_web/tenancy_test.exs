@@ -159,9 +159,15 @@ defmodule CymphoWeb.TenancyTest do
 
       {:ok, view, _html} = live(conn, "/issues/#{issue.id}")
 
-      assert view
-             |> element("#issue-assignee-combobox")
-             |> render_hook("combobox_assignee", %{"selected" => agent_b.id}) =~ "Agent not found"
+      refute view |> element("#pop-owner") |> render() =~ agent_b.id
+
+      assert render_click(view, "assign_issue", %{"agent_id" => agent_b.id}) =~
+               "Agent not found"
+
+      assert is_nil(Issues.get_issue!(issue.id).assignee_id)
+
+      assert render_hook(view, "combobox_assignee", %{"selected" => agent_b.id}) =~
+               "Agent not found"
 
       assert is_nil(Issues.get_issue!(issue.id).assignee_id)
     end

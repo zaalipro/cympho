@@ -56,9 +56,9 @@ defmodule CymphoWeb.IssueLive.ShowNoticesTest do
       {:ok, view} = open(conn, nw, "NW-6")
 
       view
-      |> form(".next form.ink", %{
+      |> form("#ns-answer", %{
         "_id" => nw.questions["Q1"].id,
-        "response" => "Email the customer first"
+        "answers" => %{"0" => %{"response" => "Email the customer first"}}
       })
       |> render_submit()
 
@@ -71,7 +71,7 @@ defmodule CymphoWeb.IssueLive.ShowNoticesTest do
       {:ok, view} = open(conn, nw, "NW-6")
 
       view
-      |> form("form.composer", %{"comment" => %{"body" => "On it."}})
+      |> form("#task-composer", %{"comment" => %{"body" => "On it."}})
       |> render_submit()
 
       settle(view)
@@ -162,7 +162,7 @@ defmodule CymphoWeb.IssueLive.ShowNoticesTest do
 
       # Meanwhile the page reloads the task for the owner's own reply.
       view
-      |> form("form.composer", %{"comment" => %{"body" => "On it."}})
+      |> form("#task-composer", %{"comment" => %{"body" => "On it."}})
       |> render_submit()
 
       settle(view)

@@ -1,4 +1,99 @@
+<%!-- LeaveGuard (app.js): asks before leaving the page while Setup has unsaved changes (every tab). --%>
+<span
+  id="agent-leave-guard"
+  phx-hook="LeaveGuard"
+  hidden
+  data-dirty={
+    to_string(
+      setup_changes(
+        @saved_draft,
+        @draft,
+        @agent,
+        @form,
+        @permissions,
+        @reports_to_options,
+        @new_key
+      ) !=
+        []
+    )
+  }
+>
+</span>
+
+<%!-- The Room (spec 04 §B.5): the Chat segment, the bare /agents/:id. --%>
 <.page_frame
+  :if={@current_tab == "chat"}
+  page="agent-chat"
+  kind={:deep}
+  tray={false}
+  parent={Room.parent(@room_task)}
+  parent_mono={@room_task != nil}
+  current={@agent.name}
+  from={@from}
+  data-ui-complex-page
+>
+  <:head>
+    <Room.room_head
+      agent={@agent}
+      live={@room_live?}
+      runtime_label={@runtime_label}
+      model={@overview_model}
+      flash={@flash}
+    >
+      <:seg>
+        <nav class="seg rseg" aria-label={"#{@agent.name}'s pages"}>
+          <.link patch={agent_path(@agent.id, @from, [])} aria-current="page">Chat</.link>
+          <.link patch={agent_path(@agent.id, @from, tab: "dashboard")}>Overview</.link>
+          <.link patch={agent_path(@agent.id, @from, tab: "configuration")}>Setup</.link>
+          <.link patch={agent_path(@agent.id, @from, tab: "runs")}>History</.link>
+          <button
+            :for={{key, label} <- [{"instructions", "Instructions"}, {"skills", "Skills"}]}
+            type="button"
+            class="ui-advanced-only sg-x"
+            phx-click="set_tab"
+            phx-value-tab={key}
+          >
+            {label}
+          </button>
+          <%!-- From 900 px down Instructions and Skills fold behind one More (room.css). --%>
+          <details
+            id="agent-seg-more"
+            class="sg-more ui-advanced-only"
+            phx-mounted={JS.ignore_attributes("open")}
+          >
+            <summary>More<.r3_icon name="i-chev-down" class="ico s14" /></summary>
+            <div>
+              <button
+                :for={{key, label} <- [{"instructions", "Instructions"}, {"skills", "Skills"}]}
+                type="button"
+                phx-click="set_tab"
+                phx-value-tab={key}
+              >
+                {label}
+              </button>
+            </div>
+          </details>
+        </nav>
+      </:seg>
+    </Room.room_head>
+  </:head>
+  <Room.room
+    agent={@agent}
+    messages={@chat_messages}
+    more?={@chat_more?}
+    why={@chat_why}
+    refs={@chat_refs}
+    menu={@chat_menu}
+    notice={@chat_notice}
+    desk={@desk}
+    writable={@company_writable}
+    company_id={@current_company.id}
+    user_id={@current_user.id}
+  />
+</.page_frame>
+
+<.page_frame
+  :if={@current_tab != "chat"}
   page="agent"
   kind={:deep}
   parent={{"/agents", "Team"}}
@@ -33,9 +128,19 @@
             aria-hidden="true"
           > · </span><span :if={@pill.time} class="mono">{@pill.time}</span>
         </p>
-        <%!-- The tab params stay dashboard/configuration/runs (plan §11 D6). --%>
+        <%!-- Chat (the Room) first; `m` follows it from the other tabs (spec 04 R-B43). --%>
         <.segmented label={"#{@agent.name}'s pages"}>
-          <:item patch={agent_path(@agent.id, @from, [])} current={@current_tab == "dashboard"}>
+          <:item
+            patch={agent_path(@agent.id, @from, [])}
+            current={@current_tab == "chat"}
+            shortcut
+          >
+            Chat
+          </:item>
+          <:item
+            patch={agent_path(@agent.id, @from, tab: "dashboard")}
+            current={@current_tab == "dashboard"}
+          >
             Overview
           </:item>
           <:item
@@ -96,28 +201,6 @@
       </div>
     </section>
   </:head>
-
-  <%!-- LeaveGuard (app.js): asks before leaving the page while Setup has unsaved changes. --%>
-  <span
-    id="agent-leave-guard"
-    phx-hook="LeaveGuard"
-    hidden
-    data-dirty={
-      to_string(
-        setup_changes(
-          @saved_draft,
-          @draft,
-          @agent,
-          @form,
-          @permissions,
-          @reports_to_options,
-          @new_key
-        ) !=
-          []
-      )
-    }
-  >
-  </span>
 
   <p
     :if={@heartbeat_feedback}

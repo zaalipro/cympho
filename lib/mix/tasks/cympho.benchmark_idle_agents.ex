@@ -29,6 +29,8 @@ defmodule Mix.Tasks.Cympho.BenchmarkIdleAgents do
         Mix.raise("#{message}\n\n#{IdleAgents.usage()}")
 
       {:ok, options} ->
+        # No chat dispatcher: its boot sweep fails a running server's chat turns.
+        Application.put_env(:cympho, :start_chat_dispatcher?, false)
         Mix.Task.run("app.start")
         result = IdleAgents.run(options)
 

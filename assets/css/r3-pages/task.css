@@ -1,61 +1,421 @@
-/* r3 page CSS: task. Owned by the task track (P2 Task); no other track edits this file.
-   - Every selector starts with .cy-r3; scope page-only rules with .cy-r3 [data-page="…"]
-     (data-page sits on the page frame rendered by page_frame/1).
-   - No colour literal: use the tokens (app.css :root, themes.css). A new colour token goes into
-     the light block and both identical dark copies, never here.
-   - 1024 rules under @media (max-width:1180px), phone rules under @media (max-width:640px).
-   - Shared components belong in r3.css, not here. */
+/* r3 page CSS: task, the Rooms task sheet (/issues/:id, spec 04 R-A33, R-A34, §S3). Owned by the task track; no other
+   track edits this file.
+   - Every selector starts with .cy-r3; page rules are scoped .cy-r3 [data-page="task"] (data-page sits on the frame
+     page_frame/1 renders; the sheet passes tray={false}, so it sits straight on the frame).
+   - Ported from the approved mockup (.superpowers/issue-redesign/v3/options/1/index.html, the task block) and flattened.
+     The shared Rooms parts (.tav, .plate/.pt, .why-b/.why, .cmp, .ic, .pop/.pp, .tkt, .msgb, .ro-line, [hidden], the
+     cy-r3-* keyframes, reduced motion) live in rooms.css. Renames against the mockup: .bc → .brf-t, .runs → .rl.
+   - No colour literal: use the tokens (app.css :root, themes.css). The decision card is .ink (an ink card in light, a
+     paper card in dark), so everything inside .dc reads the --inv-* tokens; .fe (--inv-field*) is used only inside .dc;
+     paper fields use --field-bg/--field.
+   - 1024 rules under @media (max-width:1180px), phone rules under @media (max-width:640px). */
 
-/* the brief keeps the owner's line breaks */
-.cy-r3 [data-page="task"] .brief blockquote{white-space:pre-line}
-/* inline title edit (Advanced's pencil, or a deep link) */
-.cy-r3 [data-page="task"] .t-edit{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-.cy-r3 [data-page="task"] .t-edit input{flex:1;min-width:200px;height:36px;padding:0 12px;border-radius:var(--r-field);background:var(--field-bg);border:1px solid var(--field);color:var(--ink);font-size:16px}
-/* the page's flash, under the chips */
-.cy-r3 [data-page="task"] .flash-msg{align-self:flex-start;padding:8px 14px;border-radius:12px;background:var(--band);border:1px solid var(--band-line);font-size:14px;line-height:20px;color:var(--ink)}
-.cy-r3 [data-page="task"] .flash-msg.err{background:var(--stopped-bg);border-color:var(--stopped-line);color:var(--stopped)}
+/* ---------- frame and header ---------- */
+/* the frame fills the column (page-enter > LiveView container > frame), so no page band shows under a short sheet */
+.cy-r3 .page-enter:has([data-page="task"]),.cy-r3 .page-enter>:has(>[data-page="task"]){display:flex;flex-direction:column;flex:1 0 auto}
+.cy-r3 .page-enter [data-page="task"]{flex:1 0 auto;margin-bottom:12px}
+/* the Advanced "…" task menu (header_end, .ctx-end) stays at the header's end, after "Back to …" when there is one */
+.cy-r3 [data-page="task"] .ret+.ctx-end{margin-left:0}
 
-/* the Next step: several questions or proposed tasks as a numbered list; what closing a review still needs */
-.cy-r3 [data-page="task"] .qs{display:flex;flex-direction:column;gap:6px;padding-left:22px;list-style:decimal;font-size:16px;line-height:24px;color:var(--ink)}
-.cy-r3 [data-page="task"] .qs-o{display:flex;flex-wrap:wrap;gap:2px 14px;margin-top:2px;list-style:none;font-size:14px;line-height:20px;color:var(--ink-2)}
-.cy-r3 [data-page="task"] .gate b{color:var(--stopped)}
-.cy-r3 [data-page="task"] .ink-err{margin-top:6px;font-size:13px;line-height:18px;color:var(--stopped)}
-.cy-r3 [data-page="task"] .ink .own-box textarea{display:block}
+/* ---------- the sheet: one document beside one content-height inspector ---------- */
+.cy-r3 [data-page="task"] .sheet{display:grid;grid-template-columns:minmax(0,700px) 300px;column-gap:60px;justify-content:center;align-items:start;padding:20px 0 16px}
+.cy-r3 [data-page="task"] .doc{display:flex;flex-direction:column;min-width:0}
+.cy-r3 [data-page="task"] .eyb{padding-top:2px;font-size:12.5px;line-height:16px;color:var(--ink-2)}
+/* the title's type sits on the h1, so a viewer's plain title reads the same as the writable button */
+.cy-r3 [data-page="task"] .ttl{margin-top:8px;font-size:34px;line-height:40px;font-weight:600;letter-spacing:-.02em;color:var(--ink-hi);text-wrap:balance;overflow-wrap:anywhere}
+.cy-r3 [data-page="task"] .ttl-b{display:block;width:calc(100% + 16px);margin:0 -8px;padding:0 8px;border-radius:12px;text-align:left;cursor:text;transition:background .18s var(--ease)}
+.cy-r3 [data-page="task"] .ttl-b:hover{background:var(--hover)}
+.cy-r3 [data-page="task"] .ttl-f{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.cy-r3 [data-page="task"] .ttl-i{width:calc(100% + 16px);margin:0 -8px;padding:0 8px;border:0;border-radius:12px;background:var(--field-bg);box-shadow:inset 0 0 0 1px var(--field);font-size:34px;line-height:40px;font-weight:600;letter-spacing:-.02em;color:var(--ink-hi);resize:none;outline:none}
+.cy-r3 [data-page="task"] .ttl-i:focus-visible{box-shadow:inset 0 0 0 1px var(--ink-2)}
+/* an editor's foot (title, brief, Results forms): Cancel and Save at the end; Advanced "Use template" at the start */
+.cy-r3 [data-page="task"] .bed-f{display:flex;justify-content:flex-end;gap:8px}
+.cy-r3 [data-page="task"] .bed-f>.ui-advanced-only{margin-right:auto}
 
-/* thread: rendered Markdown inside a message */
-.cy-r3 [data-page="task"] .msg-b>*+*{margin-top:8px}
-.cy-r3 [data-page="task"] .msg-b :is(ul,ol){padding-left:20px}
-.cy-r3 [data-page="task"] .msg-b ul{list-style:disc}
-.cy-r3 [data-page="task"] .msg-b ol{list-style:decimal}
-.cy-r3 [data-page="task"] .msg-b code{font:13px/20px var(--mono)}
-.cy-r3 [data-page="task"] .msg-b a{text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--underline)}
-.cy-r3 [data-page="task"] .quiet-line{padding:10px 12px 14px;font-size:14px;line-height:20px;color:var(--ink-2)}
+/* ---------- S6 execution plate (its base is in rooms.css): the Why? well, the acting pills ---------- */
+.cy-r3 [data-page="task"] .plate~.why{max-width:520px;margin:12px 0 0 40px}
+/* the blocker packet's lines (Needs, Next) lead the well */
+.cy-r3 [data-page="task"] .why li.pk{font-weight:500;color:var(--ink-hi)}
+/* a plate pill that acts (Choose owner, Advanced Start…): the Why? shape on the button surface */
+.cy-r3 [data-page="task"] .why-b.act{gap:6px;padding:0 12px;background:var(--btn-bg);box-shadow:var(--sh-chip),inset 0 0 0 1px var(--btn-line);color:var(--ink)}
+.cy-r3 [data-page="task"] .why-b.act:is(:hover,[aria-expanded="true"]){background:var(--btn-hover);box-shadow:var(--sh-chip),inset 0 0 0 1px var(--btn-line-hover);color:var(--ink-hi)}
+.cy-r3 [data-page="task"] .why-b.act:focus-visible{box-shadow:var(--sh-chip),inset 0 0 0 1px var(--btn-line),0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+/* the Start picker (#pop-start): one option per idle agent, radio semantics without the radio look */
+.cy-r3 [data-page="task"] #start-f{display:flex;flex-direction:column;gap:2px}
+.cy-r3 [data-page="task"] #start-f>.pl{align-self:flex-end;margin-top:8px}
+.cy-r3 [data-page="task"] .st-o{position:relative;display:flex;align-items:center;gap:10px;min-height:44px;padding:0 10px;border-radius:10px;font-size:14px;line-height:20px;color:var(--ink);cursor:pointer;transition:background .14s var(--ease),box-shadow .14s var(--ease)}
+.cy-r3 [data-page="task"] .st-o:hover{background:var(--hover)}
+.cy-r3 [data-page="task"] .st-o input{position:absolute;width:1px;height:1px;margin:0;opacity:0;pointer-events:none}
+.cy-r3 [data-page="task"] .st-o:has(input:checked){background:var(--tray);box-shadow:inset 0 0 0 1.5px var(--ink-2);font-weight:500;color:var(--ink-hi)}
+.cy-r3 [data-page="task"] .st-o:has(input:focus-visible){box-shadow:inset 0 0 0 1.5px var(--ink-2),0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+.cy-r3 [data-page="task"] .st-o small{margin-left:auto;padding-left:12px;font-size:12px;font-weight:400;color:var(--ink-2)}
+.cy-r3 [data-page="task"] .doc>.flash-line{margin-top:12px}
 
-/* deliverables: one without a link opens in place */
-.cy-r3 [data-page="task"] .objt-d{display:block;padding:0}
-.cy-r3 [data-page="task"] .objt-d>summary{display:flex;align-items:center;gap:14px;min-width:0;padding:14px 14px 14px 12px;border-radius:14px;cursor:pointer}
-.cy-r3 [data-page="task"] .objt-d .objt-t::after{content:none}
-.cy-r3 [data-page="task"] .objt-d[open]{grid-column:1 / -1}
-.cy-r3 [data-page="task"] .objt-body{padding:0 14px 14px 60px;max-width:72ch;white-space:pre-line;font-size:14px;line-height:21px;color:var(--ink)}
-.cy-r3 [data-page="task"] .dl-gates{display:inline-flex;gap:8px}
-.cy-r3 [data-page="task"] .dl-form{display:flex;flex-direction:column;gap:8px;margin:6px 4px 4px;padding:12px;border-radius:14px;background:var(--band)}
+/* ---------- the decision card: .ink, only when a decision exists; it holds the page's one .pw ---------- */
+.cy-r3 [data-page="task"] .dc{margin-top:24px;padding:24px;gap:0;animation:cy-r3-rise .24s var(--ease)}
+.cy-r3 [data-page="task"] .dc-h{display:flex;align-items:baseline;gap:12px;font-size:14px;line-height:20px;font-weight:500;color:var(--inv-ink-2)}
+.cy-r3 [data-page="task"] .dc-h b{font-weight:500;color:var(--inv-ink-hi)}
+.cy-r3 [data-page="task"] .dc-h .mono{font-size:12.5px;font-weight:400}
+.cy-r3 [data-page="task"] .dc-src{margin-left:auto}
+.cy-r3 [data-page="task"] .dc-f{display:flex;align-items:center;gap:8px;margin-top:16px;padding-top:16px;border-top:1px solid var(--inv-line)}
+.cy-r3 [data-page="task"] .dc-r{display:flex;align-items:center;gap:8px;margin-left:auto}
+.cy-r3 [data-page="task"] .pd .nub{display:none}
+/* an agent tile on the card (the note, a retry option) takes the card's row tokens */
+.cy-r3 [data-page="task"] .dc .tav{background:var(--inv-num-bg);box-shadow:inset 0 0 0 1px var(--inv-row-line);color:var(--inv-ink)}
+/* viewers: the card's content, then "Only members can decide" */
+.cy-r3 [data-page="task"] .dc .ro-line{margin-top:16px;padding-top:16px;border-top:1px solid var(--inv-line);color:var(--inv-ink-2)}
+/* a refused "Send back": the card's own ink, never red (the card carries no red) */
+.cy-r3 [data-page="task"] .ink-err{margin-top:8px;font-size:14px;line-height:20px;font-weight:500;color:var(--inv-ink-hi)}
 
-/* runs: a failed run's mark reads Stopped */
-.cy-r3 [data-page="task"] .step.failed .chk{background:var(--stopped-bg);color:var(--stopped);box-shadow:inset 0 0 0 1px var(--stopped-line)}
+/* S7 question picker: one question at a time; tiles over radio semantics; the own answer becomes a field in place */
+.cy-r3 [data-page="task"] .qstep{min-width:0;margin:0;padding:0;border:0}
+.cy-r3 [data-page="task"] .qq{float:left;width:100%;margin:8px 0 16px;padding:0;font-size:20px;line-height:28px;font-weight:600;letter-spacing:-.012em;color:var(--inv-ink-hi)}
+.cy-r3 [data-page="task"] :is(.tiles,.qstep>.fe){clear:both}
+.cy-r3 [data-page="task"] .tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.cy-r3 [data-page="task"] .tw{position:relative;min-width:0}
+/* the last tile spans both columns when it is alone on its row */
+.cy-r3 [data-page="task"] .tw:last-child:nth-child(odd){grid-column:1 / -1}
+.cy-r3 [data-page="task"] .tin{position:absolute;top:50%;left:24px;width:1px;height:1px;margin:0;opacity:0;pointer-events:none}
+.cy-r3 [data-page="task"] .tile{display:flex;align-items:center;gap:12px;min-height:56px;padding:8px 14px 8px 12px;border-radius:var(--r-row);background:var(--inv-row);box-shadow:inset 0 0 0 1px var(--inv-row-line);font-size:14px;line-height:20px;font-weight:500;color:var(--inv-ink);cursor:pointer;user-select:none;transition:background .18s var(--ease),box-shadow .18s var(--ease),transform .15s var(--press)}
+.cy-r3 [data-page="task"] .tile:hover{background:var(--inv-row-hover)}
+.cy-r3 [data-page="task"] .tile:active{transform:scale(.985)}
+.cy-r3 [data-page="task"] .tile small{font-size:14px;font-weight:400;color:var(--inv-ink-2)}
+.cy-r3 [data-page="task"] .tile .n{flex:none;display:grid;place-items:center;width:28px;height:28px;border-radius:8px;background:var(--inv-num-bg);font-size:12px;color:var(--inv-num-ink);transition:background .18s var(--ease),color .18s var(--ease)}
+.cy-r3 [data-page="task"] .tile .ck{margin-left:auto;width:16px;height:16px;stroke-width:2;color:var(--accent);opacity:0;transform:scale(.6);transition:opacity .16s var(--ease),transform .2s var(--press)}
+.cy-r3 [data-page="task"] .tin:checked+.tile{background:var(--inv-accent-tint);box-shadow:inset 0 0 0 1.5px var(--accent);color:var(--inv-ink-hi)}
+.cy-r3 [data-page="task"] .tin:checked+.tile .n{background:var(--accent);color:var(--on-accent)}
+.cy-r3 [data-page="task"] .tin:checked+.tile .ck{opacity:1;transform:none}
+.cy-r3 [data-page="task"] .tin:focus-visible+.tile{box-shadow:inset 0 0 0 1.5px var(--inv-ink-2),0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+.cy-r3 [data-page="task"] .tin:checked:focus-visible+.tile{box-shadow:inset 0 0 0 1.5px var(--accent),0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+/* a paused agent on the retry card cannot be picked */
+.cy-r3 [data-page="task"] .tin:disabled+.tile{opacity:.5;cursor:not-allowed}
+.cy-r3 [data-page="task"] .tin:disabled+.tile:hover{background:var(--inv-row)}
+.cy-r3 [data-page="task"] .tin:disabled+.tile:active{transform:none}
+/* the own answer, chosen, is one field in place: the tile takes the card's field look (no accent edge) and, while its
+   field has focus, the kit's focus ring; the field inside draws no second edge */
+.cy-r3 [data-page="task"] .own-i{display:none;flex:1;align-self:stretch;min-width:0;padding:0 2px;border:0;background:transparent;font-size:14px;font-weight:400;color:var(--inv-ink-hi);outline:none;animation:cy-r3-fade .16s var(--ease)}
+.cy-r3 [data-page="task"] .own-i::placeholder{color:var(--inv-ink-2)}
+.cy-r3 [data-page="task"] .own-i:focus-visible{box-shadow:none}
+.cy-r3 [data-page="task"] .tin:checked+.tile .own-l{display:none}
+.cy-r3 [data-page="task"] .tin:checked+.tile .own-i{display:block}
+.cy-r3 [data-page="task"] .tin:checked+.tile:has(.own-i) .ck{display:none}
+.cy-r3 [data-page="task"] .tin:checked+.tile:has(.own-i){background:var(--inv-field-bg);box-shadow:inset 0 0 0 1px var(--inv-field);cursor:text}
+.cy-r3 [data-page="task"] .tin:checked+.tile:has(.own-i):active{transform:none}
+.cy-r3 [data-page="task"] .tin:checked+.tile:has(.own-i) .n{background:var(--inv-num-bg);color:var(--inv-num-ink)}
+.cy-r3 [data-page="task"] .tin:checked:focus-visible+.tile:has(.own-i),.cy-r3 [data-page="task"] .tin:checked+.tile:has(.own-i:focus-visible){box-shadow:inset 0 0 0 1px var(--inv-field),0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+.cy-r3 [data-page="task"] .q-err{clear:both;margin-top:10px;font-size:13px;line-height:18px;color:var(--inv-ink-2)}
+/* the hint asks for words when the open step's own answer is picked, or the step is free text */
+.cy-r3 [data-page="task"] .q-type,.cy-r3 [data-page="task"] #ns-answer:has(.qstep:not([hidden]) :is(.tin[value="own"]:checked,.fe)) .q-pick{display:none}
+.cy-r3 [data-page="task"] #ns-answer:has(.qstep:not([hidden]) :is(.tin[value="own"]:checked,.fe)) .q-type{display:inline}
+/* the primary reads Next until the last step, then Send answer (the hook sets data-last on the form) */
+.cy-r3 [data-page="task"] form:not([data-last]) .lb-send,.cy-r3 [data-page="task"] form[data-last] .lb-next{display:none}
 
-/* the details' Advanced links are 24 px targets (44 on phones, below) */
-.cy-r3 [data-page="task"] .kv a.ul{display:inline-flex;align-items:center;min-height:24px}
+/* confirm: the pinned plan in a recessed well; a stale plan's note instead of the approve button */
+.cy-r3 [data-page="task"] .dc-doc{margin-top:12px;max-height:280px;overflow-y:auto;padding:12px 14px;border-radius:var(--r-row);background:var(--inv-row);box-shadow:inset 0 0 0 1px var(--inv-row-line);font-size:14px;line-height:21px;color:var(--inv-ink)}
+.cy-r3 [data-page="task"] .dc-doc>.mono:first-child{display:block;margin-bottom:8px;font-size:12.5px;line-height:16px;color:var(--inv-ink-2)}
+.cy-r3 [data-page="task"] .stale{margin-top:12px;padding:10px 12px;border-radius:var(--r-row);background:var(--inv-row);box-shadow:inset 0 0 0 1px var(--inv-row-line);font-size:14px;line-height:20px;color:var(--inv-ink-hi)}
+/* proposed tasks: one row per title, a check on the ones already marked */
+.cy-r3 [data-page="task"] .tk-l{margin-top:12px}
+.cy-r3 [data-page="task"] .tk-l li{display:flex;align-items:center;gap:12px;min-height:44px;padding:10px 0;border-top:1px solid var(--inv-line);font-size:14px;line-height:20px;color:var(--inv-ink)}
+.cy-r3 [data-page="task"] .tk-l .ico{flex:none;margin-left:auto;width:16px;height:16px;stroke-width:2;color:var(--accent)}
 
-/* sub-tasks and the Advanced operator panels span the page under the r3 blocks */
-.cy-r3 [data-page="task"] .split>:is(.subtasks,.task-adv){grid-column:1 / -1}
-.cy-r3 [data-page="task"] .subtasks{padding:8px 8px 0}
+/* review: the heading says what the owner must do; the agent's note; each missing close item with its fix (S8). Two
+   type sizes on the card: 20 and 14 */
+.cy-r3 [data-page="task"] .rvh{margin:8px 0 0;font-size:20px;line-height:28px;font-weight:600;letter-spacing:-.012em;color:var(--inv-ink-hi)}
+.cy-r3 [data-page="task"] .note{display:flex;align-items:flex-start;gap:12px;margin-top:12px}
+.cy-r3 [data-page="task"] .note p{padding-top:4px;max-width:60ch;font-size:14px;line-height:20px;color:var(--inv-ink);text-wrap:pretty}
+.cy-r3 [data-page="task"] .fx{margin-top:16px}
+.cy-r3 [data-page="task"] .fxr{display:grid;grid-template-columns:22px minmax(0,1fr) auto;align-items:center;column-gap:12px;min-height:60px;padding:8px 0;border-top:1px solid var(--inv-line)}
+/* the row mark is a list mark, not a control: a soft square with a dash (missing), a dot (pending or sending), a check (done) */
+.cy-r3 [data-page="task"] .fg{display:grid;place-items:center;width:22px;height:22px;border-radius:7px;background:var(--inv-num-bg);color:transparent;transition:background .24s var(--ease),color .24s var(--ease)}
+.cy-r3 [data-page="task"] .fg>*,.cy-r3 [data-page="task"] .fg::before,.cy-r3 [data-page="task"] .fg::after{grid-area:1 / 1}
+.cy-r3 [data-page="task"] .fg .ico{width:14px;height:14px;stroke-width:2}
+.cy-r3 [data-page="task"] .fxr[data-s="miss"] .fg::before{content:"";width:8px;height:1.5px;border-radius:1px;background:var(--inv-ink-2)}
+.cy-r3 [data-page="task"] .fxr[data-s="pend"] .fg::after,.cy-r3 [data-page="task"] .fxr:has(.phx-submit-loading,.phx-click-loading) .fg::after{content:"";width:8px;height:8px;border-radius:50%;background:var(--waiting)}
+.cy-r3 [data-page="task"] .fxr:has(.phx-submit-loading,.phx-click-loading) .fg::before{content:none}
+.cy-r3 [data-page="task"] .fxr[data-s="done"] .fg{background:var(--done);color:var(--inv-top);animation:cy-r3-pop .24s var(--press)}
+.cy-r3 [data-page="task"] :is(.fx-t,.fx-o){min-width:0;font-size:14px;line-height:20px;font-weight:500;color:var(--inv-ink-hi);overflow-wrap:anywhere}
+.cy-r3 [data-page="task"] .fxr[data-s]:not([data-s="miss"]) :is(.fx-t,.fx-o){font-weight:400;color:var(--inv-ink-2)}
+/* a pull request that needs fixes: the check's prompt under the row's words, the fixes beside both lines */
+.cy-r3 [data-page="task"] .fx-p{grid-column:2;font-size:14px;line-height:20px;color:var(--inv-ink-2);overflow-wrap:anywhere}
+.cy-r3 [data-page="task"] .fxr:has(>.fx-p)>.fb{grid-column:3;grid-row:1 / span 2}
+.cy-r3 [data-page="task"] .fb{display:flex;align-items:center;gap:8px}
+/* a row with no button for this mode keeps no empty .fb (on the phone it would be a grid row) */
+.cy-r3 [data-page="task"] .fxr .fb:not(:has(>*)),html[data-ui-mode="simple"] .cy-r3 [data-page="task"] .fxr .fb:not(:has(>:not(.ui-advanced-only))){display:none}
+.cy-r3 [data-page="task"] .fb :is(.pw,.pd){height:40px}
+.cy-r3 [data-page="task"] .fxr .fe{grid-column:2 / -1;padding:4px 0 8px}
+/* an alias anchor inside a row takes no grid cell: it sits at the row's top */
+.cy-r3 [data-page="task"] .fxr>.anc{position:absolute}
+.cy-r3 [data-page="task"] .acc:disabled .nub,.cy-r3 [data-page="task"] .acc:not(:disabled) .left{display:none}
+.cy-r3 [data-page="task"] .acc .left{margin-left:10px;font-size:12px;font-weight:400;color:var(--inv-ink-2)}
+/* Request changes opens its form in the card */
+.cy-r3 [data-page="task"] .dc>.fe{margin-top:16px}
 
+/* fields on the decision card (the --inv-field tokens: only inside .dc) */
+.cy-r3 [data-page="task"] .fe{display:flex;flex-direction:column;gap:8px}
+.cy-r3 [data-page="task"] .fe :is(textarea,input:not([type=hidden],[type=radio],[type=checkbox])){width:100%;padding:9px 12px;border:0;border-radius:var(--r-row);background:var(--inv-field-bg);box-shadow:inset 0 0 0 1px var(--inv-field);font-size:14px;line-height:20px;color:var(--inv-ink-hi);resize:none;outline:none}
+.cy-r3 [data-page="task"] .fe :is(textarea,input:not([type=hidden],[type=radio],[type=checkbox])):focus-visible{box-shadow:inset 0 0 0 1px var(--inv-ink-hi)}
+.cy-r3 [data-page="task"] .fe textarea{min-height:76px}
+.cy-r3 [data-page="task"] .fe :is(textarea,input)::placeholder{color:var(--inv-ink-2)}
+.cy-r3 [data-page="task"] .fe-f{display:flex;justify-content:flex-end;gap:8px}
+.cy-r3 [data-page="task"] .fe-f :is(.pw,.pd){height:40px}
+
+/* other pending requests, right under the card: one quiet row each (word · summary · time), Open when writable */
+.cy-r3 [data-page="task"] .others{display:flex;flex-direction:column;margin-top:12px;padding:2px 8px 2px 16px;border-radius:14px;background:var(--tray);box-shadow:inset 0 0 0 1px var(--line)}
+.cy-r3 [data-page="task"] .oth-r{display:flex;align-items:center;gap:8px;min-height:44px;padding:6px 0;font-size:14px;line-height:20px;color:var(--ink-2)}
+.cy-r3 [data-page="task"] .oth-r+.oth-r{border-top:1px solid var(--hair)}
+.cy-r3 [data-page="task"] .oth-r b{flex:none;font-weight:500;color:var(--ink)}
+.cy-r3 [data-page="task"] .oth-r>span:not(.mono){min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cy-r3 [data-page="task"] .oth-r .mono{flex:none;font-size:12.5px}
+.cy-r3 [data-page="task"] .oth-r .lnk{flex:none;margin-left:auto}
+
+/* ---------- the brief, or one dashed "Add context" row ---------- */
+.cy-r3 [data-page="task"] .brf{margin-top:24px}
+.cy-r3 [data-page="task"] .brf-t{margin:0 -8px;padding:4px 8px;border-radius:10px;font-size:15px;line-height:1.5;color:var(--ink);white-space:pre-line;overflow-wrap:anywhere}
+.cy-r3 [data-page="task"] .brf-t[role="button"]{cursor:text;transition:background .18s var(--ease)}
+.cy-r3 [data-page="task"] .brf-t[role="button"]:hover{background:var(--hover)}
+/* a long brief folds to six lines; "Show all" unfolds it and goes away */
+.cy-r3 [data-page="task"] .brf-t.clamp{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:6;overflow:hidden}
+.cy-r3 [data-page="task"] .brf-more{display:inline-flex;align-items:center;min-height:28px;margin-top:4px;font-size:13px;font-weight:500;color:var(--ink-2);transition:color .18s var(--ease)}
+.cy-r3 [data-page="task"] .brf-more:hover{color:var(--ink);text-decoration:underline;text-underline-offset:3px}
+.cy-r3 [data-page="task"] .brf-t:not(.clamp)~.brf-more{display:none}
+.cy-r3 [data-page="task"] .addc{display:flex;align-items:center;gap:12px;width:100%;min-height:56px;padding:0 16px 0 14px;border-radius:var(--r-card);border:1px dashed var(--tick);font-size:15px;line-height:22px;color:var(--ink-2);text-align:left;transition:background .18s var(--ease),border-color .18s var(--ease),color .18s var(--ease),transform .15s var(--press)}
+.cy-r3 [data-page="task"] .addc:hover{background:var(--hover);border-color:var(--btn-line-hover);color:var(--ink)}
+.cy-r3 [data-page="task"] .addc:active{transform:scale(.995)}
+.cy-r3 [data-page="task"] .addc .plus{flex:none;display:grid;place-items:center;width:28px;height:28px;border-radius:8px;background:var(--band);color:var(--ink-nav)}
+.cy-r3 [data-page="task"] .bed{display:flex;flex-direction:column;gap:8px}
+.cy-r3 [data-page="task"] .bed textarea{width:100%;min-height:112px;padding:12px 14px;border:0;border-radius:var(--r-card);background:var(--field-bg);box-shadow:inset 0 0 0 1px var(--field);font-size:15px;line-height:1.5;color:var(--ink);resize:none;outline:none}
+.cy-r3 [data-page="task"] .bed textarea:focus-visible{box-shadow:inset 0 0 0 1px var(--ink-2)}
+
+/* ---------- Results, native to-dos, sub-tasks, swarm: sections of the document ---------- */
+.cy-r3 [data-page="task"] :is(.res,.sub,.todo-w,.adv-x){margin-top:24px}
+/* a section's header row: its h2 (name and mono count), then the quiet pills at the end; every other child is a full row */
+.cy-r3 [data-page="task"] :is(.res,.sub){display:flex;flex-wrap:wrap;align-items:center;column-gap:8px;font-size:14px;line-height:20px;color:var(--ink)}
+.cy-r3 [data-page="task"] :is(.res,.sub)>*{flex:1 1 100%;min-width:0}
+.cy-r3 [data-page="task"] :is(.res,.sub)>h2{flex:1 1 auto}
+.cy-r3 [data-page="task"] :is(.res,.sub)>:is(.res-a,.pl){flex:none}
+.cy-r3 [data-page="task"] :is(.res,.sub)>:not(h2,.res-a,.pl,.anc){margin-top:8px}
+.cy-r3 [data-page="task"] :is(.res-h,.sub>h2,.todo-w>h2,.adv-x>summary){display:flex;align-items:center;gap:8px;min-height:32px;font-size:13px;line-height:20px;font-weight:500;color:var(--ink-2)}
+.cy-r3 [data-page="task"] :is(.res-h,.sub>h2) .mono{font-weight:400;color:var(--ink)}
+.cy-r3 [data-page="task"] .res-a{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
+/* a result row: a link out, or a document that opens in place */
+.cy-r3 [data-page="task"] .res-r{border-radius:var(--r-row);background:var(--tray)}
+.cy-r3 [data-page="task"] :is(a.res-r,.res-r>summary){display:flex;align-items:center;gap:12px;min-height:52px;padding:8px 14px;border-radius:var(--r-row);font-size:15px;line-height:22px;color:var(--ink);transition:background .18s var(--ease)}
+.cy-r3 [data-page="task"] :is(a.res-r,.res-r>summary):hover{background:var(--tray-hover)}
+.cy-r3 [data-page="task"] .res-r b{min-width:0;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cy-r3 [data-page="task"] .res-r .mono{flex:none;margin-left:auto;font-size:12.5px;color:var(--ink-2)}
+.cy-r3 [data-page="task"] .res-r .ico{flex:none;color:var(--ink-2)}
+.cy-r3 [data-page="task"] .res-b{max-width:72ch;padding:0 14px 14px;font-size:14px;line-height:21px;color:var(--ink);white-space:pre-line;overflow-wrap:anywhere}
+/* the Results forms (attach a result, set the PR link): paper fields on a recessed well */
+.cy-r3 [data-page="task"] :is(.res-f,.res-pr){display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:var(--r-card);background:var(--tray)}
+.cy-r3 [data-page="task"] :is(.res-f,.res-pr) :is(textarea,input:not([type=hidden],[type=radio],[type=checkbox])){width:100%;height:40px;padding:0 12px;border:0;border-radius:var(--r-field);background:var(--field-bg);box-shadow:inset 0 0 0 1px var(--field);font-size:14px;line-height:20px;color:var(--ink);outline:none}
+.cy-r3 [data-page="task"] :is(.res-f,.res-pr) textarea{height:auto;min-height:76px;padding:9px 12px;resize:none}
+.cy-r3 [data-page="task"] :is(.res-f,.res-pr) :is(textarea,input):focus-visible{box-shadow:inset 0 0 0 1px var(--ink-2)}
+/* the Advanced kind chips: radio semantics, chip look */
+.cy-r3 [data-page="task"] .kc{margin:0;padding:0;border:0}
+.cy-r3 [data-page="task"] .kc legend{margin-bottom:6px;font-size:12.5px;line-height:16px;color:var(--ink-2)}
+.cy-r3 [data-page="task"] .kc label{position:relative;display:inline-flex;margin:0 6px 6px 0}
+.cy-r3 [data-page="task"] .kc input{position:absolute;width:1px;height:1px;margin:0;opacity:0;pointer-events:none}
+.cy-r3 [data-page="task"] .kc span{display:inline-flex;align-items:center;height:30px;padding:0 12px;border-radius:var(--r-pill);background:var(--btn-bg);box-shadow:inset 0 0 0 1px var(--btn-line);font-size:12.5px;font-weight:500;color:var(--ink-nav);cursor:pointer;transition:background .16s var(--ease),color .16s var(--ease)}
+.cy-r3 [data-page="task"] .kc input:checked+span{background:var(--count-bg);color:var(--count-ink);box-shadow:none}
+.cy-r3 [data-page="task"] .kc input:focus-visible+span{box-shadow:0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+.cy-r3 [data-page="task"] .dc .kc legend{color:var(--inv-ink-2)}
+.cy-r3 [data-page="task"] .dc .kc span{background:var(--inv-row);box-shadow:inset 0 0 0 1px var(--inv-row-line);color:var(--inv-ink)}
+.cy-r3 [data-page="task"] .dc .kc input:checked+span{background:var(--inv-pill-bg);color:var(--inv-pill-ink);box-shadow:none}
+.cy-r3 [data-page="task"] .dc .kc input:focus-visible+span{box-shadow:0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+/* native to-dos: the agent's list as written */
+.cy-r3 [data-page="task"] .todo-w pre{margin-top:8px;padding:12px 14px;border-radius:var(--r-row);background:var(--tray);font:13px/20px var(--mono);color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}
+/* sub-tasks: one ticket per child (rooms.css draws .tkt), indented by depth; Advanced focus tag and links under it */
+.cy-r3 [data-page="task"] .sub ul{display:flex;flex-direction:column;gap:8px}
+.cy-r3 [data-page="task"] .sub li{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+.cy-r3 [data-page="task"] .sub li>.tkt{flex:1 1 100%;min-width:0}
+.cy-r3 [data-page="task"] .sub li[data-depth="1"]{padding-left:24px}
+.cy-r3 [data-page="task"] .sub li[data-depth="2"]{padding-left:48px}
+.cy-r3 [data-page="task"] .sub li[data-depth="3"]{padding-left:72px}
+/* the Advanced swarm monitor, closed by default */
+.cy-r3 [data-page="task"] .adv-x>summary{min-height:44px;transition:color .18s var(--ease)}
+.cy-r3 [data-page="task"] .adv-x>summary:hover{color:var(--ink)}
+.cy-r3 [data-page="task"] .adv-x>summary .ico{width:14px;height:14px;transition:transform .2s var(--ease)}
+.cy-r3 [data-page="task"] .adv-x[open]>summary .ico{transform:rotate(180deg)}
+
+/* ---------- the task thread: task messages only, under its mono ID ---------- */
+.cy-r3 [data-page="task"] .thr{margin-top:24px;padding-top:20px;border-top:1px solid var(--hair)}
+.cy-r3 [data-page="task"] .thr-h{display:flex;align-items:center;gap:8px;font-size:13px;line-height:20px;font-weight:500;color:var(--ink-2)}
+.cy-r3 [data-page="task"] .idb{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:6px;background:var(--tray);box-shadow:inset 0 0 0 1px var(--line);font-size:12px;color:var(--ink)}
+.cy-r3 [data-page="task"] .tl{display:flex;flex-direction:column;gap:16px;margin-top:16px}
+.cy-r3 [data-page="task"] .tm{display:grid;grid-template-columns:28px minmax(0,1fr);column-gap:12px}
+/* the words always sit in the second column, with or without a face */
+.cy-r3 [data-page="task"] .tm>:last-child{grid-column:2}
+.cy-r3 [data-page="task"] .tm.sys{font-size:13px;line-height:20px;color:var(--ink-2)}
+.cy-r3 [data-page="task"] .tm.sys .mono{font-size:12px}
+.cy-r3 [data-page="task"] .mh{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;font-size:13px;line-height:20px;color:var(--ink-2)}
+.cy-r3 [data-page="task"] .mh b{font-weight:500;color:var(--ink)}
+.cy-r3 [data-page="task"] .mh .mono{font-size:12px}
+.cy-r3 [data-page="task"] .mh>:is(.icw,:has(.icw)){margin-left:auto}
+.cy-r3 [data-page="task"] .tg{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:var(--r-pill);background:var(--band);font-size:12px;color:var(--ink-nav)}
+.cy-r3 [data-page="task"] .mb{font-size:15px;line-height:1.5;color:var(--ink);overflow-wrap:anywhere}
+/* the fold: "N earlier messages" between the heading and the visible messages */
+.cy-r3 [data-page="task"] .thr .earlier{margin:16px 0 0;border-top:0}
+.cy-r3 [data-page="task"] .thr .earlier>summary{display:inline-flex;gap:6px;min-height:32px;margin-left:-8px;padding:0 8px}
+.cy-r3 [data-page="task"] .thr .earlier>summary .ico{width:14px;height:14px;margin-left:0}
+.cy-r3 [data-page="task"] .thr .earlier>.tl{margin-top:8px}
+.cy-r3 [data-page="task"] .thr .cmp,.cy-r3 [data-page="task"] .thr>.ro-line{margin-top:24px}
+
+/* rendered Markdown: thread messages, the confirm card's plan, the inspector's documents */
+.cy-r3 [data-page="task"] :is(.mb,.dc-doc,.dd) :where(p,ul,ol,pre,blockquote,h1,h2,h3,h4,table)+:where(p,ul,ol,pre,blockquote,h1,h2,h3,h4,table){margin-top:8px}
+.cy-r3 [data-page="task"] :is(.mb,.dc-doc,.dd) :is(h1,h2,h3,h4){font-weight:600}
+.cy-r3 [data-page="task"] :is(.mb,.dc-doc,.dd) :is(ul,ol){padding-left:20px}
+.cy-r3 [data-page="task"] :is(.mb,.dc-doc,.dd) ul{list-style:disc}
+.cy-r3 [data-page="task"] :is(.mb,.dc-doc,.dd) ol{list-style:decimal}
+.cy-r3 [data-page="task"] :is(.mb,.dc-doc,.dd) code{font-family:var(--mono);font-size:.875em}
+.cy-r3 [data-page="task"] :is(.mb,.dc-doc,.dd) pre{padding:10px 12px;border-radius:var(--r-row);background:var(--tray);font-size:13px;line-height:20px;overflow-x:auto}
+.cy-r3 [data-page="task"] :is(.mb,.dc-doc,.dd) a{text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--underline)}
+.cy-r3 [data-page="task"] :is(.mb,.dc-doc,.dd) blockquote{padding-left:12px;border-left:2px solid var(--tick);color:var(--ink-2)}
+.cy-r3 [data-page="task"] .dc-doc pre{background:var(--inv-row-hover)}
+.cy-r3 [data-page="task"] .dc-doc a{color:var(--inv-ink-hi);text-decoration-color:var(--inv-ink-2)}
+.cy-r3 [data-page="task"] .dc-doc blockquote{border-left-color:var(--inv-line);color:var(--inv-ink-2)}
+/* the inspector is on the tray, so its document code blocks sit on the frame (back on the tray in the sheet) */
+.cy-r3 [data-page="task"] .insp .dd pre{background:var(--frame)}
+
+/* ---------- the inspector: properties only, as tall as its rows, on the recessed tray ---------- */
+.cy-r3 [data-page="task"] .insp{display:flex;flex-direction:column;min-width:0;padding:8px 10px 8px 14px;border-radius:var(--r-tray);background:var(--tray)}
+.cy-r3 [data-page="task"] .pg{display:flex;flex-direction:column;padding:4px 0}
+.cy-r3 [data-page="task"] .pg+.pg{border-top:1px solid var(--line)}
+.cy-r3 [data-page="task"] .pr{display:grid;grid-template-columns:80px minmax(0,1fr);column-gap:4px;align-items:start}
+.cy-r3 [data-page="task"] .pr>dt{padding:8px 0;font-size:13px;line-height:20px;color:var(--ink-2)}
+.cy-r3 [data-page="task"] .pr>dd{display:flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0}
+/* a value with a popover sits in its .popw, which takes the row's width; as a flex box it lets the trigger grow,
+   so the chevron sits at the row's right edge (the .pop is absolute or fixed, out of the flow) */
+.cy-r3 [data-page="task"] .pr>dd>.popw{display:flex;flex:1 1 100%;min-width:0}
+/* Owner: the person, then the private route on its own line, labelled and locked, before anyone types */
+.cy-r3 [data-page="task"] .ow .pv{flex:1 1 100%}
+.cy-r3 [data-page="task"] .pv{display:flex;align-items:center;gap:8px;flex:1;min-width:0;min-height:36px;margin-left:-8px;padding:8px;border-radius:10px;font-size:14px;line-height:20px;color:var(--ink);text-align:left;transition:background .18s var(--ease),transform .15s var(--press)}
+.cy-r3 [data-page="task"] .pv:is(button,a):hover,.cy-r3 [data-page="task"] .pv[aria-expanded="true"]{background:var(--tray-hover)}
+.cy-r3 [data-page="task"] .pv:is(button,a):active{transform:scale(.985)}
+.cy-r3 [data-page="task"] .pv-v{display:inline-flex;align-items:center;gap:8px;min-width:0}
+.cy-r3 [data-page="task"] .pv .cv{margin-left:auto;flex:none;width:14px;height:14px;color:var(--ink-2);opacity:.55;transition:opacity .18s var(--ease),transform .2s var(--ease)}
+.cy-r3 [data-page="task"] .pv:is(:hover,:focus-visible,[aria-expanded="true"]) .cv{opacity:1}
+.cy-r3 [data-page="task"] .pv[aria-expanded="true"] .cv.dn{transform:rotate(180deg)}
+.cy-r3 [data-page="task"] .pv.lk{align-items:flex-start}
+.cy-r3 [data-page="task"] .pv.lk .cv{margin-top:3px}
+.cy-r3 [data-page="task"] .pv.ro{font-size:13px;color:var(--ink-2)}
+.cy-r3 [data-page="task"] .pv.ro .mono{font-size:13px;color:var(--ink)}
+.cy-r3 [data-page="task"] .pv .dim{color:var(--ink-2)}
+/* a row's mono line (run progress, "Showing 50 of 51") */
+.cy-r3 [data-page="task"] .pr>dd>p{flex-basis:100%;padding:4px 0;font-size:12px;line-height:18px;color:var(--ink-2)}
+.cy-r3 [data-page="task"] .pr>dd>.rp{padding-top:9px}
+.cy-r3 [data-page="task"] .pr>dd>:is(.pr-q,.pr-g,.pr-rp){flex-basis:100%}
+.cy-r3 [data-page="task"] .av2.sm{width:20px;height:20px;font-size:9.5px}
+/* To close and Ready: a list under its row, on a spine; a row's link sits at its end */
+.cy-r3 [data-page="task"] :is(.tcl,.rdy){flex-basis:100%;margin:0 0 6px;padding:2px 0 2px 12px;border-left:1px solid var(--spine);animation:cy-r3-fade .16s var(--ease)}
+.cy-r3 [data-page="task"] :is(.tcl,.rdy) li{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;padding:3px 0;font-size:13px;line-height:18px;color:var(--ink)}
+.cy-r3 [data-page="task"] :is(.tcl,.rdy) li>.lnk{margin-left:auto}
+/* run rows: mark, name, duration, amount; durations and amounts sit in their own columns */
+.cy-r3 [data-page="task"] .rl{display:flex;flex-direction:column;width:100%}
+.cy-r3 [data-page="task"] .run2>summary{display:grid;grid-template-columns:12px auto minmax(0,1fr) auto;align-items:center;column-gap:8px;min-height:36px;margin-left:-8px;padding:8px;border-radius:10px;font-size:13px;line-height:20px;color:var(--ink);transition:background .18s var(--ease)}
+.cy-r3 [data-page="task"] .run2>summary:hover{background:var(--tray-hover)}
+.cy-r3 [data-page="task"] .run2 .rdu{padding-left:4px;color:var(--ink-2)}
+.cy-r3 [data-page="task"] .run2 .rc{text-align:right;color:var(--ink)}
+.cy-r3 [data-page="task"] .run2 .rd{padding:2px 0 8px 20px;font-size:12px;line-height:18px;color:var(--ink-2);overflow-wrap:anywhere;animation:cy-r3-fade .16s var(--ease)}
+.cy-r3 [data-page="task"] .rd>*+*{margin-top:4px}
+.cy-r3 [data-page="task"] .rd b{font-weight:500;color:var(--ink)}
+/* a failed run's adapter details, and the earlier runs behind one fold */
+.cy-r3 [data-page="task"] .rd-x>summary{display:inline-flex;align-items:center;min-height:24px;color:var(--ink-2);text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--underline)}
+.cy-r3 [data-page="task"] .rd-x>summary:hover{color:var(--ink)}
+.cy-r3 [data-page="task"] .rd-x pre{margin-top:4px;max-height:200px;overflow:auto;padding:8px 10px;border-radius:8px;background:var(--frame);box-shadow:inset 0 0 0 1px var(--line);font:11.5px/17px var(--mono);color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}
+.cy-r3 [data-page="task"] .rl-more{width:100%}
+.cy-r3 [data-page="task"] :is(.rl-more,.dd)>summary{display:flex;align-items:center;gap:6px;min-height:36px;margin-left:-8px;padding:8px;border-radius:10px;font-size:13px;line-height:20px;color:var(--ink-2);transition:background .18s var(--ease),color .18s var(--ease)}
+.cy-r3 [data-page="task"] :is(.rl-more,.dd)>summary:hover{background:var(--tray-hover);color:var(--ink)}
+.cy-r3 [data-page="task"] :is(.rl-more,.dd)>summary .ico{width:14px;height:14px;margin-left:auto;transition:transform .2s var(--ease)}
+.cy-r3 [data-page="task"] :is(.rl-more,.dd)[open]>summary .ico{transform:rotate(180deg)}
+/* Docs (Advanced): a document's title opens its body in place */
+.cy-r3 [data-page="task"] .dd{width:100%}
+.cy-r3 [data-page="task"] .dd>summary{color:var(--ink)}
+.cy-r3 [data-page="task"] .dd>:not(summary){max-height:280px;overflow-y:auto;padding:2px 0 8px;font-size:13px;line-height:19px;color:var(--ink);overflow-wrap:anywhere;animation:cy-r3-fade .16s var(--ease)}
+/* the PR popover (Advanced): quality, its gaps and the repair packet */
+.cy-r3 [data-page="task"] .pr-q{display:flex;flex-direction:column;gap:4px;padding:10px 12px;border-radius:var(--r-row);background:var(--tray);font-size:13px;line-height:18px;color:var(--ink)}
+.cy-r3 [data-page="task"] .pr-q b{font-weight:500;color:var(--ink-hi)}
+.cy-r3 [data-page="task"] .pr-q .mono{font-size:12px;color:var(--ink-2)}
+.cy-r3 [data-page="task"] .pr-g{display:flex;flex-direction:column;gap:4px;padding-left:12px;border-left:1px solid var(--spine);font-size:13px;line-height:18px;color:var(--ink);overflow-wrap:anywhere}
+.cy-r3 [data-page="task"] .pr-rp>summary{display:inline-flex;align-items:center;gap:4px;min-height:28px;font-size:13px;font-weight:500;color:var(--ink-2);transition:color .18s var(--ease)}
+.cy-r3 [data-page="task"] .pr-rp>summary:hover{color:var(--ink)}
+.cy-r3 [data-page="task"] .pr-rp>summary .ico{width:14px;height:14px;transition:transform .2s var(--ease)}
+.cy-r3 [data-page="task"] .pr-rp[open]>summary .ico{transform:rotate(180deg)}
+.cy-r3 [data-page="task"] .pr-rp>:not(summary){margin-top:6px;font-size:13px;line-height:18px;color:var(--ink);overflow-wrap:anywhere}
+.cy-r3 [data-page="task"] .pr-rp pre{max-height:180px;overflow:auto;padding:8px 10px;border-radius:8px;background:var(--tray);font:12px/18px var(--mono);white-space:pre-wrap}
+
+/* ---------- narrow: the details row, the sheet's header and scrim (shown only at ≤1180 px), alias anchors ---------- */
+.cy-r3 [data-page="task"] .nar,.cy-r3 [data-page="task"] .sh-h,.cy-r3 [data-page="task"] .sh-scrim{display:none}
+.cy-r3 [data-page="task"] .prow{align-items:center;gap:10px;width:100%;min-height:48px;margin-top:16px;padding:0 12px 0 16px;border-radius:14px;background:var(--tray);font-size:14px;line-height:20px;color:var(--ink);text-align:left;transition:background .18s var(--ease)}
+.cy-r3 [data-page="task"] .prow:hover{background:var(--tray-hover)}
+.cy-r3 [data-page="task"] .prow>span{flex:1;min-width:0}
+.cy-r3 [data-page="task"] .prow .ico{color:var(--ink-2)}
+/* zero-size alias anchors that keep the old hash targets (#issue-comments, #issue-agent-panel, …) */
+.cy-r3 [data-page="task"] .anc{display:block;width:0;height:0;overflow:hidden}
+
+/* ---------- 1024: the inspector folds behind one row and opens as a bottom sheet ---------- */
+@media (max-width:1180px){
+  .cy-r3 [data-page="task"] .sheet{grid-template-columns:minmax(0,700px)}
+  .cy-r3 [data-page="task"] .insp{display:none}
+  .cy-r3 [data-page="task"] .nar{display:flex}
+  .cy-r3 [data-page="task"] .insp.is-sheet{display:flex;position:fixed;left:0;right:0;bottom:0;z-index:55;max-height:min(82dvh,680px);overflow-y:auto;padding:8px 16px calc(24px + env(safe-area-inset-bottom,0px));border-radius:24px 24px 0 0;background:var(--frame);box-shadow:var(--sh-pop);animation:cy-r3-sheet .24s var(--ease)}
+  .cy-r3 [data-page="task"] .is-sheet .sh-h{position:sticky;top:-8px;z-index:2;display:flex;align-items:center;gap:8px;min-height:52px;margin:-8px 0 4px;padding:12px 0 4px;background:var(--frame)}
+  .cy-r3 [data-page="task"] .sh-h b{font-size:15px;line-height:22px;font-weight:600;color:var(--ink-hi)}
+  .cy-r3 [data-page="task"] .sh-h .ib{margin-left:auto}
+  .cy-r3 [data-page="task"] .insp.is-sheet .dd pre{background:var(--tray)}
+  .cy-r3 [data-page="task"] .grab{position:absolute;left:50%;top:6px;width:36px;height:4px;margin-left:-18px;border-radius:2px;background:var(--tick)}
+  /* the scrim right after the open sheet: a click on it closes the sheet */
+  .cy-r3 [data-page="task"] #insp.is-sheet+.sh-scrim{display:block;position:fixed;inset:0;z-index:50;background:var(--color-overlay);animation:cy-r3-fade .2s var(--ease)}
+  /* the entrance wrapper is a z-index:1 stacking context: while the sheet is open it rises above the phone tab bar */
+  .cy-r3 .page-enter:has([data-page="task"] #insp.is-sheet){z-index:30}
+}
+
+/* ---------- phone (390): composed, not squeezed ---------- */
 @media (max-width:640px){
+  .cy-r3 .page-enter [data-page="task"]{margin-bottom:0}
+  /* the "…" task menu sits right after the crumb; the phone tools keep the header's end */
+  .cy-r3 [data-page="task"] .ctx[data-ctx="deep"]>.ctx-end{order:0;flex-basis:auto;margin-left:0;padding:0}
   /* opened from Tasks or directly there is no "from" pill, so the breadcrumb's Tasks stays as the back pill */
   .cy-r3 [data-page="task"] header:not(:has(.from)) .crumb .back{display:inline-flex}
   .cy-r3 [data-page="task"] header:not(:has(.from)) .crumb .sep{display:inline}
-  .cy-r3 [data-page="task"] .objt-body{padding:0 12px 12px}
-  .cy-r3 [data-page="task"] .dl-gates .pl{height:44px}
-  .cy-r3 [data-page="task"] .t-edit input{height:44px}
-  .cy-r3 [data-page="task"] .kv a.ul{min-height:44px}
+  .cy-r3 [data-page="task"] .sheet{padding:4px 8px 16px}
+  .cy-r3 [data-page="task"] :is(.ttl,.ttl-i){font-size:26px;line-height:32px;letter-spacing:-.015em}
+  /* the plate puts its rest on a second line (first letter capitalised); its pills stay at the right */
+  .cy-r3 [data-page="task"] .plate>.pt{flex:1 1 auto}
+  .cy-r3 [data-page="task"] .pt .dt2{display:none}
+  .cy-r3 [data-page="task"] .pt .p2{display:block}
+  .cy-r3 [data-page="task"] .pt .p2::first-letter{text-transform:uppercase}
+  .cy-r3 [data-page="task"] .plate>:not(.tav,.pt){margin-top:-8px}
+  .cy-r3 [data-page="task"] .plate~.why{margin:12px 0 0}
+  .cy-r3 [data-page="task"] .dc{margin-top:16px;padding:16px}
+  .cy-r3 [data-page="task"] .qq{margin:6px 0 12px;font-size:18px;line-height:26px}
+  .cy-r3 [data-page="task"] .tile{gap:10px;padding:8px 10px}
+  .cy-r3 [data-page="task"] .tile .n{width:26px;height:26px}
+  .cy-r3 [data-page="task"] .dc-f{flex-wrap:wrap;margin-top:16px;padding-top:12px}
+  .cy-r3 [data-page="task"] .dc-r{flex:1 1 auto}
+  .cy-r3 [data-page="task"] .rvh{margin-top:6px;font-size:18px;line-height:26px}
+  /* review on a phone: every fix is a full-width button under its row; the footer is two equal halves on one line,
+     and the count lives in the heading only */
+  .cy-r3 [data-page="task"] #dc-r .dc-f{flex-wrap:nowrap}
+  .cy-r3 [data-page="task"] #dc-r .dc-f>:is(.pd,.pw),.cy-r3 [data-page="task"] #dc-r .dc-r{flex:1 1 0;min-width:0}
+  .cy-r3 [data-page="task"] #dc-r .dc-r>button{flex:1;justify-content:center;padding:0 12px}
+  .cy-r3 [data-page="task"] #dc-r .dc-r>.pw{padding:0 40px 0 12px}
+  .cy-r3 [data-page="task"] .acc .left{display:none}
+  .cy-r3 [data-page="task"] .fxr{grid-template-columns:22px minmax(0,1fr);row-gap:8px;padding:10px 0}
+  .cy-r3 [data-page="task"] .fb,.cy-r3 [data-page="task"] .fxr:has(>.fx-p)>.fb{grid-column:2;grid-row:auto;flex-wrap:wrap}
+  .cy-r3 [data-page="task"] .fb>*{flex:1 1 100%;justify-content:center}
+  .cy-r3 [data-page="task"] .fb :is(.pw,.pd),.cy-r3 [data-page="task"] .fe-f :is(.pw,.pd){height:44px}
+  .cy-r3 [data-page="task"] .fxr .fe{grid-column:1 / -1}
+  .cy-r3 [data-page="task"] .brf{margin-top:16px}
+  .cy-r3 [data-page="task"] .brf-t{padding:11px 8px}
+  .cy-r3 [data-page="task"] :is(.res,.sub,.todo-w,.adv-x){margin-top:20px}
+  .cy-r3 [data-page="task"] .sub li[data-depth="1"]{padding-left:12px}
+  .cy-r3 [data-page="task"] .sub li[data-depth="2"]{padding-left:24px}
+  .cy-r3 [data-page="task"] .sub li[data-depth="3"]{padding-left:36px}
+  .cy-r3 [data-page="task"] .thr{margin-top:20px;padding-top:16px}
+  /* 44 px targets; 16 px fields (the iOS zoom guard) */
+  .cy-r3 [data-page="task"] :is(.pr>dd .pv,.run2>summary,.rl-more>summary,.dd>summary,.thr .earlier>summary,.brf-more,.rd-x>summary,.pr-rp>summary){min-height:44px}
+  .cy-r3 [data-page="task"] .kc span{height:44px}
+  .cy-r3 [data-page="task"] :is(.fe,.res-f,.res-pr) input:not([type=hidden],[type=radio],[type=checkbox]){min-height:44px}
+  .cy-r3 [data-page="task"] :is(.fe,.res-f,.res-pr) :is(textarea,input:not([type=hidden],[type=radio],[type=checkbox])),.cy-r3 [data-page="task"] :is(.bed textarea,.own-i){font-size:16px}
 }

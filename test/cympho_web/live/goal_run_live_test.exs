@@ -932,7 +932,13 @@ defmodule CymphoWeb.GoalRunLiveTest do
       doc = main_doc(view)
       assert texts(doc, ".ink .ink-note") == ["#{ceo.name} is paused. Resume the CEO first."]
       assert has_element?(view, ~s(.ink a.pd[href="/goals/#{goal.id}"]), "Cancel")
-      assert has_element?(view, ~s(.ink a[href="/agents/#{ceo.id}"]), "Open #{ceo.name}")
+
+      assert has_element?(
+               view,
+               ~s(.ink a[href="/agents/#{ceo.id}?tab=dashboard"]),
+               "Open #{ceo.name}"
+             )
+
       refute has_element?(view, ".pw, .ink .conseq li")
     end
 

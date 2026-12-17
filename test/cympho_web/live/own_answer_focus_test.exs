@@ -4,7 +4,8 @@ defmodule CymphoWeb.OwnAnswerFocusTest do
   B9). A delegated listener in app.js does it (its behaviour is covered by
   test/js/own_answer_focus_test.mjs); this keeps it in app.js and pins the
   markup it relies on, on the pages that ask: the own radio and its text box
-  share one `.opt-w` row.
+  share one `.opt-w` row. On the task page the decision card's own tile holds
+  its text box (`label.tile > input.own-i`) in the same `.tw` row as its radio.
   """
   use CymphoWeb.LiveCase, async: true
 
@@ -36,7 +37,20 @@ defmodule CymphoWeb.OwnAnswerFocusTest do
     nw: nw
   } do
     {:ok, view, _html} = live(conn, "/issues/#{nw.issues["NW-6"].id}")
-    assert_own_row(view)
+    form = view |> render() |> Floki.parse_fragment!() |> Floki.find("form#ns-answer")
+    steps = Floki.find(form, "fieldset.qstep")
+    assert steps != []
+
+    for step <- steps do
+      assert [row] =
+               step
+               |> Floki.find(".tw")
+               |> Enum.filter(&(Floki.find(&1, "input.tin[type='radio'][value='own']") != []))
+
+      assert [_] = Floki.find(row, "label.tile input.own-i[name$='[own_response]']")
+      # The numbered tiles have no text box of their own, so choosing one keeps its focus.
+      assert step |> Floki.find(".own-i") |> length() == 1
+    end
   end
 
   defp assert_own_row(view) do

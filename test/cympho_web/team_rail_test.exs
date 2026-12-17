@@ -104,6 +104,56 @@ defmodule CymphoWeb.TeamRailTest do
     assert chips |> Map.values() |> Enum.sum() == badge
   end
 
+  describe "the unread-reply dot" do
+    setup %{company: company} do
+      unique = System.unique_integer([:positive])
+
+      users =
+        for name <- ["Maya", "Bo"] do
+          {:ok, user} =
+            Cympho.Users.create_user(%{email: "rail-#{name}-#{unique}@example.com", name: name})
+
+          {:ok, _} =
+            Cympho.Companies.create_membership(%{
+              user_id: user.id,
+              company_id: company.id,
+              role: "member"
+            })
+
+          user
+        end
+
+      theo = Repo.get_by!(Agents.Agent, company_id: company.id, name: "Theo")
+      %{users: users, theo: theo}
+    end
+
+    test "a row is unread only for the user with an unopened reply", %{
+      company: company,
+      users: [maya, bo],
+      theo: theo
+    } do
+      assert [%{unread: false}] = TeamRail.rows(company.id, maya)
+
+      chat_reply!(company, theo, maya)
+
+      assert [%{name: "Theo", unread: true}] = TeamRail.rows(company.id, maya)
+      assert [%{unread: false}] = TeamRail.rows(company.id, bo)
+      assert [%{unread: false}] = TeamRail.rows(company.id, nil)
+
+      :ok = Cympho.Chat.mark_read(company.id, theo.id, maya.id)
+      assert [%{unread: false}] = TeamRail.rows(company.id, maya)
+    end
+  end
+
+  # One private chat question from `user` to `agent`, answered.
+  defp chat_reply!(company, agent, user) do
+    {:ok, question} = Cympho.Chat.send_message(company.id, agent, user, "How is it going?")
+    turn_id = Ecto.UUID.generate()
+    [_] = Cympho.Chat.claim([question.id], turn_id)
+    {:ok, reply} = Cympho.Chat.complete_turn(turn_id, %{body: "On track."})
+    reply
+  end
+
   describe "spending/1, the one spend read of the rail slot and Home" do
     test "the spend of the limit's window against the limit", %{company: company} do
       spend!(company, "300", "186.50")

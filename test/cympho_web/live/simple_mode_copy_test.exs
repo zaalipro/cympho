@@ -327,17 +327,42 @@ defmodule CymphoWeb.SimpleModeCopyTest do
 
       {:ok, view, html} = live(conn, "/issues/#{issue.id}")
 
-      # Advanced keeps the operator labels; simple renames the outcome.
-      assert html =~ "Attach work product"
-      assert html =~ "Attach proof"
-      assert html =~ ~s(data-testid="issue-simple-proof")
-      assert html =~ ~s(data-testid="issue-simple-gate-work_product")
+      # One wording in both modes: the Results pills say "Attach result" and
+      # "Set PR link" (R-A55), outside the review card's fix rows. With no
+      # result yet, the missing proof is a result.
+      assert html =~ "Attach result"
+      assert has_element?(view, "#deliverables #res-attach", "Attach result")
+      refute has_element?(view, ".ui-advanced-only #res-attach")
 
-      # Set PR path is wired even when not the active primary gate.
-      html = render_click(view, "resolve_review_gate", %{"action" => "code_reference"})
+      # A code change without a link, on a project with a repo, makes the PR
+      # the missing proof.
+      {:ok, project} =
+        Projects.create_project(%{
+          name: "Proof Project",
+          prefix: "PRF",
+          repo_url: "https://github.com/acme/app",
+          company_id: company.id
+        })
+
+      {:ok, issue} = Cympho.Issues.update_issue(issue, %{project_id: project.id})
+
+      {:ok, _wp} =
+        Cympho.WorkProducts.create_work_product(%{
+          issue_id: issue.id,
+          title: "Checkout change",
+          kind: "code_change"
+        })
+
+      {:ok, view, html} = live(conn, "/issues/#{issue.id}")
+      assert html =~ "Set PR link"
+      assert has_element?(view, "#deliverables #res-pr-b", "Set PR link")
+      refute has_element?(view, ".ui-advanced-only #res-pr-b")
+
+      # The visible pill opens the PR form.
+      html = view |> element("#res-pr-b", "Set PR link") |> render_click()
       assert html =~ "Set the pull request URL below"
-      assert html =~ ~s(data-testid="issue-simple-pr-form")
-      assert html =~ "Set PR"
+      assert has_element?(view, "#deliverables form#res-pr[phx-submit='set_github_pr_url']")
+      refute has_element?(view, ".ui-advanced-only form#res-pr")
     end
 
     test "budget recovery card pairs raise limit and resume after raise", %{conn: _conn} do

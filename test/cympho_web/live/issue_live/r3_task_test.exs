@@ -1,8 +1,9 @@
 defmodule CymphoWeb.IssueLive.R3TaskTest do
   @moduledoc """
-  The r3 Task page (plan P2) on the Northwind dataset: the deep page frame, the
-  header chips, the Next step by task state (question, review, retry,
-  cancelled, all clear), the thread, deliverables, runs and the details rail.
+  The Rooms task sheet on the Northwind dataset: the deep page frame, the plate
+  and inspector rows, the decision card by task state (question, review,
+  retry, sign-off, cancelled, all clear), the thread, results, runs and the
+  inspector.
   """
   use CymphoWeb.LiveCase, async: true
 
@@ -23,7 +24,7 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
     do: live(conn, "/issues/#{nw.issues[key].id}#{query}")
 
   describe "NW-6: a question parks the task" do
-    test "deep frame, chips, now capsule, the question pair and one primary", %{
+    test "deep frame, plate, inspector, the question card and one primary", %{
       conn: conn,
       nw: nw
     } do
@@ -32,7 +33,7 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
 
       assert [_] = Floki.find(doc, ".frame[data-page='task']")
       assert [_] = Floki.find(doc, "[data-page='task'] header[data-ctx='deep']")
-      assert [_] = Floki.find(doc, "[data-page='task'] .tray.split")
+      assert [_] = Floki.find(doc, "[data-page='task'] .sheet > article.doc")
       assert text(doc, "nav[aria-label='Breadcrumb'] a.back") == "Tasks"
       assert text(doc, "nav[aria-label='Breadcrumb'] [aria-current='page']") == "NW-6"
       assert hrefs(Floki.find(doc, "a.ret")) == ["/"]
@@ -41,31 +42,25 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
       assert [h1] = Floki.find(doc, "h1")
       assert squish(Floki.text(h1)) == "Connect Stripe payments"
 
-      assert text(doc, "#issue-status-chip button.chip.st-wait") == "Waiting on you"
-      assert text(doc, "#issue-assignee-chip button.chip") =~ "Ravi"
-      assert text(doc, "#issue-priority-chip button.chip") == "High"
-      assert text(doc, "details.brief > summary") =~ "Maya's brief"
-      assert text(doc, "details.brief blockquote") == nw.issues["NW-6"].description
+      # The old header chips are the inspector rows.
+      assert text(doc, "#pv-status .pv-v") == "Blocked"
+      assert text(doc, "#pv-owner") =~ "Ravi"
+      assert text(doc, "#pv-priority") == "High"
+      assert text(doc, "p.eyb") =~ "Maya"
+      assert text(doc, "#brief .brf-t") == nw.issues["NW-6"].description
 
-      now = text(doc, ".head .now.waiting")
-      assert now =~ "Ravi is waiting for your answer"
-      assert now =~ "No run is live on NW-6"
+      # The old now capsule is the plate.
+      assert text(doc, "#plate .pt b") == "Ravi is waiting for you"
+      assert text(doc, "#plate .pt .p2") =~ "run 3 ended"
 
-      assert text(doc, ".next .paper .nt") == "Answer Ravi's question"
-      eyebrow = text(doc, ".next .paper .eyebrow")
-      assert eyebrow =~ "Question"
-      assert eyebrow =~ hhmm(nw, 208)
+      [form] = Floki.find(doc, "form#ns-answer.dc[phx-submit='respond_questions']")
+      assert text(form, ".dc-h b") == "Ravi asks"
+      assert text(form, ".dc-src") =~ "from run 3"
 
-      assert text(doc, ".next .paper .quote") ==
+      assert text(form, "legend.qq") ==
                "When a customer's card payment fails, what should happen first?"
 
-      foot = text(doc, ".next .paper .pf")
-      assert foot =~ "Ravi"
-      assert foot =~ "Engineer"
-      assert hrefs(Floki.find(doc, ".next .paper .pf a")) == ["#thread"]
-
-      [form] = Floki.find(doc, ".next form.ink[phx-submit='respond_questions']")
-      radios = Floki.find(form, "input[type='radio'][name='response']")
+      radios = Floki.find(form, "input[type='radio'][name='answers[0][response]']")
 
       assert Enum.flat_map(radios, &Floki.attribute(&1, "value")) == [
                "Retry automatically after 3 days",
@@ -75,39 +70,33 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
              ]
 
       assert Floki.find(form, "input[checked]") == []
-      assert [_] = Floki.find(form, "textarea[name='own_response']")
-
-      assert text(form, ".ink-note") ==
-               "After you send: Ravi gets your answer as a comment and is asked to carry on with NW-6."
+      assert [_] = Floki.find(form, "input.own-i[name='answers[0][own_response]']")
+      # One question: the server marks the last step, so the primary reads "Send answer".
+      assert Floki.attribute(form, "data-last") == [""]
 
       assert [primary] = Floki.find(doc, ".pw")
-      assert squish(Floki.text(primary)) == "Send answer"
+      assert text(primary, ".lb-send") == "Send answer"
     end
 
-    test "thread, deliverables, runs and details", %{conn: conn, nw: nw} do
+    test "thread, results, runs and inspector", %{conn: conn, nw: nw} do
       {:ok, view, _html} = open(conn, nw, "NW-6")
       doc = doc(view)
+      issue_id = nw.issues["NW-6"].id
 
-      latest = text(doc, "#thread > .msg")
+      latest = doc |> Floki.find("#thread > ol.tl > li.tm") |> List.last() |> Floki.text()
       assert latest =~ "While you decide on retries, I'm wiring the webhook handler"
-      assert latest =~ "Latest update"
       assert latest =~ "Ravi"
 
-      assert text(doc, "#thread details.earlier > summary") ==
-               "Earlier in the thread · 4 messages · 3 finished runs"
+      assert text(doc, "#thread-earlier > summary") == "1 earlier message"
+      assert text(doc, "#thread-earlier .tl") =~ "a Checkout session per invoice"
+      assert text(doc, "#thread > ol.tl") =~ "Use idempotency keys on the webhook"
 
-      earlier = text(doc, "#thread details.earlier .thread-old")
-      assert earlier =~ "Use idempotency keys on the webhook"
-      assert earlier =~ "Asked you a question. It is open in the Next step above."
-      assert earlier =~ "Run finished · 22 min · $2.31"
+      assert [textarea] = Floki.find(doc, "#thread form#task-composer textarea#task-composer-i")
+      assert Floki.attribute(textarea, "aria-label") |> hd() =~ "Add a task update on NW-6"
+      assert text(doc, "#task-composer .cmp-h span") =~ "Shared on NW-6"
 
-      assert text(doc, "#thread form.composer label") == "Reply to Ravi"
-
-      assert text(doc, "#thread form.composer .help") ==
-               "Ravi sees this the next time they work on this task."
-
-      tiles = Floki.find(doc, "#deliverables .objt")
-      assert length(tiles) == 2
+      rows = Floki.find(doc, "#deliverables .res-r")
+      assert length(rows) == 2
       assert text(doc, "#deliverables") =~ "Payment flow spec"
       assert text(doc, "#deliverables") =~ "PR #44 Stripe Checkout (draft)"
 
@@ -115,33 +104,29 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
                Floki.find(doc, "#deliverables a")
              )
 
-      # The time in each deliverable's line is set in mono, as in the mockup.
-      assert Enum.map(Floki.find(doc, "#deliverables .objt-s .mono"), &squish(Floki.text(&1))) ==
-               [hhmm(nw, 2416), hhmm(nw, 509)]
+      # Each result's line ends with its time, set in mono.
+      lines = Enum.map(Floki.find(doc, "#deliverables .res-r .mono"), &squish(Floki.text(&1)))
+      assert Enum.any?(lines, &(&1 =~ ~r/^Document · Ravi · \S+ \d\d:\d\d$/))
 
-      assert text(doc, "#deliverables .objt-d .objt-s") =~ ~r/^Document · Ravi · \S+ \d\d:\d\d$/
+      assert lines |> Enum.map(&String.slice(&1, -5, 5)) |> Enum.sort() ==
+               Enum.sort([hhmm(nw, 2416), hhmm(nw, 509)])
 
-      steps = Floki.find(doc, "#runs li.step")
-      assert Enum.map(steps, &text(&1, ".step-c")) == ["$2.31", "$3.42", "$1.12"]
-      assert text(hd(steps), ".step-t") =~ "Run finished · 22 min"
+      runs = Floki.find(doc, "#insp .rl .run2")
+      assert Enum.map(runs, &text(&1, ".rc")) == ["$2.31", "$3.42", "$1.12"]
+      assert text(hd(runs), "summary") =~ "Run 1"
+      assert text(hd(runs), ".rdu") == "22 min"
 
-      details = text(doc, "aside.task-aside")
+      details = text(doc, "aside#insp")
       assert details =~ "Invoicing app"
       assert details =~ "Ship the Northwind invoicing app to its first 10 paying customers"
       assert details =~ "$6.85 so far"
-      assert details =~ "by Maya"
 
-      assert hrefs(Floki.find(doc, "aside.task-aside a")) == [
-               "/workspace/#{nw.issues["NW-6"].id}",
-               "/tool-call-traces"
-             ]
-
-      # The Advanced timeline lists the numbered answers of the question (B3).
-      render_click(view, "set_timeline_filter", %{"filter" => "all"})
-      assert text(doc(view), "#timeline-stream") =~ "1. Retry automatically after 3 days"
+      # Work files and the Step log moved to the "…" menu.
+      assert hrefs(Floki.find(doc, "#tm-files")) == ["/workspace/#{issue_id}"]
+      assert hrefs(Floki.find(doc, "#tm-steps")) == ["/tool-call-traces?issue_id=#{issue_id}"]
     end
 
-    test "a reply from another page leaves the brief, the thread and a deliverable as opened (B1)",
+    test "a reply from another page leaves the thread, a result and a run as opened (B1)",
          %{conn: conn, nw: nw} do
       {:ok, view, _html} = open(conn, nw, "NW-6")
       issue = nw.issues["NW-6"]
@@ -157,19 +142,21 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
       # The reply re-renders the page; the patch must not drop the `open` the reader set.
       doc = doc(view)
       assert render(view) =~ "Posted from the Inbox."
+      assert [_] = Floki.find(doc, "#brief")
+      assert [_] = Floki.find(doc, "aside#insp")
 
-      for selector <- ["details.brief", "#thread details.earlier", "#deliverables details.objt-d"] do
-        assert [mounted] = doc |> Floki.find(selector) |> Floki.attribute("phx-mounted"),
+      for selector <- ["#thread-earlier", "#deliverables details.res-r", "#insp details.run2"] do
+        assert [mounted | _] = doc |> Floki.find(selector) |> Floki.attribute("phx-mounted"),
                "#{selector} has no phx-mounted"
 
         assert Jason.decode!(mounted) == [["ignore_attrs", %{"attrs" => ["open"]}]]
       end
     end
 
-    # Unkeyed, the patch matches deliverables by position: removing an earlier one
+    # Unkeyed, the patch matches results by position: removing an earlier one
     # would hand a later one's `open` to its neighbour. Keyed by the work product,
     # each keeps its own element.
-    test "each deliverable keeps its own element when an earlier one is removed",
+    test "each result keeps its own element when an earlier one is removed",
          %{conn: conn, nw: nw} do
       issue = nw.issues["NW-6"]
 
@@ -188,24 +175,25 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
       {:ok, view, _html} = open(conn, nw, "NW-6")
 
       ids = fn ->
-        view |> doc() |> Floki.find("#deliverables details.objt-d") |> Floki.attribute("id")
+        view |> doc() |> Floki.find("#deliverables details.res-r") |> Floki.attribute("id")
       end
 
-      assert ids.() == Enum.map([spec, refunds, dunning], &"deliverable-#{&1.id}")
+      before = ids.()
+
+      assert Enum.sort(before) ==
+               Enum.sort(Enum.map([spec, refunds, dunning], &"deliverable-#{&1.id}"))
 
       :ok = WorkProducts.delete_work_product(spec)
 
-      assert ids.() == Enum.map([refunds, dunning], &"deliverable-#{&1.id}")
+      assert ids.() == before -- ["deliverable-#{spec.id}"]
     end
 
-    # The quiet line before it gives way to the latest update when the first agent
-    # comment arrives; unkeyed, the earlier thread would be replaced (and closed).
-    test "the earlier thread keeps its element when the first agent update arrives",
+    # The earlier fold keeps its element when a new agent update arrives;
+    # unkeyed, it would be replaced (and closed).
+    test "the earlier thread keeps its element when an agent update arrives",
          %{conn: conn, nw: nw} do
-      issue = nw.issues["NW-11"]
-      {:ok, view, _html} = open(conn, nw, "NW-11")
-
-      assert [_] = Floki.find(doc(view), "#thread p.quiet-line")
+      issue = nw.issues["NW-6"]
+      {:ok, view, _html} = open(conn, nw, "NW-6")
 
       assert ["thread-earlier"] =
                view |> doc() |> Floki.find("details.earlier") |> Floki.attribute("id")
@@ -213,53 +201,55 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
       {:ok, _} =
         Comments.create_comment(%{
           issue_id: issue.id,
-          body: "Picking this up after the first 10 customers.",
+          body: "Webhook handler is wired.",
           author_type: "agent",
-          author_id: nw.agents["Ada"].id
+          author_id: nw.agents["Ravi"].id
         })
 
       doc = doc(view)
-      assert [] = Floki.find(doc, "#thread p.quiet-line")
-      assert text(doc, "#thread article.msg") =~ "Picking this up"
+      assert text(doc, "#thread > ol.tl") =~ "Webhook handler is wired."
       assert ["thread-earlier"] = doc |> Floki.find("details.earlier") |> Floki.attribute("id")
     end
 
-    # Pausing the task inserts the Paused chip just before the brief; unkeyed, the
-    # patch replaced the brief (closed) instead of keeping the reader's element.
+    # Pausing the task changes the plate just before the brief; the brief keeps
+    # its element instead of being replaced.
     test "the brief keeps its element when the task is paused elsewhere",
          %{conn: conn, nw: nw} do
       {:ok, view, _html} = open(conn, nw, "NW-6")
-      brief_id = fn doc -> doc |> Floki.find("details.brief") |> Floki.attribute("id") end
-      assert brief_id.(doc(view)) == ["task-brief"]
+      brief_id = fn doc -> doc |> Floki.find("section.brf") |> Floki.attribute("id") end
+      assert brief_id.(doc(view)) == ["brief"]
 
       {:ok, _} =
         nw.issues["NW-6"].id
         |> Issues.get_issue!()
         |> Issues.pause_issue_runtime(reason: "Paused from another page")
 
-      wait_until(fn -> assert text(doc(view), ".head .chips") =~ "Paused" end)
-      assert brief_id.(doc(view)) == ["task-brief"]
+      wait_until(fn ->
+        doc = doc(view)
+        assert text(doc, "#plate .pt > b") == "Paused"
+        assert text(doc, "#plate .pt .p2") == "no new runs"
+      end)
+
+      assert brief_id.(doc(view)) == ["brief"]
     end
 
-    # Answering switches the Next step to another branch, which gets a new
-    # LiveView element key; the patch then replaced every unkeyed element after
-    # it, so the phone's Details card closed.
-    test "the phone Details card keeps its element when the Next step changes",
+    # Answering removes the decision card; the phone Details row and the
+    # inspector keep their elements.
+    test "the inspector and its phone row keep their elements when the card changes",
          %{conn: conn, nw: nw} do
       {:ok, view, _html} = open(conn, nw, "NW-6")
-      details_id = fn doc -> doc |> Floki.find("details.det-m") |> Floki.attribute("id") end
-      assert details_id.(doc(view)) == ["task-details-m"]
+      ids = fn doc -> Floki.attribute(Floki.find(doc, "#prow, aside.insp"), "id") end
+      assert ids.(doc(view)) == ["prow", "insp"]
 
       view
-      |> form(".next form.ink", %{
-        "_id" => nw.questions["Q1"].id,
-        "response" => "Email the customer first"
+      |> form("#ns-answer", %{
+        "answers" => %{"0" => %{"response" => "Email the customer first"}}
       })
       |> render_submit()
 
       doc = doc(view)
-      assert text(doc, ".next .paper .nt") == "Nothing needed from you"
-      assert details_id.(doc) == ["task-details-m"]
+      assert Floki.find(doc, ".dc") == []
+      assert ids.(doc) == ["prow", "insp"]
     end
 
     test "Back appears only for an allow-listed origin other than the parent", %{
@@ -275,7 +265,7 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
       assert text(doc(view), "a.ret") == "Back to Inbox"
     end
 
-    test "sending a numbered answer posts it, moves the task to To do and clears the step", %{
+    test "sending a numbered answer posts it, moves the task to To do and clears the card", %{
       conn: conn,
       nw: nw
     } do
@@ -284,7 +274,9 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
 
       html =
         view
-        |> form(".next form.ink", %{"_id" => q1.id, "response" => "Email the customer first"})
+        |> form("#ns-answer", %{
+          "answers" => %{"0" => %{"response" => "Email the customer first"}}
+        })
         |> render_submit()
 
       assert html =~ "Answer sent."
@@ -297,20 +289,19 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
              )
 
       doc = doc(view)
-      assert text(doc, ".next .paper .nt") == "Nothing needed from you"
-      assert text(doc, ".next .paper .eyebrow") =~ "Queued"
-      assert text(doc, "#issue-status-chip button.chip") == "To do"
+      assert Floki.find(doc, ".dc") == []
+      assert Floki.find(doc, ".pw") == []
+      assert text(doc, "#pv-status .pv-v") == "To do"
     end
 
-    test "the own answer is sent when that row is chosen", %{conn: conn, nw: nw} do
-      q1 = nw.questions["Q1"]
+    test "the own answer is sent when that tile is chosen", %{conn: conn, nw: nw} do
       {:ok, view, _html} = open(conn, nw, "NW-6")
 
       view
-      |> form(".next form.ink", %{
-        "_id" => q1.id,
-        "response" => "own",
-        "own_response" => "Retry once tomorrow, then email."
+      |> form("#ns-answer", %{
+        "answers" => %{
+          "0" => %{"response" => "own", "own_response" => "Retry once tomorrow, then email."}
+        }
       })
       |> render_submit()
 
@@ -326,7 +317,9 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
 
       html =
         view
-        |> form(".next form.ink", %{"_id" => q1.id, "response" => "own", "own_response" => "  "})
+        |> form("#ns-answer", %{
+          "answers" => %{"0" => %{"response" => "own", "own_response" => "  "}}
+        })
         |> render_submit()
 
       assert html =~ "Choose an answer or write your own."
@@ -337,43 +330,53 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
       q2 = nw.questions["Q2"]
       {:ok, view, _html} = open(conn, nw, "NW-6")
 
-      html = render_submit(view, "respond_questions", %{"_id" => q2.id, "response" => "One plan"})
+      html =
+        render_submit(view, "respond_questions", %{
+          "_id" => q2.id,
+          "answers" => %{"0" => %{"response" => "One plan"}}
+        })
 
       assert html =~ "Interaction not found"
       assert Repo.get!(IssueThreadInteraction, q2.id).status == :pending
 
-      html = render_submit(view, "respond_questions", %{"_id" => "not-a-uuid", "response" => "x"})
+      html =
+        render_submit(view, "respond_questions", %{
+          "_id" => "not-a-uuid",
+          "answers" => %{"0" => %{"response" => "x"}}
+        })
+
       assert html =~ "Interaction not found"
     end
   end
 
   describe "NW-4: review" do
-    test "the review pair decides here, with the evidence first", %{conn: conn, nw: nw} do
+    test "the review card decides here, with the evidence first", %{conn: conn, nw: nw} do
       {:ok, view, _html} = open(conn, nw, "NW-4")
       doc = doc(view)
+      issue_id = nw.issues["NW-4"].id
 
-      assert text(doc, "#issue-status-chip button.chip.st-wait") == "Waiting on you"
-      assert text(doc, ".next .paper .nt") == "Review Ravi's work"
-      assert text(doc, ".next .paper .obj") =~ "Invoice creation and PDF export — PR #42"
-      assert hrefs(Floki.find(doc, ".next .paper .pf a")) == ["#deliverables"]
+      assert text(doc, "#pv-status .pv-v") == "In review"
+      assert text(doc, "#dc-r .dc-h b") == "Ready for your review"
+      assert text(doc, "#dc-r .note") =~ "Invoice creation and PDF export — PR #42"
 
-      ink = text(doc, ".next .ink")
-      assert ink =~ "Decide on NW-4"
-      assert ink =~ "After you accept: NW-4 is marked Done."
+      assert "https://github.com/northwind-demo/invoicing-app/pull/42" in hrefs(
+               Floki.find(doc, "#deliverables a")
+             )
 
-      assert ink =~
-               "After you send it: NW-4 goes back to To do with your note, for the next free engineer."
+      # The dataset's NW-4 lacks the evidence gates HumanReview keeps, so the card
+      # lists what closing needs and Accept waits instead of being refused.
+      assert text(doc, "#dc-r .rvh") == "3 fixes before closing"
+      assert text(doc, "#dc-r .fx") =~ "CTO/CEO review decision"
+
+      [accept] = Floki.find(doc, "#dc-r .pd.acc")
+      assert Floki.attribute(accept, "phx-click") == ["approve_review"]
+      assert Floki.attribute(accept, "phx-value-id") == [issue_id]
+      assert Floki.attribute(accept, "disabled") != []
+      assert text(accept, ".left") == "3 left"
 
       assert [primary] = Floki.find(doc, ".pw")
-      assert squish(Floki.text(primary)) == "Accept & close"
-      assert Floki.attribute(primary, "phx-click") == ["approve_review"]
-      assert text(doc, ".next .ink .pd") == "Request changes"
-
-      # The dataset's NW-4 lacks the evidence gates HumanReview keeps, so the page
-      # says what closing needs instead of offering a button that is refused.
-      assert text(doc, ".next .paper .gate") =~ "Closing needs:"
-      assert text(doc, ".next .paper .gate") =~ "CTO/CEO review decision"
-      assert Floki.attribute(primary, "disabled") != []
+      assert squish(Floki.text(primary)) == "Request changes"
+      assert Floki.attribute(primary, "phx-click") == ["request_changes"]
     end
 
     test "Accept & close marks a review with its evidence done", %{conn: conn, nw: nw} do
@@ -381,18 +384,19 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
       {:ok, view, _html} = live(conn, "/issues/#{issue.id}")
       doc = doc(view)
 
-      assert text(doc, ".next .paper .nt") == "Review Ravi's work"
-      assert Floki.find(doc, ".next .paper .gate") == []
+      assert text(doc, "#dc-r .rvh") == "Ready to close"
+      assert Floki.find(doc, "#dc-r .fxr") == []
       assert [primary] = Floki.find(doc, ".pw")
+      assert squish(Floki.text(primary)) == "Accept & close"
       assert Floki.attribute(primary, "disabled") == []
 
-      html = view |> element(".next .ink .pw") |> render_click()
+      html = view |> element("#dc-r .pw") |> render_click()
 
       assert html =~ "#{issue.identifier} is marked Done."
       closed = Issues.get_issue!(issue.id)
       assert closed.status == :done
       assert closed.completed_at
-      assert text(doc(view), "#issue-status-chip button.chip") == "Done"
+      assert text(doc(view), "#pv-status .pv-v") == "Done"
     end
 
     test "Request changes needs a note, then sends the task back to To do", %{
@@ -401,18 +405,20 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
     } do
       {:ok, view, _html} = open(conn, nw, "NW-4")
 
-      view |> element(".next .ink .pd", "Request changes") |> render_click()
-      assert [_] = Floki.find(doc(view), ".next form.ink textarea[name='review[reason]']")
+      view |> element("#dc-r button", "Request changes") |> render_click()
+      assert [_] = Floki.find(doc(view), "form#ns-changes textarea[name='review[reason]']")
       assert [primary] = Floki.find(doc(view), ".pw")
-      assert squish(Floki.text(primary)) == "Send it"
+      assert [^primary] = Floki.find(doc(view), "form#ns-changes .pw")
+      assert Floki.attribute(primary, "type") == ["submit"]
+      assert squish(Floki.text(primary)) == "Send back"
 
-      html = view |> form(".next form.ink", %{"review" => %{"reason" => " "}}) |> render_submit()
+      html = view |> form("#ns-changes", %{"review" => %{"reason" => " "}}) |> render_submit()
       assert html =~ "Enter a reason for requesting changes."
       assert Issues.get_issue!(nw.issues["NW-4"].id).status == :in_review
 
       html =
         view
-        |> form(".next form.ink", %{"review" => %{"reason" => "Add the tax line to the PDF."}})
+        |> form("#ns-changes", %{"review" => %{"reason" => "Add the tax line to the PDF."}})
         |> render_submit()
 
       assert html =~ "NW-4 went back to To do with your note."
@@ -423,20 +429,20 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
   end
 
   describe "NW-10: decide who retries" do
-    test "unassigned, was Mira; the assignee choice with paused agents disabled", %{
+    test "unassigned, was Mira; the retry choice with paused agents disabled", %{
       conn: conn,
       nw: nw
     } do
       {:ok, view, _html} = open(conn, nw, "NW-10")
       doc = doc(view)
 
-      assert text(doc, "#issue-assignee-chip button.chip") == "Unassigned · was Mira"
-      assert text(doc, "#issue-status-chip button.chip") == "Blocked"
-      assert text(doc, ".next .paper .nt") == "Decide who retries NW-10"
-      assert text(doc, ".next .paper .obj") =~ "3 runs failed;"
-      assert text(doc, ".next .paper .obj") =~ "nobody is assigned now (was Mira)."
+      assert text(doc, "#pv-owner") == "Nobody"
+      assert text(doc, "#pv-status .pv-v") == "Blocked"
+      assert text(doc, "#plate .pt b") == "Mira is paused"
+      assert text(doc, "#why-t") =~ "3 runs failed in a row"
 
-      [form] = Floki.find(doc, ".next form.ink[phx-submit='assign_and_retry']")
+      [form] = Floki.find(doc, "form#ns-retry[phx-submit='assign_and_retry']")
+      assert text(form, "legend.qq") == "Who should retry NW-10?"
       ravi = nw.agents["Ravi"].id
       mira = nw.agents["Mira"].id
       theo = nw.agents["Theo"].id
@@ -449,23 +455,21 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
       assert values == [ravi, theo, mira]
       assert Floki.attribute(Floki.find(form, "input[value='#{ravi}']"), "checked") != []
       assert Floki.attribute(Floki.find(form, "input[value='#{mira}']"), "disabled") != []
-      assert text(form, "label[for='agent_id-1'] .ot-s") == "Engineer · Idle"
-
-      assert text(form, ".ink-note") ==
-               "After you assign: NW-10 goes to Ravi and starts when they're free; this band then says Queued or Started."
+      assert text(form, "label[for='retry-#{ravi}'] small") == "Engineer · Idle"
 
       assert [primary] = Floki.find(doc, ".pw")
       assert squish(Floki.text(primary)) == "Assign and retry"
 
       render_change(view, "pick_retry_agent", %{"agent_id" => theo})
-      assert text(doc(view), ".next .ink-note") =~ "NW-10 goes to Theo and starts when"
+      checked = doc(view) |> Floki.find("#ns-retry input[checked]") |> Floki.attribute("value")
+      assert checked == [theo]
     end
 
     test "Assign and retry assigns, reopens and prioritises the task", %{conn: conn, nw: nw} do
       ravi = nw.agents["Ravi"]
       {:ok, view, _html} = open(conn, nw, "NW-10")
 
-      html = view |> form(".next form.ink", %{"agent_id" => ravi.id}) |> render_submit()
+      html = view |> form("#ns-retry", %{"agent_id" => ravi.id}) |> render_submit()
 
       assert html =~ "NW-10 goes to Ravi."
       issue = Issues.get_issue!(nw.issues["NW-10"].id)
@@ -533,8 +537,9 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
       {:ok, view, _html} = open(conn, nw, "NW-10")
       doc = doc(view)
 
-      assert text(doc, ".next .paper .nt") == "Decide who retries NW-10"
-      assert [_] = Floki.find(doc, ".next form.ink[phx-submit='assign_and_retry']")
+      assert [_] = Floki.find(doc, "form#ns-retry[phx-submit='assign_and_retry']")
+      assert Floki.find(doc, "#ns-answer") == []
+      assert text(doc, "ul.others") =~ "Should the tests use a real database?"
       assert [primary] = Floki.find(doc, ".pw")
       assert squish(Floki.text(primary)) == "Assign and retry"
     end
@@ -542,61 +547,53 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
 
   describe "NW-11: cancelled" do
     test "reads Cancelled, never Done, and offers Reopen", %{conn: conn, nw: nw} do
-      {:ok, view, html} = open(conn, nw, "NW-11")
+      {:ok, view, _html} = open(conn, nw, "NW-11")
       doc = doc(view)
 
-      assert text(doc, "#issue-status-chip button.chip") == "Cancelled"
-      refute text(doc, "#issue-status-chip button.chip") =~ "Done"
-      assert text(doc, ".next .paper .eyebrow") == "Cancelled"
-      assert text(doc, ".next .paper .nt") =~ "Cancelled on"
-      assert text(doc, ".next .paper .obj") =~ "Not before the first 10 customers"
-      assert text(doc, ".next .paper .obj") =~ "Maya"
-      refute html =~ ~s(class="chip st-wait")
+      assert text(doc, "#pv-status .pv-v") == "Cancelled"
+      refute text(doc, "#pv-status .pv-v") =~ "Done"
+      assert text(doc, "#dc-cancel .dc-h") =~ "Cancelled"
+      assert text(doc, "#dc-cancel .note") =~ "Not before the first 10 customers"
+      assert text(doc, "#thread") =~ "Maya"
 
       assert [primary] = Floki.find(doc, ".pw")
       assert squish(Floki.text(primary)) == "Reopen"
 
-      view |> element(".next .ink .pw") |> render_click()
+      view |> element("#dc-cancel .pw") |> render_click()
       assert Issues.get_issue!(nw.issues["NW-11"].id).status == :todo
     end
   end
 
   describe "NW-9: all clear" do
-    test "nothing needed; the live review run shows in the now capsule", %{conn: conn, nw: nw} do
+    test "nothing needed; the live review run shows on the plate", %{conn: conn, nw: nw} do
       {:ok, view, _html} = open(conn, nw, "NW-9")
       doc = doc(view)
 
-      assert text(doc, ".next .paper .nt") == "Nothing needed from you"
-      assert text(doc, ".next .paper .eyebrow") =~ "All clear"
-      assert text(doc, ".head .now.working") =~ "Theo is reviewing Jun's work"
-      assert text(doc, ".next .ink .ink-note") == "Sending asks Jun to read it now."
-      assert text(doc, "#thread form.composer .help") == "Sending asks Jun to read it now."
+      assert Floki.find(doc, ".dc") == []
+      assert text(doc, "#plate .pt b") == "Theo is reviewing Jun's work"
+      assert Floki.attribute(Floki.find(doc, "#plate .tav"), "data-live") == [""]
+      assert text(doc, "#task-composer .cmp-h span") =~ "Shared on NW-9"
 
-      assert [primary] = Floki.find(doc, ".pw")
-      assert squish(Floki.text(primary)) == "Add a comment"
-      assert Floki.find(doc, "#issue-priority-chip") == []
+      # No card, no primary.
+      assert Floki.find(doc, ".pw") == []
     end
   end
 
   test "a reply from the thread composer is posted and the box clears", %{conn: conn, nw: nw} do
+    issue = nw.issues["NW-9"]
     {:ok, view, _html} = open(conn, nw, "NW-9")
-    [textarea] = Floki.find(doc(view), "#thread form.composer textarea")
-    [before_id] = Floki.attribute(textarea, "id")
 
     view
-    |> form("#thread form.composer", %{"comment" => %{"body" => "Looks close; ship it."}})
+    |> form("#task-composer", %{"comment" => %{"body" => "Looks close; ship it."}})
     |> render_submit()
 
-    assert Enum.any?(
-             Comments.list_comments(nw.issues["NW-9"].id),
-             &(&1.body == "Looks close; ship it.")
-           )
-
-    [after_id] = Floki.attribute(Floki.find(doc(view), "#thread form.composer textarea"), "id")
-    refute after_id == before_id
+    assert Enum.any?(Comments.list_comments(issue.id), &(&1.body == "Looks close; ship it."))
+    # The composer hook clears the box and its draft on this event (§S6).
+    assert_push_event(view, "composer:sent", %{scope: scope})
+    assert scope == "task:#{issue.id}"
   end
 
-  test "a CEO update handed back for sign-off is decided from the Next step", %{
+  test "a CEO update handed back for sign-off is decided from the card", %{
     conn: conn,
     nw: nw
   } do
@@ -638,20 +635,21 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
     {:ok, view, _html} = live(conn, "/issues/#{issue.id}")
     doc = doc(view)
 
-    assert text(doc, ".next .paper .nt") == "Review Ada's update"
-    assert text(doc, "#issue-status-chip button.chip.st-wait") == "Waiting on you"
+    assert [_] = Floki.find(doc, "#dc-signoff")
+    # Asking for a revision is an inline confirm: its server event sits on Yes only.
+    assert [_] = Floki.find(doc, "#dc-revise-t")
 
-    assert text(doc, ".next .ink") =~
-             "After you ask for a revision: #{issue.identifier} goes back to To do for Ada."
+    assert [_] =
+             Floki.find(doc, "#dc-revise-c button.ic-y[phx-click*='request_owner_revision']")
 
     assert [primary] = Floki.find(doc, ".pw")
     assert squish(Floki.text(primary)) == "Accept and close"
 
-    view |> element(".next .ink .pw") |> render_click()
+    view |> element("#dc-signoff .pw") |> render_click()
     assert Issues.get_issue!(issue.id).status == :done
   end
 
-  test "several questions are answered together and keep their offered answers visible", %{
+  test "several questions are answered together, one step each", %{
     conn: conn,
     nw: nw
   } do
@@ -673,26 +671,43 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
     {:ok, view, _html} = open(conn, nw, "NW-5")
     doc = doc(view)
 
-    assert text(doc, ".next .paper .nt") == "Answer Ada's questions"
-    assert [first, second] = Floki.find(doc, ".next .paper .qs > li")
+    assert text(doc, "#ns-answer .dc-h b") == "Ada asks"
+    assert Floki.attribute(Floki.find(doc, "#ns-answer"), "data-last") == []
+    assert [first, second] = Floki.find(doc, "#ns-answer fieldset.qstep")
+    assert Floki.attribute(second, "hidden") != []
 
-    assert first |> Floki.find(".qs-o li") |> Enum.map(&squish(Floki.text(&1))) == [
-             "1. Friday",
-             "2. Monday"
+    tiles = Floki.find(first, "label.tile")
+    assert Enum.map(tiles, &text(&1, ".n")) == ["1", "2", "3"]
+
+    assert Enum.map(tiles, &squish(Floki.text(&1))) == [
+             "1Friday",
+             "2Monday",
+             "3Your own answer"
            ]
 
-    assert Floki.find(second, ".qs-o") == []
-    assert [_] = Floki.find(doc, ".next form.ink textarea[name='own_response']")
-    assert Floki.find(doc, ".next form.ink input[type='radio']") == []
+    # A question without options is one free-text step (R-A62).
+    assert Floki.find(second, "input[type='radio']") == []
+    assert [_] = Floki.find(second, "textarea[name='answers[1][own_response]']")
 
     view
-    |> form(".next form.ink", %{"_id" => ask.id, "own_response" => "1. Friday 2. Ada and Theo"})
+    |> form("#ns-answer", %{
+      "answers" => %{
+        "0" => %{"response" => "Friday"},
+        "1" => %{"own_response" => "Ada and Theo"}
+      }
+    })
     |> render_submit()
 
     assert Repo.get!(IssueThreadInteraction, ask.id).status == :responded
+
+    assert Enum.any?(
+             Comments.list_comments(issue.id),
+             &(&1.body ==
+                 "Which day should the demo run? — Friday\nWho should attend? — Ada and Theo")
+           )
   end
 
-  test "pending confirmations decide from the Next step", %{conn: conn, nw: nw} do
+  test "pending confirmations decide from the card", %{conn: conn, nw: nw} do
     issue = nw.issues["NW-5"]
 
     {:ok, confirmation} =
@@ -708,12 +723,11 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
 
     {:ok, view, _html} = open(conn, nw, "NW-5")
     doc = doc(view)
-    assert text(doc, ".next .paper .nt") == "Confirm Ada's request"
-    assert text(doc, ".next .paper") =~ "Ship the demo on Friday?"
+    assert text(doc, "#ns-confirm") =~ "Ship the demo on Friday?"
     assert [primary] = Floki.find(doc, ".pw")
     assert squish(Floki.text(primary)) == "Confirm"
 
-    view |> element(".next .ink .pw") |> render_click()
+    view |> element("#ns-confirm .pw") |> render_click()
     assert Repo.get!(IssueThreadInteraction, confirmation.id).status == :accepted
   end
 
@@ -733,13 +747,13 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
     end
 
     {:ok, view, _html} = open(conn, nw, "NW-5")
-    details = text(doc(view), "aside.task-aside")
-    assert details =~ "Unknown: no price for this model"
-    refute details =~ "$0 so far"
+    cost = text(doc(view), "#insp #pr-cost")
+    assert cost =~ "Unknown: no price for this model"
+    refute cost =~ "$0 so far"
 
     {:ok, view, _html} = open(conn, nw, "NW-6")
 
-    assert text(doc(view), "aside.task-aside") =~
+    assert text(doc(view), "#insp #pr-cost") =~
              "$6.85 so far, plus runs we couldn't price"
   end
 
@@ -749,7 +763,7 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
   } do
     issue = nw.issues["NW-5"]
     {:ok, view, _html} = open(conn, nw, "NW-5")
-    assert text(doc(view), "aside.task-aside") =~ "$0"
+    assert text(doc(view), "#insp #pr-cost") =~ "$0"
 
     now = DateTime.utc_now() |> DateTime.truncate(:second)
 
@@ -788,9 +802,9 @@ defmodule CymphoWeb.IssueLive.R3TaskTest do
       }
     })
 
-    details = text(doc(view), "aside.task-aside")
-    assert details =~ "Unknown: no price for this model"
-    refute details =~ "$0 so far"
+    cost = text(doc(view), "#insp #pr-cost")
+    assert cost =~ "Unknown: no price for this model"
+    refute cost =~ "$0 so far"
   end
 
   # An in-review task with the evidence the review gates need (a tagged

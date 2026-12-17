@@ -65,7 +65,8 @@ defmodule CymphoWeb.Live.CompanyRBAC do
     accept_owner_verification add_comment add_env apply_instruction_patch apply_prompt_plan
     apply_recommended_instruction_patches approve approve_approval
     approve_review approve_spec assign_and_retry assign_issue attach_work_product cast_vote
-    change_limit choose_alerts clear_github_pr_number
+    change_limit chat_new_task chat_post_on_task chat_send chat_withdraw choose_alerts
+    clear_github_pr_number
     clear_recent_searches clear_stale_comment_wakes config_save create_ceo_flow_smoke_issue
     create_improvement create_label create_launch_item create_mcp_key create_schedule_trigger
     create_workspace delete_budget deny deny_approval dismiss dismiss_budget_incident
@@ -200,7 +201,8 @@ defmodule CymphoWeb.Live.CompanyRBAC do
   defp read_event?(event) do
     event in ~w(
       adapter_changed add_env_row cancel_comment cancel_edit cancel_editing cancel_pr_form
-      cancel_upload cancel_work_product change_days change_page change_tab clear_filters
+      cancel_upload cancel_work_product change_days change_page change_tab chat_menu chat_older
+      clear_filters
       close_agent_panel close_prompt_preview close_prompt_receipt close_trace_details
       combobox_assignee combobox_label combobox_priority combobox_project combobox_status
       combobox_work_mode discard_setup dismiss_transition_blocker download edit_label export_csv
@@ -209,7 +211,7 @@ defmodule CymphoWeb.Live.CompanyRBAC do
       hide_form hide_pause_modal hide_resume_modal hide_revision_diff hide_revisions hide_versions
       kv_add kv_remove load_more new_file next-page next_step pick_harness prev_step prevent preview
       preview_prompt_plan refresh remove_env_row reset_native_options search search_assignee
-      select_agent select_file select_onboarding_path select_run select_trace
+      select_agent select_file select_onboarding_path select_request select_run select_trace
       set_slug_strategy set_tab set_timeline_filter show_create_form show_document_revisions
       show_edit_form show_form show_pause_modal show_resume_modal show_revision_diff show_versions
       start_editing switch_tab toggle_agent_panel toggle_column toggle_company_stats

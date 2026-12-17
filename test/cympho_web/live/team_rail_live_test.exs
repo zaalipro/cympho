@@ -66,6 +66,21 @@ defmodule CymphoWeb.TeamRailLiveTest do
     })
   end
 
+  defp dots(html) do
+    html
+    |> Floki.parse_fragment!()
+    |> Floki.find(".roster li")
+    |> Enum.filter(&(Floki.find(&1, ~s(.m-name .m-dot[aria-label="new reply"])) != []))
+    |> Enum.map(&(&1 |> Floki.find(".m-name") |> Floki.text()))
+  end
+
+  defp chat_reply!(company, agent, user) do
+    {:ok, question} = Cympho.Chat.send_message(company.id, agent, user, "How is it going?")
+    turn_id = Ecto.UUID.generate()
+    [_] = Cympho.Chat.claim([question.id], turn_id)
+    {:ok, _reply} = Cympho.Chat.complete_turn(turn_id, %{body: "On track."})
+  end
+
   setup %{conn: conn, current_company: company} do
     mira = agent!(company, "Mira", :paused)
     priya = agent!(company, "Priya", :idle)
@@ -106,6 +121,23 @@ defmodule CymphoWeb.TeamRailLiveTest do
     assert [_] = Floki.find(section, "ul#team-roster.roster")
     assert [see_all] = Floki.find(section, "a.see-all")
     assert Floki.attribute(see_all, "href") == ["/agents"]
+  end
+
+  # VR 11: "Engineer 1 · Idle · 1 for you" cut "Idle" to "I…" in the 248 px rail. The rail
+  # row shows the compact count chip; "for you" stays in the markup for screen readers.
+  test "the rail row shows the compact for-you count", %{conn: conn, company: company} do
+    {:ok, _view, html} = live_isolated(conn, TeamRailLive, session: session(conn, company.id))
+
+    chips = html |> Floki.parse_fragment!() |> Floki.find(".mate .fy .fy-t")
+    assert chips != []
+    assert Enum.all?(chips, &(Floki.text(&1) == " for you"))
+
+    css = File.read!(Path.expand("../../../assets/css/r3.css", __DIR__))
+
+    assert css =~
+             ".cy-r3 .rail .mate .fy-t{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)"
+
+    assert css =~ ".cy-r3 .rail .mate .fy{min-width:20px;padding:0 6px;text-align:center}"
   end
 
   # The heartbeat skips a sleeping agent (agent_heartbeat.ex), so "Idle" would say it takes work.
@@ -282,6 +314,49 @@ defmodule CymphoWeb.TeamRailLiveTest do
     end)
 
     assert chip_sum.() == Cympho.OwnerAttention.unresolved_count(company.id, user)
+  end
+
+  describe "the unread-reply dot" do
+    test "a reply lights the agent's row live and the phone Team tab; opening it clears both",
+         %{conn: conn, company: company} do
+      user = Cympho.Repo.get!(Cympho.Users.User, Plug.Conn.get_session(conn, :user_id))
+      priya = Repo.get_by!(Agents.Agent, company_id: company.id, name: "Priya")
+
+      {:ok, view, html} = live_isolated(conn, TeamRailLive, session: session(conn, company.id))
+      assert dots(html) == []
+      assert_push_event(view, "team_dot", %{on: false})
+
+      chat_reply!(company, priya, user)
+
+      wait_until(fn -> assert view |> render() |> dots() == ["Priya"] end)
+      assert_push_event(view, "team_dot", %{on: true})
+
+      :ok = Cympho.Chat.mark_read(company.id, priya.id, user.id)
+
+      wait_until(fn -> assert view |> render() |> dots() == [] end)
+      assert_push_event(view, "team_dot", %{on: false})
+    end
+
+    test "another user's chat never shows a dot", %{conn: conn, company: company} do
+      unique = System.unique_integer([:positive])
+
+      {:ok, other} =
+        Cympho.Users.create_user(%{email: "other-#{unique}@example.com", name: "Other"})
+
+      {:ok, _} =
+        Cympho.Companies.create_membership(%{
+          user_id: other.id,
+          company_id: company.id,
+          role: "member"
+        })
+
+      priya = Repo.get_by!(Agents.Agent, company_id: company.id, name: "Priya")
+      chat_reply!(company, priya, other)
+
+      {:ok, view, html} = live_isolated(conn, TeamRailLive, session: session(conn, company.id))
+      assert dots(html) == []
+      assert_push_event(view, "team_dot", %{on: false})
+    end
   end
 
   describe "the spending slot" do

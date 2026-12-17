@@ -1,0 +1,171 @@
+/* r3 page CSS: the Room, the agent page's Chat segment (spec 04 R-B72, R-B73): the conversation beside the agent's Desk.
+   Ported from the approved mockup (v3 option 1) and flattened; tokens only, no new colour token. Every selector starts with
+   the room scope .cy-r3 [data-page="agent-chat"]; the frame and column rules key on it with :has(). The shared parts (tile,
+   composer, Why?, inline confirm, popovers, tickets) are in rooms.css. Renamed against the mockup: .rt → .reply-t (r3.css
+   .rt), the mockup's screen flag → .col:has(). Light mode through tokens: .bub on --lift with --lift-line and --sh-tile, the
+   Desk on --tray with tickets on --card and the punch in the Desk's colour (--notch), filled Send and .pl.fill as ink pills. */
+
+/* ---------- the frame fills the column, so the composer sits on the frame's foot ---------- */
+.cy-r3 .page-enter:has([data-page="agent-chat"]){display:flex;flex-direction:column;flex:1 0 auto}
+.cy-r3 .page-enter:has([data-page="agent-chat"])>[data-phx-main]{display:flex;flex-direction:column;flex:1 0 auto}
+.cy-r3 .frame[data-page="agent-chat"]{display:flex;flex-direction:column;flex:1 0 auto;margin-bottom:12px}
+
+/* ---------- header: the tile with its presence ring, the name, who can read it, the segments (Chat first) ---------- */
+.cy-r3 [data-page="agent-chat"] .rhd{display:flex;align-items:center;gap:16px;width:100%;max-width:1000px;min-height:72px;margin:8px auto 0}
+.cy-r3 [data-page="agent-chat"] .rhd-t{display:flex;flex-direction:column;gap:2px;min-width:0}
+.cy-r3 [data-page="agent-chat"] .rn-w{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;min-width:0}
+.cy-r3 [data-page="agent-chat"] .rn{font-size:22px;line-height:28px;font-weight:600;letter-spacing:-.012em;color:var(--ink-hi)}
+/* the room says who can read it before you type: a quiet locked label beside the name (not a control) */
+.cy-r3 [data-page="agent-chat"] .prv{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 10px 0 8px;border-radius:var(--r-pill);background:var(--band);box-shadow:inset 0 0 0 1px var(--band-line);font-size:12.5px;line-height:1;font-weight:500;color:var(--ink-nav);white-space:nowrap}
+.cy-r3 [data-page="agent-chat"] .prv .ico{width:14px;height:14px;color:var(--ink-2)}
+.cy-r3 [data-page="agent-chat"] .rs{font-size:13px;line-height:20px;color:var(--ink-2)}
+.cy-r3 [data-page="agent-chat"] .rs .mono{font-size:12.5px}
+.cy-r3 [data-page="agent-chat"] .rseg{margin-left:auto}
+/* the accent stays for the one thing that needs attention (a lit ticket); the current segment keeps a quiet dot */
+.cy-r3 [data-page="agent-chat"] .rseg a[aria-current]::before{background:var(--ink-2)}
+/* from 900 px down Advanced's two extra pages fold behind one More (<details>, see the 900 block) */
+.cy-r3 [data-page="agent-chat"] .rseg .sg-more{display:none}
+.cy-r3 [data-page="agent-chat"] .sg-more .ico{color:var(--ink-2)}
+
+/* ---------- the room: the conversation runs the full height, the Desk keeps its content height ---------- */
+/* the room opens at its newest message with the composer under it (RoomScroll scrolls the last message into view) */
+.cy-r3 .col:has([data-page="agent-chat"]){scroll-padding-bottom:132px}
+.cy-r3 [data-page="agent-chat"] .room{flex:1 0 auto;display:grid;grid-template-columns:minmax(0,640px) 300px;column-gap:60px;justify-content:center;align-items:start;padding:24px 0 14px}
+.cy-r3 [data-page="agent-chat"] .conv{align-self:stretch;display:flex;flex-direction:column;min-width:0;padding-top:16px}
+.cy-r3 [data-page="agent-chat"] .conv>.pl{align-self:center;margin-bottom:12px}
+.cy-r3 [data-page="agent-chat"] .day{display:flex;align-items:center;gap:12px;height:20px;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-2)}
+.cy-r3 [data-page="agent-chat"] .day::before,.cy-r3 [data-page="agent-chat"] .day::after{content:"";flex:1;height:1px;background:var(--hair)}
+.cy-r3 [data-page="agent-chat"] .empty{display:none;padding:8px 0;font-size:14px;line-height:20px;color:var(--ink-2)}
+.cy-r3 [data-page="agent-chat"] .conv.is-empty .day{display:none}
+.cy-r3 [data-page="agent-chat"] .conv.is-empty .empty{display:block}
+.cy-r3 [data-page="agent-chat"] .cl{flex:1 0 auto;display:flex;flex-direction:column;gap:24px;margin-top:20px}
+.cy-r3 [data-page="agent-chat"] .conv.is-empty .cl{margin-top:0}
+
+/* your words: right-aligned bubbles on --lift, each with its delivery ticket (S2) */
+.cy-r3 [data-page="agent-chat"] .me{display:flex;flex-direction:column;align-items:flex-end;gap:8px}
+.cy-r3 [data-page="agent-chat"] .bub{max-width:min(440px,85%);padding:10px 16px;border-radius:20px 20px 6px 20px;background:var(--lift);box-shadow:var(--sh-tile),inset 0 0 0 1px var(--lift-line);font-size:15px;line-height:1.5;color:var(--ink-hi);white-space:pre-wrap;overflow-wrap:anywhere}
+.cy-r3 [data-page="agent-chat"] .dt{display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:4px 6px;font-size:12.5px;line-height:16px;color:var(--ink-2)}
+.cy-r3 [data-page="agent-chat"] .dt .mono{font-size:12px}
+.cy-r3 [data-page="agent-chat"] .dt .g{margin-right:2px}
+/* Why? and Withdraw are quiet pills (.dt-b, rooms.css), never bare text */
+.cy-r3 [data-page="agent-chat"] .dt>span:not(.icw){margin-right:4px}
+.cy-r3 [data-page="agent-chat"] .me .why{max-width:440px}
+
+/* the agent's words: no bubble, beside its tile */
+.cy-r3 [data-page="agent-chat"] .ag{display:grid;grid-template-columns:28px minmax(0,1fr);column-gap:12px}
+.cy-r3 [data-page="agent-chat"] .ag-b{position:relative;min-width:0}
+/* the author line: the name, and the reply's "…" as a visible pill at its end (S5: tap and focus, not hover) */
+.cy-r3 [data-page="agent-chat"] .ah{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:28px;font-size:13px;line-height:20px}
+.cy-r3 [data-page="agent-chat"] .ah b{font-weight:600;color:var(--ink-hi)}
+.cy-r3 [data-page="agent-chat"] .mkb{min-width:36px;height:28px;padding:0;background:var(--btn-bg);box-shadow:inset 0 0 0 1px var(--btn-line);color:var(--ink-nav)}
+.cy-r3 [data-page="agent-chat"] .mkb:is(:hover,[aria-expanded="true"]){background:var(--btn-hover);box-shadow:inset 0 0 0 1px var(--btn-line-hover);color:var(--ink-hi)}
+/* the message menu opens under the author line, at its end (phones keep the bottom sheet, rooms.css) */
+@media (min-width:641px){.cy-r3 [data-page="agent-chat"] .ag-b>.pop{top:34px;left:auto;right:0}}
+.cy-r3 [data-page="agent-chat"] .reply-t{margin-top:2px;font-size:15px;line-height:1.6;color:var(--ink);text-wrap:pretty;overflow-wrap:anywhere}
+.cy-r3 [data-page="agent-chat"] .reply-t p+p{margin-top:12px}
+/* mention chip: a live reference (mono ID + stage glyph) that opens the task and lights its ticket */
+.cy-r3 [data-page="agent-chat"] .mch{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 7px 0 8px;border-radius:var(--r-pill);background:var(--band);box-shadow:inset 0 0 0 1px var(--band-line);font-family:var(--mono);font-size:12.5px;font-weight:500;line-height:22px;color:var(--ink-hi);vertical-align:1px;white-space:nowrap;transition:background .16s var(--ease),box-shadow .16s var(--ease)}
+.cy-r3 [data-page="agent-chat"] .mch:hover{background:var(--hover);box-shadow:inset 0 0 0 1px var(--tick)}
+/* phones read the same IDs as plain mono references; there the Desk rows carry the navigation (44 px targets) */
+.cy-r3 [data-page="agent-chat"] .mch-p{display:none;align-items:center;gap:5px;font-size:13.5px;font-weight:500;color:var(--ink-hi);white-space:nowrap}
+.cy-r3 [data-page="agent-chat"] .meta2{margin-top:8px;font-size:12px;line-height:16px;color:var(--ink-2)}
+.cy-r3 [data-page="agent-chat"] .conv .cmp{margin-top:24px}
+/* a viewer gets the composer's hint line alone */
+.cy-r3 [data-page="agent-chat"] .conv>.cmp-h{margin-top:24px}
+
+/* the room notice (a bridge succeeded): an ink pill centred on the column */
+.cy-r3 [data-page="agent-chat"] .tst{position:fixed;left:calc(248px + (100vw - 248px) / 2);bottom:28px;z-index:70;display:flex;align-items:center;gap:8px;min-height:44px;padding:0 6px 0 18px;border-radius:var(--r-pill);background:var(--count-bg);color:var(--count-ink);box-shadow:var(--sh-pop);font-size:14px;line-height:20px;white-space:nowrap;translate:-50% 0;animation:cy-r3-rise .2s var(--ease)}
+.cy-r3 [data-page="agent-chat"] .tst .lnk{height:32px;padding:0 12px;border-radius:var(--r-pill);color:var(--count-ink)}
+.cy-r3 [data-page="agent-chat"] .tst .lnk:hover{background:var(--inv-row-hover);text-decoration:none}
+
+/* ---------- the Desk: the agent's work, recessed beside its words; records, never messages ---------- */
+/* a long Desk never sets the page's height: it ends with the window (180 px of header above it, 36 px of frame foot under
+   it), past that it scrolls on its own, and on a long conversation it stays in view under the sticky crumb band. The bar
+   keeps the app's thin themed thumb on a clear track (scrollbar-color, since scrollbar-width turns off ::-webkit-scrollbar),
+   and clip-path rounds it with the Desk's corners (Chrome does not clip a scrollbar to border-radius) */
+.cy-r3 [data-page="agent-chat"] .desk{--notch:var(--tray);position:sticky;top:88px;display:flex;flex-direction:column;gap:12px;min-width:0;max-height:calc(100dvh - 216px);overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--color-scrollbar) transparent;scroll-padding-bottom:16px;padding:16px 16px 0;border-radius:var(--r-tray);clip-path:inset(0 round var(--r-tray));background:var(--tray)}
+/* the Desk's foot: 16 px that stick to the bottom and fade into the tray, so a ticket cut by the scroll reads as "more
+   below"; at the end of the scroll (or when all fits) they are the Desk's plain 16 px foot, under nothing */
+.cy-r3 [data-page="agent-chat"] .desk::after{content:"";position:sticky;bottom:0;flex:none;height:16px;margin-top:-12px;background:linear-gradient(transparent,var(--tray));pointer-events:none}
+.cy-r3 [data-page="agent-chat"] .dk-h{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-height:16px}
+.cy-r3 [data-page="agent-chat"] .ey{font-size:12px;line-height:16px;font-weight:500;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-2)}
+.cy-r3 [data-page="agent-chat"] .src{font-size:12px;line-height:16px;color:var(--ink-2)}
+/* S3 records line: Cympho's own count on one line, large numerals on a shared baseline, apart from the agent's voice */
+.cy-r3 [data-page="agent-chat"] .rec{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:0 2px;white-space:nowrap}
+.cy-r3 [data-page="agent-chat"] .rec>span{display:inline-flex;align-items:baseline;gap:6px;font-size:13px;line-height:20px;color:var(--ink-2)}
+.cy-r3 [data-page="agent-chat"] .rec b{font-size:22px;line-height:28px;font-weight:500;letter-spacing:-.02em;color:var(--ink-hi)}
+.cy-r3 [data-page="agent-chat"] .rec-x{margin-top:-4px;padding-left:2px;font-size:12px;line-height:16px;color:var(--ink-2)}
+.cy-r3 [data-page="agent-chat"] .tix{display:flex;flex-direction:column;gap:8px}
+.cy-r3 [data-page="agent-chat"] .dk-more{align-self:flex-start;display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:0 4px;border-radius:8px;font-size:13px;font-weight:500;color:var(--ink-2);transition:color .18s var(--ease)}
+.cy-r3 [data-page="agent-chat"] .dk-more:hover{color:var(--ink);text-decoration:underline;text-underline-offset:3px}
+
+/* narrow windows and phones: one records line that opens the Desk's rows in place */
+.cy-r3 [data-page="agent-chat"] .nar{display:none}
+.cy-r3 [data-page="agent-chat"] .dline{align-items:center;gap:10px;width:100%;min-height:48px;padding:0 12px 0 16px;border-radius:14px;background:var(--tray);font-size:14px;line-height:20px;color:var(--ink);text-align:left}
+.cy-r3 [data-page="agent-chat"] .dline>span{flex:1;min-width:0}
+.cy-r3 [data-page="agent-chat"] .dline .dl-s{font-size:12.5px;color:var(--ink-2)}
+.cy-r3 [data-page="agent-chat"] .dline .ico{color:var(--ink-2);transition:transform .2s var(--ease)}
+.cy-r3 [data-page="agent-chat"] .dline[aria-expanded="true"] .dl-c{transform:rotate(180deg)}
+
+/* ---------- 1024: one column; the records line opens the Desk's rows in place, above the conversation (no sheet) ---------- */
+@media (max-width:1180px){
+  .cy-r3 [data-page="agent-chat"] .nar{display:flex}
+  .cy-r3 [data-page="agent-chat"] .room{grid-template-columns:minmax(0,640px);grid-template-rows:auto 1fr}
+  .cy-r3 [data-page="agent-chat"] .conv{grid-row:2;padding-top:0}
+  .cy-r3 [data-page="agent-chat"] .rhd{flex-wrap:wrap;row-gap:12px;max-width:640px}
+  /* the segments take a row of their own under the name, so the name and the status keep one clean row */
+  .cy-r3 [data-page="agent-chat"] .rseg{order:3;flex-basis:100%;margin-left:0}
+  .cy-r3 [data-page="agent-chat"] .rseg>*{flex:1 0 auto}
+  .cy-r3 [data-page="agent-chat"] .rseg :is(a,button){justify-content:center}
+  .cy-r3 [data-page="agent-chat"] .dline{max-width:640px;margin:12px auto 0}
+  .cy-r3 [data-page="agent-chat"] .desk{display:none;position:static;max-height:none;overflow-y:visible;clip-path:none}
+  .cy-r3 [data-page="agent-chat"] .desk::after{display:none}
+  .cy-r3 [data-page="agent-chat"] .desk.is-open{--notch:var(--frame);display:flex;grid-row:1;order:-1;gap:8px;margin-bottom:20px;padding:0;border-radius:0;background:none;animation:cy-r3-rise .2s var(--ease)}
+  .cy-r3 [data-page="agent-chat"] .desk.is-open :is(.dk-h,.rec){display:none}
+  .cy-r3 [data-page="agent-chat"] .desk.is-open .rec-x{margin:0;padding:0 4px}
+  .cy-r3 [data-page="agent-chat"] .tst{left:calc(216px + (100vw - 216px) / 2)}
+}
+
+/* ---------- 900: Advanced's Instructions and Skills sit behind one More, so the segment row fits and nothing is cut ---------- */
+@media (max-width:900px){
+  .cy-r3 [data-page="agent-chat"] .rhd{position:relative}
+  .cy-r3 [data-page="agent-chat"] .rseg .sg-x{display:none}
+  .cy-r3 [data-page="agent-chat"] .rseg .sg-more{display:block}
+  .cy-r3 [data-page="agent-chat"] .sg-more>summary{display:flex;align-items:center;justify-content:center;gap:2px;height:34px;padding:0 16px;border-radius:var(--r-pill);font-size:13px;font-weight:500;color:var(--ink-nav);transition:background .18s var(--ease),color .18s var(--ease)}
+  .cy-r3 [data-page="agent-chat"] .sg-more>summary:hover,.cy-r3 [data-page="agent-chat"] .sg-more[open]>summary{background:var(--page-hover);color:var(--ink)}
+  /* the menu hangs from the header (not the segment row, which would cut it on phones), under the row's end */
+  .cy-r3 [data-page="agent-chat"] .sg-more>:not(summary){position:absolute;z-index:25;top:calc(100% + 6px);left:auto;right:8px;display:flex;flex-direction:column;width:max-content;min-width:176px;padding:6px;border-radius:16px;background:var(--pop);border:1px solid var(--line);box-shadow:var(--sh-pop)}
+  .cy-r3 [data-page="agent-chat"] .sg-more>:not(summary) :is(a,button){display:flex;align-items:center;justify-content:flex-start;width:100%;height:auto;min-height:44px;padding:0 12px;border:0;border-radius:10px;font-size:14px;font-weight:400;color:var(--ink);text-align:left}
+  .cy-r3 [data-page="agent-chat"] .sg-more>:not(summary) :is(a,button):hover{background:var(--hover)}
+}
+
+/* ---------- phone (390): composed, not squeezed ---------- */
+@media (max-width:640px){
+  /* the room's page runs to the screen's foot; the docked composer band holds the tab bar's room */
+  .cy-r3 .col:has([data-page="agent-chat"]){padding-bottom:0;scroll-padding-bottom:178px}
+  .cy-r3 .frame[data-page="agent-chat"]{margin-bottom:0}
+  /* 8 px under the stuck header, so the tile's presence ring keeps its top edge */
+  .cy-r3 [data-page="agent-chat"] .rhd{gap:12px 14px;margin:8px 0 0;padding:0 8px;min-height:0}
+  .cy-r3 [data-page="agent-chat"] .rseg{overflow-x:auto;scrollbar-width:none}
+  .cy-r3 [data-page="agent-chat"] .rseg::-webkit-scrollbar{display:none}
+  .cy-r3 [data-page="agent-chat"] .sg-more>summary{height:44px;padding:0 10px}
+  .cy-r3 [data-page="agent-chat"] .dline{margin:12px 8px 0;width:auto}
+  .cy-r3 [data-page="agent-chat"] .room{padding:20px 8px 0}
+  .cy-r3 [data-page="agent-chat"] .bub{max-width:88%}
+  /* the ticket's words on its first line, Why? and Withdraw together on the second (a zero-height break before them) */
+  .cy-r3 [data-page="agent-chat"] .dt:has(>:is(.dt-b,.icw)){row-gap:0}
+  .cy-r3 [data-page="agent-chat"] .dt:has(>:is(.dt-b,.icw))::after{content:"";flex-basis:100%;order:1}
+  .cy-r3 [data-page="agent-chat"] .dt>:is(.dt-b,.icw){order:2}
+  .cy-r3 [data-page="agent-chat"] .mch{display:none}
+  .cy-r3 [data-page="agent-chat"] .mch-p{display:inline-flex}
+  /* the "…": a 44 px target that still looks like the desktop's small pill (the pill is drawn behind) */
+  .cy-r3 [data-page="agent-chat"] .mkb{position:relative;isolation:isolate;min-width:44px;min-height:44px;margin:-8px -4px -8px 0;background:none;box-shadow:none}
+  .cy-r3 [data-page="agent-chat"] .mkb::before{content:"";position:absolute;z-index:-1;inset:8px 4px;border-radius:var(--r-pill);background:var(--btn-bg);box-shadow:inset 0 0 0 1px var(--btn-line)}
+  .cy-r3 [data-page="agent-chat"] .mkb:is(:hover,[aria-expanded="true"]){background:none;box-shadow:none}
+  .cy-r3 [data-page="agent-chat"] .mkb:is(:hover,[aria-expanded="true"])::before{background:var(--hover)}
+  /* the composer docks on the tab bar: a frame-coloured band from 8 px above the field down to the screen's foot (under the
+     floating bar), so the conversation scrolls above it; the frame's 6 px foot is taken back so the band ends with the frame */
+  .cy-r3 [data-page="agent-chat"] .conv .cmp{position:sticky;bottom:0;z-index:4;margin:16px 0 -6px;padding:8px 0 calc(var(--mobile-nav-offset) + 8px);background:var(--frame)}
+  /* the notice rises above the docked composer */
+  .cy-r3 [data-page="agent-chat"] .tst{left:50%;bottom:calc(var(--mobile-nav-offset) + 104px)}
+}

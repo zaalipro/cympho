@@ -1258,7 +1258,7 @@ defmodule CymphoWeb.GoalLive.Run do
         <.text_link navigate={~p"/goals/#{open_run.goal_id}/run"}>Open its control room</.text_link>
       <% {:ceo_paused, ceo} -> %>
         <.ink_note>{ceo.name} is paused. Resume the CEO first.</.ink_note>
-        <.text_link navigate={~p"/agents/#{ceo.id}"}>Open {ceo.name}</.text_link>
+        <.text_link navigate={~p"/agents/#{ceo.id}?tab=dashboard"}>Open {ceo.name}</.text_link>
       <% :goal_runs_off -> %>
         <.ink_note>Hands-off runs are turned off on this server.</.ink_note>
       <% :no_ceo -> %>

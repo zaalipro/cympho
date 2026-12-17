@@ -18,19 +18,18 @@ defmodule CymphoWeb.IssueLive.Show do
   alias Cympho.IssueReadStates
   alias Cympho.IssueThreadInteractions
   alias Cympho.Orchestrator
-  alias Cympho.OwnerAttention
   alias Cympho.ReviewNudges
   alias Cympho.Runtime
-  alias Cympho.ToolCallTraces
   alias Cympho.WorkProducts
   alias Cympho.Issues.HumanReview
+  alias CymphoWeb.IssueLive.Sheet
+  alias CymphoWeb.IssueLive.Sheet.{Decision, Document, Inspector}
   alias CymphoWeb.IssueLive.Show.RunProgress
-  alias CymphoWeb.IssueLive.Show.Task
+  alias CymphoWeb.IssueLive.Show.TaskState
   alias CymphoWeb.Live.ReviewChanges
   alias CymphoWeb.NextStep
 
   @timeline_filters ~w(signal comments runs artifacts all)
-  @repo_delivery_roles Cympho.Agents.Agent.pr_delivery_roles() |> Enum.map(&Atom.to_string/1)
 
   @impl true
   def mount(%{"id" => id}, _session, socket) do
@@ -57,7 +56,6 @@ defmodule CymphoWeb.IssueLive.Show do
           IssueReadStates.ensure_read(current_user.id, issue.id)
         end
 
-        comment_changeset = blank_comment_changeset()
         {runs, run_history} = load_issue_run_history(issue.id)
         interactions = IssueThreadInteractions.list_interactions(issue.id)
         work_products = WorkProducts.list_work_products(issue.id)
@@ -66,8 +64,6 @@ defmodule CymphoWeb.IssueLive.Show do
         child_health_cards = child_issue_health_cards(child_issues)
         swarm_events = SwarmEvents.list_for_issue(issue)
         pending_wake = load_pending_wake_for_issue(issue)
-        tool_call_traces = ToolCallTraces.list_tool_call_traces(issue_id: issue.id)
-        timeline = build_timeline(issue, runs, interactions, work_products, tool_call_traces)
         documents = Documents.list_documents(issue.id)
 
         {:ok,
@@ -76,9 +72,6 @@ defmodule CymphoWeb.IssueLive.Show do
            page_title: issue.title,
            issue: issue,
            route_issue_id: issue.id,
-           comment_changeset: comment_changeset,
-           comment_form: to_form(comment_changeset),
-           comment_templates: comment_templates(),
            work_product_form: blank_work_product_form(),
            show_work_product_form: false,
            show_pr_form: false,
@@ -100,8 +93,6 @@ defmodule CymphoWeb.IssueLive.Show do
            child_health_cards: child_health_cards,
            swarm_events: swarm_events,
            pending_wake: pending_wake,
-           tool_call_traces: tool_call_traces,
-           timeline: timeline,
            timeline_filter: "signal",
            scrolled_to_bottom: true,
            expanded_traces: %{},
@@ -115,12 +106,11 @@ defmodule CymphoWeb.IssueLive.Show do
            from: nil,
            review_changes: nil,
            retry_choice: nil,
-           reply_n: 0,
+           selected_interaction_id: nil,
            task_item: nil,
            task_cost: Decimal.new(0),
            task_cost_unpriced?: false,
-           previous_assignee_id: nil,
-           task_close_blockers: []
+           previous_assignee_id: nil
          )
          |> assign_comment_authors()}
 
@@ -189,7 +179,9 @@ defmodule CymphoWeb.IssueLive.Show do
   end
 
   defp apply_edit_param(socket, %{"edit" => "description"}) do
-    assign(socket, editing: "description", description_draft: nil)
+    socket
+    |> close_other_forms(:editing)
+    |> assign(editing: "description", description_draft: nil)
   end
 
   defp apply_edit_param(socket, _params), do: socket
@@ -317,17 +309,31 @@ defmodule CymphoWeb.IssueLive.Show do
       |> Map.merge(default_comment_params(socket))
       |> Map.put("issue_id", socket.assigns.issue.id)
 
+    # The composer hook clears its field and draft on `composer:sent` (§S6); a
+    # failure leaves the text where it is.
     case Comments.create_comment(comment_params) do
       {:ok, _comment} ->
-        changeset = blank_comment_changeset()
+        {:noreply, push_event(socket, "composer:sent", %{scope: composer_scope(socket)})}
 
-        {:noreply,
-         socket
-         |> assign(comment_changeset: changeset, comment_form: to_form(changeset))
-         |> update(:reply_n, &(&1 + 1))}
+      {:error, _changeset} ->
+        {:noreply, put_flash(socket, :error, "Failed to post the update.")}
+    end
+  end
 
-      {:error, changeset} ->
-        {:noreply, assign(socket, comment_changeset: changeset, comment_form: to_form(changeset))}
+  # R-A56: show another pending request in the decision card ("" goes back to
+  # the card the task's state picks).
+  @impl true
+  def handle_event("select_request", %{"id" => ""}, socket) do
+    {:noreply, assign(socket, :selected_interaction_id, nil)}
+  end
+
+  def handle_event("select_request", %{"id" => id}, socket) do
+    case scoped_interaction(socket, id) do
+      {:ok, %{status: :pending} = interaction} ->
+        {:noreply, assign(socket, :selected_interaction_id, interaction.id)}
+
+      _ ->
+        {:noreply, put_flash(socket, :error, "Request not found")}
     end
   end
 
@@ -426,7 +432,7 @@ defmodule CymphoWeb.IssueLive.Show do
       {:ok, _work_product} ->
         {:noreply,
          socket
-         |> maybe_rebuild_timeline()
+         |> refresh_records()
          |> assign(:timeline_filter, "artifacts")
          |> assign(:show_work_product_form, false)
          |> assign(:work_product_form, blank_work_product_form())
@@ -450,36 +456,19 @@ defmodule CymphoWeb.IssueLive.Show do
      )}
   end
 
+  # A link, or a number ("#42" or "42", R-A43) saved as the PR number.
   def handle_event("set_github_pr_url", %{"url" => raw_url}, socket) do
     url = raw_url |> to_string() |> String.trim()
 
-    if url == "" do
-      {:noreply, put_flash(socket, :error, "Enter a pull request URL.")}
-    else
-      attrs = %{github_pr_url: url, github_pr_number: nil}
+    cond do
+      url == "" ->
+        {:noreply, put_flash(socket, :error, "Enter a pull request URL.")}
 
-      case Issues.update_issue(socket.assigns.issue, attrs) do
-        {:ok, issue} ->
-          {:noreply,
-           socket
-           |> assign(
-             issue: %{issue | project: socket.assigns.issue.project},
-             show_pr_form: false
-           )
-           |> put_flash(:info, "PR link saved.")}
+      Regex.match?(~r/^#?[1-9]\d*$/, url) ->
+        {:noreply, save_pr_number(socket, url)}
 
-        {:error, %Ecto.Changeset{} = changeset} ->
-          message =
-            case changeset.errors[:github_pr_url] do
-              {message, _opts} -> message
-              _ -> "Failed to save PR link."
-            end
-
-          {:noreply, put_flash(socket, :error, message)}
-
-        {:error, _} ->
-          {:noreply, put_flash(socket, :error, "Failed to save PR link.")}
-      end
+      true ->
+        {:noreply, save_pr_url(socket, url)}
     end
   end
 
@@ -569,7 +558,11 @@ defmodule CymphoWeb.IssueLive.Show do
       atom ->
         case Issues.update_issue(socket.assigns.issue, %{priority: atom}) do
           {:ok, issue} ->
-            {:noreply, socket |> assign(issue: issue) |> put_flash(:info, "Priority updated")}
+            {:noreply,
+             socket
+             |> assign(issue: issue)
+             |> assign_task()
+             |> put_flash(:info, "Priority updated")}
 
           {:error, _changeset} ->
             {:noreply, put_flash(socket, :error, "Failed to update priority")}
@@ -584,6 +577,7 @@ defmodule CymphoWeb.IssueLive.Show do
         {:noreply,
          socket
          |> assign(issue: issue)
+         |> assign_task()
          |> put_flash(:info, "Work mode updated")}
 
       {:error, :invalid_work_mode} ->
@@ -595,14 +589,11 @@ defmodule CymphoWeb.IssueLive.Show do
   end
 
   @impl true
-  def handle_event("start_editing", %{"field" => "description"}, socket) do
-    {:noreply,
-     assign(socket, editing: "description", description_draft: nil, description_return_to: nil)}
-  end
-
-  @impl true
   def handle_event("start_editing", %{"field" => field}, socket) do
-    {:noreply, assign(socket, editing: field, description_draft: nil, description_return_to: nil)}
+    {:noreply,
+     socket
+     |> close_other_forms(:editing)
+     |> assign(editing: field, description_draft: nil, description_return_to: nil)}
   end
 
   @impl true
@@ -621,6 +612,7 @@ defmodule CymphoWeb.IssueLive.Show do
       %{status: status, repair_scaffold: scaffold} when status in [:thin, :draft] ->
         {:noreply,
          socket
+         |> close_other_forms(:editing)
          |> assign(editing: "description", description_draft: scaffold)
          |> put_flash(:info, "Template loaded into the description editor.")}
 
@@ -636,6 +628,7 @@ defmodule CymphoWeb.IssueLive.Show do
         {:noreply,
          socket
          |> assign(issue: issue, editing: nil, description_draft: nil)
+         |> assign_task()
          |> put_flash(:info, "Title updated")}
 
       {:error, _} ->
@@ -664,6 +657,7 @@ defmodule CymphoWeb.IssueLive.Show do
             description_draft: nil,
             description_return_to: nil
           )
+          |> assign_task()
           |> put_flash(:info, "Description updated")
 
         if return_to do
@@ -679,16 +673,7 @@ defmodule CymphoWeb.IssueLive.Show do
 
   @impl true
   def handle_event("update_github_pr_number", %{"github_pr_number" => raw}, socket) do
-    pr_number = parse_pr_number(raw)
-    attrs = %{github_pr_number: pr_number, github_pr_url: nil}
-
-    case Issues.update_issue(socket.assigns.issue, attrs) do
-      {:ok, issue} ->
-        {:noreply, audit_issue_pr_quality(socket, issue)}
-
-      {:error, _} ->
-        {:noreply, put_flash(socket, :error, "Failed to update PR number")}
-    end
+    {:noreply, save_pr_number(socket, raw)}
   end
 
   @impl true
@@ -706,7 +691,10 @@ defmodule CymphoWeb.IssueLive.Show do
 
     case Issues.update_issue(socket.assigns.issue, attrs) do
       {:ok, issue} ->
-        {:noreply, assign(socket, issue: %{issue | project: socket.assigns.issue.project})}
+        {:noreply,
+         socket
+         |> assign(issue: %{issue | project: socket.assigns.issue.project})
+         |> assign_task()}
 
       {:error, _} ->
         {:noreply, put_flash(socket, :error, "Failed to clear PR")}
@@ -729,6 +717,7 @@ defmodule CymphoWeb.IssueLive.Show do
       {:noreply,
        socket
        |> assign(issue: issue, assignee_search: "")
+       |> assign_task()
        |> put_flash(:info, "Assignee updated")}
     else
       {:error, :not_found} ->
@@ -746,6 +735,7 @@ defmodule CymphoWeb.IssueLive.Show do
         {:noreply,
          socket
          |> assign(issue: issue)
+         |> assign_task()
          |> put_flash(:info, "Assignee removed")}
 
       {:error, _} ->
@@ -753,13 +743,12 @@ defmodule CymphoWeb.IssueLive.Show do
     end
   end
 
+  # Closing the server-opened Start picker (R-A58). Idempotent: a second close
+  # (a quick double Escape) must not reopen it on the server while the browser
+  # keeps it hidden.
   @impl true
   def handle_event("toggle_agent_panel", _, socket) do
-    if socket.assigns.orchestrator_enabled? do
-      {:noreply, update(socket, :show_agent_panel, &(!&1))}
-    else
-      {:noreply, put_flash(socket, :error, "Agent execution is disabled in this runtime")}
-    end
+    {:noreply, assign(socket, :show_agent_panel, false)}
   end
 
   @impl true
@@ -773,6 +762,7 @@ defmodule CymphoWeb.IssueLive.Show do
         {:noreply,
          socket
          |> assign(:issue, %{issue | project: socket.assigns.issue.project})
+         |> assign_task()
          |> put_flash(:info, dispatch_focus_flash(:prioritize, dispatcher_notified?))}
 
       {:error, _} ->
@@ -787,6 +777,7 @@ defmodule CymphoWeb.IssueLive.Show do
         {:noreply,
          socket
          |> assign(:issue, %{issue | project: socket.assigns.issue.project})
+         |> assign_task()
          |> put_flash(:info, "Dispatch focus cleared.")}
 
       {:error, _} ->
@@ -801,7 +792,7 @@ defmodule CymphoWeb.IssueLive.Show do
          {:ok, _child_issue} <- Issues.clear_dispatch_focus(child_issue) do
       {:noreply,
        socket
-       |> assign_child_rollup(socket.assigns.issue.id)
+       |> refresh_children()
        |> put_flash(:info, "Dispatch focus cleared for child issue.")}
     else
       _ ->
@@ -819,7 +810,7 @@ defmodule CymphoWeb.IssueLive.Show do
          socket
          |> assign(:issue, issue)
          |> assign_child_rollup(issue.id)
-         |> maybe_rebuild_timeline()
+         |> refresh_records()
          |> put_flash(:info, "Owner verification accepted and issue closed.")}
 
       {:error, :blocked_by_active_issues} ->
@@ -845,7 +836,7 @@ defmodule CymphoWeb.IssueLive.Show do
          socket
          |> assign(:issue, issue)
          |> assign_child_rollup(issue.id)
-         |> maybe_rebuild_timeline()
+         |> refresh_records()
          |> put_flash(:info, owner_revision_flash(dispatcher_notified?))}
 
       {:error, :blocked_by_active_issues} ->
@@ -869,6 +860,7 @@ defmodule CymphoWeb.IssueLive.Show do
       {:noreply,
        socket
        |> assign(:issue, %{issue | project: socket.assigns.issue.project})
+       |> assign_task()
        |> put_flash(:info, dispatch_focus_flash(:relaunch, dispatcher_notified?))}
     else
       {:error, _reason} ->
@@ -891,7 +883,8 @@ defmodule CymphoWeb.IssueLive.Show do
          |> put_flash(:info, "Agent started successfully")
          |> assign(:issue, checked_out)
          |> assign(:show_agent_panel, false)
-         |> assign(:agents, list_idle_agents(socket))}
+         |> assign(:agents, list_idle_agents(socket))
+         |> assign_task()}
       else
         {:error, {:budget_unpriceable_runtime, info}} ->
           {:noreply, put_flash(socket, :error, Finances.unpriceable_runtime_message(info))}
@@ -908,7 +901,7 @@ defmodule CymphoWeb.IssueLive.Show do
   def handle_event("release_issue", _params, socket) do
     case Issues.release_issue(socket.assigns.issue) do
       {:ok, issue} ->
-        {:noreply, assign(socket, issue: issue)}
+        {:noreply, socket |> assign(issue: issue) |> assign_task()}
 
       {:error, reason} ->
         {:noreply, put_flash(socket, :error, "Failed to release issue: #{inspect(reason)}")}
@@ -972,7 +965,7 @@ defmodule CymphoWeb.IssueLive.Show do
              "status" => String.to_existing_atom(status),
              "resolved_by_user_id" => user_id
            }) do
-      {:noreply, refresh_interaction_thread(socket)}
+      {:noreply, socket |> assign(:selected_interaction_id, nil) |> refresh_interaction_thread()}
     else
       {:error, :stale_target_revision} ->
         {:noreply,
@@ -993,8 +986,8 @@ defmodule CymphoWeb.IssueLive.Show do
     end
   end
 
-  # The Next step's numbered answer (or the own answer), and the Advanced
-  # timeline's free-text form, both arrive here.
+  # The decision card's answers (`answers[i][response | own_response | q]`, one
+  # step per question) and the Home/Inbox Next step's single answer arrive here.
   @impl true
   def handle_event("respond_questions", params, socket) do
     current_user = socket.assigns[:current_user]
@@ -1009,7 +1002,11 @@ defmodule CymphoWeb.IssueLive.Show do
              "response" => response
            }) do
       # Response is posted as a comment; reload the issue so the thread shows it.
-      {:noreply, socket |> refresh_interaction_thread() |> put_flash(:info, "Answer sent.")}
+      {:noreply,
+       socket
+       |> assign(:selected_interaction_id, nil)
+       |> refresh_interaction_thread()
+       |> put_flash(:info, "Answer sent.")}
     else
       {:error, :empty} ->
         {:noreply, put_flash(socket, :error, "Choose an answer or write your own.")}
@@ -1043,9 +1040,15 @@ defmodule CymphoWeb.IssueLive.Show do
   end
 
   def handle_event("request_changes", %{"id" => id}, socket) do
-    if id == socket.assigns.issue.id,
-      do: ReviewChanges.open(socket, id),
-      else: {:noreply, put_flash(socket, :error, HumanReview.error_message(:not_found))}
+    if id == socket.assigns.issue.id do
+      {:noreply, socket} = ReviewChanges.open(socket, id)
+
+      if socket.assigns.review_changes,
+        do: {:noreply, close_other_forms(socket, :review_changes)},
+        else: {:noreply, socket}
+    else
+      {:noreply, put_flash(socket, :error, HumanReview.error_message(:not_found))}
+    end
   end
 
   def handle_event("cancel_review_changes", _params, socket) do
@@ -1221,7 +1224,7 @@ defmodule CymphoWeb.IssueLive.Show do
         {:noreply, push_navigate(socket, to: ~p"/issues")}
 
       child_issue_id?(socket, issue_id) ->
-        {:noreply, assign_child_rollup(socket, socket.assigns.issue.id)}
+        {:noreply, refresh_children(socket)}
 
       true ->
         {:noreply, socket}
@@ -1263,14 +1266,14 @@ defmodule CymphoWeb.IssueLive.Show do
                 key: "comment_#{issue.id}_created"
               })
 
-            {:noreply, maybe_rebuild_timeline(socket)}
+            {:noreply, refresh_records(socket)}
 
           {:error, _} ->
             {:noreply, socket}
         end
 
       updated_issue.parent_id == socket.assigns.issue.id ->
-        {:noreply, assign_child_rollup(socket, socket.assigns.issue.id)}
+        {:noreply, refresh_children(socket)}
 
       true ->
         {:noreply, socket}
@@ -1283,14 +1286,14 @@ defmodule CymphoWeb.IssueLive.Show do
         case get_scoped_issue(socket, updated_issue.id) do
           {:ok, issue} ->
             socket = assign(socket, :issue, issue)
-            {:noreply, maybe_rebuild_timeline(socket)}
+            {:noreply, refresh_records(socket)}
 
           {:error, _} ->
             {:noreply, socket}
         end
 
       updated_issue.parent_id == socket.assigns.issue.id ->
-        {:noreply, assign_child_rollup(socket, socket.assigns.issue.id)}
+        {:noreply, refresh_children(socket)}
 
       true ->
         {:noreply, socket}
@@ -1303,14 +1306,14 @@ defmodule CymphoWeb.IssueLive.Show do
         case get_scoped_issue(socket, updated_issue.id) do
           {:ok, issue} ->
             socket = assign(socket, :issue, issue)
-            {:noreply, maybe_rebuild_timeline(socket)}
+            {:noreply, refresh_records(socket)}
 
           {:error, _} ->
             {:noreply, socket}
         end
 
       updated_issue.parent_id == socket.assigns.issue.id ->
-        {:noreply, assign_child_rollup(socket, socket.assigns.issue.id)}
+        {:noreply, refresh_children(socket)}
 
       true ->
         {:noreply, socket}
@@ -1339,135 +1342,27 @@ defmodule CymphoWeb.IssueLive.Show do
   end
 
   def handle_info({:interaction_created, interaction}, socket) do
-    if socket.assigns.issue.id == interaction.issue_id do
-      interactions = IssueThreadInteractions.list_interactions(socket.assigns.issue.id)
-
-      timeline =
-        build_timeline(
-          socket.assigns.issue,
-          socket.assigns.runs,
-          interactions,
-          socket.assigns.work_products,
-          socket.assigns.tool_call_traces
-        )
-
-      {:noreply,
-       socket |> assign(interactions: interactions, timeline: timeline) |> assign_task()}
-    else
-      {:noreply, socket}
-    end
+    {:noreply, refresh_interactions(socket, interaction.issue_id)}
   end
 
   def handle_info({:interaction_updated, interaction}, socket) do
-    if socket.assigns.issue.id == interaction.issue_id do
-      interactions = IssueThreadInteractions.list_interactions(socket.assigns.issue.id)
-
-      timeline =
-        build_timeline(
-          socket.assigns.issue,
-          socket.assigns.runs,
-          interactions,
-          socket.assigns.work_products,
-          socket.assigns.tool_call_traces
-        )
-
-      {:noreply,
-       socket |> assign(interactions: interactions, timeline: timeline) |> assign_task()}
-    else
-      {:noreply, socket}
-    end
+    {:noreply, refresh_interactions(socket, interaction.issue_id)}
   end
 
   def handle_info({:work_product_created, work_product}, socket) do
-    cond do
-      socket.assigns.issue.id == work_product.issue_id ->
-        work_products = WorkProducts.list_work_products(socket.assigns.issue.id)
-
-        timeline =
-          build_timeline(
-            socket.assigns.issue,
-            socket.assigns.runs,
-            socket.assigns.interactions,
-            work_products,
-            socket.assigns.tool_call_traces
-          )
-
-        {:noreply, assign(socket, work_products: work_products, timeline: timeline)}
-
-      child_issue_id?(socket, work_product.issue_id) ->
-        {:noreply, assign_child_rollup(socket, socket.assigns.issue.id)}
-
-      true ->
-        {:noreply, socket}
-    end
+    {:noreply, refresh_work_products(socket, work_product.issue_id)}
   end
 
   def handle_info({:work_product_updated, work_product}, socket) do
-    cond do
-      socket.assigns.issue.id == work_product.issue_id ->
-        work_products = WorkProducts.list_work_products(socket.assigns.issue.id)
-
-        timeline =
-          build_timeline(
-            socket.assigns.issue,
-            socket.assigns.runs,
-            socket.assigns.interactions,
-            work_products,
-            socket.assigns.tool_call_traces
-          )
-
-        {:noreply, assign(socket, work_products: work_products, timeline: timeline)}
-
-      child_issue_id?(socket, work_product.issue_id) ->
-        {:noreply, assign_child_rollup(socket, socket.assigns.issue.id)}
-
-      true ->
-        {:noreply, socket}
-    end
+    {:noreply, refresh_work_products(socket, work_product.issue_id)}
   end
 
   def handle_info({:work_product_deleted, issue_id}, socket) do
-    cond do
-      socket.assigns.issue.id == issue_id ->
-        work_products = WorkProducts.list_work_products(socket.assigns.issue.id)
-
-        timeline =
-          build_timeline(
-            socket.assigns.issue,
-            socket.assigns.runs,
-            socket.assigns.interactions,
-            work_products,
-            socket.assigns.tool_call_traces
-          )
-
-        {:noreply, assign(socket, work_products: work_products, timeline: timeline)}
-
-      child_issue_id?(socket, issue_id) ->
-        {:noreply, assign_child_rollup(socket, socket.assigns.issue.id)}
-
-      true ->
-        {:noreply, socket}
-    end
+    {:noreply, refresh_work_products(socket, issue_id)}
   end
 
-  def handle_info({:tool_call_trace_created, trace}, socket) do
-    if socket.assigns.issue.id == trace.issue_id do
-      tool_call_traces = ToolCallTraces.list_tool_call_traces(issue_id: socket.assigns.issue.id)
-
-      timeline =
-        build_timeline(
-          socket.assigns.issue,
-          socket.assigns.runs,
-          socket.assigns.interactions,
-          socket.assigns.work_products,
-          tool_call_traces
-        )
-
-      {:noreply, assign(socket, tool_call_traces: tool_call_traces, timeline: timeline)}
-    else
-      {:noreply, socket}
-    end
-  end
+  # Step traces live on the Step log page now (R-A49, R-A66).
+  def handle_info({:tool_call_trace_created, _trace}, socket), do: {:noreply, socket}
 
   def handle_info({:session_started, session_id}, socket) do
     {:noreply, assign(socket, :agent_session_id, session_id)}
@@ -1536,14 +1431,14 @@ defmodule CymphoWeb.IssueLive.Show do
               key: "run_#{issue_id}_#{progress.status}"
             })
 
-          {:noreply, maybe_rebuild_timeline(socket)}
+          {:noreply, refresh_records(socket)}
         else
           {:noreply, socket}
         end
 
       payload[:company_id] == socket.assigns.current_company.id and
           child_issue_id?(socket, payload[:issue_id]) ->
-        {:noreply, assign_child_rollup(socket, issue_id)}
+        {:noreply, refresh_children(socket)}
 
       true ->
         {:noreply, socket}
@@ -1563,7 +1458,7 @@ defmodule CymphoWeb.IssueLive.Show do
 
   def handle_info({:document_updated, updated_document}, socket) do
     if updated_document.issue_id == socket.assigns.issue.id do
-      socket = assign(socket, documents: Documents.list_documents(socket.assigns.issue.id))
+      socket = refresh_documents(socket)
 
       if socket.assigns.selected_document &&
            socket.assigns.selected_document.id == updated_document.id do
@@ -1582,7 +1477,7 @@ defmodule CymphoWeb.IssueLive.Show do
 
   def handle_info({:document_created, document}, socket) do
     if document.issue_id == socket.assigns.issue.id do
-      {:noreply, assign(socket, documents: Documents.list_documents(socket.assigns.issue.id))}
+      {:noreply, refresh_documents(socket)}
     else
       {:noreply, socket}
     end
@@ -1621,7 +1516,7 @@ defmodule CymphoWeb.IssueLive.Show do
     if progress &&
          (!previous || progress.run_id != previous.run_id || progress.status != previous.status) do
       {runs, run_history} = load_issue_run_history(socket.assigns.issue.id)
-      socket |> assign(runs: runs, run_history: run_history) |> maybe_rebuild_timeline()
+      socket |> assign(runs: runs, run_history: run_history) |> refresh_records()
     else
       socket
     end
@@ -1632,7 +1527,10 @@ defmodule CymphoWeb.IssueLive.Show do
 
     case IssueBriefReadiness.evaluate(socket.assigns.issue) do
       %{status: status, launch_scaffold: scaffold} when status in [:thin, :draft] ->
-        socket = assign(socket, editing: "description", description_draft: scaffold)
+        socket =
+          socket
+          |> close_other_forms(:editing)
+          |> assign(editing: "description", description_draft: scaffold)
 
         if flash? do
           put_flash(socket, :info, "Template loaded into the description editor.")
@@ -1641,7 +1539,10 @@ defmodule CymphoWeb.IssueLive.Show do
         end
 
       _readiness ->
-        socket = assign(socket, editing: "description", description_draft: nil)
+        socket =
+          socket
+          |> close_other_forms(:editing)
+          |> assign(editing: "description", description_draft: nil)
 
         if flash? do
           put_flash(socket, :info, "Owner brief is already ready for CEO launch.")
@@ -1661,6 +1562,47 @@ defmodule CymphoWeb.IssueLive.Show do
       child_tree: child_tree,
       pending_wake: pending_wake,
       child_health_cards: child_issue_health_cards(child_issues)
+    )
+  end
+
+  # R-A61: a child's change moves this task's facts too (gates, close blockers,
+  # owner items), not only the sub-task rows.
+  defp refresh_children(socket) do
+    socket
+    |> assign_child_rollup(socket.assigns.issue.id)
+    |> assign_task()
+  end
+
+  defp refresh_interactions(socket, issue_id) do
+    if socket.assigns.issue.id == issue_id do
+      socket
+      |> assign(:interactions, IssueThreadInteractions.list_interactions(issue_id))
+      |> assign_task()
+    else
+      socket
+    end
+  end
+
+  defp refresh_work_products(socket, issue_id) do
+    cond do
+      socket.assigns.issue.id == issue_id ->
+        socket
+        |> assign(:work_products, WorkProducts.list_work_products(issue_id))
+        |> assign_task()
+
+      child_issue_id?(socket, issue_id) ->
+        refresh_children(socket)
+
+      true ->
+        socket
+    end
+  end
+
+  # R-A63: a changed plan makes its pending confirmation stale.
+  defp refresh_documents(socket) do
+    assign(socket,
+      documents: Documents.list_documents(socket.assigns.issue.id),
+      stale_confirm_ids: TaskState.stale_confirm_ids(socket.assigns.interactions)
     )
   end
 
@@ -1687,6 +1629,7 @@ defmodule CymphoWeb.IssueLive.Show do
         socket
         |> assign(:issue, issue)
         |> assign_child_rollup(issue.id)
+        |> assign_task()
 
       {:error, _} ->
         socket
@@ -1703,7 +1646,7 @@ defmodule CymphoWeb.IssueLive.Show do
         |> assign(:runs, runs)
         |> assign(:run_history, run_history)
         |> assign_child_rollup(issue.id)
-        |> maybe_rebuild_timeline()
+        |> refresh_records()
 
       {:error, _} ->
         socket
@@ -1784,19 +1727,30 @@ defmodule CymphoWeb.IssueLive.Show do
                 key: "issue_#{issue.id}_updated"
               })
 
-            {:noreply, maybe_rebuild_timeline(socket)}
+            {:noreply, refresh_records(socket)}
 
           {:error, _} ->
             {:noreply, socket}
         end
 
+      # R-A73: a blocking task changed; reload this one so its dependency row
+      # (and the gates behind it) recompute.
+      blocking_issue_id?(socket, updated_issue.id) ->
+        {:noreply, refresh_issue_runtime_assigns(socket, socket.assigns.issue.id)}
+
       updated_issue.parent_id == socket.assigns.issue.id ->
-        {:noreply, assign_child_rollup(socket, socket.assigns.issue.id)}
+        {:noreply, refresh_children(socket)}
 
       true ->
         {:noreply, socket}
     end
   end
+
+  defp blocking_issue_id?(%{assigns: %{issue: %{blocked_by: blocked_by}}}, issue_id)
+       when is_list(blocked_by),
+       do: Enum.any?(blocked_by, &(&1.id == issue_id))
+
+  defp blocking_issue_id?(_socket, _issue_id), do: false
 
   defp toast_if(socket, true, toast), do: push_event(socket, "toast", toast)
   defp toast_if(socket, false, _toast), do: socket
@@ -1858,6 +1812,44 @@ defmodule CymphoWeb.IssueLive.Show do
     end
   end
 
+  defp save_pr_url(socket, url) do
+    attrs = %{github_pr_url: url, github_pr_number: nil}
+
+    case Issues.update_issue(socket.assigns.issue, attrs) do
+      {:ok, issue} ->
+        socket
+        |> assign(issue: %{issue | project: socket.assigns.issue.project}, show_pr_form: false)
+        |> assign_task()
+        |> put_flash(:info, "PR link saved.")
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        message =
+          case changeset.errors[:github_pr_url] do
+            {message, _opts} -> message
+            _ -> "Failed to save PR link."
+          end
+
+        put_flash(socket, :error, message)
+
+      {:error, _} ->
+        put_flash(socket, :error, "Failed to save PR link.")
+    end
+  end
+
+  defp save_pr_number(socket, raw) do
+    attrs = %{github_pr_number: parse_pr_number(raw), github_pr_url: nil}
+
+    case Issues.update_issue(socket.assigns.issue, attrs) do
+      {:ok, issue} ->
+        socket
+        |> assign(:show_pr_form, false)
+        |> audit_issue_pr_quality(issue)
+
+      {:error, _} ->
+        put_flash(socket, :error, "Failed to update PR number")
+    end
+  end
+
   defp audit_issue_pr_quality(socket, issue) do
     issue = %{issue | project: loaded_project(issue, socket.assigns.issue.project)}
 
@@ -1865,13 +1857,20 @@ defmodule CymphoWeb.IssueLive.Show do
       {:ok, updated, pr_quality} ->
         socket
         |> assign(issue: %{updated | project: issue.project})
+        |> assign_task()
         |> put_flash(:info, pr_quality_flash(pr_quality))
 
       {:error, :missing_pr_url} ->
-        put_flash(assign(socket, issue: issue), :info, "Set a GitHub PR before checking quality.")
+        socket
+        |> assign(issue: issue)
+        |> assign_task()
+        |> put_flash(:info, "Set a GitHub PR before checking quality.")
 
       {:error, _} ->
-        put_flash(assign(socket, issue: issue), :error, "Failed to save PR quality result.")
+        socket
+        |> assign(issue: issue)
+        |> assign_task()
+        |> put_flash(:error, "Failed to save PR quality result.")
     end
   end
 
@@ -1883,6 +1882,7 @@ defmodule CymphoWeb.IssueLive.Show do
     |> Map.update("description", "", &String.trim/1)
     |> Map.update("url", "", &String.trim/1)
     |> Map.update("title", "", &String.trim/1)
+    |> default_work_product_kind()
     |> Map.put("issue_id", socket.assigns.issue.id)
     |> Map.put("metadata", %{
       "source" => "issue_show",
@@ -1890,16 +1890,33 @@ defmodule CymphoWeb.IssueLive.Show do
     })
   end
 
+  # R-A44: Simple sends no kind; a result with a link is a link, else a document.
+  defp default_work_product_kind(%{"kind" => kind} = attrs) when kind not in [nil, ""],
+    do: attrs
+
+  defp default_work_product_kind(%{"url" => url} = attrs),
+    do: Map.put(attrs, "kind", if(url == "", do: "document", else: "url"))
+
+  defp composer_scope(socket), do: "task:#{socket.assigns.issue.id}"
+
+  # The composer's text comes only from the browser (§S6): a template reaches
+  # it as `composer:fill`.
   defp apply_comment_template(socket, key) do
-    template = Enum.find(comment_templates(), &(&1.key == key))
+    case Enum.find(comment_templates(), &(&1.key == key)) do
+      %{body: body} ->
+        push_event(socket, "composer:fill", %{scope: composer_scope(socket), text: body})
 
-    changeset =
-      case template do
-        %{body: body} -> blank_comment_changeset(body)
-        _ -> socket.assigns.comment_changeset
-      end
+      _ ->
+        socket
+    end
+  end
 
-    assign(socket, comment_changeset: changeset, comment_form: to_form(changeset))
+  # R-A70: one open form at a time. Opening the title or brief editor, the
+  # attach form, the PR form or the request-changes form closes the others.
+  defp close_other_forms(socket, keep) do
+    [editing: nil, show_work_product_form: false, show_pr_form: false, review_changes: nil]
+    |> Keyword.delete(keep)
+    |> then(&assign(socket, &1))
   end
 
   defp resolve_review_gate(socket, "delivery_note") do
@@ -1920,20 +1937,24 @@ defmodule CymphoWeb.IssueLive.Show do
     |> put_flash(:info, "Owner update template loaded.")
   end
 
+  # R-A58: the server opens the Start picker (`#pop-start`); with runs off the
+  # picker itself shows the reason. "rooms:open" also opens it in the browser,
+  # which lifts a `hidden` left by an earlier browser-side close.
   defp resolve_review_gate(socket, "verification") do
-    if socket.assigns.orchestrator_enabled? do
+    socket =
       socket
       |> assign(:show_agent_panel, true)
-      |> put_flash(:info, "Agent panel opened for verification.")
-    else
-      put_flash(socket, :error, "Agent execution is disabled for review mode.")
-    end
+      |> push_event("rooms:open", %{id: "pop-start"})
+
+    if socket.assigns.orchestrator_enabled?,
+      do: put_flash(socket, :info, "Pick an agent to start the check."),
+      else: socket
   end
 
   defp resolve_review_gate(socket, "work_product") do
     socket
+    |> close_other_forms(:show_work_product_form)
     |> assign(:show_work_product_form, true)
-    |> assign(:show_pr_form, false)
     |> assign(:timeline_filter, "artifacts")
     |> put_flash(:info, "Work product form opened.")
   end
@@ -1964,7 +1985,7 @@ defmodule CymphoWeb.IssueLive.Show do
 
         socket =
           socket
-          |> assign_child_rollup(socket.assigns.issue.id)
+          |> refresh_children()
           |> put_child_dispatch_flash(queued, failed, dispatcher_notified?)
 
         socket
@@ -1973,8 +1994,8 @@ defmodule CymphoWeb.IssueLive.Show do
 
   defp resolve_review_gate(socket, "code_reference") do
     socket
+    |> close_other_forms(:show_pr_form)
     |> assign(:show_pr_form, true)
-    |> assign(:show_work_product_form, false)
     |> put_flash(:info, "Set the pull request URL below.")
   end
 
@@ -2056,7 +2077,7 @@ defmodule CymphoWeb.IssueLive.Show do
   end
 
   # Reload issue (comments) + interactions after a resolve/respond so the
-  # Simple thread and Advanced timeline both show the new state immediately.
+  # thread and the decision card show the new state immediately.
   defp refresh_interaction_thread(socket) do
     issue =
       case get_scoped_issue(socket, socket.assigns.issue.id) do
@@ -2066,69 +2087,40 @@ defmodule CymphoWeb.IssueLive.Show do
 
     socket
     |> assign(:issue, issue)
-    |> maybe_rebuild_timeline()
+    |> refresh_records()
   end
 
-  # Rebuild timeline when issue updates (status changes, etc.)
-  defp maybe_rebuild_timeline(socket) do
-    interactions = IssueThreadInteractions.list_interactions(socket.assigns.issue.id)
-    work_products = WorkProducts.list_work_products(socket.assigns.issue.id)
-    tool_call_traces = ToolCallTraces.list_tool_call_traces(issue_id: socket.assigns.issue.id)
-
-    timeline =
-      build_timeline(
-        socket.assigns.issue,
-        socket.assigns.runs,
-        interactions,
-        work_products,
-        tool_call_traces
-      )
-
+  # Re-list the task's own records and recompute what the sheet derives from
+  # them (R-A51).
+  defp refresh_records(socket) do
     socket
-    |> assign(:timeline, timeline)
-    |> assign(:interactions, interactions)
-    |> assign(:work_products, work_products)
-    |> assign(:tool_call_traces, tool_call_traces)
+    |> assign(
+      interactions: IssueThreadInteractions.list_interactions(socket.assigns.issue.id),
+      work_products: WorkProducts.list_work_products(socket.assigns.issue.id)
+    )
     |> assign_comment_authors()
     |> assign_task()
   end
 
-  # What the r3 page needs beyond the issue's own records: the task's owner
-  # item (the same one Home and Inbox show, one row per task), its whole-life
-  # cost, and who had it before an automatic pause took it back.
+  # What the sheet needs beyond the issue's own records, at event time so
+  # `Sheet.view/1` stays free of database reads: its whole-life cost, who had
+  # it before an automatic pause took it back, and `TaskState.derive/1` (the
+  # owner item, gates, close blockers, capacity, preflight, facts, stale plans).
   defp assign_task(%{assigns: %{issue: issue}} = socket) do
     case socket.assigns[:current_company] do
       %{id: company_id} when is_binary(company_id) ->
-        item =
-          company_id
-          |> OwnerAttention.list_items(socket.assigns[:current_user])
-          |> Enum.find(&(&1.issue_id == issue.id))
-
-        assign(socket,
-          task_item: item,
+        socket
+        |> assign(
           task_cost: Costs.issue_total(company_id, issue.id),
           task_cost_unpriced?: Costs.issue_unpriced?(company_id, issue.id),
-          previous_assignee_id: Activities.previous_assignee_id(issue.id),
-          task_close_blockers: close_blockers(issue, item)
+          previous_assignee_id: Activities.previous_assignee_id(issue.id)
         )
+        |> assign(TaskState.derive(socket.assigns))
 
       _ ->
         socket
     end
   end
-
-  # A review the owner decides still passes the evidence gates (HumanReview);
-  # the page says what closing needs instead of offering a refused button.
-  defp close_blockers(issue, %{kind: :review_queue}) do
-    case Issues.validate_review_transition(issue, :done) do
-      :ok -> []
-      {:error, {:review_gates_blocked, %{blockers: blockers}}} -> Enum.map(blockers, & &1.label)
-      {:error, :blocked_by_active_issues} -> ["its blocking tasks finished"]
-      {:error, _reason} -> []
-    end
-  end
-
-  defp close_blockers(_issue, _item), do: []
 
   defp retryable(%{status: status}, _agent) when status in [:done, :cancelled],
     do: {:error, :closed}
@@ -2178,30 +2170,4 @@ defmodule CymphoWeb.IssueLive.Show do
       nil
     end
   end
-
-  defp issue_preflight(issue, orchestrator_enabled?) do
-    Cympho.RuntimePreflight.for_issue(issue, autonomy_enabled?: orchestrator_enabled?)
-  end
-
-  defp delivery_brief_readiness(issue, preflight) do
-    if repo_delivery_issue?(issue) or repo_delivery_preflight?(preflight) do
-      DeliveryBriefReadiness.evaluate(issue)
-    end
-  end
-
-  defp repo_delivery_issue?(issue) do
-    repo_delivery_role?(Map.get(issue, :assigned_role)) or repo_delivery_assignee?(issue)
-  end
-
-  defp repo_delivery_preflight?(%{agent_role: role}), do: repo_delivery_role?(role)
-  defp repo_delivery_preflight?(_preflight), do: false
-
-  defp repo_delivery_assignee?(%{assignee: %{role: role}}), do: repo_delivery_role?(role)
-  defp repo_delivery_assignee?(_issue), do: false
-
-  defp repo_delivery_role?(role) when is_atom(role),
-    do: role |> Atom.to_string() |> repo_delivery_role?()
-
-  defp repo_delivery_role?(role) when is_binary(role), do: role in @repo_delivery_roles
-  defp repo_delivery_role?(_role), do: false
 end

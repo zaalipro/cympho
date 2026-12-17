@@ -319,6 +319,28 @@ defmodule CymphoWeb.CompanyRBACLiveTest do
     end
   end
 
+  describe "rooms events" do
+    test "agent room chat events are classed write or read" do
+      for event <- ~w(chat_send chat_withdraw chat_post_on_task chat_new_task) do
+        assert CymphoWeb.Live.CompanyRBAC.event_access(event, %{view: CymphoWeb.AgentLive.Show}) ==
+                 :write,
+               event
+      end
+
+      for event <- ~w(chat_menu chat_older) do
+        assert CymphoWeb.Live.CompanyRBAC.event_access(event, %{view: CymphoWeb.AgentLive.Show}) ==
+                 :read,
+               event
+      end
+    end
+
+    test "task sheet select_request is a read event" do
+      assert CymphoWeb.Live.CompanyRBAC.event_access("select_request", %{
+               view: CymphoWeb.IssueLive.Show
+             }) == :read
+    end
+  end
+
   defp forbidden_flash(view) do
     view.pid
     |> :sys.get_state()

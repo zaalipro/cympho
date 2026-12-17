@@ -63,6 +63,7 @@ config :cympho, :start_backlog_planner?, false
 config :cympho, :start_oversight_patrol?, false
 config :cympho, :start_decisions_executor?, false
 config :cympho, :start_execution_policy_advancer?, false
+config :cympho, :start_chat_dispatcher?, false
 
 # The Dispatcher itself stays started (tests reach it by name), but its
 # boot-time orphan/checkout recovery scan runs DB queries without a sandbox

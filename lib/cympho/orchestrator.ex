@@ -2729,7 +2729,8 @@ defmodule Cympho.Orchestrator do
   # cache_* token fields) plus per-model `modelUsage` (camelCase, carrying
   # `costUSD`), and cost as `total_cost_usd`. Read all shapes — without this
   # every run recorded $0 and budgets never saw real spend.
-  defp extract_run_attrs(result) when is_map(result) do
+  @doc false
+  def extract_run_attrs(result) when is_map(result) do
     usage = result["usage"] || %{}
     model_usage = (result["modelUsage"] || %{}) |> Map.values()
 
@@ -2789,7 +2790,7 @@ defmodule Cympho.Orchestrator do
     }
   end
 
-  defp extract_run_attrs(_), do: %{input_tokens: 0, output_tokens: 0, cost_usd: nil}
+  def extract_run_attrs(_), do: %{input_tokens: 0, output_tokens: 0, cost_usd: nil}
 
   # Used on the crash path, where a malformed result must not raise again.
   defp safe_run_attrs(result) do

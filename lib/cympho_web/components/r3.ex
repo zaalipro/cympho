@@ -33,6 +33,7 @@ defmodule CymphoWeb.Components.R3 do
 <symbol id="i-pencil" viewBox="0 0 20 20"><path d="M12.6 4.6a1.6 1.6 0 0 1 2.3 2.3l-8 8-3.15.85.85-3.15z"/><path d="m11.4 5.8 2.3 2.3"/></symbol>
 <symbol id="i-check" viewBox="0 0 20 20"><path d="m5.75 10.25 2.75 2.75 5.75-6"/></symbol>
 <symbol id="g-work" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.5" stroke-opacity=".28"/><path d="M6 1.5A4.5 4.5 0 0 1 10.5 6"/></symbol>
+<symbol id="g-half" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.5"/><path d="M6 1.5a4.5 4.5 0 0 1 0 9z" fill="currentColor" stroke="none"/></symbol>
 <symbol id="g-wait" viewBox="0 0 12 12"><circle cx="6" cy="6" r="3.75" fill="currentColor" stroke="none"/></symbol>
 <symbol id="g-stop" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.5"/><path d="m4.3 4.3 3.4 3.4M7.7 4.3 4.3 7.7"/></symbol>
 <symbol id="g-done" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.5"/><path d="m4.1 6.1 1.35 1.35L8 4.8"/></symbol>
@@ -86,6 +87,7 @@ defmodule CymphoWeb.Components.R3 do
 
   @status %{
     working: {"g-work", "c-work"},
+    progress: {"g-half", "c-work"},
     waiting: {"g-wait", "c-wait"},
     stopped: {"g-stop", "c-stop"},
     done: {"g-done", "c-done"},
@@ -114,9 +116,14 @@ defmodule CymphoWeb.Components.R3 do
     """
   end
 
-  attr :kind, :atom, required: true, values: [:working, :waiting, :stopped, :done, :idle]
+  attr :kind, :atom,
+    required: true,
+    values: [:working, :progress, :waiting, :stopped, :done, :idle],
+    doc: ":progress is the still half disc of an In progress stage (g-half)"
+
   attr :big, :boolean, default: false
   attr :color, :boolean, default: true, doc: "false leaves the colour to the container"
+  attr :class, :any, default: nil, doc: "extra classes on the svg"
 
   @doc "Status shape (spec §1.5). Working spins; every other state is still."
   def status_glyph(assigns) do
@@ -125,7 +132,7 @@ defmodule CymphoWeb.Components.R3 do
 
     ~H"""
     <svg
-      class={["g", @big && "lg", @color && @colour, @kind == :working && "spin"]}
+      class={["g", @big && "lg", @color && @colour, @kind == :working && "spin", @class]}
       viewBox="0 0 12 12"
       aria-hidden="true"
     >
@@ -134,7 +141,10 @@ defmodule CymphoWeb.Components.R3 do
     """
   end
 
-  attr :kind, :atom, required: true, values: [:working, :waiting, :stopped, :done, :idle]
+  attr :kind, :atom,
+    required: true,
+    values: [:working, :progress, :waiting, :stopped, :done, :idle]
+
   attr :word, :string, required: true
   attr :big, :boolean, default: false
 
@@ -151,14 +161,24 @@ defmodule CymphoWeb.Components.R3 do
   attr :kind, :atom, default: :root, values: [:root, :deep]
   attr :title, :string, default: nil, doc: "root pages: the H1"
   attr :parent, :any, default: nil, doc: "deep pages: {href, label} of the breadcrumb parent"
+
+  attr :parent_mono, :boolean,
+    default: false,
+    doc: "deep pages: the parent label in mono (a task id)"
+
   attr :current, :string, default: nil, doc: "deep pages: the last breadcrumb item"
   attr :current_mono, :boolean, default: false
   attr :from, :any, default: nil, doc: "{path, label} from CymphoWeb.UserAuth.safe_from/1"
+  attr :tray, :boolean, default: true, doc: "false renders the body straight in the frame"
   attr :tray_class, :string, default: nil
   attr :rest, :global
 
   slot :aside, doc: "root pages: the two-tone aside after the H1"
-  slot :header_end, doc: "root pages: controls at the header's end (a view switch, a Hire pill)"
+
+  slot :header_end,
+    doc:
+      "controls at the header's end: a view switch or a Hire pill (root), a task menu (deep, before the phone tools)"
+
   slot :head, doc: "deep pages: the page's own header block (H1, chips) above the tray"
   slot :inner_block, required: true
 
@@ -186,8 +206,8 @@ defmodule CymphoWeb.Components.R3 do
         <nav class="crumb" aria-label="Breadcrumb">
           <ol>
             <li>
-              <.link class="back" navigate={elem(@parent, 0)}>
-                <.r3_icon name="i-chev-left" />{elem(@parent, 1)}
+              <.link class="back" navigate={elem(@parent, 0)} phx-no-format>
+                <.r3_icon name="i-chev-left" /><span :if={@parent_mono} class="mono">{elem(@parent, 1)}</span>{if !@parent_mono, do: elem(@parent, 1)}
               </.link>
               <span class="sep" aria-hidden="true">›</span>
             </li>
@@ -197,10 +217,15 @@ defmodule CymphoWeb.Components.R3 do
         <.link :if={@back} class="ret" navigate={elem(@back, 0)}>
           <.r3_icon name="i-arrow-left" /><span>Back to {elem(@back, 1)}</span>
         </.link>
+        <div :if={@header_end != []} class="ctx-end">{render_slot(@header_end)}</div>
         <.ctx_tools />
       </header>
       {render_slot(@head)}
-      <div class={["tray", @tray_class]}>{render_slot(@inner_block)}</div>
+      <%= if @tray do %>
+        <div class={["tray", @tray_class]}>{render_slot(@inner_block)}</div>
+      <% else %>
+        {render_slot(@inner_block)}
+      <% end %>
     </div>
     """
   end
@@ -662,6 +687,7 @@ defmodule CymphoWeb.Components.R3 do
     attr :navigate, :string
     attr :href, :string
     attr :current, :boolean
+    attr :shortcut, :boolean, doc: "the `m` key follows this item (data-room-shortcut)"
   end
 
   @doc "Segmented links (tabs, filters): the current one is lifted and carries the orange dot."
@@ -674,6 +700,7 @@ defmodule CymphoWeb.Components.R3 do
         navigate={item[:navigate]}
         href={item[:href]}
         aria-current={item[:current] && "page"}
+        data-room-shortcut={item[:shortcut]}
       >
         {render_slot(item)}
       </.link>
@@ -745,21 +772,32 @@ defmodule CymphoWeb.Components.R3 do
   attr :for_you, :integer, default: 0
   attr :detail, :string, default: nil, doc: "phone only: what a Working agent is doing"
   attr :pin, :boolean, default: false, doc: "stays when the team list is closed"
+  attr :unread, :boolean, default: false, doc: "a private chat reply you have not opened yet"
 
-  @doc "One teammate in a team list: glyph, name, status word and the \"N for you\" chip."
+  @doc """
+  One teammate in a team list: glyph, name (with the unread-reply dot), status
+  word and the \"N for you\" chip. The client marks the open room's row
+  `aria-current`; rail patches keep that mark.
+  """
   def team_row(assigns) do
     {_symbol, colour} = Map.fetch!(@status, assigns.kind)
     assigns = assign(assigns, :word_class, assigns.kind in [:working, :stopped] && colour)
 
     ~H"""
     <li class={@pin && "pin"}>
-      <.link class="mate" navigate={@href}>
-        <.status_glyph kind={@kind} /><span class="m-name">{@name}</span><span class={[
+      <.link
+        class="mate"
+        navigate={@href}
+        phx-mounted={Phoenix.LiveView.JS.ignore_attributes(["aria-current"])}
+        phx-no-format
+      >
+        <.status_glyph kind={@kind} /><span class="m-name">{@name}<span :if={@unread} class="m-dot" aria-label="new reply"></span></span><span class={[
           "m-word",
           @word_class
         ]}>{@word}<span :if={@detail}><span aria-hidden="true"> · </span>{@detail}</span></span><span
           :if={@for_you > 0}
           class="fy"
+          title={"#{@for_you} for you"}
         >{@for_you}<span class="fy-t"> for you</span></span><span :if={@for_you <= 0}></span>
       </.link>
     </li>

@@ -40,6 +40,103 @@ defmodule CymphoWeb.NextStepTest do
 
       assert NextStep.answer_from_params(%{"response" => "Email first"}) == {:error, :empty}
     end
+
+    test "answers map: one answer is its text" do
+      chosen = %{"0" => %{"q" => "Which channel?", "response" => " Email first "}}
+
+      assert NextStep.answer_from_params(%{"_id" => "q1", "answers" => chosen}) ==
+               {:ok, "q1", "Email first"}
+
+      # A question without options is a free-text step: no response field at all.
+      free = %{"0" => %{"q" => "Anything else?", "own_response" => " Retry once "}}
+
+      assert NextStep.answer_from_params(%{"_id" => "q1", "answers" => free}) ==
+               {:ok, "q1", "Retry once"}
+    end
+
+    test "several answers become question — answer lines" do
+      answers = %{
+        "1" => %{"q" => " Which day? ", "response" => "own", "own_response" => " Friday "},
+        "0" => %{"q" => "Which channel?", "response" => "Email first"},
+        "10" => %{"q" => "Who signs off?", "response" => "", "own_response" => "Ada"},
+        "2" => %{"q" => "  ", "response" => "Yes"},
+        "note" => %{"q" => "Ignored", "response" => "not a step"}
+      }
+
+      assert NextStep.answer_from_params(%{"_id" => "q1", "answers" => answers}) ==
+               {:ok, "q1",
+                "Which channel? — Email first\nWhich day? — Friday\nQuestion 3 — Yes\nWho signs off? — Ada"}
+    end
+
+    test "an empty step refuses" do
+      answers = %{
+        "0" => %{"q" => "Which channel?", "response" => "Email first"},
+        "1" => %{"q" => "Which day?", "response" => "own", "own_response" => "  "}
+      }
+
+      assert NextStep.answer_from_params(%{"_id" => "q1", "answers" => answers}) ==
+               {:error, :empty}
+
+      missing = %{"0" => %{"q" => "Which day?"}}
+
+      assert NextStep.answer_from_params(%{"_id" => "q1", "answers" => missing}) ==
+               {:error, :empty}
+
+      assert NextStep.answer_from_params(%{"_id" => "q1", "answers" => %{}}) == {:error, :empty}
+
+      forged = %{"0" => %{"response" => %{"x" => "y"}, "own_response" => ["a"]}}
+
+      assert NextStep.answer_from_params(%{"_id" => "q1", "answers" => forged}) ==
+               {:error, :empty}
+    end
+
+    test "a zero-question payload is one free-text step under the message" do
+      answers = %{"0" => %{"q" => "Ship the draft as is?", "own_response" => "Yes, ship it"}}
+
+      assert NextStep.answer_from_params(%{"_id" => "q1", "answers" => answers}) ==
+               {:ok, "q1", "Yes, ship it"}
+    end
+
+    test "the Home and Inbox shape is unchanged beside the answers map" do
+      legacy = %{"_id" => "q1", "response" => "own", "own_response" => " Retry once "}
+      assert NextStep.answer_from_params(legacy) == {:ok, "q1", "Retry once"}
+
+      # Without an answers map the flat fields are read as before.
+      flat = %{"_id" => "q1", "answers" => "not a map", "response" => "Email first"}
+      assert NextStep.answer_from_params(flat) == {:ok, "q1", "Email first"}
+    end
+  end
+
+  describe "a paused agent" do
+    test "Open {agent} goes to its Overview tab, joining from with &" do
+      agent = %Cympho.Agents.Agent{id: Ecto.UUID.generate(), name: "Mira", role: :engineer}
+
+      issue = %{
+        id: Ecto.UUID.generate(),
+        identifier: "NW-10",
+        title: "Ship it",
+        assignee_id: agent.id
+      }
+
+      item = %{
+        kind: :agent_paused,
+        agent: agent,
+        issue: issue,
+        title: "Resume Mira",
+        summary: "Mira stopped after 3 failed attempts — timed out.",
+        runs: [],
+        target_path: "/agents/#{agent.id}",
+        inserted_at: DateTime.utc_now()
+      }
+
+      overview = "/agents/#{agent.id}?tab=dashboard"
+
+      pair = doc(render_component(&NextStep.pair/1, %{item: item, from: "/inbox"}))
+      assert text(pair, ~s(a[href="#{overview}&from=/inbox"])) == "Open Mira"
+
+      row = doc(render_component(&NextStep.row/1, %{item: %{item | issue: nil}, n: 1, from: "/"}))
+      assert Floki.attribute(row, "a.go", "href") == ["#{overview}&from=/"]
+    end
   end
 
   describe "the company-wide pairs" do

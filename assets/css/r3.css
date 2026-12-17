@@ -121,6 +121,9 @@
 .cy-r3 .m-word.c-work{color:var(--working)}
 .cy-r3 .m-word.c-stop{color:var(--stopped)}
 .cy-r3 .fy{height:20px;padding:0 7px;border-radius:var(--r-pill);background:var(--waiting-bg);color:var(--waiting);font:500 12px/20px var(--mono);white-space:nowrap}
+/* the rail row shows the compact count ("1"), as the 1024 rail does: "Engineer 1 · Idle · 1 for you" does not fit 248 px */
+.cy-r3 .rail .mate .fy-t{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.cy-r3 .rail .mate .fy{min-width:20px;padding:0 6px;text-align:center}
 .cy-r3 .team>.team-h[aria-expanded="false"]~.roster>li:not(.pin){display:none}
 
 .cy-r3 .acct{position:sticky;bottom:0;margin-top:auto;padding:10px 0 14px;background:linear-gradient(to top,var(--page) 72%,transparent)}

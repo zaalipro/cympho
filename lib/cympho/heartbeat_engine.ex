@@ -820,7 +820,8 @@ defmodule Cympho.HeartbeatEngine do
     end
   end
 
-  defp check_budget(agent, issue_id) do
+  @doc false
+  def check_budget(agent, issue_id) do
     budget = get_agent_budget(agent)
 
     if budget == nil or

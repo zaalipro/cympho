@@ -254,6 +254,61 @@ defmodule CymphoWeb.ToolCallTracesLiveTest do
     assert html =~ "content modified since last review"
   end
 
+  test "a task's Step log link lists only that task's traces", %{
+    conn: conn,
+    current_company: company
+  } do
+    issues =
+      for title <- ["Step log task", "Another task"] do
+        {:ok, issue} =
+          Issues.create_issue(scoped_attrs(%{title: title, status: :in_progress}))
+
+        issue
+      end
+
+    [task, other] = issues
+
+    for {issue, tool} <- [{task, "task_tool"}, {other, "other_tool"}] do
+      {:ok, _trace} =
+        ToolCallTraces.create_tool_call_trace(%{
+          company_id: company.id,
+          issue_id: issue.id,
+          trace_type: "tool_call",
+          tool_name: tool,
+          tool_arguments: %{},
+          status: "success",
+          actor_type: "system"
+        })
+    end
+
+    {:ok, view, html} = live(conn, "/tool-call-traces?issue_id=#{task.id}")
+
+    assert html =~ "task_tool"
+    refute html =~ "other_tool"
+
+    doc = main_doc(html)
+
+    assert Floki.attribute(doc, ~s(#trace-filters [name="filter[issue_id]"]), "value") == [
+             task.id
+           ]
+
+    assert text(doc, "#trace-filter summary .mono") == "1"
+
+    # Clearing the filters returns to the company's whole list.
+    html = view |> element("button.lnk[phx-click='clear_filters']") |> render_click()
+    assert html =~ "other_tool"
+
+    # Anything but a task id is ignored.
+    {:ok, _view, html} = live(conn, "/tool-call-traces?issue_id=not-a-uuid&tool_name=task_tool")
+    assert html =~ "task_tool"
+    assert html =~ "other_tool"
+
+    # A 16-byte raw binary casts to a UUID but is not a task id.
+    {:ok, _view, html} = live(conn, "/tool-call-traces?issue_id=aaaaaaaaaaaaaaaa")
+    assert html =~ "task_tool"
+    assert html =~ "other_tool"
+  end
+
   test "streams the traces table and appends the next page", %{
     conn: conn,
     current_company: company

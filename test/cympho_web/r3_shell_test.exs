@@ -150,6 +150,36 @@ defmodule CymphoWeb.R3ShellTest do
       assert Floki.find(html |> Floki.parse_document!(), ~s([data-nav-badge="approvals"])) == []
     end
 
+    test "the Team destination carries the hidden unread-reply dot for the phone tab bar", %{
+      conn: conn
+    } do
+      html = conn |> get("/issues") |> html_response(200)
+      nav = main_nav(html)
+
+      assert [dot] = Floki.find(nav, ~s(a.d .tdot[data-nav-badge="team"]))
+      assert "hidden" in (dot |> Floki.attribute("class") |> hd() |> String.split())
+      assert Floki.attribute(dot, "aria-hidden") == ["true"]
+
+      [team] =
+        nav
+        |> Floki.find("a.d")
+        |> Enum.filter(&(Floki.find(&1, ~s([data-nav-badge="team"])) != []))
+
+      assert team |> Floki.find(".lbl") |> Floki.text() == "Team"
+    end
+
+    test "the shortcuts sheet lists M for the private chat", %{conn: conn} do
+      html = conn |> get("/") |> html_response(200)
+      [sheet] = html |> Floki.parse_document!() |> Floki.find("#shortcuts-modal")
+
+      assert [row] =
+               sheet
+               |> Floki.find("div.flex")
+               |> Enum.filter(&(Floki.find(&1, "span") |> Floki.text() == "Private chat"))
+
+      assert row |> Floki.find("kbd") |> Floki.text() == "M"
+    end
+
     test "the Inbox count node stays, hidden, at zero" do
       conn = authenticated_conn(%{role: "owner"})
       html = conn |> get("/issues") |> html_response(200)
@@ -331,15 +361,64 @@ defmodule CymphoWeb.R3ShellTest do
       %{js: File.read!(Path.join(File.cwd!(), "assets/js/app.js"))}
     end
 
-    test "Cmd/Ctrl+Enter presses the Next step's one primary, also from its answer field", %{
+    test "Cmd/Ctrl+Enter presses the one primary, from a field only when its form holds it", %{
       js: js
     } do
       assert js =~ "function nextStepPrimary()"
-      assert js =~ ~s|document.querySelectorAll('#main-content .next .ink .pw:not([disabled])')|
+
+      assert js =~
+               ~s|document.querySelectorAll('#main-content :is(.next .ink, .dc) .pw:not([disabled])')|
 
       {shortcut, _} = :binary.match(js, "nextStepPrimary()?.click()")
+      {guard, _} = :binary.match(js, "if (pw && (!isInput || !f || f.contains(pw)))")
+      {form, _} = :binary.match(js, "const f = target.closest?.('form');")
       {input_guard, _} = :binary.match(js, "if (isInput) return;")
-      assert shortcut < input_guard
+      assert form < guard and guard < shortcut and shortcut < input_guard
+
+      # Composers own their Cmd/Ctrl+Enter (the ScopedComposer hook): no app.js rule.
+      refute js =~ "form[data-composer]"
+    end
+
+    test "m opens the private chat target, never while typing", %{js: js} do
+      {input_guard, _} = :binary.match(js, "if (isInput) return;")
+      {goto, _} = :binary.match(js, "gotoTimer = setTimeout(() => { gotoBuffer = ''; }, 1000);")
+      {m_key, _} = :binary.match(js, "if (plainShortcut(e, 'm'))")
+      {target, _} = :binary.match(js, "document.querySelector('[data-room-shortcut]')")
+      {density, _} = :binary.match(js, "if (plainShortcut(e, 'v')")
+
+      assert input_guard < goto and goto < m_key and m_key < target and target < density
+      assert js =~ "if (t.tagName === 'A') t.click(); else t.focus();"
+    end
+
+    test "the Rooms client is wired: hooks, listeners, team dot, current mate, More menu", %{
+      js: js
+    } do
+      assert js =~ ~s|import {RoomsHooks, installRooms} from "./rooms"|
+      assert js =~ "...RoomsHooks"
+      assert js =~ "installRooms();"
+
+      assert js =~
+               ~s|window.addEventListener('phx:team_dot', (e) => {|
+
+      assert js =~
+               ~s|document.querySelectorAll('[data-nav-badge="team"]').forEach((el) => el.classList.toggle('hidden', !e.detail?.on));|
+
+      assert js =~ "document.querySelectorAll('.roster a.mate')"
+
+      assert js =~
+               "if (el.getAttribute('href') === path) el.setAttribute('aria-current', 'page');"
+
+      assert js =~ "markCurrentMate(path);"
+      assert js =~ "details.sg-more"
+
+      rooms = File.read!(Path.join(File.cwd!(), "assets/js/rooms.js"))
+
+      assert rooms =~
+               "export const RoomsHooks = {ScopedComposer, AutoGrow, QuestionPicker, PrivateChatReturn, RoomScroll};"
+
+      assert rooms =~ "export function installRooms()"
+      refute rooms =~ ~r/^import /m
+      refute rooms =~ "window.confirm"
     end
 
     test "the rail team list stores the owner's choice and starts closed on short screens", %{

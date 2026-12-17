@@ -13,6 +13,7 @@ defmodule CymphoWeb.AgentLive.Show do
   alias Cympho.AgentInstructionStudio
   alias Cympho.AgentInstructionTuner
   alias Cympho.AgentHeartbeat
+  alias Cympho.Chat
   alias Cympho.Finances
   alias Cympho.Finances.Pricing
   alias Cympho.HeartbeatEngine
@@ -28,6 +29,7 @@ defmodule CymphoWeb.AgentLive.Show do
   alias Cympho.Wakes
   alias CymphoWeb.AgentLive.Parts
   alias CymphoWeb.AgentLive.PendingKey
+  alias CymphoWeb.AgentLive.Room
   alias CymphoWeb.Events
   alias CymphoWeb.Markdown
   alias CymphoWeb.NextStep
@@ -51,7 +53,8 @@ defmodule CymphoWeb.AgentLive.Show do
       ink_ready: 1
     ]
 
-  @valid_tabs ~w(dashboard instructions skills configuration runs)
+  # Chat (the Room) is the bare default; Overview is ?tab=dashboard (spec 04 PB6).
+  @valid_tabs ~w(chat dashboard instructions skills configuration runs)
   @entry_file "AGENTS.md"
   # Overview (plan P3): recent runs shown, and the debounce for live redraws.
   @overview_runs 5
@@ -68,15 +71,20 @@ defmodule CymphoWeb.AgentLive.Show do
       Agents.subscribe(socket.assigns.current_company.id)
       # Run starts and ends change the Overview's state, runs and spend.
       Events.subscribe_to_runs(socket.assigns.current_company.id)
+      # The Room: this user's own chat topic, and task changes for the Desk.
+      Chat.subscribe(socket.assigns.current_company.id, current_user_id(socket))
+      Issues.subscribe(socket.assigns.current_company.id)
     end
 
     socket =
-      assign(socket,
+      socket
+      |> assign(
         runtime_enabled?: Dispatcher.enabled?(),
         overview_refresh: nil,
         from: nil,
         back_tab: "configuration"
       )
+      |> Room.init()
 
     case get_scoped_agent(socket, id) do
       {:ok, agent} ->
@@ -104,6 +112,7 @@ defmodule CymphoWeb.AgentLive.Show do
           |> assign_agent_keeping_edits(agent)
           |> maybe_select_file(file)
           |> maybe_select_run(run_id)
+          |> Room.load(tab, params["task"])
 
         {:error, :not_found} ->
           socket
@@ -114,14 +123,19 @@ defmodule CymphoWeb.AgentLive.Show do
     {:noreply, socket}
   end
 
+  # The Room's events (spec 04 R-B74): a plain module, so CompanyRBAC's hook on
+  # this view still classes them.
   @impl true
+  def handle_event("chat_" <> _ = event, params, socket),
+    do: Room.handle_event(event, params, socket)
+
   def handle_event("set_tab", %{"tab" => tab}, socket) do
     tab = parse_tab(tab)
     from_tab = socket.assigns.current_tab
 
     # Instructions and Skills link back to the main tab they were opened from.
     back_tab =
-      if tab in ~w(instructions skills) and from_tab in ~w(dashboard configuration runs),
+      if tab in ~w(instructions skills) and from_tab in ~w(chat dashboard configuration runs),
         do: from_tab,
         else: socket.assigns.back_tab
 
@@ -694,15 +708,29 @@ defmodule CymphoWeb.AgentLive.Show do
   def handle_info({:agent_deleted, id}, %{assigns: %{agent: %{id: id}}} = socket),
     do: {:noreply, push_navigate(socket, to: ~p"/agents")}
 
-  # Runs and owner decisions change the Overview only; the Setup form is left alone.
+  # Runs and owner decisions change the Overview and the Room's Desk; the Setup form is left alone.
   def handle_info(%Phoenix.Socket.Broadcast{event: "run_status"}, socket),
-    do: {:noreply, schedule_overview(socket)}
+    do: {:noreply, socket |> schedule_overview() |> Room.schedule_desk()}
 
   def handle_info({:owner_attention_changed, _company_id}, socket),
-    do: {:noreply, schedule_overview(socket)}
+    do: {:noreply, socket |> schedule_overview() |> Room.schedule_desk()}
 
   def handle_info(:refresh_overview, socket),
     do: {:noreply, socket |> assign(:overview_refresh, nil) |> assign_overview()}
+
+  # The Room: this user's chat with this agent (other agents' chats fall through),
+  # its debounced Desk reload and its notice; task changes reload the Desk.
+  def handle_info(
+        {:agent_chat, %{agent_id: id}} = message,
+        %{assigns: %{agent: %{id: id}}} = socket
+      ),
+      do: {:noreply, Room.handle_info(message, socket)}
+
+  def handle_info(message, socket) when message in [:chat_desk_refresh, :chat_notice_clear],
+    do: {:noreply, Room.handle_info(message, socket)}
+
+  def handle_info({event, _issue}, socket) when event in [:issue_created, :issue_updated],
+    do: {:noreply, Room.schedule_desk(socket)}
 
   # Other agents' events and anything else on the subscribed topics.
   def handle_info(_message, socket), do: {:noreply, socket}
@@ -1034,6 +1062,8 @@ defmodule CymphoWeb.AgentLive.Show do
       agent_names: Map.new(team, &{&1.id, &1.name}),
       spending: TeamRail.spending(company_id),
       pill: overview_pill(agent, running?),
+      # The Room's presence ring breathes only while a task run is running (R-B47).
+      room_live?: Enum.any?(runs, &(&1.status == "running")),
       runtime_label: adapter_label_human(agent.adapter),
       overview_model: runtime.model,
       working_on: working_on(runs, socket.assigns.recent_issues, agent.id, running?),
@@ -1257,7 +1287,7 @@ defmodule CymphoWeb.AgentLive.Show do
   end
 
   defp maybe_default_tab(socket) do
-    if socket.assigns[:current_tab], do: socket, else: assign(socket, :current_tab, "dashboard")
+    if socket.assigns[:current_tab], do: socket, else: assign(socket, :current_tab, "chat")
   end
 
   defp maybe_select_file(socket, nil), do: maybe_select_file(socket, @entry_file)
@@ -1284,7 +1314,7 @@ defmodule CymphoWeb.AgentLive.Show do
   end
 
   defp parse_tab(tab) when tab in @valid_tabs, do: tab
-  defp parse_tab(_), do: "dashboard"
+  defp parse_tab(_), do: "chat"
 
   # The page's own links (tabs, files, runs) carry the validated origin, so its
   # "Back to …" stays through them, a reload and the browser's Back.
@@ -1295,9 +1325,10 @@ defmodule CymphoWeb.AgentLive.Show do
     do: ~p"/agents/#{agent_id}?#{query ++ [from: path]}"
 
   # Instructions' and Skills' "‹ Back to …": the tab they were opened from.
-  defp back_query("dashboard"), do: []
+  defp back_query("chat"), do: []
   defp back_query(tab), do: [tab: tab]
 
+  defp tab_label("chat"), do: "Chat"
   defp tab_label("dashboard"), do: "Overview"
   defp tab_label("configuration"), do: "Setup"
   defp tab_label("runs"), do: "History"

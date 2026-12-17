@@ -6,11 +6,14 @@ defmodule CymphoWeb.TeamRailLive do
   Rendered from the root layout with `live_render/3`, so it is its own root
   LiveView: live navigation replaces only the main view and this one stays,
   like a sticky view. It refreshes (debounced) on agent, owner-attention, run
-  and company messages for the current company.
+  and company messages for the current company, and on the signed-in user's
+  private chat messages (the unread-reply dot). Each load pushes `team_dot`
+  `%{on: boolean}` for the phone Team tab dot.
   """
   use CymphoWeb, :live_view
 
   alias Cympho.Agents
+  alias Cympho.Chat
   alias Cympho.OwnerAttention
   alias CymphoWeb.Events
   alias CymphoWeb.TeamRail
@@ -45,6 +48,7 @@ defmodule CymphoWeb.TeamRailLive do
           OwnerAttention.subscribe(company_id)
           Events.subscribe_to_runs(company_id)
           Phoenix.PubSub.subscribe(Cympho.PubSub, "company:#{company_id}:company")
+          Chat.subscribe(company_id, socket.assigns.current_user.id)
         end
 
         {:ok, load(socket), layout: false}
@@ -65,9 +69,12 @@ defmodule CymphoWeb.TeamRailLive do
   def handle_info(_message, socket), do: {:noreply, socket}
 
   defp load(%{assigns: %{current_company: %{id: company_id}}} = socket) do
+    rows = TeamRail.rows(company_id, socket.assigns.current_user)
+
     socket
-    |> assign(:rows, TeamRail.rows(company_id, socket.assigns.current_user))
+    |> assign(:rows, rows)
     |> assign(:spend, TeamRail.spend(company_id))
+    |> push_event("team_dot", %{on: Enum.any?(rows, & &1.unread)})
   end
 
   @impl true
@@ -92,6 +99,7 @@ defmodule CymphoWeb.TeamRailLive do
           word={row.word}
           for_you={row.for_you}
           pin={row.pin}
+          unread={row.unread}
         />
       </ul>
       <.link class="see-all" navigate={~p"/agents"}>See all</.link>

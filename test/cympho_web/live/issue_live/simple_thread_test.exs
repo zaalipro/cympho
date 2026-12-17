@@ -4,8 +4,10 @@ defmodule CymphoWeb.IssueLive.SimpleThreadTest do
   interaction resolve controls, and the deliverables — without relying on the
   Advanced-only activity timeline.
 
-  r3: the Simple thread, proof strip and interaction cards became the r3 Task
-  page's Thread card, Deliverables card and Next step (plan P2); the same
+  Rooms: the thread is `#thread` with the `#task-composer`, the results are
+  `#deliverables` (with its "Attach result" / "Set PR link" pills, R-A55), runs
+  live in the inspector and the pending request is the decision card `.dc`;
+  the server renders Simple and Advanced together (CSS picks), so the same
   behaviours are asserted on the new markup.
   """
   use CymphoWeb.LiveCase, async: true
@@ -97,48 +99,50 @@ defmodule CymphoWeb.IssueLive.SimpleThreadTest do
 
     {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
 
-    # r3: the thread, deliverables and runs are the page itself (both modes).
-    assert has_element?(view, "[data-testid='issue-simple-proof']")
-    assert has_element?(view, "#runs li.step", "Run finished")
+    # The thread and results are the page itself (both modes); runs sit in the inspector.
+    assert has_element?(view, "#insp .rl .run2", "Run 1")
     assert html =~ "Finished draft."
     assert html =~ "Launch notes"
     # Deliverables with URLs are clickable links (not inert spans).
     assert has_element?(view, "#deliverables a[href='https://example.com/launch-notes']")
 
     # Comment bodies are readable outside the advanced timeline.
-    assert has_element?(view, "#thread .msg-b", "Owner-visible note about the launch plan.")
-    assert has_element?(view, "#thread .msg-h", "Thread Agent")
+    assert has_element?(view, "#thread .mb", "Owner-visible note about the launch plan.")
+    assert has_element?(view, "#thread .mh", "Thread Agent")
 
-    # The oldest pending interaction is the Next step, with its resolve controls;
-    # the next one waits in the thread and becomes the Next step after it.
-    assert has_element?(view, ".next .paper", "Approve shipping the draft?")
+    # The oldest pending interaction is the decision card, with its resolve controls;
+    # the next one waits in "Other requests" and becomes the card after it.
+    assert has_element?(view, "#ns-confirm", "Approve shipping the draft?")
 
     assert has_element?(
              view,
-             ".next .ink button[phx-value-id='#{confirmation.id}'][phx-value-status='accepted']",
+             "#ns-confirm button.pw[phx-value-id='#{confirmation.id}'][phx-value-status='accepted']",
              "Confirm"
            )
 
+    # Decline is an inline confirm: the server event sits on its Yes only.
+    assert has_element?(view, "#dc-decline-t", "Decline")
+
     assert has_element?(
              view,
-             ".next .ink button[phx-value-id='#{confirmation.id}'][phx-value-status='rejected']",
-             "Decline"
+             "#dc-decline-c button.ic-y[phx-click*='#{confirmation.id}'][phx-click*='rejected']"
            )
 
-    assert has_element?(view, "#thread .thread-old", "Asked you something that is still open.")
+    assert has_element?(view, "ul.others li.oth-r", "Ship this week?")
 
     view
-    |> element(".next .ink button[phx-value-status='accepted']")
+    |> element("#ns-confirm button.pw[phx-value-status='accepted']")
     |> render_click()
 
-    assert has_element?(view, ".next .paper .quote", "Ship this week?")
-    assert has_element?(view, ".next form.ink input[name='_id'][value='#{questions.id}']")
-    assert has_element?(view, ".next form.ink textarea[name='own_response']")
-    assert has_element?(view, ".next .pw", "Send answer")
+    assert has_element?(view, "#ns-answer legend.qq", "Ship this week?")
+    assert has_element?(view, "#ns-answer input[name='_id'][value='#{questions.id}']")
+    # A question without options is one free-text step (R-A62).
+    assert has_element?(view, "#ns-answer textarea[name='answers[0][own_response]']")
+    assert has_element?(view, "#ns-answer .pw", "Send answer")
 
-    # Composers remain available: the thread's reply box and Advanced's template composer.
-    assert has_element?(view, "#thread form.composer[phx-submit='add_comment']")
-    assert has_element?(view, "#issue-comments #comment-form")
+    # The composer stays available in both modes.
+    assert has_element?(view, "#thread form.cmp[phx-submit='add_comment']")
+    refute has_element?(view, ".ui-advanced-only #task-composer")
   end
 
   test "user comments show the person's name, not their id", %{issue: issue} do
@@ -159,23 +163,19 @@ defmodule CymphoWeb.IssueLive.SimpleThreadTest do
     assert html =~ "Owner follow-up from Simple mode."
     assert html =~ user.name
     # r3: the thread names people by first name, as the mockups do.
-    assert has_element?(view, "#thread .msg-h b", hd(String.split(user.name)))
-    refute html =~ user.id
+    assert has_element?(view, "#thread .mh b", hd(String.split(user.name)))
+    # The draft key carries the user id by design (§S1); the thread never shows it.
+    refute view |> element("#thread .tl") |> render() =~ user.id
   end
 
   test "advanced-only panels stay gated; the r3 page shows in both modes", %{issue: issue} do
     {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
 
-    # r3: the Task page itself is not mode-gated; the operator panels are.
+    # The Task page itself is not mode-gated; the operator pieces are.
     assert has_element?(view, "[data-ui-complex-page] #thread")
     refute has_element?(view, ".ui-advanced-only #thread")
-    assert has_element?(view, ".ui-advanced-only #issue-activity")
+    assert has_element?(view, ".ui-advanced-only #task-menu")
     assert html =~ ~r/class="[^"]*ui-advanced-only[^"]*"/
-
-    # Activity timeline (full advanced feed) remains behind the advanced gate.
-    assert has_element?(view, "#issue-activity")
-    # Parent wrapper of the timeline is ui-advanced-only in show.html.heex.
-    assert html =~ ~s(id="issue-activity")
   end
 
   test "resolve_interaction from simple confirmation card accepts and clears pending", %{
@@ -192,8 +192,8 @@ defmodule CymphoWeb.IssueLive.SimpleThreadTest do
 
     {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
-    # r3: the confirmation is the Next step.
-    selector = ".next .ink button[phx-value-id='#{interaction.id}'][phx-value-status='accepted']"
+    # The confirmation is the decision card.
+    selector = "#ns-confirm button[phx-value-id='#{interaction.id}'][phx-value-status='accepted']"
     assert has_element?(view, selector)
 
     view
@@ -202,8 +202,8 @@ defmodule CymphoWeb.IssueLive.SimpleThreadTest do
 
     reloaded = Repo.get!(IssueThreadInteraction, interaction.id)
     assert reloaded.status == :accepted
-    refute has_element?(view, ".next .ink button[phx-value-id='#{interaction.id}']")
-    assert has_element?(view, "#thread .thread-old", "Asked you to confirm · Accepted")
+    refute has_element?(view, "#ns-confirm")
+    assert has_element?(view, "#thread .tm.sys", "asked you to confirm · Accepted")
   end
 
   test "resolve_interaction from simple card can reject", %{issue: issue, agent: agent} do
@@ -220,20 +220,18 @@ defmodule CymphoWeb.IssueLive.SimpleThreadTest do
 
     {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
-    # r3: the task proposal is the Next step.
-    assert has_element?(view, ".next .paper", "Write follow-up")
+    # The task proposal is the decision card; Reject is an inline confirm whose Yes rejects.
+    assert has_element?(view, "#ns-tasks", "Write follow-up")
+    assert has_element?(view, "#dc-reject-t", "Reject")
 
     view
-    |> element(
-      ".next .ink button[phx-value-id='#{interaction.id}'][phx-value-status='rejected']",
-      "Reject"
-    )
+    |> element("#dc-reject-c button.ic-y")
     |> render_click()
 
     reloaded = Repo.get!(IssueThreadInteraction, interaction.id)
     assert reloaded.status == :rejected
-    assert has_element?(view, "#thread .thread-old", "Proposed tasks · Rejected")
-    refute has_element?(view, ".next .ink button[phx-value-id='#{interaction.id}']")
+    assert has_element?(view, "#thread .tm.sys", "proposed tasks · Rejected")
+    refute has_element?(view, "#ns-tasks")
   end
 
   test "respond_questions from simple card stores the response", %{issue: issue, agent: agent} do
@@ -250,21 +248,22 @@ defmodule CymphoWeb.IssueLive.SimpleThreadTest do
 
     {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
-    # r3: the question is the Next step's answer form.
-    assert has_element?(view, ".next form#ns-answer input[name='_id'][value='#{interaction.id}']")
+    # The question is the decision card's answer form.
+    assert has_element?(view, "form#ns-answer input[name='_id'][value='#{interaction.id}']")
 
     html =
-      render_hook(view, "respond_questions", %{
-        "_id" => interaction.id,
-        "response" => "Start with the US market."
+      view
+      |> form("#ns-answer", %{
+        "answers" => %{"0" => %{"own_response" => "Start with the US market."}}
       })
+      |> render_submit()
 
     reloaded = Repo.get!(IssueThreadInteraction, interaction.id)
     assert reloaded.status == :responded
     # Response is posted as a thread comment (not written onto payload).
     assert Enum.any?(Comments.list_comments(issue.id), &(&1.body == "Start with the US market."))
     assert html =~ "Start with the US market."
-    assert has_element?(view, "#thread .thread-old", "Asked you: “Which market first?”")
+    assert has_element?(view, "#thread .tm.sys", "asked: “Which market first?”")
   end
 
   test "simple attach-proof gate opens form and attaches work product", %{issue: issue} do
@@ -276,24 +275,23 @@ defmodule CymphoWeb.IssueLive.SimpleThreadTest do
 
     {:ok, view, html} = live(conn(), "/issues/#{issue.id}")
 
-    assert has_element?(view, "[data-testid='issue-simple-gate-work_product']", "Attach proof")
-    assert html =~ "Attach proof"
+    assert has_element?(view, "#deliverables #res-attach", "Attach result")
+    assert html =~ "Attach result"
 
     html =
       view
-      |> element("[data-testid='issue-simple-gate-work_product']")
+      |> element("#res-attach")
       |> render_click()
 
     assert html =~ "Work product form opened"
-    assert has_element?(view, "#issue-simple-work-product-form")
-    assert has_element?(view, "#simple-work-product-form")
+    assert has_element?(view, "#deliverables #issue-work-product-form")
+    assert has_element?(view, "#deliverables form#attach-result")
 
     html =
       view
-      |> form("#simple-work-product-form", %{
+      |> form("#attach-result", %{
         "work_product" => %{
           "title" => "Simple Proof Bundle",
-          "kind" => "url",
           "url" => "https://example.com/simple-proof",
           "description" => "Owner-visible proof from Simple mode."
         }
@@ -328,21 +326,30 @@ defmodule CymphoWeb.IssueLive.SimpleThreadTest do
         project_id: project.id
       })
 
+    # A code change without a link makes the PR the missing proof, so Results
+    # offers "Set PR link".
+    {:ok, _wp} =
+      WorkProducts.create_work_product(%{
+        issue_id: issue.id,
+        title: "Checkout change",
+        kind: "code_change"
+      })
+
     {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
 
-    # Drive the gate event directly so the form path is covered even when PR
-    # is not currently listed as the primary digest action.
-    html = render_click(view, "resolve_review_gate", %{"action" => "code_reference"})
+    refute has_element?(view, ".ui-advanced-only #res-pr-b")
+    html = view |> element("#res-pr-b", "Set PR link") |> render_click()
 
     assert html =~ "Set the pull request URL below"
-    assert has_element?(view, "#issue-simple-pr-form")
-    assert has_element?(view, "#simple-pr-form")
+    assert has_element?(view, "#deliverables #issue-github-pr")
+    assert has_element?(view, "#deliverables form#res-pr")
+    refute has_element?(view, ".ui-advanced-only form#res-pr")
 
     pr_url = "https://github.com/acme/app/pull/99"
 
     html =
       view
-      |> form("#simple-pr-form", %{"url" => pr_url})
+      |> form("#res-pr", %{"url" => pr_url})
       |> render_submit()
 
     assert html =~ "PR link saved"

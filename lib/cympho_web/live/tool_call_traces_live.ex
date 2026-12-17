@@ -27,7 +27,22 @@ defmodule CymphoWeb.ToolCallTracesLive.Index do
       |> assign(:export_data_csv, nil)
       |> load_statistics()
 
-    {:ok, init_stream(socket, :traces, &fetch_traces(socket, &1))}
+    {:ok, socket}
+  end
+
+  # The list loads here, once: a task's Step log link (`?issue_id=`) opens it
+  # filtered to that task; the company scope stays, and any other param is ignored.
+  @impl true
+  def handle_params(params, _url, socket) do
+    socket =
+      with <<_::binary-size(36)>> = raw <- params["issue_id"],
+           {:ok, issue_id} <- Ecto.UUID.cast(raw) do
+        update(socket, :filters, &Map.put(&1, :issue_id, issue_id))
+      else
+        _ -> socket
+      end
+
+    {:noreply, reset_stream(socket, :traces, &fetch_traces(socket, &1))}
   end
 
   @impl true

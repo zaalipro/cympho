@@ -1,0 +1,194 @@
+/* r3 page CSS: the Rooms shared parts (spec 04 §S3, R-A32): the task sheet and the agent's room use the same tile, plate,
+   Why? well, scoped composer, inline confirm, popovers and ticket stubs. Ported from the approved mockup (v3 option 1) and
+   flattened; tokens only, no new colour token. Page rules start with .cy-r3 :is([data-page="task"],[data-page="agent-chat"]);
+   the shell rules (the open room's team row, the unread dots) start with .cy-r3.
+   Renames against the mockup: .ring → .tav-ring, .has-t → [data-has-text], r-* keyframes → cy-r3-*. */
+
+/* ---------- motion ---------- */
+@keyframes cy-r3-rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@keyframes cy-r3-fade{from{opacity:0}to{opacity:1}}
+@keyframes cy-r3-sheet{from{transform:translateY(100%)}to{transform:none}}
+@keyframes cy-r3-pop{from{opacity:0;transform:scale(.6)}to{opacity:1;transform:none}}
+/* the presence ring breathes only while a run is running ([data-live]) */
+@keyframes cy-r3-breathe{0%,100%{opacity:.35}50%{opacity:1}}
+
+/* the server's and the JS commands' hidden attribute always wins (pops, Why? wells, inline confirms) */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) [hidden]{display:none!important}
+
+/* ---------- shell: the agent whose room is open is the current team row; unread replies ---------- */
+.cy-r3 .rail .mate[aria-current]{background:var(--lift);box-shadow:var(--sh-raise),inset 0 0 0 1px var(--lift-line)}
+.cy-r3 .rail .mate[aria-current] .m-name{color:var(--ink-hi)}
+.cy-r3 .mate .m-dot{display:inline-block;width:6px;height:6px;margin-left:6px;border-radius:50%;background:var(--accent);vertical-align:middle}
+.cy-r3 .dest .tdot{display:none}
+
+/* ---------- monogram tile with its presence ring, round user face ---------- */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tav{position:relative;flex:none;display:grid;place-items:center;width:28px;height:28px;border-radius:8px;background:var(--band);box-shadow:inset 0 0 0 1px var(--ag-line);font-size:11px;line-height:1;font-weight:600;letter-spacing:.03em;color:var(--ink)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tav::before{content:attr(data-i)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tav.sm{width:20px;height:20px;border-radius:6px;font-size:9.5px}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tav.xl{width:40px;height:40px;border-radius:12px;font-size:14px;background:var(--lift);box-shadow:var(--sh-tile),inset 0 0 0 1px var(--lift-line)}
+/* nobody owns it: a dashed empty tile, no letters */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tav.none{background:none;border:1px dashed var(--tick);box-shadow:none}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tav.none::before{content:none}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tav .ico{width:14px;height:14px;color:var(--ink-2)}
+/* presence: a still ring in the Idle tone; it breathes in the Working tone only under [data-live] */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tav-ring{position:absolute;inset:-4px;border-radius:11px;box-shadow:0 0 0 1.5px var(--idle);opacity:.55;pointer-events:none}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tav.xl .tav-ring{inset:-5px;border-radius:16px}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tav[data-live] .tav-ring{box-shadow:0 0 0 1.5px var(--working);animation:cy-r3-breathe 2.4s ease-in-out infinite}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .av2{flex:none;display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--lift);box-shadow:inset 0 0 0 1px var(--av-line);font-size:11px;line-height:1;font-weight:600;color:var(--ink)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .av2::before{content:attr(data-i)}
+
+/* a filled secondary (Post on, Create, Save): an ink pill in light, a paper pill in dark */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pl.fill{background:var(--count-bg);border-color:var(--count-bg);color:var(--count-ink);box-shadow:var(--sh-tile)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pl.fill:hover{background:var(--count-bg);border-color:var(--count-bg);opacity:.9}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pl.fill:disabled{background:transparent;border-color:var(--btn-line);box-shadow:none;color:var(--ink-2);opacity:.55}
+
+/* ---------- S6 execution plate: the owner's tile with its ring, one line, one Why? ---------- */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .plate{display:flex;align-items:center;gap:12px;margin-top:16px;min-height:28px}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pt{flex:0 1 auto;min-width:0;font-size:15px;line-height:22px;color:var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pt b{font-weight:500;color:var(--ink)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pt .mono{font-size:13px}
+
+/* ---------- S1 scoped composer: the scope badge sits inside the box; the verb fills only while the box holds text ---------- */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp{position:relative;display:flex;flex-direction:column;gap:8px}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp-b{position:relative;display:flex;align-items:flex-end;gap:10px;min-height:52px;padding:8px 8px 8px 10px;border-radius:var(--r-card);background:var(--field-bg);box-shadow:inset 0 0 0 1px var(--line);transition:box-shadow .2s var(--ease)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp-b:hover{box-shadow:inset 0 0 0 1px var(--tick)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp-b:focus-within{box-shadow:inset 0 0 0 1px var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp textarea{flex:1;min-width:0;height:36px;min-height:36px;max-height:240px;padding:7px 2px;border:0;background:transparent;resize:none;outline:none;font-size:15px;line-height:22px;color:var(--ink)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp textarea:focus-visible{box-shadow:none}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp textarea::placeholder,.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) :is(.pop-s,.pp) input::placeholder{color:var(--ink-2);opacity:1}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .sc{flex:none;display:inline-flex;align-items:center;height:28px;margin-bottom:4px;padding:0 9px;border-radius:7px;background:var(--tray);box-shadow:inset 0 0 0 1px var(--line);font-size:12.5px;line-height:1;font-weight:500;color:var(--ink-hi)}
+/* the agent scope mark is the same tile as everywhere else: its letters centred both ways */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .sc.tav{display:grid;place-items:center;padding:0;font-size:11px;font-weight:600;letter-spacing:.03em;background:var(--lift);box-shadow:inset 0 0 0 1px var(--lift-line)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .snd{flex:none;display:inline-flex;align-items:center;height:36px;padding:0 18px;border-radius:var(--r-pill);background:var(--btn-bg);box-shadow:inset 0 0 0 1px var(--btn-line);font-size:14px;font-weight:500;color:var(--ink-2);transition:background .16s var(--ease),color .16s var(--ease),box-shadow .16s var(--ease),transform .15s var(--press)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .snd:hover{color:var(--ink)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .snd:active{transform:scale(.97)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp[data-has-text] .snd{background:var(--count-bg);color:var(--count-ink);box-shadow:var(--sh-tile)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp.phx-submit-loading .snd{pointer-events:none;opacity:.72}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp-h{display:flex;align-items:center;gap:6px;padding:0 4px;font-size:12.5px;line-height:16px;color:var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp-h .ico{width:14px;height:14px}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp-h kbd{margin-left:auto;height:20px;min-width:0;padding:0 6px;border-radius:6px;font-size:11px}
+/* the @-mention list (ScopedComposer) opens under the box; the room's box sits on the frame's foot, so there it opens above */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp .mn{top:calc(100% + 6px);left:0;max-height:264px;overflow-y:auto}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .mn .po[aria-selected="true"]{background:var(--hover)}
+.cy-r3 [data-page="agent-chat"] .conv .cmp .mn{top:auto;bottom:calc(100% + 6px)}
+
+/* ---------- one Why? per surface: a quiet pill that opens a recessed well (.dt-b is the delivery ticket's pill) ---------- */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .why-b{flex:none;display:inline-flex;align-items:center;gap:2px;height:28px;padding:0 8px 0 10px;border-radius:var(--r-pill);background:var(--band);font-size:13px;font-weight:500;color:var(--ink-nav);transition:background .18s var(--ease),color .18s var(--ease),transform .15s var(--press)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) :is(.why-b,.dt-b):is(:hover,[aria-expanded="true"]){background:var(--hover);color:var(--ink-hi)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) :is(.why-b,.dt-b):active{transform:scale(.97)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .why-b .ico{width:14px;height:14px;transition:transform .2s var(--ease)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) :is(.why-b,.dt-b)[aria-expanded="true"] .ico{transform:rotate(180deg)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .dt-b{display:inline-flex;align-items:center;gap:2px;height:26px;padding:0 10px;border-radius:var(--r-pill);background:var(--band);font-size:12.5px;font-weight:500;color:var(--ink-nav);transition:background .16s var(--ease),color .16s var(--ease),transform .15s var(--press)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .dt-b .ico{width:14px;height:14px;margin-right:-4px;transition:transform .2s var(--ease)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .why{padding:4px 16px;border-radius:14px;background:var(--tray);box-shadow:inset 0 0 0 1px var(--line);animation:cy-r3-rise .2s var(--ease)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .why li{padding:9px 0;font-size:14px;line-height:20px;color:var(--ink)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .why li+li{border-top:1px solid var(--hair)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .why .mono{font-size:12.5px;color:var(--ink-2)}
+
+/* ---------- S10 inline confirm: the control turns into "Withdraw? Yes · No" ---------- */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .icw{display:inline-flex;align-items:center;min-width:0}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .ic{display:inline-flex;align-items:center;gap:4px;font-size:13px;line-height:20px;color:var(--ink);animation:cy-r3-fade .16s var(--ease)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .ic b{margin-right:4px;font-weight:500}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .ic button{height:28px;padding:0 12px;border-radius:var(--r-pill);font-weight:500;color:var(--ink-nav);transition:background .16s var(--ease)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .ic .ic-y{background:var(--count-bg);color:var(--count-ink)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .ic .ic-n:hover{background:var(--hover)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .ink .ic{color:var(--inv-ink-hi)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .ink .ic .ic-y{background:var(--inv-pill-bg);color:var(--inv-pill-ink)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .ink .ic .ic-n{color:var(--inv-ink)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .ink .ic .ic-n:hover{background:var(--inv-row-hover)}
+
+/* ---------- S5/S9 popovers: a paper card beside its trigger (.popw), hidden by the hidden attribute ---------- */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .popw{position:relative;min-width:0}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pop{position:absolute;top:calc(100% + 6px);left:0;z-index:60;display:flex;flex-direction:column;width:max-content;min-width:220px;max-width:min(360px,calc(100vw - 24px));padding:6px;border-radius:var(--r-card);background:var(--frame);box-shadow:var(--sh-pop),inset 0 0 0 1px var(--line);animation:cy-r3-fade .16s var(--ease)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pop[data-align="end"]{left:auto;right:0}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .po{display:flex;align-items:center;gap:10px;width:100%;min-height:36px;padding:0 10px;border-radius:10px;font-size:14px;line-height:20px;color:var(--ink);text-align:left;transition:background .14s var(--ease)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .po:is(:hover,:focus-visible){background:var(--hover);box-shadow:none}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .po[aria-selected="true"]{font-weight:500;color:var(--ink-hi)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .po .ck{margin-left:auto;width:14px;height:14px;stroke-width:2}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .po small{margin-left:auto;padding-left:12px;font-size:12px;color:var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .po .ico{width:16px;height:16px;color:var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pop-s{display:flex;align-items:center;gap:8px;height:36px;margin:2px 2px 6px;padding:0 10px;border-radius:10px;background:var(--field-bg);box-shadow:inset 0 0 0 1px var(--field);color:var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pop-s input{flex:1;min-width:0;border:0;background:transparent;outline:none;font-size:14px;color:var(--ink)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pop-s input:focus-visible{box-shadow:none}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pop-err{padding:8px 10px 6px;font-size:13px;line-height:18px;color:var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp{display:flex;flex-direction:column;gap:12px;width:340px;max-width:100%;padding:10px}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp-h{font-size:15px;line-height:22px;font-weight:600;color:var(--ink-hi)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp-t{display:flex;flex-wrap:wrap;gap:6px}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp-c{height:30px;padding:0 12px;border-radius:var(--r-pill);background:var(--btn-bg);box-shadow:inset 0 0 0 1px var(--btn-line);font-size:12.5px;font-weight:500;line-height:30px;color:var(--ink-nav);transition:background .16s var(--ease),color .16s var(--ease)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp-c[aria-pressed="true"]{background:var(--tray-hover);color:var(--ink-hi);box-shadow:inset 0 0 0 1px var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp-q{max-height:240px;overflow-y:auto;padding:10px 12px;border-radius:var(--r-row);background:var(--tray);box-shadow:inset 2px 0 0 var(--tick);font-size:14px;line-height:21px;color:var(--ink);overflow-wrap:anywhere}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp-q .mono{display:block;margin-bottom:4px;font-size:12px;line-height:16px;color:var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp-o{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp-o b{font-weight:500;color:var(--ink)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp-n{font-size:12.5px;line-height:16px;color:var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp input:not([type=hidden]){width:100%;height:40px;padding:0 12px;border:0;border-radius:var(--r-field);background:var(--field-bg);box-shadow:inset 0 0 0 1px var(--field);font-size:14px;color:var(--ink);outline:none}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp input:focus-visible{box-shadow:inset 0 0 0 1px var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp-f{display:flex;justify-content:flex-end;gap:8px}
+
+/* ---------- the private chat pill (Owner, task inspector) ---------- */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .msgb{flex:none;display:inline-flex;align-items:center;gap:6px;height:32px;margin:2px 0 8px -8px;padding:0 14px 0 8px;border-radius:var(--r-pill);background:var(--btn-bg);box-shadow:var(--sh-chip),inset 0 0 0 1px var(--btn-line);font-size:13px;font-weight:500;color:var(--ink);transition:background .18s var(--ease),box-shadow .18s var(--ease),transform .15s var(--press)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .msgb:hover{background:var(--btn-hover);box-shadow:var(--sh-chip),inset 0 0 0 1px var(--btn-line-hover)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .msgb:active{transform:scale(.97)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .msgb .ico{width:16px;height:16px;margin-left:2px;color:var(--ink-2)}
+
+/* ---------- S4 task reference: a stub (ID, stage) torn from the body (title, next word) along a punched seam.
+   The punch takes the colour of the surface under the ticket: --notch (the Desk sets it), else the frame ---------- */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tkt{position:relative;display:flex;flex-direction:column;overflow:hidden;border-radius:var(--r-row);background:var(--card);box-shadow:var(--sh-tile),inset 0 0 0 1px var(--tile-line);transition:box-shadow .6s var(--ease),transform .24s var(--ease),background .18s var(--ease)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tkt:hover{background:var(--hover);transform:translateY(-1px)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tkt:active{transform:scale(.99)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tkt.is-lit{box-shadow:var(--sh-tile),inset 0 0 0 1px var(--accent);transition:box-shadow .12s var(--ease),transform .24s var(--ease),background .18s var(--ease)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tk-s{position:relative;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 14px;border-bottom:1px dashed var(--line)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tk-s::before,.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tk-s::after{content:"";position:absolute;bottom:-6px;width:12px;height:12px;border-radius:50%;background:var(--notch,var(--frame));box-shadow:inset 0 0 0 1px var(--tile-line)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tk-s::before{left:-6px}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tk-s::after{right:-6px}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tk-id{font-size:12.5px;line-height:16px;font-weight:500;color:var(--ink-hi)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tk-st{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;line-height:16px;color:var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tk-b{display:flex;flex-direction:column;gap:4px;padding:8px 14px 10px}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tk-t{display:-webkit-box;overflow:hidden;-webkit-line-clamp:2;-webkit-box-orient:vertical;font-size:14px;line-height:20px;font-weight:500;color:var(--ink)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tk-n{display:flex;align-items:center;gap:6px;font-size:12.5px;line-height:16px;color:var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .tk-x{font-size:12px;line-height:16px;color:var(--ink-2)}
+
+/* ---------- a viewer's line where a control would be ---------- */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .ro-line{display:flex;align-items:center;gap:6px;font-size:13px;line-height:20px;color:var(--ink-2)}
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .ink .ro-line{color:var(--inv-ink-2)}
+
+/* the focus ring wins over these controls' resting shadows */
+.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) :is(.pl.fill,.snd,.msgb,.pp-c,.tkt,.mch,.dt-b):focus-visible{box-shadow:0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
+
+/* ---------- 1024: inside the inspector sheet a popover opens as a sheet of its own (the sheet scrolls, so a dropdown would be cut) ---------- */
+@media (max-width:1180px){
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .is-sheet .pop:not(.mn){position:fixed;left:0;right:0;top:auto;bottom:0;width:auto;max-width:none;max-height:min(82dvh,680px);overflow-y:auto;padding:12px 8px calc(16px + env(safe-area-inset-bottom,0px));border-radius:24px 24px 0 0;box-shadow:var(--sh-pop),0 0 0 100vmax var(--color-overlay);animation:cy-r3-sheet .24s var(--ease)}
+}
+
+/* ---------- phone (390): 44 px targets, popovers as bottom sheets ---------- */
+@media (max-width:640px){
+  .cy-r3 .dest .tdot{display:block;position:absolute;top:3px;left:calc(50% + 5px);width:7px;height:7px;border-radius:50%;background:var(--accent)}
+  .cy-r3 .dest .tdot.hidden{display:none}
+  /* 44 px targets in a 52 px box: the field, Send and the scope badge share one centre line (the hook grows the field to
+     its scrollHeight + 2, so the floor is 42) */
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp-b{padding:4px 4px 4px 10px}
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .cmp textarea{height:44px;min-height:42px;padding:10px 2px;font-size:16px}
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .snd{height:44px}
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .sc{margin-bottom:8px}
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) :is(.why-b,.msgb),.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .ic button{min-height:44px}
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .ic{flex-wrap:wrap}
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .plate{align-items:flex-start;margin-top:12px}
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pt{padding-top:3px}
+  /* a ticket's Why? and Withdraw: 44 px targets that still look like the desktop's small pills (the pill is drawn behind) */
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .dt-b{position:relative;isolation:isolate;min-height:44px;background:none;box-shadow:none}
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .dt-b::before{content:"";position:absolute;z-index:-1;inset:9px 0;border-radius:var(--r-pill);background:var(--band)}
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .dt-b:is(:hover,[aria-expanded="true"]){background:none}
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .dt-b:is(:hover,[aria-expanded="true"])::before{background:var(--hover)}
+  /* every popover but the @-mention list is a bottom sheet over the dimmed page; while one is open the page rises above
+     the tab bar (as for dialogs, r3.css) */
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pop:not(.mn){position:fixed;left:0;right:0;top:auto;bottom:0;width:auto;max-width:none;max-height:min(82dvh,680px);overflow-y:auto;padding:12px 8px calc(16px + env(safe-area-inset-bottom,0px));border-radius:24px 24px 0 0;box-shadow:var(--sh-pop),0 0 0 100vmax var(--color-overlay);animation:cy-r3-sheet .24s var(--ease)}
+  .cy-r3 .page-enter:has(:is([data-page="task"],[data-page="agent-chat"]) .pop:not([hidden]):not(.mn)){z-index:30}
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp{width:auto}
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp input:not([type=hidden]),.cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pop-s{height:44px}
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .po{min-height:48px}
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) .pp-c{height:44px;line-height:44px}
+}
+
+@media (prefers-reduced-motion:reduce){
+  .cy-r3 :is([data-page="task"],[data-page="agent-chat"]) *{animation:none!important;transition-duration:0s!important}
+}
