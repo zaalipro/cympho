@@ -33,10 +33,12 @@ defmodule Cympho.Monitor.SamplerTest do
              at: ~U[2026-12-13 10:05:00Z],
              ram: nil,
              disk: nil,
+             load: nil,
              app_ram: nil,
              agents: %{},
              active: nil,
-             runtimes: %{}
+             runtimes: %{},
+             starting: %{}
            }
 
     assert last.at == ~U[2026-12-13 10:06:20Z]
@@ -222,11 +224,234 @@ defmodule Cympho.Monitor.SamplerTest do
 
   test "start_link registers the default name used by read/2", ctx do
     {:ok, queue} = Agent.start_link(fn -> [sample(~U[2026-12-13 10:00:00Z])] end)
-    pid = start_supervised!({Sampler, probe: probe(queue), every: 60_000})
+    pid = start_supervised!({Sampler, probe: probe(queue), every: 0, live_every: 60_000})
 
     assert Process.whereis(Sampler) == pid
     :sys.get_state(Sampler)
     assert %{current: %{at: ~U[2026-12-13 10:00:00Z]}} = Sampler.read(ctx.company, :minute)
+  end
+
+  test "live ticks cap at 60, stay chronological and scope to the company", ctx do
+    base = ~U[2026-12-13 10:00:00Z]
+
+    live_steps =
+      for i <- 0..64,
+          do:
+            agents_sample(DateTime.add(base, i * 2, :second),
+              agents: %{{ctx.company, ctx.agent} => i, {ctx.other, ctx.agent} => 900 + i},
+              active: %{{ctx.company, :claude_code} => 1, {ctx.other, :codex} => 1},
+              runtimes: %{{ctx.company, ctx.agent} => :codex, {ctx.other, ctx.agent} => :process},
+              starting: %{{ctx.company, ctx.agent} => 2, {ctx.other, ctx.agent} => 3}
+            )
+
+    {:ok, count} = Agent.start_link(fn -> 0 end)
+
+    live_probe = fn ->
+      n = Agent.get_and_update(count, &{&1, &1 + 1})
+      Enum.at(live_steps, n)
+    end
+
+    name =
+      start([],
+        probe: fn -> sample(base, agents: %{{ctx.company, ctx.agent} => 1}) end,
+        live_probe: live_probe,
+        every: 60_000,
+        live_every: 60_000
+      )
+
+    # Wall-clock ticks are 60 s apart here: every live reading is manual.
+    tick(name)
+    assert length(Sampler.live(ctx.company, name).points) == 2
+    for _ <- 1..64, do: tick(name)
+
+    view = Sampler.live(ctx.company, name)
+    assert view.at == DateTime.add(base, 128, :second)
+    assert length(view.points) == 60
+    assert Enum.map(view.points, & &1.agents[ctx.agent]) == Enum.to_list(5..64)
+
+    assert Enum.all?(view.points, &(&1.ram == nil and &1.disk == nil and &1.load == nil))
+    assert hd(view.points).starting == %{ctx.agent => 2}
+    assert hd(view.points).runtimes == %{ctx.agent => :codex}
+    assert hd(view.points).active == %{claude_code: 1}
+
+    other = Sampler.live(ctx.other, name)
+    assert other.at == view.at
+    assert Enum.map(other.points, & &1.agents[ctx.agent]) == Enum.to_list(905..964)
+
+    assert Sampler.live(Ecto.UUID.generate(), name).points
+           |> Enum.all?(&(&1.agents == %{} and &1.starting == %{}))
+  end
+
+  test "live readings drop ones ahead of the clock and ones older than 2 minutes behind the newest",
+       ctx do
+    base = ~U[2026-12-13 10:00:00Z]
+
+    steps = [
+      agents_sample(DateTime.add(base, 4, :second), agents: %{{ctx.company, ctx.agent} => 1}),
+      agents_sample(DateTime.add(base, 2, :second), agents: %{{ctx.company, ctx.agent} => 2}),
+      agents_sample(DateTime.add(base, 126, :second), agents: %{{ctx.company, ctx.agent} => 3}),
+      agents_sample(DateTime.add(base, 128, :second), agents: %{{ctx.company, ctx.agent} => 4})
+    ]
+
+    {:ok, count} = Agent.start_link(fn -> 0 end)
+
+    live_probe = fn ->
+      n = Agent.get_and_update(count, &{&1, &1 + 1})
+      Enum.at(steps, n)
+    end
+
+    name =
+      start([],
+        probe: fn -> sample(base, agents: %{{ctx.company, ctx.agent} => 100}) end,
+        live_probe: live_probe,
+        every: 60_000,
+        live_every: 60_000
+      )
+
+    values = fn -> Enum.map(Sampler.live(ctx.company, name).points, & &1.agents[ctx.agent]) end
+
+    tick(name)
+    assert values.() == [100, 1]
+
+    # The +2s reading is behind the +4s one: the +4s reading goes.
+    tick(name)
+    assert values.() == [100, 2]
+
+    # 126s on: everything 2 minutes behind the newest reading goes.
+    tick(name)
+    assert values.() == [3]
+
+    tick(name)
+    assert values.() == [3, 4]
+    assert Sampler.live(ctx.company, name).at == DateTime.add(base, 128, :second)
+  end
+
+  test "each live store broadcasts only the newest timestamp, and an absent sampler reads empty",
+       ctx do
+    assert Sampler.live(ctx.company, :monitor_sampler_absent) == %{at: nil, points: []}
+    assert Sampler.live(nil) == %{at: nil, points: []}
+
+    probe_fn = fn ->
+      sample(~U[2026-12-13 10:00:00Z], agents: %{{ctx.company, ctx.agent} => 1})
+    end
+
+    {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+    counting_live = fn ->
+      n = Agent.get_and_update(calls, &{&1, &1 + 1})
+
+      if n == 0,
+        do: agents_sample(~U[2026-12-13 10:00:04Z], agents: %{{ctx.company, ctx.agent} => 2}),
+        else: :unavailable
+    end
+
+    name =
+      start([], probe: probe_fn, live_probe: counting_live, every: 60_000, live_every: 60_000)
+
+    :ok = Sampler.subscribe()
+
+    tick(name)
+    assert_receive {:monitor_live, ~U[2026-12-13 10:00:04Z]}
+
+    # A failed store broadcasts nothing.
+    tick(name)
+    refute_receive {:monitor_live, _at}, 100
+    assert Sampler.live(ctx.company, name).at == ~U[2026-12-13 10:00:04Z]
+  end
+
+  test "the full sample still follows every: while live ticks run in between", ctx do
+    {:ok, counts} = Agent.start_link(fn -> %{full: 0, live: 0} end)
+
+    bump = fn key ->
+      Agent.update(counts, &Map.update!(&1, key, fn n -> n + 1 end))
+    end
+
+    probe_fn = fn ->
+      bump.(:full)
+      sample(~U[2026-12-13 10:00:00Z], agents: %{}, app_ram: 7)
+    end
+
+    live_probe = fn ->
+      bump.(:live)
+
+      %{
+        at: DateTime.utc_now() |> DateTime.truncate(:second),
+        agents: %{{ctx.company, ctx.agent} => 5},
+        active: %{},
+        runtimes: %{},
+        starting: %{}
+      }
+    end
+
+    name =
+      start([],
+        probe: probe_fn,
+        live_probe: live_probe,
+        every: 120,
+        live_every: 30,
+        timeout: 5_000
+      )
+
+    wait_until(
+      fn ->
+        counts_now = Agent.get(counts, & &1)
+        assert counts_now.full >= 2 and counts_now.live >= 2
+      end,
+      5_000,
+      10
+    )
+
+    counts_now = Agent.get(counts, & &1)
+    ratio = counts_now.live / counts_now.full
+    assert ratio >= 1.5 and ratio <= 6.0
+
+    history = Sampler.read(ctx.company, :minute, name).history
+    assert history != []
+    assert Enum.all?(history, &(&1.app_ram == 7))
+    assert Enum.all?(history, &(Map.get(&1, :load) == nil))
+
+    stop_supervised!(name)
+  end
+
+  test "a slow probe causes no burst of ticks" do
+    {:ok, counter} = Agent.start_link(fn -> [] end)
+
+    probe_fn = fn ->
+      Agent.update(counter, &[System.monotonic_time(:millisecond) | &1])
+      Process.sleep(90)
+      sample(~U[2026-12-13 10:00:00Z])
+    end
+
+    live_probe = fn ->
+      Agent.update(counter, &[System.monotonic_time(:millisecond) | &1])
+      Process.sleep(90)
+      agents_sample(~U[2026-12-13 10:00:02Z])
+    end
+
+    name =
+      start([],
+        probe: probe_fn,
+        live_probe: live_probe,
+        every: 60_000,
+        live_every: 30,
+        timeout: 5_000
+      )
+
+    Process.sleep(450)
+    stop_supervised!(name)
+
+    starts = counter |> Agent.get(& &1) |> Enum.reverse()
+    assert length(starts) >= 3
+
+    gaps =
+      starts
+      |> Enum.chunk_every(2, 1, :discard)
+      |> Enum.map(fn [a, b] -> b - a end)
+
+    # Each tick starts ~90 ms of probe plus the 30 ms scheduling delay after
+    # the previous one finished: never back-to-back.
+    assert Enum.all?(gaps, &(&1 >= 100))
+    assert Enum.all?(gaps, &(&1 <= 250))
   end
 
   test "the application does not start the sampler in test" do
@@ -240,6 +465,30 @@ defmodule Cympho.Monitor.SamplerTest do
     Enum.into(fields, %{at: at, ram: @usage, disk: @usage, app_ram: 1, agents: %{}, active: %{}})
   end
 
+  defp agents_sample(at, fields \\ []) do
+    Enum.into(fields, %{at: at, agents: %{}, active: %{}, runtimes: %{}, starting: %{}})
+  end
+
+  defp wait_until(fun, timeout, interval) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    wait_loop(fun, deadline, interval)
+  end
+
+  defp wait_loop(fun, deadline, interval) do
+    try do
+      fun.()
+      :ok
+    rescue
+      ExUnit.AssertionError ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          fun.()
+        else
+          Process.sleep(interval)
+          wait_loop(fun, deadline, interval)
+        end
+    end
+  end
+
   # Starts a sampler that consumes every step: the first on boot, the rest on ticks.
   defp run(steps) do
     name = start(steps)
@@ -250,7 +499,19 @@ defmodule Cympho.Monitor.SamplerTest do
   defp start(steps, opts \\ []) do
     {:ok, queue} = Agent.start_link(fn -> steps end)
     name = :"monitor_sampler_#{System.unique_integer([:positive])}"
-    opts = Keyword.merge([name: name, probe: probe(queue), every: 60_000], opts)
+    probe_fn = probe(queue)
+
+    # every: 0 keeps manual ticks full samples, as they were when the timer
+    # fired the full probe; the stub live_probe keeps any live tick inert.
+    defaults = [
+      name: name,
+      probe: probe_fn,
+      live_probe: fn -> %{at: ~U[2026-12-13 00:00:00Z]} end,
+      every: 0,
+      live_every: 60_000
+    ]
+
+    opts = Keyword.merge(defaults, opts)
     start_supervised!(Supervisor.child_spec({Sampler, opts}, id: name))
     :sys.get_state(name)
     name

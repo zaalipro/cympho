@@ -2,10 +2,20 @@ defmodule Cympho.Monitor.Sampler do
   @moduledoc """
   Keeps a short in-memory history of host readings for the operator Monitor.
 
-  Every 10 seconds one `Cympho.Monitor.Probe.sample/0` runs in a single
-  supervised task with a timeout. The latest sample per minute (last 60) and
-  per hour (last 24) is kept on this node only, with each sample's own time;
-  history restarts on reboot and nothing touches the database.
+  A tick runs every 2 seconds, scheduled with `Process.send_after` only after
+  the previous tick finishes, so ticks never stack up behind a slow probe.
+  When the full interval (10 seconds by default) has passed since the last
+  full sample, the tick takes a full `Cympho.Monitor.Probe.sample/0` (host
+  and agents); otherwise it takes an agents-only sample. Every tick runs in a
+  single supervised task with a timeout.
+
+  The latest full sample per minute (last 60) and per hour (last 24) is kept
+  on this node only, with each sample's own time; history restarts on reboot
+  and nothing touches the database. Every agents reading also goes into a
+  60-slot list covering the last 2 minutes, and after each store the sampler
+  broadcasts `{:monitor_live, at}` — the timestamp only — on the
+  `"monitor:live"` topic, so pages can re-read the public-facing `live/2`
+  view from ETS without any database query.
 
   Reads go straight to a protected ETS table, so a slow probe never blocks a
   reader, and an absent sampler reads as empty.
@@ -16,9 +26,13 @@ defmodule Cympho.Monitor.Sampler do
   require Logger
 
   @every 10_000
+  @live_every 2_000
+  @live_slots 60
   @timeout 5_000
   @windows %{minute: {60, 60}, hour: {3600, 24}}
   @empty %{current: nil, history: []}
+  @empty_live %{at: nil, points: []}
+  @topic "monitor:live"
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
@@ -46,17 +60,51 @@ defmodule Cympho.Monitor.Sampler do
 
   def read(_company_id, _interval, _server), do: @empty
 
+  @doc """
+  Returns `%{at: DateTime.t() | nil, points: [sample]}` for one company: the
+  agents-only readings of the last 2 minutes, oldest first, each already
+  scoped to the company (`agents`, `active` and `runtimes` keyed by agent and
+  adapter). `at` is the newest kept reading's time, or nil when there is
+  none. An absent sampler reads as empty.
+  """
+  def live(company_id, server \\ __MODULE__)
+
+  def live(company_id, server) when is_binary(company_id) and is_atom(server) do
+    case :ets.lookup(server, :live) do
+      [{:live, recent}] when recent != [] -> live_view(recent, company_id)
+      _ -> @empty_live
+    end
+  rescue
+    ArgumentError -> @empty_live
+  end
+
+  def live(_company_id, _server), do: @empty_live
+
+  @doc """
+  Subscribes the caller to live readings: each store broadcasts
+  `{:monitor_live, at}` on the `"monitor:live"` topic, carrying only the
+  newest reading's timestamp. The topic is node-local, like the sampler.
+  """
+  @spec subscribe() :: :ok
+  def subscribe do
+    Phoenix.PubSub.subscribe(Cympho.PubSub, @topic)
+  end
+
   @impl true
   def init(opts) do
     name = Keyword.get(opts, :name, __MODULE__)
     :ets.new(name, [:named_table, :protected, read_concurrency: true])
-    {:ok, _ref} = :timer.send_interval(Keyword.get(opts, :every, @every), :tick)
 
     state = %{
       table: name,
       probe: Keyword.get(opts, :probe, &Cympho.Monitor.Probe.sample/0),
+      live_probe: Keyword.get(opts, :live_probe, &Cympho.Monitor.Probe.agents_sample/0),
+      every: Keyword.get(opts, :every, @every),
+      live_every: Keyword.get(opts, :live_every, @live_every),
       timeout: Keyword.get(opts, :timeout, @timeout),
       buckets: %{minute: %{}, hour: %{}},
+      recent: [],
+      last_full: nil,
       healthy?: true
     }
 
@@ -64,20 +112,38 @@ defmodule Cympho.Monitor.Sampler do
   end
 
   @impl true
-  def handle_continue(:tick, state), do: {:noreply, sample(state)}
+  def handle_continue(:tick, state), do: {:noreply, tick(state)}
 
   @impl true
-  def handle_info(:tick, state), do: {:noreply, sample(state)}
-  def handle_info(_message, state), do: {:noreply, state}
+  def handle_info(:tick, state), do: {:noreply, tick(state)}
+  def handle_info(_message, state), do: schedule(state, state)
+
+  # One timer, rescheduled after each tick finishes: a slow probe delays the
+  # next tick instead of stacking ticks up behind it.
+  defp tick(state) do
+    now = System.monotonic_time(:millisecond)
+
+    full? =
+      state.last_full == nil or
+        now - state.last_full >= state.every
+
+    state = sample(state, full?)
+    schedule(state, state)
+  end
+
+  defp schedule(_state, next) do
+    Process.send_after(self(), :tick, next.live_every)
+    next
+  end
 
   # One probe at a time: the sampler waits for it, bounded by the timeout,
   # while readers keep using the table.
-  defp sample(state) do
-    probe = state.probe
+  defp sample(state, full?) do
+    probe = if full?, do: state.probe, else: state.live_probe
     task = Task.Supervisor.async_nolink(Cympho.TaskSupervisor, fn -> run(probe) end)
 
     case Task.yield(task, state.timeout) || Task.shutdown(task, :brutal_kill) do
-      {:ok, {:ok, reading}} -> store(state, normalize(reading))
+      {:ok, {:ok, reading}} -> store(state, normalize(reading), full?)
       {:ok, :crashed} -> unavailable(state, :crashed)
       {:exit, _reason} -> unavailable(state, :crashed)
       nil -> unavailable(state, :timeout)
@@ -92,14 +158,46 @@ defmodule Cympho.Monitor.Sampler do
     _kind, _reason -> :crashed
   end
 
-  defp store(state, nil), do: unavailable(state, :invalid)
+  defp store(state, nil, _full?), do: unavailable(state, :invalid)
 
-  defp store(state, sample) do
+  defp store(state, sample, full?) do
     buckets =
-      Map.new(state.buckets, fn {interval, kept} -> {interval, put(kept, interval, sample)} end)
+      if full? do
+        Map.new(state.buckets, fn {interval, kept} -> {interval, put(kept, interval, sample)} end)
+      else
+        state.buckets
+      end
 
-    :ets.insert(state.table, {:buckets, buckets})
-    %{state | buckets: buckets, healthy?: true}
+    recent = push_recent(state.recent, sample)
+
+    :ets.insert(state.table, {:live, recent})
+    if full?, do: :ets.insert(state.table, {:buckets, buckets})
+
+    broadcast(sample.at)
+
+    %{
+      state
+      | buckets: buckets,
+        recent: recent,
+        last_full: if(full?, do: System.monotonic_time(:millisecond), else: state.last_full),
+        healthy?: true
+    }
+  end
+
+  # The live list is newest-first, capped at 60 slots and trimmed to the
+  # 2 minutes ending at the newest reading: older readings go, and so do
+  # readings ahead of the clock (a clock moved back drops them).
+  defp push_recent(recent, sample) do
+    kept =
+      recent
+      |> Enum.reject(fn %{at: at} -> at > sample.at or DateTime.diff(sample.at, at) >= 120 end)
+      |> Enum.take(@live_slots - 1)
+
+    [sample | kept]
+  end
+
+  defp broadcast(at) do
+    Phoenix.PubSub.local_broadcast(Cympho.PubSub, @topic, {:monitor_live, at})
   end
 
   # Logged once per outage, by reason only: never the raw failure.
@@ -116,10 +214,12 @@ defmodule Cympho.Monitor.Sampler do
       at: at,
       ram: reading[:ram],
       disk: reading[:disk],
+      load: reading[:load],
       app_ram: reading[:app_ram],
       agents: if(is_map(reading[:agents]), do: reading.agents, else: %{}),
       active: if(is_map(reading[:active]), do: reading.active, else: nil),
-      runtimes: if(is_map(reading[:runtimes]), do: reading.runtimes, else: %{})
+      runtimes: if(is_map(reading[:runtimes]), do: reading.runtimes, else: %{}),
+      starting: if(is_map(reading[:starting]), do: reading.starting, else: %{})
     }
   end
 
@@ -169,11 +269,25 @@ defmodule Cympho.Monitor.Sampler do
       at: DateTime.from_unix!(unix),
       ram: nil,
       disk: nil,
+      load: nil,
       app_ram: nil,
       agents: %{},
       active: nil,
-      runtimes: %{}
+      runtimes: %{},
+      starting: %{}
     }
+  end
+
+  # Stored readings are newest-first; the live view is chronological and
+  # scoped to one company.
+  defp live_view(recent, company_id) do
+    points =
+      recent
+      |> Enum.reverse()
+      |> Enum.map(&scope(&1, company_id))
+
+    [%{at: at} | _] = Enum.reverse(points)
+    %{at: at, points: points}
   end
 
   defp scope(sample, company_id) do
@@ -189,7 +303,16 @@ defmodule Cympho.Monitor.Sampler do
             {{^company_id, agent_id}, adapter} <- sample.runtimes,
             into: %{},
             do: {agent_id, adapter}
+          ),
+        starting:
+          for(
+            {{^company_id, agent_id}, count} <- starting_of(sample),
+            into: %{},
+            do: {agent_id, count}
           )
     }
   end
+
+  defp starting_of(%{starting: starting}) when is_map(starting), do: starting
+  defp starting_of(_sample), do: %{}
 end
