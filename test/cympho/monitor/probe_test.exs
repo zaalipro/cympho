@@ -43,8 +43,9 @@ defmodule Cympho.Monitor.ProbeTest do
       assert bytes > 0
       assert Probe.sample().agents[{ctx.company_id, agent_id}] > 0
       assert sample.active[{ctx.company_id, :process}] == 1
+      assert sample.starting == %{}
       # The harness that runs here, which a runtime fallback can change.
-      assert sample.runtimes == %{{ctx.company_id, agent_id} => :process}
+      assert sample.runtimes[{ctx.company_id, agent_id}] == :process
 
       stop_worker(worker)
 
@@ -52,27 +53,66 @@ defmodule Cympho.Monitor.ProbeTest do
       refute Map.has_key?(sample.agents, {ctx.company_id, agent_id})
       refute Map.has_key?(sample.active, {ctx.company_id, :process})
       refute Map.has_key?(sample.runtimes, {ctx.company_id, agent_id})
+      refute Map.has_key?(sample.starting, {ctx.company_id, agent_id})
     end
 
-    test "unknown is never zero: pre-launch, ambiguous ports and partial agents", ctx do
+    test "a starting worker never blanks a running one; ambiguous and starting-only stay nil",
+         ctx do
       [pending, ambiguous, mixed] = for _ <- 1..3, do: Ecto.UUID.generate()
 
       workers = [
         start_worker(ctx, pending, ProcessAdapter, ports: 1, started?: false),
         start_worker(ctx, ambiguous, ProcessAdapter, ports: 2, started?: true),
         start_worker(ctx, mixed, ProcessAdapter, ports: 1, started?: true),
-        start_worker(ctx, mixed, ProcessAdapter, ports: 0, started?: false)
+        start_worker(ctx, mixed, ProcessAdapter, ports: 1, started?: false)
       ]
 
       sample = Probe.sample()
 
+      # Starting only: not measured yet, counted per agent, never zero.
+      assert Map.fetch(sample.agents, {ctx.company_id, pending}) == {:ok, nil}
+      assert sample.starting == %{{ctx.company_id, pending} => 1, {ctx.company_id, mixed} => 1}
+      # Ambiguous: still nil, and not starting.
+      assert Map.fetch(sample.agents, {ctx.company_id, ambiguous}) == {:ok, nil}
+      refute Map.has_key?(sample.starting, {ctx.company_id, ambiguous})
+      # Running next to starting: the running worker carries the agent.
+      assert sample.agents[{ctx.company_id, mixed}] > 0
+
       for agent_id <- [pending, ambiguous, mixed] do
-        assert Map.fetch(sample.agents, {ctx.company_id, agent_id}) == {:ok, nil}
-        # Unmeasured, yet known to run locally.
+        # Known to run locally even when unmeasured.
         assert sample.runtimes[{ctx.company_id, agent_id}] == :process
       end
 
       assert sample.active[{ctx.company_id, :process}] == 4
+
+      Enum.each(workers, &stop_worker/1)
+    end
+
+    test "a worker whose port already closed is skipped, never blanking its agent", ctx do
+      [ended_only, mixed] = for _ <- 1..2, do: Ecto.UUID.generate()
+
+      workers = [
+        start_worker(ctx, ended_only, ProcessAdapter,
+          ports: 1,
+          started?: true,
+          close_ports?: true
+        ),
+        start_worker(ctx, mixed, ProcessAdapter, ports: 1, started?: true),
+        start_worker(ctx, mixed, ProcessAdapter,
+          ports: 1,
+          started?: true,
+          close_ports?: true
+        )
+      ]
+
+      sample = Probe.sample()
+
+      refute Map.has_key?(sample.agents, {ctx.company_id, ended_only})
+      refute Map.has_key?(sample.runtimes, {ctx.company_id, ended_only})
+      refute Map.has_key?(sample.starting, {ctx.company_id, ended_only})
+
+      assert sample.agents[{ctx.company_id, mixed}] > 0
+      assert sample.active[{ctx.company_id, :process}] == 3
 
       Enum.each(workers, &stop_worker/1)
     end
@@ -149,7 +189,32 @@ defmodule Cympho.Monitor.ProbeTest do
     end
 
     test "an unavailable session ledger yields no agents and unknown activity" do
-      assert Probe.measure({:error, :not_started}) == {%{}, nil, %{}}
+      assert Probe.measure({:error, :not_started}) == {%{}, nil, %{}, %{}}
+    end
+
+    test "on Linux the /proc total matches ps for the same real tree", ctx do
+      if match?({:unix, :linux}, :os.type()) do
+        agent_id = Ecto.UUID.generate()
+
+        worker =
+          start_worker(ctx, agent_id, ProcessAdapter, ports: 1, started?: true, child?: true)
+
+        assert_receive {:os_pid, ^worker, os_pid}, 1_000
+
+        proc_bytes = Probe.sample().agents[{ctx.company_id, agent_id}]
+        assert is_integer(proc_bytes) and proc_bytes > 0
+        assert Probe.tree_rss(os_pid) == proc_bytes
+
+        ps_out = elem(System.cmd("ps", ["-A", "-o", "pid=,ppid=,rss="]), 0)
+        {:ok, rows} = Probe.parse_ps(ps_out)
+        ps_bytes = Probe.attribute([{worker, os_pid}], {:ok, rows})[worker]
+        assert is_integer(ps_bytes)
+        # Both sum VmRSS over the same descendants (linked children included);
+        # allow one short-lived process of drift between the two reads.
+        assert abs(proc_bytes - ps_bytes) <= 32 * 1024 * 1024
+
+        stop_worker(worker)
+      end
     end
   end
 
@@ -255,7 +320,7 @@ defmodule Cympho.Monitor.ProbeTest do
       sample = Probe.sample()
 
       assert Enum.sort(Map.keys(sample)) ==
-               [:active, :agents, :app_ram, :at, :disk, :ram, :runtimes]
+               [:active, :agents, :app_ram, :at, :disk, :load, :ram, :runtimes, :starting]
 
       assert %DateTime{microsecond: {0, 0}} = sample.at
       assert_usage(sample.ram)
@@ -263,6 +328,41 @@ defmodule Cympho.Monitor.ProbeTest do
       assert_usage(sample.disk)
       assert is_integer(sample.app_ram) and sample.app_ram > 0
       assert is_map(sample.agents) and is_map(sample.active)
+      assert is_map(sample.starting)
+
+      if match?({:unix, :linux}, :os.type()) do
+        assert %{one: one, cores: cores} = sample.load
+        assert is_float(one) and one >= 0
+        assert is_integer(cores) and cores > 0
+      else
+        assert sample.load == nil
+      end
+    end
+
+    test "agents_sample carries only agent readings, with no host reads" do
+      sample = Probe.agents_sample()
+
+      assert Enum.sort(Map.keys(sample)) == [:active, :agents, :at, :runtimes, :starting]
+      assert %DateTime{microsecond: {0, 0}} = sample.at
+      assert is_map(sample.agents) and is_map(sample.starting)
+    end
+
+    test "parses the one-minute load and the core count, or nil off Linux" do
+      assert Probe.parse_loadavg("1.85 2.24 1.77 1/6105 241427\n", 64) == %{one: 1.85, cores: 64}
+      assert Probe.parse_loadavg("2 2.24 1.77 1/6105 241427\n", 4) == %{one: 2.0, cores: 4}
+      assert Probe.parse_loadavg("garbage\n", 4) == nil
+      assert Probe.parse_loadavg("", 4) == nil
+      assert Probe.parse_loadavg("1.0 2.0\n", 0) == nil
+      assert Probe.parse_loadavg(nil, 4) == nil
+    end
+
+    test "parses VmRSS from a process status, or nothing" do
+      assert Probe.parse_vm_rss("Name:\tcat\nVmRSS:\t  2068 kB\nVmSize:\t 100 kB\n") ==
+               {:ok, 2068}
+
+      assert Probe.parse_vm_rss("Name:\tcat\nState:\tZ (zombie)\n") == :error
+      assert Probe.parse_vm_rss("") == :error
+      assert Probe.parse_vm_rss(nil) == :error
     end
   end
 
@@ -332,8 +432,27 @@ defmodule Cympho.Monitor.ProbeTest do
         if opts[:started?], do: :ok = AdapterSessions.local_process_started(session_id)
         send(parent, {:ready, self()})
 
+        # A closed port still counts as a worker until it exits, which is
+        # the ended state the probe must skip rather than blank on.
+        if opts[:close_ports?] do
+          Enum.each(ports, fn port ->
+            try do
+              Port.close(port)
+            rescue
+              ArgumentError -> :ok
+            end
+          end)
+        end
+
         receive do
-          :stop -> Enum.each(ports, &Port.close/1)
+          :stop ->
+            Enum.each(ports, fn port ->
+              try do
+                Port.close(port)
+              rescue
+                ArgumentError -> :ok
+              end
+            end)
         end
       end
     )
