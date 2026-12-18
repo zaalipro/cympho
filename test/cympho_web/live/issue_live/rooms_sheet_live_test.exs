@@ -713,7 +713,8 @@ defmodule CymphoWeb.IssueLive.RoomsSheetLiveTest do
 
       html = view |> element("#dc-cancel .pw") |> render_click()
 
-      assert html =~ "Status updated to todo"
+      assert_push_event(view, "toast", %{type: "success", message: "Moved to To do."})
+      refute html =~ "Status updated to todo"
       assert Issues.get_issue!(issue.id).status == :todo
       doc = doc(view)
       assert card_ids(doc) == []
@@ -735,15 +736,18 @@ defmodule CymphoWeb.IssueLive.RoomsSheetLiveTest do
       assert attr(doc, "#pop-status", "hidden") != []
 
       view |> element("#pop-status .po", "In progress") |> render_click()
+      assert_push_event(view, "toast", %{type: "success", message: "Moved to In progress."})
       assert Issues.get_issue!(issue.id).status == :in_progress
       assert text(doc(view), "#pv-status") == "In progress"
 
       view |> element("#pop-priority .po", "High") |> render_click()
+      assert_push_event(view, "toast", %{type: "success", message: "Priority saved."})
       assert Issues.get_issue!(issue.id).priority == :high
       assert text(doc(view), "#pv-priority") == "High"
 
       html = view |> element("#pop-work_mode .po", "Plan first") |> render_click()
-      assert html =~ "Work mode updated"
+      assert_push_event(view, "toast", %{type: "success", message: "Work mode saved."})
+      refute html =~ "Work mode updated"
       assert Issues.get_issue!(issue.id).work_mode == :planning
 
       view |> form("#pop-owner form.pop-s", %{"q" => "pri"}) |> render_change()

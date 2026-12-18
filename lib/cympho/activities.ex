@@ -126,6 +126,28 @@ defmodule Cympho.Activities do
     |> preload_page_issues()
   end
 
+  @doc """
+  Returns activity counts for the seven UTC calendar days ending today.
+
+  The query applies the same company, action, and actor scope as the activity
+  feed, but deliberately does not apply a selected day filter.
+  """
+  def company_activity_daily_totals(company_id, opts \\ []) do
+    today = Date.utc_today()
+    first_day = Date.add(today, -6)
+
+    counts =
+      company_activities_base_query(company_id, Keyword.take(opts, [:action, :actor_type]))
+      |> utc_days(first_day, 7)
+      # :utc_datetime is stored as UTC without a zone; cast directly to avoid session offsets.
+      |> group_by([a], fragment("date(?)", a.inserted_at))
+      |> select([a], {fragment("date(?)", a.inserted_at), count(a.id)})
+      |> Repo.all()
+      |> Map.new()
+
+    for date <- Date.range(first_day, today), do: %{date: date, count: Map.get(counts, date, 0)}
+  end
+
   defp maybe_where_action(query, action) when action in [nil, ""], do: query
   defp maybe_where_action(query, action), do: where(query, [a], a.action == ^action)
 
@@ -141,6 +163,21 @@ defmodule Cympho.Activities do
     where(query, [a], a.inserted_at > ^since)
   end
 
+  defp maybe_where_day(query, %Date{} = day), do: utc_days(query, day, 1)
+  defp maybe_where_day(query, _), do: query
+
+  defp utc_days(query, day, days) do
+    start_at = DateTime.new!(day, ~T[00:00:00], "Etc/UTC")
+
+    # PostgreSQL can represent the exclusive upper bound even for 9999-12-31.
+    where(
+      query,
+      [a],
+      a.inserted_at >= ^start_at and
+        a.inserted_at < datetime_add(type(^start_at, :utc_datetime), ^days, "day")
+    )
+  end
+
   defp company_activities_base_query(company_id, opts) do
     from(a in Activity,
       join: i in Issue,
@@ -150,6 +187,7 @@ defmodule Cympho.Activities do
     |> maybe_where_action(Keyword.get(opts, :action))
     |> maybe_where_actor_type(Keyword.get(opts, :actor_type))
     |> maybe_where_since(Keyword.get(opts, :since))
+    |> maybe_where_day(Keyword.get(opts, :day))
   end
 
   defp clamp_limit(limit) when is_integer(limit),

@@ -149,33 +149,58 @@ defmodule CymphoWeb.MobileShellTest do
 
   # C3: toasts sat over the header's end (the Inbox filter, "Back to Home"), then,
   # at the bottom, over the page's buttons at the fold ("Send answer", "Open vote").
-  # They sit at the bottom (on phones 4 px above the tab bar), and while one shows
-  # the page's scroller ends above it: the Toast hook (app.js, test/js/toast_test.mjs)
-  # sets --toast-lane and shows one toast at a time on phones.
-  test "toasts sit at the bottom, in a lane the page's scroller leaves them, and never take a tap" do
+  # They sit at the bottom (on phones 4 px above the tab bar), click-through, and
+  # while one shows the Toast hook (app.js, test/js/toast_test.mjs) reserves only
+  # scroll-padding on the scroller — never its margin/layout box or sticky offsets,
+  # so the viewport and stuck bars never move — and shows one at a time on phones.
+  test "toasts sit at the bottom and leave only scroll-padding, never the scroller box or sticky bars" do
     css = File.read!(@app_css)
+    r3 = File.read!(@r3_css)
+    js = File.read!("assets/js/app.js")
+    layout = File.read!(@root_layout)
     [container] = Regex.run(~r/\.safe-area-toast \{[^}]*\}/, css)
 
     refute container =~ "top:"
     assert container =~ "bottom: calc(1rem + env(safe-area-inset-bottom, 0px));"
     assert container =~ "right: calc(1rem + env(safe-area-inset-right, 0px));"
 
-    assert css =~ ".cy-r3 .col {\n  margin-bottom: var(--toast-lane, 0px);\n}"
+    # Guard: --toast-lane may feed scroll-padding only, and only on phones.
+    # The base (desktop) .col rule must not carry the phone variable
+    # (--mobile-shell-bottom) or the lane: desktop keeps its own spacing.
+    # The scroller keeps its phone padding box, and sticky bars keep their
+    # offset, toast or not.
+    refute css =~
+             ".cy-r3 .col {\n  scroll-padding-bottom: calc(var(--mobile-shell-bottom) + var(--toast-lane, 0px));\n}"
+
+    assert css =~
+             ".cy-r3 .col {\n    scroll-padding-bottom: calc(96px + var(--toast-lane, 0px));\n  }"
+
+    refute css =~ "margin-bottom: var(--toast-lane"
+    refute css =~ ":has(#toast-container > .toast)"
+
+    assert css =~
+             ".sticky-above-mobile-nav {\n  bottom: calc(var(--mobile-nav-offset) - 104px);\n}"
+
+    assert r3 =~ ".cy-r3 .col{padding:0 6px 104px;scroll-padding-bottom:96px}"
 
     phone = phone_css(@app_css)
     assert phone =~ "bottom: calc(var(--mobile-nav-offset) + 4px);"
     assert phone =~ "padding: 8px 14px;"
-
-    # The lane takes the tab bar's strip too, so a stuck bottom bar (New task's,
-    # the Advanced comment box) sits on the scroller's edge, over the toast.
-    assert phone =~
-             ".cy-r3:has(#toast-container > .toast) .sticky-above-mobile-nav {\n    bottom: -104px;\n  }"
+    assert phone =~ ~r/\.safe-area-toast \.toast \{[^}]*max-width: none;/
 
     # Hiding all but the newest let the hidden ones time out unseen.
     refute css =~ ":not(:last-child)"
 
     [toast] = Regex.run(~r/\n\.toast \{[^}]*\}/, css)
     assert toast =~ "pointer-events: none;"
+    assert toast =~ "overflow-wrap: anywhere;"
+    assert toast =~ "max-width: min(360px, calc(100vw - 32px));"
+
+    assert layout =~ ~s(aria-live="polite")
+    assert layout =~ ~s(aria-atomic="true")
+    assert layout =~ "items-end"
+    assert js =~ ~s(scroller.style.setProperty("--toast-lane")
+    refute js =~ "margin-bottom"
   end
 
   # C8: four equal shares of the phone row were narrower than "Created by me";

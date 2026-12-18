@@ -109,6 +109,9 @@ defmodule CymphoWeb.Router do
     post "/runtime-control/stop", RuntimeControlController, :stop
     post "/runtime-control/resume", RuntimeControlController, :resume
 
+    # Private project reference download (context shelf writes are LiveView).
+    get "/projects/:project_id/context/:id/download", ProjectResourceController, :download
+
     live_session :default,
       on_mount: [
         {CymphoWeb.UserAuth, :default},

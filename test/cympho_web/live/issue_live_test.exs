@@ -3478,7 +3478,8 @@ defmodule CymphoWeb.IssueLiveTest do
       |> render_submit()
 
       assert text(main_doc(view), "h1#ttl-h") == "Updated Title"
-      assert render(view) =~ "Title updated"
+      assert_push_event(view, "toast", %{type: "success", message: "Title saved."})
+      refute render(view) =~ "Title updated"
     end
 
     test "rejects empty title", %{issue: issue} do
@@ -3563,6 +3564,8 @@ defmodule CymphoWeb.IssueLiveTest do
                |> form("form#bed", %{"description" => description})
                |> render_submit()
 
+      assert_push_event(view, "toast", %{type: "success", message: "Description saved."})
+
       assert {:ok, updated} = Issues.get_issue(issue.id)
       assert updated.description == description
     end
@@ -3584,7 +3587,13 @@ defmodule CymphoWeb.IssueLiveTest do
         |> render_submit()
 
       assert is_binary(html)
-      assert html =~ "Description updated"
+
+      assert_push_event(view, "toast", %{
+        type: "success",
+        message: "Description saved."
+      })
+
+      refute html =~ "Description updated"
 
       assert {:ok, updated} = Issues.get_issue(issue.id)
       assert updated.description == "Updated description without unsafe redirect"
@@ -3604,7 +3613,8 @@ defmodule CymphoWeb.IssueLiveTest do
       |> render_submit()
 
       assert text(main_doc(view), "#brief .brf-t") == "New description"
-      assert render(view) =~ "Description updated"
+      assert_push_event(view, "toast", %{type: "success", message: "Description saved."})
+      refute render(view) =~ "Description updated"
     end
   end
 
@@ -3635,7 +3645,8 @@ defmodule CymphoWeb.IssueLiveTest do
       |> element("#pop-status button.po", "To do")
       |> render_click()
 
-      assert render(view) =~ "Status updated to todo"
+      assert_push_event(view, "toast", %{type: "success", message: "Moved to To do."})
+      refute render(view) =~ "Status updated to todo"
       assert text(main_doc(view), "#insp #pv-status") == "To do"
 
       updated = Issues.get_issue!(issue.id)
@@ -3727,8 +3738,19 @@ defmodule CymphoWeb.IssueLiveTest do
 
       render_click(view, "update_status", %{"status" => "in_review"})
 
-      assert render(view) =~ "Status updated to in_review"
+      assert_push_event(view, "toast", %{type: "success", message: "Moved to In review."})
+      refute render(view) =~ "Status updated to in_review"
       assert Issues.get_issue!(issue.id).status == :in_review
+    end
+
+    test "valid move to In progress confirms with a toast and persists", %{issue: issue} do
+      {:ok, view, _html} = live(conn(), "/issues/#{issue.id}")
+
+      render_click(view, "update_status", %{"status" => "in_progress"})
+
+      assert_push_event(view, "toast", %{type: "success", message: "Moved to In progress."})
+      refute render(view) =~ "Status updated to in_progress"
+      assert Issues.get_issue!(issue.id).status == :in_progress
     end
 
     test "approval gates block closing without CTO or CEO review decision" do
@@ -3812,7 +3834,8 @@ defmodule CymphoWeb.IssueLiveTest do
       |> element("#pop-priority button.po", "Low")
       |> render_click()
 
-      assert render(view) =~ "Priority updated"
+      assert_push_event(view, "toast", %{type: "success", message: "Priority saved."})
+      refute render(view) =~ "Priority updated"
       assert text(main_doc(view), "#insp #pv-priority") == "Low"
 
       updated = Issues.get_issue!(issue.id)
@@ -3849,7 +3872,8 @@ defmodule CymphoWeb.IssueLiveTest do
       |> render_click()
 
       html = render(view)
-      assert html =~ "Assignee updated"
+      assert_push_event(view, "toast", %{type: "success", message: "Owner saved."})
+      refute html =~ "Assignee updated"
       assert text(main_doc(html), "#insp #pv-owner") == "Test Agent"
 
       updated = Issues.get_issue!(issue.id)
@@ -3875,7 +3899,8 @@ defmodule CymphoWeb.IssueLiveTest do
       |> render_click()
 
       html = render(view)
-      assert html =~ "Assignee removed"
+      assert_push_event(view, "toast", %{type: "success", message: "Owner removed."})
+      refute html =~ "Assignee removed"
       assert text(main_doc(html), "#insp #pv-owner") == "Nobody"
 
       updated = Issues.get_issue!(issue.id)

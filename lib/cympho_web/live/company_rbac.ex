@@ -52,6 +52,13 @@ defmodule CymphoWeb.Live.CompanyRBAC do
       ~w(combobox_assignee combobox_priority combobox_status combobox_work_mode)
   }
 
+  @self_authorizing_events %{
+    # Project context events perform their own fresh, target-aware checks so
+    # viewers reach the manager-specific removal denial and writers receive
+    # the archived-project response from the LiveView.
+    CymphoWeb.ProjectLive.Show => ~w(delete_context_resource save_context_resource)
+  }
+
   @admin_events ~w(
     archive archive_routine delete delete_agent delete_comment delete_env
     delete_execution_policy delete_file delete_goal delete_issue delete_label delete_membership
@@ -69,14 +76,14 @@ defmodule CymphoWeb.Live.CompanyRBAC do
     clear_github_pr_number
     clear_recent_searches clear_stale_comment_wakes config_save create_ceo_flow_smoke_issue
     create_improvement create_label create_launch_item create_mcp_key create_schedule_trigger
-    create_workspace delete_budget deny deny_approval dismiss dismiss_budget_incident
+    create_workspace delete_budget delete_context_resource deny deny_approval dismiss dismiss_budget_incident
     draft_delivery_brief_repair draft_owner_brief_repair hire_agent install link_issue_to_goal link_telegram low_power_company
     manual_run mark_read mark_unread_read new_file pause_agent pause_company pause_issue_runtime
     pause_routine prepare_relaunch prioritize_delegated_work prioritize_dispatch
     queue_contract_nudge queue_review_nudge recover_stale_runs release_issue request_changes
     request_owner_revision reset resolve_interaction resolve_review_gate respond_questions
     resume_agent resume_company resume_issue_runtime resume_routine run_heartbeat save save_agrenting
-    save_config save_description save_file save_title send_test_heartbeat set_github_pr_url spawn
+    save_config save_context_resource save_description save_file save_title send_test_heartbeat set_github_pr_url spawn
     spawn_agent start_autonomous_company start_import submit_comment test test_adapter test_agrenting
     test_health test_webhook toggle_blocked toggle_channel toggle_event toggle_permission
     toggle_plugin toggle_role_overrides toggle_skill transition_issue unassign_issue update_github_pr_number
@@ -111,6 +118,7 @@ defmodule CymphoWeb.Live.CompanyRBAC do
     cond do
       event in Map.get(@view_admin_events, view, []) -> :admin
       event in Map.get(@view_write_events, view, []) -> :write
+      event in Map.get(@self_authorizing_events, view, []) -> :read
       true -> event_access(event)
     end
   end
@@ -200,8 +208,8 @@ defmodule CymphoWeb.Live.CompanyRBAC do
   # form-only, preview, or export interactions that do not persist company data.
   defp read_event?(event) do
     event in ~w(
-      adapter_changed add_env_row cancel_comment cancel_edit cancel_editing cancel_pr_form
-      cancel_upload cancel_work_product change_days change_page change_tab chat_menu chat_older
+      adapter_changed add_env_row cancel_comment cancel_context_upload cancel_edit cancel_editing cancel_pr_form
+      cancel_upload cancel_work_product change_days change_page change_tab chat_menu chat_older close_context_form
       clear_filters
       close_agent_panel close_prompt_preview close_prompt_receipt close_trace_details
       combobox_assignee combobox_label combobox_priority combobox_project combobox_status
@@ -217,7 +225,7 @@ defmodule CymphoWeb.Live.CompanyRBAC do
       start_editing switch_tab toggle_agent_panel toggle_column toggle_company_stats
       toggle_instructions_preview toggle_more_harnesses toggle_swimlanes toggle_trace tok_add
       tok_remove update_company_form use_comment_template use_connection use_launch_scaffold
-      validate validate_config validate_upload validate_work_product
+      validate validate_config validate_context_resource validate_upload validate_work_product
     )
   end
 end

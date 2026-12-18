@@ -58,7 +58,8 @@ defmodule CymphoWeb.WorkModeLiveTest do
     end
 
     html = view |> element("#pop-work_mode button.po", "Ask me first") |> render_click()
-    assert html =~ "Work mode updated"
+    assert_push_event(view, "toast", %{type: "success", message: "Work mode saved."})
+    refute html =~ "Work mode updated"
     assert Issues.get_issue!(issue.id).work_mode == :ask
 
     html = render_hook(view, "update_work_mode", %{"work_mode" => "unrestricted"})

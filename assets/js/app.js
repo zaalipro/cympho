@@ -266,14 +266,17 @@ const Toast = {
     this._reserveLane();
   },
 
-  // While a toast shows, the page's scroller ends above it (app.css: .col's bottom margin), so a
-  // toast never sits over a button or a stuck action bar (C3).
+  // Only scroll-padding may use this measurement: resizing the scroller moves sticky controls.
   _reserveLane() {
-    const root = document.documentElement.style;
+    const scroller = document.querySelector(".cy-r3 .col") || document.getElementById("main-content");
     const container = document.getElementById("toast-container");
-    if (!container || this._activeToasts.length === 0) return root.removeProperty("--toast-lane");
+    if (!scroller) return;
+    if (!container || this._activeToasts.length === 0) {
+      scroller.style.removeProperty("--toast-lane");
+      return;
+    }
     const top = container.getBoundingClientRect().top;
-    root.setProperty("--toast-lane", `${Math.ceil(window.innerHeight - top) + 8}px`);
+    scroller.style.setProperty("--toast-lane", `${Math.ceil(window.innerHeight - top) + 8}px`);
   },
 
   _dismiss(el) {
@@ -1533,8 +1536,10 @@ const DatePicker = {
     this._renderLabel();
   },
   updated() {
-    // Root is phx-update="ignore", but re-read the native value as the source of
-    // truth in case a server patch reached the attribute.
+    // LiveView patches data attributes, not children, on an ignored root.
+    // URL-controlled filters send an empty string on Clear; drafts omit the attribute.
+    const value = this.el.dataset.pickerValue;
+    if (value !== undefined) this.native.value = value;
     this._syncFromNative();
     this._renderLabel();
     if (!this.pop.classList.contains("hidden")) this._renderBody();

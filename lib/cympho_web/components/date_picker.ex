@@ -132,6 +132,7 @@ defmodule CymphoWeb.Components.DatePicker do
       phx-update="ignore"
       data-picker
       data-picker-mode={@mode}
+      data-picker-value={if @rest[:"data-sync-value"], do: @value || ""}
       data-disabled={to_string(@disabled)}
       data-placeholder={@placeholder}
       data-minute-step={@minute_step}

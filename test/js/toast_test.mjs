@@ -5,8 +5,8 @@ import vm from "node:vm";
 
 // C3: a toast sat over the page's buttons at the fold ("Send answer", "Open vote"), and on
 // phones a CSS rule hid all but the newest while the hidden ones timed out unseen. The Toast
-// hook (app.js) shows one toast at a time on phones, each for its full time, and gives the
-// toasts a lane: --toast-lane, which app.css turns into the page scroller's bottom margin.
+// hook (app.js) shows one toast at a time on phones, each for its full time. The measured
+// lane affects only scroll-padding, not the height or position of the scroller.
 const source = await readFile(new URL("../../assets/js/app.js", import.meta.url), "utf8");
 const start = source.indexOf("const Toast = {");
 const end = source.indexOf("\n};\n", start) + 4;
@@ -23,10 +23,11 @@ function page({phone = true, toastHeight} = {}) {
   let now = 0;
   let timers = [];
   const lane = [];
-  const rootStyle = {
+  const scrollerStyle = {
     setProperty: (name, value) => name === "--toast-lane" && lane.push(value),
     removeProperty: (name) => name === "--toast-lane" && lane.push(null)
   };
+  const scroller = {style: scrollerStyle};
 
   const container = {
     children: [],
@@ -45,8 +46,8 @@ function page({phone = true, toastHeight} = {}) {
     Date,
     window: {innerHeight: view.height, matchMedia: () => ({matches: phone})},
     document: {
-      documentElement: {style: rootStyle},
-      getElementById: (id) => (id === "toast-container" ? container : null),
+      querySelector: (sel) => (sel === ".cy-r3 .col" ? scroller : null),
+      getElementById: (id) => (id === "toast-container" ? container : id === "main-content" ? scroller : null),
       createElement: () => {
         const classes = new Set();
         return {

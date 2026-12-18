@@ -2,7 +2,7 @@ defmodule CymphoWeb.Toast do
   @moduledoc """
   Helper for sending toast notifications from LiveViews and Plug controllers.
 
-  Toasts render in the top-right via the `Toast` JS hook on
+  Toasts render at the bottom right via the `Toast` JS hook on
   `#toast-container` (mounted on the root layout). Use this helper instead
   of `put_flash/3` for transient feedback ("Saved.", "Failed: …") since
   flashes don't auto-dismiss and don't queue.

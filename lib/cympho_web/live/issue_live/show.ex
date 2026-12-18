@@ -26,8 +26,10 @@ defmodule CymphoWeb.IssueLive.Show do
   alias CymphoWeb.IssueLive.Sheet.{Decision, Document, Inspector}
   alias CymphoWeb.IssueLive.Show.RunProgress
   alias CymphoWeb.IssueLive.Show.TaskState
+  alias CymphoWeb.Components.Rooms
   alias CymphoWeb.Live.ReviewChanges
   alias CymphoWeb.NextStep
+  alias CymphoWeb.Toast
 
   @timeline_filters ~w(signal comments runs artifacts all)
 
@@ -540,7 +542,7 @@ defmodule CymphoWeb.IssueLive.Show do
 
     case Map.fetch(status_atoms, status) do
       {:ok, status_atom} ->
-        update_status_with_review_gates(socket, status_atom, status)
+        update_status_with_review_gates(socket, status_atom)
 
       :error ->
         {:noreply, put_flash(socket, :error, "Invalid status")}
@@ -562,7 +564,7 @@ defmodule CymphoWeb.IssueLive.Show do
              socket
              |> assign(issue: issue)
              |> assign_task()
-             |> put_flash(:info, "Priority updated")}
+             |> Toast.success("Priority saved.")}
 
           {:error, _changeset} ->
             {:noreply, put_flash(socket, :error, "Failed to update priority")}
@@ -578,7 +580,7 @@ defmodule CymphoWeb.IssueLive.Show do
          socket
          |> assign(issue: issue)
          |> assign_task()
-         |> put_flash(:info, "Work mode updated")}
+         |> Toast.success("Work mode saved.")}
 
       {:error, :invalid_work_mode} ->
         {:noreply, put_flash(socket, :error, "Choose a valid work mode")}
@@ -629,7 +631,7 @@ defmodule CymphoWeb.IssueLive.Show do
          socket
          |> assign(issue: issue, editing: nil, description_draft: nil)
          |> assign_task()
-         |> put_flash(:info, "Title updated")}
+         |> Toast.success("Title saved.")}
 
       {:error, _} ->
         message =
@@ -658,7 +660,8 @@ defmodule CymphoWeb.IssueLive.Show do
             description_return_to: nil
           )
           |> assign_task()
-          |> put_flash(:info, "Description updated")
+
+        socket = Toast.success(socket, "Description saved.")
 
         if return_to do
           {:noreply, push_navigate(socket, to: return_to)}
@@ -718,7 +721,7 @@ defmodule CymphoWeb.IssueLive.Show do
        socket
        |> assign(issue: issue, assignee_search: "")
        |> assign_task()
-       |> put_flash(:info, "Assignee updated")}
+       |> Toast.success("Owner saved.")}
     else
       {:error, :not_found} ->
         {:noreply, put_flash(socket, :error, "Agent not found")}
@@ -736,7 +739,7 @@ defmodule CymphoWeb.IssueLive.Show do
          socket
          |> assign(issue: issue)
          |> assign_task()
-         |> put_flash(:info, "Assignee removed")}
+         |> Toast.success("Owner removed.")}
 
       {:error, _} ->
         {:noreply, put_flash(socket, :error, "Failed to unassign issue")}
@@ -2048,7 +2051,7 @@ defmodule CymphoWeb.IssueLive.Show do
     end
   end
 
-  defp update_status_with_review_gates(socket, status_atom, status) do
+  defp update_status_with_review_gates(socket, status_atom) do
     issue = socket.assigns.issue
 
     cond do
@@ -2062,7 +2065,7 @@ defmodule CymphoWeb.IssueLive.Show do
              socket
              |> assign(issue: issue)
              |> assign_task()
-             |> put_flash(:info, "Status updated to #{status}")}
+             |> Toast.success("Moved to #{Rooms.stage(issue.status).word}.")}
 
           {:error, {:review_gates_blocked, %{message: message}}} ->
             {:noreply, put_flash(socket, :error, message)}

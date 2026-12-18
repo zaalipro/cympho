@@ -315,34 +315,36 @@
 }
 
 /* Toasts sit at the bottom, clear of the context header's controls (the Inbox filter, "Back to …"; C3).
-   On phones they span the screen 4 px above the floating tab bar, one at a time (the Toast hook, app.js). */
+   On phones they span the screen 4 px above the floating tab bar, one at a time (the Toast hook, app.js).
+   The stack is compact and end-aligned; the measured --toast-lane only widens the
+   scroller's scroll-padding (where a scrolled-to target rests), never its margin,
+   padding box, or any sticky offset — so showing a toast never moves the viewport. */
 .safe-area-toast {
   bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
   right: calc(1rem + env(safe-area-inset-right, 0px));
-}
-
-/* While a toast shows, the page's scroller ends above it: the Toast hook sets --toast-lane to the
-   toasts' height from the screen's bottom edge, so a toast never covers a button at the fold (C3). */
-.cy-r3 .col {
-  margin-bottom: var(--toast-lane, 0px);
+  max-width: min(360px, calc(100vw - 32px));
+  align-items: flex-end;
 }
 
 @media (max-width: 640px) {
+  /* Phones keep their intended base scroll-padding (96px under the tab bar,
+     r3.css); a toast only adds --toast-lane on top. Scoped here so desktop
+     .col never receives the phone spacing. */
+  .cy-r3 .col {
+    scroll-padding-bottom: calc(96px + var(--toast-lane, 0px));
+  }
+
   .safe-area-toast {
     left: calc(8px + env(safe-area-inset-left, 0px));
     right: calc(8px + env(safe-area-inset-right, 0px));
     bottom: calc(var(--mobile-nav-offset) + 4px);
+    max-width: none;
+    align-items: stretch;
   }
 
   .safe-area-toast .toast {
     max-width: none;
     padding: 8px 14px;
-  }
-
-  /* The lane takes the tab bar's strip too, so a stuck bottom bar (New task's, the Advanced comment
-     box) sits on the scroller's edge, above the toast: -104px undoes .col's phone padding (r3.css). */
-  .cy-r3:has(#toast-container > .toast) .sticky-above-mobile-nav {
-    bottom: -104px;
   }
 }
 
@@ -621,12 +623,13 @@ html[data-ui-mode="simple"] [data-ui-complex-page] [data-ui-simple-full-span] {
 /* A toast only shows text, so a tap goes through it to whatever it overlaps (C3). */
 .toast {
   pointer-events: none;
-  padding: 10px 16px;
+  padding: 9px 14px;
   border-radius: 12px;
   font-size: 13px;
   font-weight: 500;
   line-height: 1.4;
-  max-width: 360px;
+  max-width: min(360px, calc(100vw - 32px));
+  overflow-wrap: anywhere;
   opacity: 0;
   transform: translateX(24px) scale(0.97);
   backdrop-filter: blur(12px);

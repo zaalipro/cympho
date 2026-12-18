@@ -64,8 +64,51 @@
    ================================================================ */
 .cy-r3 [data-page="activity"] .flt-p{min-width:300px}
 .cy-r3 .act-f{width:100%}
-.cy-r3 [data-page="activity"] .rm .ul{overflow-wrap:anywhere}
+.cy-r3 [data-page="activity"] .act-selected-day:hover{background:var(--btn-hover);border-color:var(--btn-line-hover)}
+.cy-r3 [data-page="activity"] .act-overview{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(348px,.75fr);column-gap:12px;align-items:start}
+.cy-r3 [data-page="activity"] .act-command{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:8px 12px;overflow-wrap:anywhere}
+.cy-r3 [data-page="activity"] .act-command .gl-big{width:100%}
+.cy-r3 [data-page="activity"] .act-command .tag{background:var(--band)}
+.cy-r3 [data-page="activity"] .act-command .lnk{margin-left:-4px}
+.cy-r3 [data-page="activity"] .act-command .earlier{margin:0;border:0}
+.cy-r3 [data-page="activity"] .act-command .earlier[open]{flex-basis:100%}
+.cy-r3 [data-page="activity"] .act-command .earlier>summary{width:fit-content}
+.cy-r3 [data-page="activity"] .act-tags{flex-direction:column;gap:2px;margin-top:6px;color:var(--ink)}
+.cy-r3 [data-page="activity"] .act-lanes{grid-column:1/-1}
+.cy-r3 [data-page="activity"] .act-lanes .lrow{gap:4px 12px;min-height:44px;padding-block:6px;overflow-wrap:anywhere}
+.cy-r3 [data-page="activity"] .act-lanes .lr-acts{max-width:100%}
+.cy-r3 [data-page="activity"] #activity-rhythm{min-width:0;padding:8px 4px 0 12px;border-left:1px solid var(--hair)}
+.cy-r3 [data-page="activity"] #activity-rhythm .gl-h{padding-left:4px}
+.cy-r3 [data-page="activity"] .act-rhythm-strip{display:grid;grid-template-columns:repeat(7,minmax(44px,1fr));gap:2px;padding:6px 4px;overflow-x:auto}
+.cy-r3 [data-page="activity"] .act-rhythm-day{display:grid;justify-items:center;align-content:start;gap:3px;padding:4px 2px;border-radius:10px;color:var(--ink-2);transition:background .18s var(--ease)}
+.cy-r3 [data-page="activity"] .act-rhythm-day:is(:hover,:focus-visible){background:var(--hover);color:var(--ink)}
+.cy-r3 [data-page="activity"] .act-rhythm-day:is(:hover,:focus-visible) .act-rhythm-count{transform:translateY(-1px);font-weight:600}
+.cy-r3 [data-page="activity"] .act-rhythm-day[aria-current="date"]{background:var(--band);color:var(--ink);text-decoration:underline;text-underline-offset:2px}
+.cy-r3 [data-page="activity"] .act-rhythm-day:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px;box-shadow:none}
+.cy-r3 [data-page="activity"] .act-rhythm-track{display:flex;align-items:flex-end;justify-content:center;width:100%;height:24px;border-bottom:1px solid var(--tick)}
+.cy-r3 [data-page="activity"] .act-rhythm-bar{display:block;width:16px;max-height:24px;border-radius:4px 4px 0 0;background:var(--accent);transition:height .24s var(--ease)}
+.cy-r3 [data-page="activity"] .act-rhythm-day-label,.cy-r3 [data-page="activity"] .act-rhythm-count{font-size:12px;line-height:16px;overflow-wrap:anywhere;min-width:0}
+.cy-r3 [data-page="activity"] .act-rhythm-count{color:var(--ink);transition:transform .18s var(--press)}
+.cy-r3 [data-page="activity"] .earlier[open]>:not(summary){animation:act-unfold .18s var(--ease)}
+@keyframes act-unfold{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:translateY(0)}}
+.cy-r3 [data-page="activity"] .act-rhythm-table{width:100%;border-collapse:collapse;margin:0 0 6px;font-size:13px;line-height:18px;color:var(--ink)}
+.cy-r3 [data-page="activity"] .act-rhythm-table th,.cy-r3 [data-page="activity"] .act-rhythm-table td{padding:5px 8px;border-top:1px solid var(--hair);text-align:left;font-weight:400}
+.cy-r3 [data-page="activity"] .act-rhythm-table td{text-align:right;font-family:var(--mono)}
+/* Anchor each segment to the next tile, including on rows with wrapped titles. */
+.cy-r3 [data-page="activity"] #activity-list>.lrow{align-items:flex-start;flex-wrap:nowrap;overflow-wrap:anywhere}
+.cy-r3 [data-page="activity"] #activity-list>.lrow:not(:last-child)::after{content:"";position:absolute;left:29px;top:44px;bottom:-10px;border-left:1px solid var(--tick);pointer-events:none}
 .cy-r3 [data-page="activity"] .rm .nw{white-space:nowrap}
+.cy-r3 [data-page="activity"] .nw .mono{color:var(--ink);font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion:reduce){
+  .cy-r3 [data-page="activity"] :is(.act-rhythm-day,.act-rhythm-bar,.act-rhythm-count,.chip,.earlier>summary .ico){transition:none}
+  .cy-r3 [data-page="activity"] .act-rhythm-day:is(:hover,:focus-visible) .act-rhythm-count{transform:none}
+  .cy-r3 [data-page="activity"] .earlier[open]>:not(summary){animation:none}
+}
+@media (forced-colors:active){
+  .cy-r3 [data-page="activity"] .act-rhythm-day[aria-current="date"]{outline:2px solid currentColor;outline-offset:-2px}
+  .cy-r3 [data-page="activity"] .act-rhythm-day:focus-visible{outline:2px dashed currentColor;outline-offset:0}
+  .cy-r3 [data-page="activity"] .act-rhythm-bar{border-left:16px solid currentColor}
+}
 
 /* ================================================================
    Org chart (G5): health, staffing gaps, the reporting tree (a board of tiles)
@@ -138,6 +181,8 @@
    ================================================================ */
 @media (max-width:1180px){
   .cy-r3 .rv-lists{grid-template-columns:minmax(0,1fr)}
+  .cy-r3 [data-page="activity"] .act-overview{display:block}
+  .cy-r3 [data-page="activity"] #activity-rhythm{margin-top:12px;padding:8px 4px 0;border-top:1px solid var(--hair);border-left:0}
 }
 
 /* ================================================================
@@ -160,6 +205,8 @@
   .cy-r3 [data-page="search"] .lrow>.row-main{flex-basis:200px}
   .cy-r3 [data-page="search"] .lr-tr .prio .pt{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
   .cy-r3 [data-page="activity"] .flt-p{min-width:0;width:min(320px,calc(100vw - 48px))}
+  .cy-r3 [data-page="activity"] #activity-rhythm{padding-inline:0}
+  .cy-r3 [data-page="activity"] #activity-list>.lrow:not(:last-child)::after{left:25px}
   /* the row is not a link, so its task link is the target: 44 px tall, the line does not move (r3.css .gl-sub .ul) */
   .cy-r3 [data-page="activity"] .rm .ul{padding:15px 0}
   /* the tree becomes an indented list: 16 px per level, no connectors */

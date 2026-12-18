@@ -67,6 +67,12 @@
             </span>
           </:trail>
           <:actions>
+            <CymphoWeb.ProjectLive.Context.attach_menu
+              :if={@company_writable && project.status != :archived}
+              id={"project-attach-menu-#{project.id}"}
+              project={project}
+              align="left"
+            />
             <.pill navigate={~p"/issues?project_id=#{project.id}"}>Tasks</.pill>
             <button
               :if={project.status != :archived}

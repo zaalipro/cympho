@@ -43,7 +43,10 @@
     <div
       id="toast-container"
       phx-hook="Toast"
-      class="safe-area-toast fixed z-[70] flex flex-col gap-2 pointer-events-none"
+      class="safe-area-toast fixed z-[70] flex flex-col items-end gap-2 pointer-events-none"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
     >
     </div>
     <% shell? = assigns[:shell] != :bare

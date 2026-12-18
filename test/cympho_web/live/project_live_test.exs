@@ -71,6 +71,12 @@ defmodule CymphoWeb.ProjectLiveTest do
       assert has_element?(view, "#projects-#{project.id} .lr-tr", "25% done")
       assert html =~ "No repository configured"
 
+      menu = "#projects-#{project.id} .lr-acts .pj-attach-menu"
+      assert has_element?(view, "#{menu} summary[aria-label='Attach to Flow Project']")
+
+      assert Enum.map(Floki.find(main_doc(view), "#{menu} a"), &String.trim(Floki.text(&1))) ==
+               ["Link", "Text note", "Document", "Media"]
+
       assert has_element?(
                view,
                "#projects-#{project.id} .lr-acts a[href='/issues?project_id=#{project.id}']"

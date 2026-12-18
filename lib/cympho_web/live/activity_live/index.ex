@@ -24,6 +24,8 @@ defmodule CymphoWeb.ActivityLive.Index do
       |> assign(:actor_names, actor_names(company_id))
       |> assign(:filter_action, "")
       |> assign(:filter_actor_type, "")
+      |> assign(:filter_day, nil)
+      |> assign(:activity_rhythm, [])
       |> assign(:infinite_scroll, %{})
       |> assign(:activity_command, empty_activity_command())
       |> assign(:activity_audit_lanes, [])
@@ -37,7 +39,8 @@ defmodule CymphoWeb.ActivityLive.Index do
       socket
       |> assign(:filter_action, params["filter_action"] || "")
       |> assign(:filter_actor_type, params["filter_actor_type"] || "")
-      |> assign_activity_command()
+      |> assign(:filter_day, parse_day(params["day"]))
+      |> assign_activity_overview()
 
     {:noreply, init_stream(socket, :activities, &fetch_activities(socket, &1))}
   end
@@ -46,7 +49,8 @@ defmodule CymphoWeb.ActivityLive.Index do
   def handle_event("filter", params, socket) do
     action = Map.get(params, "filter_action", socket.assigns.filter_action)
     actor_type = Map.get(params, "filter_actor_type", socket.assigns.filter_actor_type)
-    {:noreply, push_patch(socket, to: build_url(action, actor_type))}
+    day = Map.get(params, "day", socket.assigns.filter_day) |> parse_day()
+    {:noreply, push_patch(socket, to: build_url(action, actor_type, day))}
   end
 
   def handle_event("clear_filters", _, socket) do
@@ -68,36 +72,34 @@ defmodule CymphoWeb.ActivityLive.Index do
     )
   end
 
-  defp assign_activity_command(socket) do
-    snapshot =
-      Activities.company_activity_snapshot(
-        socket.assigns.company_id,
-        activity_filter_opts(socket)
-      )
-
-    filtered? = filters_active?(socket)
+  defp assign_activity_overview(socket) do
+    opts = activity_filter_opts(socket)
+    snapshot = Activities.company_activity_snapshot(socket.assigns.company_id, opts)
+    rhythm = Activities.company_activity_daily_totals(socket.assigns.company_id, opts)
+    rhythm_peak = Enum.max_by(rhythm, & &1.count).count
+    rhythm = Enum.map(rhythm, &Map.put(&1, :height, rhythm_height(&1.count, rhythm_peak)))
+    filtered? = opts != []
 
     socket
+    |> assign(:filter_count, length(opts))
+    |> assign(:activity_rhythm, rhythm)
+    |> assign(:activity_count, snapshot.total)
     |> assign(
       :activity_command,
       build_activity_command(snapshot, filtered?, socket.assigns.actor_names)
     )
-    |> assign(:activity_audit_lanes, build_activity_audit_lanes(snapshot, filtered?))
+    |> assign(:activity_audit_lanes, build_activity_audit_lanes(snapshot, opts))
   end
 
   defp activity_filter_opts(socket) do
     []
     |> maybe_opt(:action, socket.assigns.filter_action)
     |> maybe_opt(:actor_type, socket.assigns.filter_actor_type)
+    |> maybe_opt(:day, socket.assigns.filter_day)
   end
 
   defp maybe_opt(opts, _key, value) when value in [nil, ""], do: opts
   defp maybe_opt(opts, key, value), do: Keyword.put(opts, key, value)
-
-  defp filters_active?(socket),
-    do:
-      socket.assigns.filter_action not in [nil, ""] or
-        socket.assigns.filter_actor_type not in [nil, ""]
 
   defp empty_activity_command do
     %{
@@ -119,8 +121,7 @@ defmodule CymphoWeb.ActivityLive.Index do
       | tone: :filtered,
         badge: "Filtered",
         heading: "No matching activity in this view",
-        detail:
-          "The activity log may still have events outside the current action or actor filter.",
+        detail: "Try a different day, action or actor.",
         action_path: ~p"/activity",
         action_label: "Clear filters"
     }
@@ -181,10 +182,10 @@ defmodule CymphoWeb.ActivityLive.Index do
         true ->
           %{
             tone: :healthy,
-            badge: "Live",
-            heading: "Activity stream is recording company work",
-            detail: "Everything that changed recently, newest first.",
-            action_path: ~p"/activity#activity-feed",
+            badge: "History",
+            heading: "Company activity",
+            detail: "Changes are listed newest first. Times are in UTC.",
+            action_path: "#activity-feed",
             action_label: "Review feed"
           }
       end
@@ -192,7 +193,7 @@ defmodule CymphoWeb.ActivityLive.Index do
     Map.merge(command, %{focus_label: focus.label, focus_detail: focus.detail})
   end
 
-  defp build_activity_audit_lanes(%{by_action: by_action}, filtered?) do
+  defp build_activity_audit_lanes(%{by_action: by_action}, opts) do
     counts = command_counts(by_action)
 
     [
@@ -202,7 +203,7 @@ defmodule CymphoWeb.ActivityLive.Index do
         counts.issue,
         "Title, status, assignment, comments, blockers, and artifact events.",
         by_action,
-        filtered?
+        opts
       ),
       activity_lane(
         :governance,
@@ -210,7 +211,7 @@ defmodule CymphoWeb.ActivityLive.Index do
         counts.governance,
         "Approvals, rejections, requested changes, and resolved governance events.",
         by_action,
-        filtered?
+        opts
       ),
       activity_lane(
         :cost,
@@ -218,7 +219,7 @@ defmodule CymphoWeb.ActivityLive.Index do
         counts.cost,
         "Cost and budget-threshold events that can change system status.",
         by_action,
-        filtered?
+        opts
       ),
       activity_lane(
         :runtime,
@@ -226,7 +227,7 @@ defmodule CymphoWeb.ActivityLive.Index do
         counts.runtime,
         "Agent heartbeat starts, completions, and failures.",
         by_action,
-        filtered?
+        opts
       ),
       activity_lane(
         :other,
@@ -234,21 +235,23 @@ defmodule CymphoWeb.ActivityLive.Index do
         counts.other,
         "Feedback, custom markers, and less common audit events.",
         by_action,
-        filtered?
+        opts
       )
     ]
   end
 
-  defp activity_lane(category, label, count, summary, by_action, filtered?) do
+  defp activity_lane(category, label, count, summary, by_action, opts) do
     action = top_action_for_category(by_action, category)
+    filtered? = opts != []
+    clear? = filtered? and is_nil(action)
 
     %{
       category: category,
       label: label,
       count: count,
       summary: summary,
-      action_label: activity_lane_action_label(action, filtered?),
-      action_path: activity_lane_action_path(action, filtered?),
+      action_label: activity_lane_action_label(action, clear?),
+      action_path: activity_lane_action_path(action, clear?, opts),
       state_label: activity_lane_state_label(count, filtered?),
       # An empty lane in an unfiltered view needs no pill; "filtered out" does.
       show_state?: count > 0 or filtered?
@@ -272,12 +275,11 @@ defmodule CymphoWeb.ActivityLive.Index do
     "Show #{format_action(action) |> String.downcase()}"
   end
 
-  defp activity_lane_action_path(_action, true), do: ~p"/activity"
-  defp activity_lane_action_path(nil, _filtered?), do: ~p"/activity#activity-feed"
+  defp activity_lane_action_path(_action, true, _opts), do: ~p"/activity"
+  defp activity_lane_action_path(nil, _filtered?, _opts), do: "#activity-feed"
 
-  defp activity_lane_action_path(action, _filtered?) do
-    ~p"/activity?#{%{filter_action: action}}"
-  end
+  defp activity_lane_action_path(action, false, opts),
+    do: build_url(action, opts[:actor_type], opts[:day])
 
   defp activity_lane_state_label(0, true), do: "Filtered out"
   defp activity_lane_state_label(0, _filtered?), do: "Clear"
@@ -320,17 +322,40 @@ defmodule CymphoWeb.ActivityLive.Index do
     }
   end
 
-  defp build_url(filter_action, filter_actor_type) do
+  defp build_url(filter_action, filter_actor_type, day) do
     query =
       %{
         filter_action: filter_action,
-        filter_actor_type: filter_actor_type
+        filter_actor_type: filter_actor_type,
+        day: format_day(day)
       }
       |> Enum.reject(fn {_k, v} -> v in ["", nil] end)
       |> Enum.into(%{})
 
     ~p"/activity?#{query}"
   end
+
+  defp parse_day(%Date{} = day), do: day
+
+  defp parse_day(value) when is_binary(value) and byte_size(value) == 10 do
+    case Date.from_iso8601(value) do
+      {:ok, day} -> day
+      _ -> nil
+    end
+  end
+
+  defp parse_day(_), do: nil
+
+  defp format_day(%Date{} = day), do: Date.to_iso8601(day)
+  defp format_day(_), do: nil
+
+  defp rhythm_height(count, max_count) when max_count > 0 and count > 0,
+    do: max(round(count * 24 / max_count), 1)
+
+  defp rhythm_height(_count, _max_count), do: 0
+
+  defp rhythm_count_label(1), do: "1 event"
+  defp rhythm_count_label(count), do: "#{count} events"
 
   defp get_current_company_id(socket) do
     # Try to get company_id from various sources
@@ -341,10 +366,39 @@ defmodule CymphoWeb.ActivityLive.Index do
     end
   end
 
-  defp format_action(action), do: String.capitalize(String.replace(action, "_", " "))
+  defp action_options(selected) do
+    options = [
+      {"All actions", ""},
+      {"Created", "created"},
+      {"Title changed", "title_changed"},
+      {"Description changed", "description_changed"},
+      {"Priority changed", "priority_changed"},
+      {"Status changed", "status_changed"},
+      {"Assigned", "assigned"},
+      {"Unassigned", "unassigned"},
+      {"Blocker added", "blocker_added"},
+      {"Blocker removed", "blocker_removed"},
+      {"Comment added", "comment_added"},
+      {"Approval created", "approval_created"},
+      {"Approval approved", "approval_approved"},
+      {"Approval rejected", "approval_rejected"},
+      {"Approval requested changes", "approval_requested_changes"},
+      {"Heartbeat started", "heartbeat_started"},
+      {"Heartbeat completed", "heartbeat_completed"},
+      {"Heartbeat failed", "heartbeat_failed"},
+      {"Cost incurred", "cost_incurred"},
+      {"Budget threshold exceeded", "budget_threshold_exceeded"},
+      {"Work product created", "work_product_created"}
+    ]
 
-  defp active_filter_count(action, actor_type),
-    do: Enum.count([action, actor_type], &(&1 not in [nil, ""]))
+    if is_binary(selected) and not List.keymember?(options, selected, 1) do
+      options ++ [{format_action(selected), selected}]
+    else
+      options
+    end
+  end
+
+  defp format_action(action), do: String.capitalize(String.replace(action, "_", " "))
 
   # The row's sentence (v7 G4): the action, with the detail its metadata adds
   # (what a status or priority changed to, the amount, the work product).

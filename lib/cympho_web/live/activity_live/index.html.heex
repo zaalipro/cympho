@@ -1,39 +1,14 @@
 <.page_frame page="activity" title="Activity" data-ui-complex-page>
   <div class="tbar">
-    <.filter_menu
-      id="activity-filter"
-      active={active_filter_count(@filter_action, @filter_actor_type)}
-    >
-      <form phx-change="filter" phx-submit="prevent" class="act-f">
+    <.filter_menu id="activity-filter" active={@filter_count}>
+      <form id="activity-action-form" phx-change="filter" phx-submit="prevent" class="act-f">
         <.input
           type="select"
           id="activity-filter-action"
           name="filter_action"
           label="What happened"
           value={@filter_action || ""}
-          options={[
-            {"All actions", ""},
-            {"Created", "created"},
-            {"Title changed", "title_changed"},
-            {"Description changed", "description_changed"},
-            {"Priority changed", "priority_changed"},
-            {"Status changed", "status_changed"},
-            {"Assigned", "assigned"},
-            {"Unassigned", "unassigned"},
-            {"Blocker added", "blocker_added"},
-            {"Blocker removed", "blocker_removed"},
-            {"Comment added", "comment_added"},
-            {"Approval created", "approval_created"},
-            {"Approval approved", "approval_approved"},
-            {"Approval rejected", "approval_rejected"},
-            {"Approval requested changes", "approval_requested_changes"},
-            {"Heartbeat started", "heartbeat_started"},
-            {"Heartbeat completed", "heartbeat_completed"},
-            {"Heartbeat failed", "heartbeat_failed"},
-            {"Cost incurred", "cost_incurred"},
-            {"Budget threshold exceeded", "budget_threshold_exceeded"},
-            {"Work product created", "work_product_created"}
-          ]}
+          options={action_options(@filter_action)}
         />
       </form>
       <form phx-change="filter" phx-submit="prevent" class="act-f">
@@ -51,8 +26,18 @@
           ]}
         />
       </form>
+      <form id="activity-day-form" phx-change="filter" phx-submit="prevent" class="act-f">
+        <.input
+          type="date"
+          id="activity-filter-day"
+          name="day"
+          label="Day (UTC)"
+          value={@filter_day}
+          data-sync-value
+        />
+      </form>
       <button
-        :if={@filter_action != "" or @filter_actor_type != ""}
+        :if={@filter_count > 0}
         type="button"
         class="lnk"
         phx-click="clear_filters"
@@ -60,9 +45,135 @@
         Clear filters
       </button>
     </.filter_menu>
+    <.link
+      :if={@filter_day}
+      id="activity-clear-day"
+      class="chip act-selected-day"
+      patch={build_url(@filter_action, @filter_actor_type, nil)}
+      aria-label={"Clear selected day #{format_day(@filter_day)} UTC"}
+    >
+      <time class="mono" datetime={format_day(@filter_day)}>{format_day(@filter_day)} UTC</time>
+      <.r3_icon name="i-x" />
+    </.link>
+  </div>
+
+  <div class="ui-advanced-only card act-overview">
+    <section
+      class="act-command"
+      aria-labelledby="activity-command-t"
+      data-testid="activity-command"
+    >
+      <h2 class="sr" id="activity-command-t">Activity History</h2>
+      <span class="tag">{@activity_command.badge}</span>
+      <p class="gl-big">{@activity_command.heading}</p>
+      <.text_link :if={@activity_command.tone == :healthy} href="#activity-feed">
+        {@activity_command.action_label}
+      </.text_link>
+      <.text_link
+        :if={@activity_command.tone != :healthy}
+        navigate={@activity_command.action_path}
+      >
+        {@activity_command.action_label}
+      </.text_link>
+      <details
+        id="activity-command-details"
+        class="earlier"
+        phx-mounted={JS.ignore_attributes("open")}
+      >
+        <summary>Details <.r3_icon name="i-chev-down" /></summary>
+        <div class="gl-sub">
+          <p>{@activity_command.detail}</p>
+          <p :if={@activity_command.focus_label} class="act-tags">
+            <span>{@activity_command.focus_label}</span>
+            <span>{@activity_command.focus_detail}</span>
+          </p>
+        </div>
+      </details>
+    </section>
+
+    <section id="activity-rhythm" aria-labelledby="activity-rhythm-t">
+      <h2 id="activity-rhythm-t" class="gl-h">Last 7 days · UTC</h2>
+      <div class="act-rhythm-strip" role="group" aria-label="Filter activity by UTC day">
+        <.link
+          :for={day <- @activity_rhythm}
+          class="act-rhythm-day"
+          patch={build_url(@filter_action, @filter_actor_type, day.date)}
+          data-day={format_day(day.date)}
+          aria-current={@filter_day == day.date && "date"}
+          aria-label={"#{format_day(day.date)} UTC: #{rhythm_count_label(day.count)}"}
+          title={"#{format_day(day.date)} UTC: #{rhythm_count_label(day.count)}"}
+        >
+          <span class="act-rhythm-track" aria-hidden="true">
+            <span
+              :if={day.count > 0}
+              class="act-rhythm-bar"
+              style={"height: #{day.height}px"}
+            >
+            </span>
+          </span>
+          <span class="act-rhythm-day-label">{Calendar.strftime(day.date, "%a")}</span>
+          <span class="act-rhythm-count mono">{day.count}</span>
+        </.link>
+      </div>
+      <details
+        id="activity-rhythm-details"
+        class="earlier act-rhythm-details"
+        phx-mounted={JS.ignore_attributes("open")}
+      >
+        <summary>
+          <span>Daily totals</span>
+          <.r3_icon name="i-chev-down" />
+        </summary>
+        <table class="act-rhythm-table">
+          <caption class="sr">Activity totals by UTC date for the last seven days</caption>
+          <tbody>
+            <tr :for={day <- @activity_rhythm}>
+              <th scope="row">
+                <time datetime={format_day(day.date)}>{format_day(day.date)}</time>
+              </th>
+              <td>{rhythm_count_label(day.count)}</td>
+            </tr>
+          </tbody>
+        </table>
+      </details>
+    </section>
+
+    <details
+      id="activity-audit-lanes"
+      class="earlier act-lanes"
+      phx-mounted={JS.ignore_attributes("open")}
+      data-testid="activity-audit-lanes"
+    >
+      <summary>
+        <span>Audit lanes</span>
+        <span class="mono">{Enum.count(@activity_audit_lanes, &(&1.count > 0))} active</span>
+        <.r3_icon name="i-chev-down" />
+      </summary>
+      <ul class="rows">
+        <.list_row
+          :for={lane <- @activity_audit_lanes}
+          id={"activity-lane-#{lane.category}"}
+          title={lane.label}
+        >
+          <:meta>{lane.summary}</:meta>
+          <:trail>
+            <span class="mono">{lane.count}</span><span :if={lane.show_state?}><span aria-hidden="true"> · </span>{lane.state_label}</span>
+          </:trail>
+          <:actions>
+            <.text_link
+              patch={if String.starts_with?(lane.action_path, "/"), do: lane.action_path}
+              href={if String.starts_with?(lane.action_path, "#"), do: lane.action_path}
+            >
+              {lane.action_label}
+            </.text_link>
+          </:actions>
+        </.list_row>
+      </ul>
+    </details>
   </div>
 
   <.band_card id="activity-list-t" title="What happened" section_id="activity-feed">
+    <:header_end><span class="meta mono ui-advanced-only">{@activity_count}</span></:header_end>
     <.infinite_scroll
       id="activity"
       has_more={@infinite_scroll[:activities][:has_more?] || false}
@@ -89,53 +200,13 @@
           <% else %>
             Task removed
           <% end %>
-          <span aria-hidden="true"> · </span><span class="nw">{Calendar.strftime(activity.inserted_at, "%a %-d %b")} <span class="mono">{Calendar.strftime(activity.inserted_at, "%H:%M")}</span></span>
+          <span aria-hidden="true"> · </span><time
+            class="nw"
+            datetime={DateTime.to_iso8601(activity.inserted_at)}
+            title={Calendar.strftime(activity.inserted_at, "%Y-%m-%d %H:%M:%S UTC")}
+          >{Calendar.strftime(activity.inserted_at, "%a %-d %b")} <span class="mono">{Calendar.strftime(activity.inserted_at, "%H:%M")}</span></time>
         </:meta>
       </.list_row>
     </.infinite_scroll>
   </.band_card>
-
-  <div class="ui-advanced-only">
-    <.band_card id="activity-command-t" title="Activity History" data-testid="activity-command">
-      <:header_end><span class="tag">{@activity_command.badge}</span></:header_end>
-      <div class="gl-sec">
-        <p class="gl-big">{@activity_command.heading}</p>
-        <p class="gl-sub">{@activity_command.detail}</p>
-        <p :if={@activity_command.focus_label} class="act-tags">
-          <span class="tag">{@activity_command.focus_label}</span>
-          <span :if={@activity_command.focus_detail} class="tag">
-            {@activity_command.focus_detail}
-          </span>
-        </p>
-        <.text_link navigate={@activity_command.action_path}>
-          {@activity_command.action_label}
-        </.text_link>
-      </div>
-    </.band_card>
-  </div>
-
-  <div class="ui-advanced-only">
-    <.band_card
-      id="activity-audit-lanes-t"
-      title="Audit lanes"
-      section_id="activity-audit-lanes"
-      data-testid="activity-audit-lanes"
-    >
-      <ul class="rows">
-        <.list_row
-          :for={lane <- @activity_audit_lanes}
-          id={"activity-lane-#{lane.category}"}
-          title={lane.label}
-        >
-          <:meta>{lane.summary}</:meta>
-          <:trail>
-            <span class="mono">{lane.count}</span><span :if={lane.show_state?}><span aria-hidden="true"> · </span>{lane.state_label}</span>
-          </:trail>
-          <:actions>
-            <.text_link navigate={lane.action_path}>{lane.action_label}</.text_link>
-          </:actions>
-        </.list_row>
-      </ul>
-    </.band_card>
-  </div>
 </.page_frame>

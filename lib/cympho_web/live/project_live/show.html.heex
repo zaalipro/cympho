@@ -63,6 +63,18 @@
     </div>
   </.band_card>
 
+  <CymphoWeb.ProjectLive.Context.context_shelf
+    project={@project}
+    resources={@context_resources}
+    can_attach={@can_attach_context}
+    can_remove={@can_remove_context}
+    attach_kind={@attach_kind}
+    context_form={@context_form}
+    uploads={assigns[:uploads] || %{}}
+    key_preview={@context_key_preview}
+    file_error={@context_file_error}
+  />
+
   <.band_card id="pj-tasks-t" title="Recent tasks">
     <:header_end>
       <.text_link navigate={~p"/issues?project_id=#{@project.id}"}>Open all</.text_link>

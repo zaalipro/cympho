@@ -3,12 +3,12 @@ defmodule CymphoWeb.ActivityLiveTest do
 
   import CymphoWeb.R3PageHelpers
 
-  alias Cympho.Repo
   alias Cympho.Activities.Activity
+  alias Cympho.Repo
 
   # Replace the auto-logged "created" activity with `count` markers whose
   # inserted_at is strictly increasing, so page boundaries are predictable.
-  defp seed_markers(company, issue, count) do
+  defp seed_markers(company, issue, count, day \\ ~D[2026-01-01]) do
     Repo.delete_all(Activity)
 
     entries =
@@ -22,8 +22,7 @@ defmodule CymphoWeb.ActivityLiveTest do
           actor_type: "system",
           action: "marker_#{n}",
           metadata: %{},
-          inserted_at:
-            ~U[2026-01-01 00:00:00Z] |> DateTime.add(i, :second) |> DateTime.truncate(:second)
+          inserted_at: DateTime.add(DateTime.new!(day, ~T[00:00:00]), i, :second)
         }
       end
 
@@ -48,6 +47,338 @@ defmodule CymphoWeb.ActivityLiveTest do
     Repo.insert!(struct(Activity, attrs))
   end
 
+  defp utc_at(date, time), do: DateTime.new!(date, time, "Etc/UTC")
+
+  defp rhythm_count(doc, date) do
+    text(doc, ~s(#activity-rhythm a[data-day="#{date}"] .act-rhythm-count)) |> String.to_integer()
+  end
+
+  test "filters a selected day by UTC midnight boundaries", %{
+    conn: conn,
+    current_company: company
+  } do
+    {:ok, issue} = Cympho.Issues.create_issue(%{title: "UTC day probe", company_id: company.id})
+    Repo.delete_all(Activity)
+
+    day = Date.add(Date.utc_today(), -1)
+    Repo.query!("SET LOCAL TIME ZONE 'America/Los_Angeles'")
+
+    insert_activity(issue, %{
+      action: "budget_threshold_exceeded",
+      inserted_at: utc_at(Date.add(day, -1), ~T[23:59:59])
+    })
+
+    first =
+      insert_activity(issue, %{action: "status_changed", inserted_at: utc_at(day, ~T[00:00:00])})
+
+    last =
+      insert_activity(issue, %{action: "heartbeat_failed", inserted_at: utc_at(day, ~T[23:59:59])})
+
+    insert_activity(issue, %{
+      action: "assigned",
+      inserted_at: utc_at(Date.add(day, 1), ~T[00:00:00])
+    })
+
+    {:ok, view, html} = live(conn, "/activity?day=#{day}")
+    doc = main_doc(html)
+
+    assert Floki.attribute(doc, "#activity-list .lrow", "id") == [
+             "activities-#{last.id}",
+             "activities-#{first.id}"
+           ]
+
+    assert text(doc, "[data-testid=activity-command]") =~ "Open operations"
+    assert text(doc, "#activity-lane-issue .mono") == "1"
+    assert text(doc, "#activity-lane-cost .mono") == "0"
+    assert rhythm_count(doc, day) == 2
+    assert rhythm_count(doc, Date.add(day, 1)) == 1
+    assert text(doc, "#activity-filter summary .mono") == "1"
+    assert text(doc, "#activity-clear-day") =~ "#{day} UTC"
+    assert has_element?(view, "#activity-filter button[phx-click=clear_filters]")
+
+    view |> element("#activity-lane-runtime a", "Show heartbeat failed") |> render_click()
+
+    assert assert_patch(view) |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query() ==
+             %{"day" => to_string(day), "filter_action" => "heartbeat_failed"}
+
+    assert has_element?(view, "#activities-#{last.id}")
+    refute has_element?(view, "#activities-#{first.id}")
+  end
+
+  test "malformed and far-future day values do not crash", %{
+    conn: conn,
+    current_company: company
+  } do
+    {:ok, issue} =
+      Cympho.Issues.create_issue(%{title: "Invalid day probe", company_id: company.id})
+
+    Repo.delete_all(Activity)
+
+    older =
+      insert_activity(issue, %{
+        action: "created",
+        inserted_at: utc_at(~D[2026-01-02], ~T[12:00:00])
+      })
+
+    newer =
+      insert_activity(issue, %{
+        action: "status_changed",
+        inserted_at: utc_at(~D[2026-01-03], ~T[12:00:00])
+      })
+
+    {:ok, view, _html} = live(conn, "/activity?day=9999-12-31")
+    assert has_element?(view, "#activity-clear-day", "9999-12-31")
+    assert has_element?(view, "[data-testid=activity-command]", "No matching activity")
+    refute has_element?(view, "#activity-list .lrow")
+
+    for query <- [
+          "day=2026-02-30",
+          "day=2026-1-2",
+          "day=-2026-01-02",
+          "day[]=2026-01-02",
+          "day[x]=1"
+        ] do
+      render_patch(view, "/activity?#{query}")
+      assert has_element?(view, "#activities-#{older.id}")
+      assert has_element?(view, "#activities-#{newer.id}")
+      refute has_element?(view, "#activity-clear-day")
+      refute has_element?(view, "#activity-filter summary .mono")
+    end
+  end
+
+  test "rhythm totals use seven UTC days and preserve action actor scope", %{
+    conn: conn,
+    current_company: company
+  } do
+    {:ok, issue} = Cympho.Issues.create_issue(%{title: "Rhythm probe", company_id: company.id})
+
+    {:ok, other} =
+      Cympho.Companies.create_company(%{
+        name: "Other",
+        slug: "other-#{System.unique_integer([:positive])}"
+      })
+
+    {:ok, foreign} = Cympho.Issues.create_issue(%{title: "Private", company_id: other.id})
+    Repo.delete_all(Activity)
+
+    today = Date.utc_today()
+    selected_day = Date.add(today, -2)
+
+    event = %{
+      action: "status_changed",
+      actor_type: "user",
+      inserted_at: utc_at(today, ~T[00:00:00])
+    }
+
+    insert_activity(issue, event)
+    insert_activity(issue, %{event | inserted_at: utc_at(today, ~T[10:00:00])})
+    selected = %{event | inserted_at: utc_at(selected_day, ~T[11:00:00])}
+    insert_activity(issue, selected)
+    insert_activity(foreign, selected)
+    insert_activity(issue, %{selected | action: "title_changed"})
+    insert_activity(issue, %{selected | actor_type: "system"})
+    insert_activity(issue, %{event | inserted_at: utc_at(Date.add(today, -6), ~T[00:00:00])})
+    insert_activity(issue, %{event | inserted_at: utc_at(Date.add(today, -7), ~T[23:59:59])})
+    insert_activity(issue, %{event | inserted_at: utc_at(Date.add(today, 1), ~T[00:00:00])})
+
+    {:ok, _view, html} =
+      live(
+        conn,
+        "/activity?day=#{Date.to_iso8601(selected_day)}&filter_action=status_changed&filter_actor_type=user"
+      )
+
+    doc = main_doc(html)
+
+    days = Date.range(Date.add(today, -6), today)
+    assert Floki.attribute(doc, "#activity-rhythm a", "data-day") == Enum.map(days, &to_string/1)
+    assert Enum.map(days, &rhythm_count(doc, &1)) == [1, 0, 0, 0, 1, 0, 2]
+
+    assert texts(doc, "#activity-rhythm table td") == [
+             "1 event",
+             "0 events",
+             "0 events",
+             "0 events",
+             "1 event",
+             "0 events",
+             "2 events"
+           ]
+
+    assert length(Floki.find(doc, "#activity-list .lrow")) == 1
+    assert length(Floki.find(doc, "#activity-rhythm .act-rhythm-bar")) == 3
+
+    assert length(Floki.find(doc, ".ui-advanced-only #activity-rhythm a[data-phx-link=patch]")) ==
+             7
+
+    simple = Floki.filter_out(doc, ".ui-advanced-only")
+    assert Floki.find(simple, "#activity-rhythm") == []
+    assert Floki.find(simple, "#activity-clear-day") != []
+    assert Floki.find(simple, "#activity-list .lrow") != []
+
+    assert Floki.attribute(doc, "#activity-rhythm a[aria-current=date]", "data-day") == [
+             to_string(selected_day)
+           ]
+
+    assert text(doc, "#activity-rhythm") =~ "UTC"
+    assert text(doc, "#activity-rhythm") =~ "0 events"
+  end
+
+  @tag membership_role: "viewer"
+  test "a viewer can select and clear a day without losing the other filters", %{
+    conn: conn,
+    current_company: company
+  } do
+    {:ok, issue} = Cympho.Issues.create_issue(%{title: "Clear day probe", company_id: company.id})
+    Repo.delete_all(Activity)
+
+    day = Date.add(Date.utc_today(), -1)
+
+    selected =
+      insert_activity(issue, %{
+        action: "status_changed",
+        actor_type: "user",
+        inserted_at: utc_at(day, ~T[09:00:00])
+      })
+
+    retained =
+      insert_activity(issue, %{
+        action: "status_changed",
+        actor_type: "user",
+        inserted_at: utc_at(Date.add(day, 1), ~T[09:00:00])
+      })
+
+    {:ok, view, _html} = live(conn, "/activity")
+    [picker_id] = Floki.attribute(main_doc(view), "#activity-day-form [data-picker]", "id")
+    picker_value = fn -> Floki.attribute(main_doc(view), "##{picker_id}", "data-picker-value") end
+
+    view |> form("#activity-day-form", day: to_string(day)) |> render_change()
+    assert_patch(view, "/activity?day=#{day}")
+    assert picker_value.() == [to_string(day)]
+
+    render_change(view, "filter", %{"filter_action" => "status_changed"})
+    assert_patch(view)
+    render_change(view, "filter", %{"filter_actor_type" => "user"})
+    assert_patch(view)
+    assert has_element?(view, "#activities-#{selected.id}")
+    refute has_element?(view, "#activities-#{retained.id}")
+    assert text(main_doc(view), "#activity-filter summary .mono") == "3"
+
+    view |> element("#activity-clear-day") |> render_click()
+
+    assert URI.decode_query(URI.parse(assert_patch(view)).query) == %{
+             "filter_action" => "status_changed",
+             "filter_actor_type" => "user"
+           }
+
+    assert has_element?(view, "#activities-#{selected.id}")
+    assert has_element?(view, "#activities-#{retained.id}")
+    refute has_element?(view, "#activity-clear-day")
+    assert picker_value.() == [""]
+
+    view |> element(~s(#activity-rhythm a[data-day="#{day}"])) |> render_click()
+    assert picker_value.() == [to_string(day)]
+    assert text(main_doc(view), "#activity-filter summary .mono") == "3"
+    view |> element("#activity-filter button[phx-click=clear_filters]") |> render_click()
+    refute has_element?(view, "#activity-clear-day")
+    refute has_element?(view, "#activity-filter summary .mono")
+    assert picker_value.() == [""]
+
+    other_day = Date.add(day, 1)
+    render_patch(view, "/activity?day=#{other_day}")
+    assert picker_value.() == [to_string(other_day)]
+  end
+
+  test "a populated audit lane narrows an actor filter and only empty lanes clear it", %{
+    conn: conn,
+    current_company: company
+  } do
+    {:ok, issue} = Cympho.Issues.create_issue(%{title: "Actor scope", company_id: company.id})
+    Repo.delete_all(Activity)
+    match = insert_activity(issue, %{actor_type: "agent", action: "heartbeat_failed"})
+    insert_activity(issue, %{actor_type: "agent", action: "assigned"})
+    insert_activity(issue, %{actor_type: "system", action: "heartbeat_failed"})
+
+    {:ok, view, _html} = live(conn, "/activity?filter_actor_type=agent")
+    assert has_element?(view, "#activity-lane-runtime a", "Show heartbeat failed")
+    view |> element("#activity-lane-runtime a") |> render_click()
+
+    assert URI.decode_query(URI.parse(assert_patch(view)).query) == %{
+             "filter_actor_type" => "agent",
+             "filter_action" => "heartbeat_failed"
+           }
+
+    assert Floki.attribute(main_doc(view), "#activity-list .lrow", "id") == [
+             "activities-#{match.id}"
+           ]
+
+    assert has_element?(view, "#activity-lane-runtime a", "Show heartbeat failed")
+    view |> element("#activity-lane-issue a", "Clear filters") |> render_click()
+    assert_patch(view, "/activity")
+    assert length(Floki.find(main_doc(view), "#activity-list .lrow")) == 3
+  end
+
+  test "other lane actions are represented and can clear action while retaining day and actor", %{
+    conn: conn,
+    current_company: company
+  } do
+    {:ok, issue} = Cympho.Issues.create_issue(%{title: "Other action", company_id: company.id})
+    Repo.delete_all(Activity)
+    day = Date.utc_today()
+
+    insert_activity(issue, %{
+      action: "agent_action",
+      actor_type: "user",
+      inserted_at: utc_at(day, ~T[09:00:00])
+    })
+
+    {:ok, view, _html} = live(conn, "/activity?day=#{day}&filter_actor_type=user")
+    assert has_element?(view, "#activity-lane-other a", "Show agent action")
+    view |> element("#activity-lane-other a") |> render_click()
+
+    assert URI.decode_query(URI.parse(assert_patch(view)).query) == %{
+             "day" => to_string(day),
+             "filter_actor_type" => "user",
+             "filter_action" => "agent_action"
+           }
+
+    assert has_element?(view, "#activity-filter-action option[value='agent_action'][selected]")
+    assert has_element?(view, "#activity-filter [data-select-display]", "Agent action")
+    view |> form("#activity-action-form", filter_action: "") |> render_change()
+
+    assert URI.decode_query(URI.parse(assert_patch(view)).query) == %{
+             "day" => to_string(day),
+             "filter_actor_type" => "user"
+           }
+
+    assert has_element?(view, "#activity-filter-action option[value=''][selected]")
+    assert length(Floki.find(main_doc(view), "#activity-filter-action option[value='']")) == 1
+  end
+
+  test "day-filtered pagination still loads the next keyset page", %{
+    conn: conn,
+    current_company: company
+  } do
+    {:ok, issue} =
+      Cympho.Issues.create_issue(%{title: "Dated pagination probe", company_id: company.id})
+
+    day = Date.add(Date.utc_today(), -1)
+    seed_markers(company, issue, 51, day)
+    other = insert_activity(issue, %{inserted_at: utc_at(Date.add(day, -1), ~T[23:59:59])})
+
+    {:ok, view, html} = live(conn, "/activity?day=#{day}")
+    assert text(main_doc(html), "#activity-list") =~ "Marker 051"
+    refute html =~ "Marker 001"
+    assert rhythm_count(main_doc(html), day) == 51
+
+    view |> element("#activity-sentinel") |> render_hook("next-page")
+    assert has_element?(view, "#activity-list", "Marker 001")
+    refute has_element?(view, "#activities-#{other.id}")
+    refute has_element?(view, "#activity-sentinel")
+
+    view |> element(~s(#activity-rhythm a[data-day="#{Date.add(day, -1)}"])) |> render_click()
+    assert has_element?(view, "#activities-#{other.id}")
+    refute has_element?(view, "#activity-list", "Marker 001")
+  end
+
   test "shows the empty state when there are no activities", %{conn: conn} do
     {:ok, _view, html} = live(conn, "/activity")
     doc = main_doc(html)
@@ -56,6 +387,8 @@ defmodule CymphoWeb.ActivityLiveTest do
     assert Floki.find(doc, ~s(details#activity-filter select[name="filter_action"])) != []
     assert Floki.find(doc, ~s(details#activity-filter select[name="filter_actor_type"])) != []
     assert Floki.find(doc, ~s(section#activity-feed #activity-list.rows)) != []
+    assert [link] = Floki.find(doc, "#activity-lane-cost a[href='#activity-feed']")
+    assert Floki.attribute(link, "data-phx-link") == []
     assert html =~ ~s(data-testid="activity-command")
     assert html =~ "No company activity has been captured yet"
     assert html =~ "Audit lanes"

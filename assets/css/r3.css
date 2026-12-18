@@ -691,7 +691,7 @@
 
 @media (prefers-reduced-motion:reduce){
   .cy-r3 .spin,.cy-r3 .now.working .dots::after{animation:none}
-  .cy-r3 .d,.cy-r3 .pw,.cy-r3 .pw .nub,.cy-r3 .pl,.cy-r3 .btn-new,.cy-r3 .lnk .ico,.cy-r3 .row,.cy-r3 .opt,.cy-r3 .skip,.cy-r3 .howto>summary.pw .nub,.cy-r3 .spend,.cy-r3 .tech>summary .ico{transition:none}
+  .cy-r3 .d,.cy-r3 .pw,.cy-r3 .pw .nub,.cy-r3 .pl,.cy-r3 .btn-new,.cy-r3 .lnk .ico,.cy-r3 .row,.cy-r3 .opt,.cy-r3 .skip,.cy-r3 .howto>summary.pw .nub,.cy-r3 .spend,.cy-r3 .tech>summary .ico,.cy-r3 .toast{transition:none}
 }
 
 
@@ -928,10 +928,12 @@
    verb (.go) keeps its ring on the whole row */
 .cy-r3 :is(.pl,.pw,.pd,.chip,.seg a,.seg button,.d,.ib,.btn-new):not(.go):focus-visible{box-shadow:0 0 0 2px var(--focus-gap),0 0 0 4px var(--focus-ring)}
 
-/* toasts (the Toast hook, app.js): a paper pop with ink text; a problem in the Stopped tone, a warning in Waiting */
-.cy-r3 .toast{background:var(--pop);border:1px solid var(--line);color:var(--ink);box-shadow:var(--sh-pop)}
-.cy-r3 .toast-warning{background:var(--waiting-bg);border-color:var(--waiting-line);color:var(--waiting)}
-.cy-r3 .toast-error{background:var(--stopped-bg);border-color:var(--stopped-line);color:var(--stopped)}
+/* toasts (the Toast hook, app.js): a paper pop with ink text and a restrained
+   semantic accent bar; a problem in the Stopped tone, a warning in Waiting */
+.cy-r3 .toast{background:var(--pop);border:1px solid var(--line);border-inline-start:3px solid var(--idle);color:var(--ink);box-shadow:var(--sh-pop)}
+.cy-r3 .toast-success{border-inline-start-color:var(--done)}
+.cy-r3 .toast-warning{background:var(--waiting-bg);border-color:var(--waiting-line);border-inline-start-color:var(--waiting);color:var(--waiting)}
+.cy-r3 .toast-error{background:var(--stopped-bg);border-color:var(--stopped-line);border-inline-start-color:var(--stopped);color:var(--stopped)}
 
 @media (max-width:640px){
   .cy-r3 .strip.s4{grid-template-columns:repeat(2,minmax(0,1fr))}
