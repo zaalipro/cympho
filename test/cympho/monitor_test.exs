@@ -429,11 +429,11 @@ defmodule Cympho.MonitorTest do
       assert live_row(live, "run-a").status == :running
       assert live_row(live, "run-a").starting == 1 and live_row(live, "run-a").ram == 600
       assert live_row(live, "run-b").status == :running and live_row(live, "run-b").ram == 500
-      assert live_row(live, "run-b").points == [100, 500]
+      assert Enum.map(live_row(live, "run-b").points, & &1.value) == [100, 500]
 
       kid = live_row(live, "kid")
       assert kid.status == :running and kid.ram == 300 and kid.hired_by == "Bravo"
-      assert kid.points == [50, 300]
+      assert Enum.map(kid.points, & &1.value) == [50, 300]
 
       assert live_row(live, "start-s").status == :starting
       assert live_row(live, "start-s").starting == 2 and live_row(live, "start-s").ram == nil
@@ -444,19 +444,21 @@ defmodule Cympho.MonitorTest do
       assert live_row(live, "idle").status == :no_process
       assert live_row(live, "custom").status == :no_process
 
-      assert {live_row(live, "gw").status, live_row(live, "gw").active} ==
-               {:running_elsewhere, 1}
+      # The adapter-wide count (openclaw: 1) cannot be attributed to one
+      # agent, so neither gateway row claims it and both read elsewhere.
+      assert live_row(live, "gw").status == :elsewhere and live_row(live, "gw").active == nil
 
-      assert live_row(live, "gwrun").status == :running_elsewhere
-      assert live_row(live, "gwrun").active == 1
+      assert live_row(live, "gwrun").status == :elsewhere and
+               live_row(live, "gwrun").active == nil
+
       assert live_row(live, "mock1").status == :elsewhere
 
       fb = live_row(live, "fb")
       assert fb.status == :running and fb.runtime == :codex and fb.ram == 700
-      assert fb.points == [nil, 700] and fb.active == nil
+      assert Enum.map(fb.points, & &1.value) == [nil, 700] and fb.active == nil
 
       assert live_row(live, "nat").status == :native and live_row(live, "nat").ram == nil
-      assert live_row(live, "nat").points == [nil, nil]
+      assert Enum.map(live_row(live, "nat").points, & &1.value) == [nil, nil]
     end
 
     test "a starting worker next to a running one does not blank it" do
@@ -467,6 +469,7 @@ defmodule Cympho.MonitorTest do
         Monitor.live(live_roster(agents), %{at: newest.at, points: [newest]}, @now, true, true)
 
       assert [%{status: :running, ram: 42, starting: 1}] = live.agents
+      assert Enum.map(hd(live.agents).points, & &1.value) == [42]
     end
 
     test "runs off makes every row off; missing bubblewrap makes only local rows off" do
@@ -522,6 +525,33 @@ defmodule Cympho.MonitorTest do
 
       assert ids.(first) == ["a", "b"]
       assert ids.(second) == ["a", "b"]
+    end
+
+    test "points keep their real timestamps, so a sampling gap stays a gap" do
+      agents = [agent("a", name: "Alpha")]
+      roster = live_roster(agents)
+      t0 = DateTime.add(@now, -20, :second)
+      p0 = %{live_point(0, %{"a" => 100}) | at: t0}
+      p1 = %{live_point(0, %{"a" => 300}) | at: DateTime.add(t0, 18, :second)}
+
+      live = Monitor.live(roster, %{at: p1.at, points: [p0, p1]}, @now, true, true)
+      [first, second] = hd(live.agents).points
+
+      assert first.at == t0 and first.value == 100
+      assert second.at == p1.at and second.value == 300
+      assert DateTime.diff(second.at, first.at) == 18
+    end
+
+    test "a reading taken while the worker ledger was unavailable is unknown, not no-process" do
+      agents = [agent("a", name: "Alpha")]
+      roster = live_roster(agents)
+      down = Map.put(live_point(1, %{}), :ledger?, false)
+
+      live = Monitor.live(roster, %{at: down.at, points: [down]}, @now, true, true)
+      row = hd(live.agents)
+
+      assert row.status == :no_reading and row.ram == nil
+      assert Enum.map(row.points, & &1.value) == [nil]
     end
   end
 

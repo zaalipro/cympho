@@ -126,8 +126,7 @@ defmodule Cympho.Monitor do
     no_process: 1,
     elsewhere: 2,
     native: 2,
-    off: 2,
-    running_elsewhere: 2
+    off: 2
   }
 
   @doc """
@@ -142,16 +141,17 @@ defmodule Cympho.Monitor do
   local fallback `runtime` is that harness and the status is `:running`),
   `:hired_by` (its creator's name, or nil), `:status`, `:ram` (its own bytes,
   or nil when unmeasured), `:starting` (its starting worker count), `:points`
-  (the 60-slot live series of its own values, nil where absent or
-  unmeasured) and `:active` (the adapter's running count for a gateway agent
-  running elsewhere, or nil).
+  (the 60-slot live series of its own timestamped readings, `value` nil
+  where absent or unmeasured) and `:active` (always nil: the sample's
+  adapter-wide count cannot be attributed to one agent, so it never
+  decides a row).
 
   Statuses: `:running`, `:starting`, `:no_reading` (a local worker is present
-  but its tree could not be read), `:no_process` (a local agent with no
-  worker), `:elsewhere` (a gateway agent), `:running_elsewhere` (a gateway
-  agent whose run is in flight elsewhere; its `:active` count rides along),
-  `:native` (inside Cympho, never measured) and `:off` (runs are off, or
-  a missing bubblewrap for a local agent). Gateway classification is
+  but its tree could not be read, or the newest reading was taken while the
+  worker ledger was unavailable), `:no_process` (a local agent with no
+  worker), `:elsewhere` (a gateway agent), `:native` (inside Cympho, never
+  measured) and `:off` (runs are off, or a missing bubblewrap for a local
+  agent). Gateway classification is
   `Adapter.execution_class/1` (a registered `:mock` is a gateway and an
   unregistered custom adapter is local); native is checked first.
 
@@ -164,9 +164,10 @@ defmodule Cympho.Monitor do
   def live(roster, live, now, enabled?, local_ready?)
       when is_list(roster) and is_map(live) and is_boolean(enabled?) and
              is_boolean(local_ready?) do
-    points = Map.get(live, :points) || []
+    raw_points = Map.get(live, :points) || []
+    points = live_points(raw_points)
     at = Map.get(live, :at)
-    newest = List.last(points)
+    newest = List.last(raw_points)
     names = Map.new(roster, &{&1.id, &1.name})
 
     agents =
@@ -189,15 +190,14 @@ defmodule Cympho.Monitor do
     %{id: id, name: name, adapter: adapter} = agent
     remote? = agent[:remote?] == true
     runtime = newest && newest[:runtimes] && newest.runtimes[id]
-    own_nil? = is_nil(newest) or not Map.has_key?(newest[:agents] || %{}, id)
-    ram = if own_nil?, do: nil, else: newest.agents[id]
+
+    own? =
+      is_map(newest) and is_map(newest[:agents]) and
+        Map.has_key?(newest.agents, id)
+
+    ram = if own?, do: newest.agents[id], else: nil
     starting = count_at(newest, :starting, id)
     points_series = Enum.map(points, &live_point(&1, agent))
-
-    active =
-      if remote? and is_nil(newest[:runtimes][id]),
-        do: count_at(newest, :active, adapter),
-        else: nil
 
     base = %{
       id: id,
@@ -208,19 +208,19 @@ defmodule Cympho.Monitor do
       ram: ram,
       starting: starting,
       points: points_series,
-      active: active
+      active: nil
     }
 
     status_opts = %{
+      ledger?: is_map(newest) and Map.get(newest, :ledger?) == false,
       adapter: adapter,
       remote?: remote?,
       runtime: runtime,
       ram: ram,
-      own_nil?: own_nil?,
+      own?: own?,
       starting: starting,
       enabled?: enabled?,
-      local_ready?: local_ready?,
-      active: active || 0
+      local_ready?: local_ready?
     }
 
     Map.put(base, :status, live_status(status_opts))
@@ -234,10 +234,18 @@ defmodule Cympho.Monitor do
 
   defp hired_by(_agent, _names), do: nil
 
-  # One point of an agent's live series: its own measured bytes, or nil where
-  # it was absent or unmeasured (never a roll-up into its creator).
-  defp live_point(point, %{id: id} = agent) do
-    if local_point?(agent, point), do: point.agents && point.agents[id]
+  # One point of an agent's live series, timestamped: its own measured
+  # bytes, or nil where it was absent or unmeasured (never a roll-up into
+  # its creator). A point taken while the worker ledger was unavailable
+  # (`ledger?: false`) proves nothing about this agent: value nil.
+  defp live_point(%{at: at} = point, agent) do
+    %{at: at, value: live_value_at(point, agent)}
+  end
+
+  defp live_value_at(%{ledger?: false}, _agent), do: nil
+
+  defp live_value_at(point, %{id: id} = agent) do
+    if local_point?(agent, point), do: get_in(point, [:agents, id])
   end
 
   defp local_point?(%{remote?: false}, _point), do: true
@@ -249,19 +257,32 @@ defmodule Cympho.Monitor do
   defp live_status(%{adapter: :native}), do: :off
   defp live_status(%{enabled?: false}), do: :off
 
-  defp live_status(%{remote?: true, runtime: nil, active: active}) when active > 0,
-    do: :running_elsewhere
-
+  # A gateway agent reads as running elsewhere from its configuration alone:
+  # the adapter-wide active count cannot be attributed to one agent, so it
+  # never decides a single row.
   defp live_status(%{remote?: true, runtime: nil}), do: :elsewhere
+  # A local-fallback gateway agent still needs the sandbox to run here.
+  defp live_status(%{remote?: true, local_ready?: false}), do: :off
+
   defp live_status(%{local_ready?: false}), do: :off
 
-  defp live_status(%{ram: ram, own_nil?: own_nil?, starting: starting}) do
+  defp live_status(%{ram: ram, own?: own?, starting: starting, ledger?: ledger?}) do
     cond do
       is_integer(ram) -> :running
+      ledger? -> :no_reading
       starting > 0 -> :starting
-      own_nil? -> :no_process
-      true -> :no_reading
+      own? -> :no_reading
+      true -> :no_process
     end
+  end
+
+  # Sample points pass through untouched, timestamps and all; anything else
+  # becomes an empty slot so the series stays aligned with the samples.
+  defp live_points(points) do
+    Enum.map(points, fn
+      %{at: %DateTime{}} = point -> point
+      _point -> %{at: nil, value: nil}
+    end)
   end
 
   defp roster(agents) do

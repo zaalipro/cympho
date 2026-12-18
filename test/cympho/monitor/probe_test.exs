@@ -41,7 +41,7 @@ defmodule Cympho.Monitor.ProbeTest do
       bytes = sample.agents[{ctx.company_id, agent_id}]
       assert is_integer(bytes)
       assert bytes > 0
-      assert Probe.sample().agents[{ctx.company_id, agent_id}] > 0
+      assert is_integer(Probe.sample().agents[{ctx.company_id, agent_id}])
       assert sample.active[{ctx.company_id, :process}] == 1
       assert sample.starting == %{}
       # The harness that runs here, which a runtime fallback can change.
@@ -76,7 +76,8 @@ defmodule Cympho.Monitor.ProbeTest do
       assert Map.fetch(sample.agents, {ctx.company_id, ambiguous}) == {:ok, nil}
       refute Map.has_key?(sample.starting, {ctx.company_id, ambiguous})
       # Running next to starting: the running worker carries the agent.
-      assert sample.agents[{ctx.company_id, mixed}] > 0
+      mixed_bytes = sample.agents[{ctx.company_id, mixed}]
+      assert is_integer(mixed_bytes) and mixed_bytes > 0
 
       for agent_id <- [pending, ambiguous, mixed] do
         # Known to run locally even when unmeasured.
@@ -111,7 +112,8 @@ defmodule Cympho.Monitor.ProbeTest do
       refute Map.has_key?(sample.runtimes, {ctx.company_id, ended_only})
       refute Map.has_key?(sample.starting, {ctx.company_id, ended_only})
 
-      assert sample.agents[{ctx.company_id, mixed}] > 0
+      mixed_bytes = sample.agents[{ctx.company_id, mixed}]
+      assert is_integer(mixed_bytes) and mixed_bytes > 0
       assert sample.active[{ctx.company_id, :process}] == 3
 
       Enum.each(workers, &stop_worker/1)
@@ -172,6 +174,32 @@ defmodule Cympho.Monitor.ProbeTest do
       stop_worker(worker)
     end
 
+    test "a process tree over the cap reads unknown, never a partial total", ctx do
+      if match?({:unix, :linux}, :os.type()) do
+        agent_id = Ecto.UUID.generate()
+
+        worker =
+          start_worker(ctx, agent_id, ProcessAdapter,
+            ports: 1,
+            started?: true,
+            tree?: true
+          )
+
+        assert_receive {:tree_pid, ^worker, root_pid}, 5_000
+
+        # The fan-out shell forks 4,200 sleeps; give it a moment to fork
+        # them all before walking (the earlier diagnostic needed ~4 s).
+        Process.sleep(5_000)
+
+        # A correct walk over a tree larger than the cap returns nil
+        # (unknown); the broken map_size/1 guard walked on and trusted
+        # whatever partial total it reached.
+        assert Probe.tree_rss(root_pid) == nil
+
+        stop_worker(worker)
+      end
+    end
+
     test "a launched CLI's child processes count toward its agent", ctx do
       agent_id = Ecto.UUID.generate()
       worker = start_worker(ctx, agent_id, ProcessAdapter, ports: 1, started?: true, child?: true)
@@ -189,7 +217,7 @@ defmodule Cympho.Monitor.ProbeTest do
     end
 
     test "an unavailable session ledger yields no agents and unknown activity" do
-      assert Probe.measure({:error, :not_started}) == {%{}, nil, %{}, %{}}
+      assert Probe.measure({:error, :not_started}) == {%{}, nil, %{}, %{}, false}
     end
 
     test "on Linux the /proc total matches ps for the same real tree", ctx do
@@ -210,8 +238,12 @@ defmodule Cympho.Monitor.ProbeTest do
         ps_bytes = Probe.attribute([{worker, os_pid}], {:ok, rows})[worker]
         assert is_integer(ps_bytes)
         # Both sum VmRSS over the same descendants (linked children included);
-        # allow one short-lived process of drift between the two reads.
-        assert abs(proc_bytes - ps_bytes) <= 32 * 1024 * 1024
+        # allow a few hundred KiB of drift between the two reads.
+        assert abs(proc_bytes - ps_bytes) <= 512 * 1024
+        # The walk must actually descend: the tree total exceeds the root's
+        # own VmRSS (a root-only walk would equal it).
+        {:ok, own_kib} = Probe.parse_vm_rss(File.read!("/proc/#{os_pid}/status"))
+        assert proc_bytes > own_kib * 1024
 
         stop_worker(worker)
       end
@@ -320,7 +352,18 @@ defmodule Cympho.Monitor.ProbeTest do
       sample = Probe.sample()
 
       assert Enum.sort(Map.keys(sample)) ==
-               [:active, :agents, :app_ram, :at, :disk, :load, :ram, :runtimes, :starting]
+               [
+                 :active,
+                 :agents,
+                 :app_ram,
+                 :at,
+                 :disk,
+                 :ledger?,
+                 :load,
+                 :ram,
+                 :runtimes,
+                 :starting
+               ]
 
       assert %DateTime{microsecond: {0, 0}} = sample.at
       assert_usage(sample.ram)
@@ -342,7 +385,15 @@ defmodule Cympho.Monitor.ProbeTest do
     test "agents_sample carries only agent readings, with no host reads" do
       sample = Probe.agents_sample()
 
-      assert Enum.sort(Map.keys(sample)) == [:active, :agents, :at, :runtimes, :starting]
+      assert Enum.sort(Map.keys(sample)) == [
+               :active,
+               :agents,
+               :at,
+               :ledger?,
+               :runtimes,
+               :starting
+             ]
+
       assert %DateTime{microsecond: {0, 0}} = sample.at
       assert is_map(sample.agents) and is_map(sample.starting)
     end
@@ -429,9 +480,30 @@ defmodule Cympho.Monitor.ProbeTest do
           Process.sleep(200)
         end
 
-        if opts[:started?], do: :ok = AdapterSessions.local_process_started(session_id)
-        send(parent, {:ready, self()})
+        if opts[:tree?] do
+          # Measure a fan-out shell's own tree: 4,200 sleeps parented to it
+          # (it waits, so they stay its children) take the walk past the
+          # 4,096 cap. A sibling port under the worker would not be under
+          # the launch root, so the fan-out pid is the measured root.
+          fan =
+            Port.open(
+              {:spawn_executable, "/bin/sh"},
+              [
+                :binary,
+                args: ["-c", "for i in $(seq 1 4200); do sleep 30 & done; wait; sleep 30"]
+              ]
+            )
 
+          _ = fan
+          {:os_pid, fan_pid} = Port.info(fan, :os_pid)
+          send(parent, {:ready, self()})
+          send(parent, {:tree_pid, self(), fan_pid})
+        end
+
+        if opts[:started?], do: :ok = AdapterSessions.local_process_started(session_id)
+
+        # Close before announcing ready, so the test process can never
+        # sample while the port is still open (race-dependent coverage).
         # A closed port still counts as a worker until it exits, which is
         # the ended state the probe must skip rather than blank on.
         if opts[:close_ports?] do
@@ -443,6 +515,8 @@ defmodule Cympho.Monitor.ProbeTest do
             end
           end)
         end
+
+        unless opts[:tree?], do: send(parent, {:ready, self()})
 
         receive do
           :stop ->

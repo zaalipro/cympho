@@ -65,7 +65,9 @@ defmodule Cympho.Monitor.Sampler do
   agents-only readings of the last 2 minutes, oldest first, each already
   scoped to the company (`agents`, `active` and `runtimes` keyed by agent and
   adapter). `at` is the newest kept reading's time, or nil when there is
-  none. An absent sampler reads as empty.
+  none. An absent sampler reads as empty. Relayed samples carry `ledger?`:
+  false when the worker ledger was unavailable, so an empty `agents` map then
+  is unknown, not evidence that nothing runs.
   """
   def live(company_id, server \\ __MODULE__)
 
@@ -116,7 +118,9 @@ defmodule Cympho.Monitor.Sampler do
 
   @impl true
   def handle_info(:tick, state), do: {:noreply, tick(state)}
-  def handle_info(_message, state), do: schedule(state, state)
+  # Any other message is ignored: the pending :tick timer already armed by
+  # the previous tick stays the only one.
+  def handle_info(_message, state), do: {:noreply, state}
 
   # One timer, rescheduled after each tick finishes: a slow probe delays the
   # next tick instead of stacking ticks up behind it.
@@ -188,9 +192,14 @@ defmodule Cympho.Monitor.Sampler do
   # 2 minutes ending at the newest reading: older readings go, and so do
   # readings ahead of the clock (a clock moved back drops them).
   defp push_recent(recent, sample) do
+    # Chronological comparison, never struct term order: DateTime terms sort
+    # by day before month/year, so a plain `>` would drop the whole window
+    # at every month or year boundary.
     kept =
       recent
-      |> Enum.reject(fn %{at: at} -> at > sample.at or DateTime.diff(sample.at, at) >= 120 end)
+      |> Enum.reject(fn %{at: at} ->
+        DateTime.compare(at, sample.at) == :gt or DateTime.diff(sample.at, at) >= 120
+      end)
       |> Enum.take(@live_slots - 1)
 
     [sample | kept]
@@ -219,7 +228,8 @@ defmodule Cympho.Monitor.Sampler do
       agents: if(is_map(reading[:agents]), do: reading.agents, else: %{}),
       active: if(is_map(reading[:active]), do: reading.active, else: nil),
       runtimes: if(is_map(reading[:runtimes]), do: reading.runtimes, else: %{}),
-      starting: if(is_map(reading[:starting]), do: reading.starting, else: %{})
+      starting: if(is_map(reading[:starting]), do: reading.starting, else: %{}),
+      ledger?: reading[:ledger?] != false
     }
   end
 
@@ -274,7 +284,8 @@ defmodule Cympho.Monitor.Sampler do
       agents: %{},
       active: nil,
       runtimes: %{},
-      starting: %{}
+      starting: %{},
+      ledger?: false
     }
   end
 

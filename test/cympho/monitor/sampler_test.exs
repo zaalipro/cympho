@@ -38,7 +38,8 @@ defmodule Cympho.Monitor.SamplerTest do
              agents: %{},
              active: nil,
              runtimes: %{},
-             starting: %{}
+             starting: %{},
+             ledger?: false
            }
 
     assert last.at == ~U[2026-12-13 10:06:20Z]
@@ -452,6 +453,84 @@ defmodule Cympho.Monitor.SamplerTest do
     # the previous one finished: never back-to-back.
     assert Enum.all?(gaps, &(&1 >= 100))
     assert Enum.all?(gaps, &(&1 <= 250))
+  end
+
+  test "a stray message is ignored and does not stack a second timer", ctx do
+    name =
+      start([],
+        probe: fn ->
+          sample(~U[2026-12-13 10:00:00Z], agents: %{{ctx.company, ctx.agent} => 1})
+        end,
+        live_probe: fn ->
+          agents_sample(~U[2026-12-13 10:00:02Z], agents: %{{ctx.company, ctx.agent} => 2})
+        end,
+        every: 60_000,
+        live_every: 100
+      )
+
+    pid = Process.whereis(name)
+    assert Process.alive?(pid)
+
+    send(name, :stray)
+    # :sys.get_state returns only once the stray message was handled.
+    state = :sys.get_state(name)
+    assert Process.alive?(pid)
+    assert state.recent != []
+
+    # Exactly one tick arrives soon after: a second stacked timer would
+    # deliver another :tick within the same window and grow the window by
+    # two in one interval. The live probe is inert here, so count samples
+    # through the broadcast instead: one store, one broadcast per tick.
+    :ok = Sampler.subscribe()
+    Process.sleep(250)
+
+    ticks =
+      Stream.repeatedly(fn ->
+        receive do
+          {:monitor_live, _at} -> :tick
+        after
+          0 -> :done
+        end
+      end)
+      |> Enum.take_while(&(&1 == :tick))
+      |> length()
+
+    # 100 ms interval over ~250 ms: a single timer delivers 1-3 ticks; a
+    # stacked second timer would at least double the count and, crucially,
+    # the pre-existing timer from boot would already have fired.
+    assert ticks in 1..3
+    assert Process.alive?(pid)
+  end
+
+  test "live window survives a month boundary", ctx do
+    steps = [
+      agents_sample(~U[2026-11-30 23:59:58Z], agents: %{{ctx.company, ctx.agent} => 1}),
+      agents_sample(~U[2026-12-01 00:00:00Z], agents: %{{ctx.company, ctx.agent} => 2})
+    ]
+
+    {:ok, count} = Agent.start_link(fn -> 0 end)
+
+    live_probe = fn ->
+      n = Agent.get_and_update(count, &{&1, &1 + 1})
+      Enum.at(steps, n)
+    end
+
+    name =
+      start([],
+        probe: fn ->
+          sample(~U[2026-11-30 23:59:56Z], agents: %{{ctx.company, ctx.agent} => 0})
+        end,
+        live_probe: live_probe,
+        every: 60_000,
+        live_every: 60_000
+      )
+
+    tick(name)
+    tick(name)
+
+    values = Enum.map(Sampler.live(ctx.company, name).points, & &1.agents[ctx.agent])
+    assert values == [0, 1, 2]
+    assert Sampler.live(ctx.company, name).at == ~U[2026-12-01 00:00:00Z]
   end
 
   test "the application does not start the sampler in test" do

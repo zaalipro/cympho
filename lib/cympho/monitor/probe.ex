@@ -23,7 +23,10 @@ defmodule Cympho.Monitor.Probe do
   are summed. `agents_sample/0` returns just the agent readings, with no
   host reads, for the fast live tick.
 
-  Anything ambiguous or not yet launched is `nil`, never zero.
+  Anything ambiguous or not yet launched is `nil`, never zero. When the
+  worker ledger itself is unavailable (`{:error, :not_started}`), the
+  sample carries `ledger?: false` so an empty agent map is unknown, not
+  evidence that nothing runs.
   `runtimes` names the local harness each such agent's worker runs, which a
   runtime-profile fallback can make differ from the agent's configuration.
   Nothing is signalled, and no PID, token, path or command leaves this module.
@@ -38,7 +41,7 @@ defmodule Cympho.Monitor.Probe do
 
   @spec sample() :: map()
   def sample do
-    {agents, active, runtimes, starting} = measure(AdapterSessions.active_sessions())
+    {agents, active, runtimes, starting, ledger?} = measure(AdapterSessions.active_sessions())
 
     %{
       at: DateTime.utc_now() |> DateTime.truncate(:second),
@@ -49,29 +52,38 @@ defmodule Cympho.Monitor.Probe do
       agents: agents,
       active: active,
       runtimes: runtimes,
-      starting: starting
+      starting: starting,
+      ledger?: ledger?
     }
   end
 
   @doc """
-  Agents-only sample: `%{at, agents, active, runtimes, starting}` with no
-  host readings (no RAM, disk, load or BEAM bytes), for the fast live tick.
+  Agents-only sample: `%{at, agents, active, runtimes, starting, ledger?}`
+  with no host readings (no RAM, disk, load or BEAM bytes), for the fast
+  live tick. `ledger?: false` when the worker ledger was unavailable.
   """
   @spec agents_sample() :: map()
   def agents_sample do
-    {agents, active, runtimes, starting} = measure(AdapterSessions.active_sessions())
+    {agents, active, runtimes, starting, ledger?} = measure(AdapterSessions.active_sessions())
 
     %{
       at: DateTime.utc_now() |> DateTime.truncate(:second),
       agents: agents,
       active: active,
       runtimes: runtimes,
-      starting: starting
+      starting: starting,
+      ledger?: ledger?
     }
   end
 
   @doc false
   def measure({:ok, sessions}) do
+    measure_sessions(sessions)
+  end
+
+  def measure(_unavailable), do: {%{}, nil, %{}, %{}, false}
+
+  defp measure_sessions(sessions) do
     workers =
       for %{pid: pid} = session <- sessions,
           {company_id, agent_id, adapter} <- [AdapterSessions.monitor_tag(pid)],
@@ -102,8 +114,6 @@ defmodule Cympho.Monitor.Probe do
 
     summarize(outcomes, active)
   end
-
-  def measure(_unavailable), do: {%{}, nil, %{}, %{}}
 
   # Per-worker state: :starting (launch not yet confirmed), :ended (no Port
   # connected to this worker), :ambiguous, or {:candidate, {port, os_pid}}.
@@ -233,7 +243,7 @@ defmodule Cympho.Monitor.Probe do
         {agent_key, rows |> Enum.map(&elem(&1, 2)) |> Enum.min()}
       end)
 
-    {agents, active, runtimes, starting}
+    {agents, active, runtimes, starting, true}
   end
 
   defp unknown?({:unknown, _, _}), do: true
@@ -269,7 +279,7 @@ defmodule Cympho.Monitor.Probe do
       pid != root and MapSet.member?(stop_pids, pid) ->
         walk_stack(rest, root, stop_pids, seen, total_kib)
 
-      map_size(seen) >= @max_tree_processes ->
+      MapSet.size(seen) >= @max_tree_processes ->
         :error
 
       true ->
@@ -310,7 +320,8 @@ defmodule Cympho.Monitor.Probe do
           :error -> :missing
         end
 
-      {:error, :enoent} ->
+      # :enoent and :esrch both mean the task was reaped mid-read: vanished.
+      {:error, reason} when reason in [:enoent, :esrch] ->
         :gone
 
       {:error, _reason} ->
@@ -321,7 +332,7 @@ defmodule Cympho.Monitor.Probe do
   defp proc_children(pid) do
     case File.ls("/proc/#{pid}/task") do
       {:ok, thread_ids} -> read_thread_children(pid, thread_ids)
-      {:error, :enoent} -> :gone
+      {:error, reason} when reason in [:enoent, :esrch] -> :gone
       {:error, _reason} -> :error
     end
   end
@@ -332,7 +343,7 @@ defmodule Cympho.Monitor.Probe do
         {:ok, output} ->
           {:cont, {:ok, parse_pids(output) ++ children}}
 
-        {:error, :enoent} ->
+        {:error, reason} when reason in [:enoent, :esrch] ->
           {:cont, {:ok, children}}
 
         {:error, _reason} ->

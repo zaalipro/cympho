@@ -225,9 +225,10 @@ defmodule CymphoWeb.MonitorLive.Readings do
     all_values =
       agents
       |> Enum.flat_map(fn agent -> agent[:points] || [] end)
+      |> Enum.map(&point_value/1)
       |> Enum.reject(&is_nil/1)
 
-    {lo, hi} = zero_axis(all_values, nil)
+    {lo, hi, unit} = agent_axis(all_values)
 
     stamp = live_stamp(assigns.live)
 
@@ -242,7 +243,8 @@ defmodule CymphoWeb.MonitorLive.Readings do
           ),
         stamp: stamp,
         lo: lo,
-        hi: hi
+        hi: hi,
+        unit: unit
       )
 
     ~H"""
@@ -270,6 +272,7 @@ defmodule CymphoWeb.MonitorLive.Readings do
           row={row}
           lo={@lo}
           hi={@hi}
+          unit={@unit}
           stale?={@live.stale?}
           at={@live[:at]}
         />
@@ -284,25 +287,26 @@ defmodule CymphoWeb.MonitorLive.Readings do
   attr :row, :map, required: true
   attr :lo, :integer, required: true
   attr :hi, :integer, required: true
+  attr :unit, :integer, default: @gib
   attr :stale?, :boolean, required: true
   attr :at, :any, default: nil
 
   defp live_row(assigns) do
     row = assigns.row
-    values = Enum.reject(row[:points] || [], &is_nil/1)
+    values = Enum.reject(Enum.map(row[:points] || [], &point_value/1), &is_nil/1)
 
-    at = if match?(%DateTime{}, assigns.at), do: assigns.at, else: DateTime.utc_now()
-
-    # The last point is newest and sits 2-second steps back from `at`; the mini plot
-    # only reads `.slot` for labels (hidden when mini), so synthetic times are safe.
+    # Real timestamps (finding: a gap in sampling stays a gap): points are
+    # `%{at, value}` from Monitor.live/5, or bare values in tests, which sit
+    # 2-second steps back from the newest reading.
     frames =
-      (row[:points] || [])
-      |> Enum.with_index()
-      |> Enum.map(fn {_v, i} ->
-        %{at: DateTime.add(at, -2 * (length(row[:points] || []) - 1 - i))}
-      end)
+      live_frames(row[:points] || [], assigns.at)
 
-    points = place(frames, row[:points] || [], :live)
+    points =
+      place(
+        Enum.map(frames, fn {at, _v} -> %{at: at} end),
+        Enum.map(frames, fn {_at, v} -> v end),
+        :live
+      )
 
     caption =
       [live_harness(row), row.hired_by && "hired by #{row.hired_by}", starting_label(row)]
@@ -327,7 +331,7 @@ defmodule CymphoWeb.MonitorLive.Readings do
         </span>
       </div>
       <div :if={@has_points?} class="mon-mini" aria-hidden="true">
-        <.plot points={@points} lo={@lo} hi={@hi} label="" mini />
+        <.plot points={@points} lo={@lo} hi={@hi} unit={@unit} label="" mini />
       </div>
       <div :if={!@has_points?} class="mon-mini" aria-hidden="true"></div>
       <span class="mon-live-val mono">
@@ -356,10 +360,43 @@ defmodule CymphoWeb.MonitorLive.Readings do
   defp live_value(%{status: :no_process}, _stale?), do: "No process"
   defp live_value(%{status: :native}, _stale?), do: "Inside Cympho"
   defp live_value(%{status: :elsewhere}, _stale?), do: "Runs elsewhere"
-  defp live_value(%{status: :running_elsewhere}, _stale?), do: "Runs elsewhere"
   defp live_value(%{status: :off}, _stale?), do: "Off"
   defp live_value(%{ram: ram}, _stale?) when is_integer(ram), do: size(ram)
   defp live_value(_row, _stale?), do: "No reading"
+
+  # A live point is either a timestamped `%{at, value}` (Monitor.live/5) or a
+  # bare value in component tests.
+  defp point_value(%{value: v}), do: v
+  defp point_value(v), do: v
+
+  defp live_frames([], _at), do: []
+
+  defp live_frames(points, at) do
+    newest =
+      points
+      |> Enum.map(fn
+        %{at: %DateTime{} = t} -> t
+        _ -> nil
+      end)
+      |> Enum.reject(&is_nil/1)
+      |> List.last() ||
+        (match?(%DateTime{}, at) && at) || DateTime.utc_now()
+
+    n = length(points)
+
+    points
+    |> Enum.with_index()
+    |> Enum.map(fn
+      {%{at: %DateTime{} = t, value: v}, _i} ->
+        {t, v}
+
+      {%{value: v}, i} ->
+        {DateTime.add(newest, -2 * (n - 1 - i)), v}
+
+      {v, i} ->
+        {DateTime.add(newest, -2 * (n - 1 - i)), v}
+    end)
+  end
 
   defp live_stamp(%{at: %DateTime{} = at, stale?: true}), do: "Last reading #{hms(at)}"
   defp live_stamp(%{at: %DateTime{} = at}), do: "Updated #{hms(at)}"

@@ -335,17 +335,84 @@ defmodule CymphoWeb.MonitorLiveTest do
       %{user_id: user_id, view: view}
     end
 
-    test "a monitor_live message updates @live without crashing", %{conn: conn} do
+    test "a monitor_live message re-reads the sampler window for this company only",
+         %{conn: conn} do
+      # Test config disables the orchestrator, which reads every row as Off;
+      # enable it before mount so a measured local worker reads Running.
+      previous_orchestrator = Application.fetch_env(:cympho, :orchestrator)
+      Application.put_env(:cympho, :orchestrator, enabled: true)
+
+      on_exit(fn ->
+        case previous_orchestrator do
+          {:ok, value} -> Application.put_env(:cympho, :orchestrator, value)
+          :error -> Application.delete_env(:cympho, :orchestrator)
+        end
+      end)
+
       %{view: view} = operator_page(conn)
+      company_id = current_company_id()
+      other_id = Ecto.UUID.generate()
 
-      before = assigns_of(view)
-      assert Map.has_key?(before, :live)
+      # A roster agent in this company, so the live row renders its size.
+      Cympho.Repo.insert!(%Cympho.Agents.Agent{
+        company_id: company_id,
+        name: "LiveTick",
+        role: :engineer,
+        adapter: :process
+      })
 
-      send(view.pid, {:monitor_live, DateTime.utc_now()})
+      agent_id =
+        Cympho.Repo.get_by!(Cympho.Agents.Agent, company_id: company_id, name: "LiveTick").id
+
+      # Force a roster refresh so @data.roster includes the new agent, then
+      # snapshot its live rows before any sampler exists (No process).
+      send(view.pid, :refresh)
       render(view)
+      before_live = assigns_of(view).live
+      assert Enum.any?(before_live.agents, &(&1.name == "LiveTick" and &1.status == :no_process))
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      sampler =
+        start_supervised!(
+          {Cympho.Monitor.Sampler,
+           probe: fn ->
+             %{
+               at: now,
+               ram: nil,
+               disk: nil,
+               load: nil,
+               app_ram: 1,
+               agents: %{{company_id, agent_id} => 50 * 1024 * 1024, {other_id, other_id} => 999},
+               active: %{},
+               runtimes: %{{company_id, agent_id} => :process},
+               starting: %{}
+             }
+           end,
+           live_probe: fn ->
+             %{at: now, agents: %{}, active: %{}, runtimes: %{}, starting: %{}}
+           end,
+           every: 60_000,
+           live_every: 60_000}
+        )
+
+      assert Process.whereis(Cympho.Monitor.Sampler) == sampler
+      :sys.get_state(sampler)
+
+      send(view.pid, {:monitor_live, now})
+      html = render(view)
 
       assert Process.alive?(view.pid)
-      assert Map.has_key?(assigns_of(view), :live)
+      live = assigns_of(view).live
+      row = Enum.find(live.agents, &(&1.name == "LiveTick"))
+      assert row.status == :running
+      assert row.ram == 50 * 1024 * 1024
+      assert Enum.map(row.points, & &1.value) == [50 * 1024 * 1024]
+      assert html =~ "50 MiB"
+      # The other company's agent never appears in this page's rows.
+      refute Enum.any?(live.agents, &(&1.id == other_id))
+
+      stop_supervised!(Cympho.Monitor.Sampler)
     end
 
     test "a monitor_live message rechecks access and denies a revoked user", %{conn: conn} do

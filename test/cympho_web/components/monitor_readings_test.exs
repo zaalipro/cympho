@@ -840,8 +840,7 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
           adapter: :native
         }),
         live_row("s5", %{name: "Elsewhere", status: :elsewhere, ram: nil, points: [nil]}),
-        live_row("s6", %{name: "RunningElse", status: :running_elsewhere, ram: nil, points: [nil]}),
-        live_row("s7", %{name: "OffOne", status: :off, ram: nil, points: [nil]})
+        live_row("s6", %{name: "OffOne", status: :off, ram: nil, points: [nil]})
       ]
 
       doc = live_with(agents)
@@ -850,12 +849,11 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
       assert text(live_doc_row(doc, "NoProc")) =~ "No process"
       assert text(live_doc_row(doc, "NativeOne")) =~ "Inside Cympho"
       assert text(live_doc_row(doc, "Elsewhere")) =~ "Runs elsewhere"
-      assert text(live_doc_row(doc, "RunningElse")) =~ "Runs elsewhere"
       assert text(live_doc_row(doc, "OffOne")) =~ "Off"
       refute text(doc) =~ "0 B"
       # No value in any window: empty mini cells, no chart.
       assert Floki.find(doc, ".mon-chart.mini") == []
-      assert length(Floki.find(doc, ".mon-lrow .mon-mini")) == 7
+      assert length(Floki.find(doc, ".mon-lrow .mon-mini")) == 6
     end
 
     test "fallback caption names the runtime harness" do
@@ -877,6 +875,31 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
     test "empty company note" do
       doc = live_with([])
       assert text(doc) =~ "No agents in this company yet"
+    end
+
+    test "peaks under 1 GiB use the adaptive MiB axis, not the 1 GiB floor" do
+      doc =
+        live_with([
+          live_row("a9", %{
+            name: "Small",
+            ram: 50 * 1024 * 1024,
+            points: [40 * 1024 * 1024, 50 * 1024 * 1024]
+          })
+        ])
+
+      text = Floki.raw_html(doc)
+      # 50 MiB on a 64 MiB axis sits near y=22 in the 1000x100 viewBox;
+      # on a 1 GiB axis it would sit at y=95, flat on the bottom.
+      assert text =~ "21.9"
+      refute text =~ "L991.7 95"
+    end
+
+    test "side panel Next step and server line stack at desktop widths" do
+      sheet = File.read!("assets/css/r3-pages/monitor.css")
+      assert sheet =~ ".mon-side .next{grid-template-columns:minmax(0,1fr)}"
+      assert sheet =~ ".mon-side .mon-context{display:grid"
+      assert sheet =~ ".mon-main{display:grid;grid-template-columns:minmax(0,1fr)"
+      assert sheet =~ "max-width:1340px"
     end
   end
 
