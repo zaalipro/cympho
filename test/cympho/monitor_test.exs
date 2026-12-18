@@ -350,6 +350,181 @@ defmodule Cympho.MonitorTest do
     end
   end
 
+  describe "live/5" do
+    defp live_roster(agents),
+      do: Monitor.build(agents, %{current: nil, history: []}, true, @now).roster
+
+    defp live_point(seconds_ago, agents, opts \\ []) do
+      %{
+        at: DateTime.add(@now, -seconds_ago, :second),
+        agents: agents,
+        active: Keyword.get(opts, :active, %{}),
+        runtimes: Keyword.get(opts, :runtimes, %{}),
+        starting: Keyword.get(opts, :starting, %{})
+      }
+    end
+
+    defp live_row(live, id), do: Enum.find(live.agents, &(&1.id == id))
+
+    test "every status, own values exclude hires, hired_by caption and points" do
+      agents = [
+        agent("run-b", name: "Bravo"),
+        agent("kid", name: "Kilo", by: "run-b"),
+        agent("run-a", name: "Alpha", starting: true),
+        agent("start-s", name: "Sierra", adapter: :codex),
+        agent("noread", name: "November"),
+        agent("idle", name: "India"),
+        agent("custom", name: "Custom", adapter: :some_custom),
+        agent("gw", name: "Golf", adapter: :openclaw),
+        agent("gwrun", name: "Hotel", adapter: :openclaw),
+        agent("mock1", name: "Mock", adapter: :mock),
+        agent("fb", name: "Foxtrot", adapter: :openclaw),
+        agent("nat", name: "Nat", adapter: :native)
+      ]
+
+      older =
+        live_point(4, %{"run-b" => 100, "kid" => 50, "run-a" => 400},
+          runtimes: %{"run-b" => :claude_code, "kid" => :claude_code}
+        )
+
+      newest =
+        live_point(
+          2,
+          %{
+            "run-b" => 500,
+            "kid" => 300,
+            "run-a" => 600,
+            "noread" => nil,
+            "fb" => 700
+          },
+          active: %{openclaw: 1, claude_code: 2},
+          runtimes: %{"fb" => :codex},
+          starting: %{"run-a" => 1, "start-s" => 2}
+        )
+
+      live =
+        Monitor.live(
+          live_roster(agents),
+          %{at: newest.at, points: [older, newest]},
+          @now,
+          true,
+          true
+        )
+
+      assert Enum.map(live.agents, & &1.id) == [
+               "run-a",
+               "run-b",
+               "fb",
+               "kid",
+               "noread",
+               "start-s",
+               "custom",
+               "idle",
+               "gw",
+               "gwrun",
+               "mock1",
+               "nat"
+             ]
+
+      assert live_row(live, "run-a").status == :running
+      assert live_row(live, "run-a").starting == 1 and live_row(live, "run-a").ram == 600
+      assert live_row(live, "run-b").status == :running and live_row(live, "run-b").ram == 500
+      assert live_row(live, "run-b").points == [100, 500]
+
+      kid = live_row(live, "kid")
+      assert kid.status == :running and kid.ram == 300 and kid.hired_by == "Bravo"
+      assert kid.points == [50, 300]
+
+      assert live_row(live, "start-s").status == :starting
+      assert live_row(live, "start-s").starting == 2 and live_row(live, "start-s").ram == nil
+
+      assert live_row(live, "noread").status == :no_reading and
+               live_row(live, "noread").ram == nil
+
+      assert live_row(live, "idle").status == :no_process
+      assert live_row(live, "custom").status == :no_process
+
+      assert {live_row(live, "gw").status, live_row(live, "gw").active} ==
+               {:running_elsewhere, 1}
+
+      assert live_row(live, "gwrun").status == :running_elsewhere
+      assert live_row(live, "gwrun").active == 1
+      assert live_row(live, "mock1").status == :elsewhere
+
+      fb = live_row(live, "fb")
+      assert fb.status == :running and fb.runtime == :codex and fb.ram == 700
+      assert fb.points == [nil, 700] and fb.active == nil
+
+      assert live_row(live, "nat").status == :native and live_row(live, "nat").ram == nil
+      assert live_row(live, "nat").points == [nil, nil]
+    end
+
+    test "a starting worker next to a running one does not blank it" do
+      agents = [agent("a", name: "Alpha")]
+      newest = live_point(1, %{"a" => 42}, starting: %{"a" => 1})
+
+      live =
+        Monitor.live(live_roster(agents), %{at: newest.at, points: [newest]}, @now, true, true)
+
+      assert [%{status: :running, ram: 42, starting: 1}] = live.agents
+    end
+
+    test "runs off makes every row off; missing bubblewrap makes only local rows off" do
+      agents = [
+        agent("loc", name: "Local"),
+        agent("fb", name: "Fallback", adapter: :openclaw),
+        agent("gw", name: "Gateway", adapter: :openclaw),
+        agent("nat", name: "Native", adapter: :native)
+      ]
+
+      newest =
+        live_point(1, %{"loc" => 10, "fb" => 20}, runtimes: %{"fb" => :codex})
+
+      roster = live_roster(agents)
+      sample = %{at: newest.at, points: [newest]}
+
+      off = Monitor.live(roster, sample, @now, false, true)
+      assert Enum.all?(off.agents, &(&1.status == :off))
+
+      no_bwrap = Monitor.live(roster, sample, @now, true, false)
+      assert live_row(no_bwrap, "loc").status == :off
+      assert live_row(no_bwrap, "fb").status == :off
+      assert live_row(no_bwrap, "gw").status == :elsewhere
+      assert live_row(no_bwrap, "nat").status == :native
+    end
+
+    test "stale after 10 seconds, and empty when there are no readings" do
+      roster = live_roster([agent("a", name: "Alpha")])
+      fresh = live_point(10, %{"a" => 1})
+      stale = live_point(11, %{"a" => 1})
+
+      refute Monitor.live(roster, %{at: fresh.at, points: [fresh]}, @now, true, true).stale?
+      assert Monitor.live(roster, %{at: stale.at, points: [stale]}, @now, true, true).stale?
+
+      empty = Monitor.live(roster, %{at: nil, points: []}, @now, true, true)
+      assert empty.at == nil and empty.stale?
+      assert [%{status: :no_process, ram: nil, points: []}] = empty.agents
+
+      assert Monitor.live([], %{at: fresh.at, points: [fresh]}, @now, true, true).agents == []
+    end
+
+    test "order stays put when byte values change" do
+      agents = [agent("b", name: "Bravo"), agent("a", name: "Alpha")]
+      roster = live_roster(agents)
+
+      first = live_point(2, %{"a" => 100, "b" => 900})
+      second = live_point(2, %{"a" => 900, "b" => 100})
+
+      ids = fn point ->
+        Monitor.live(roster, %{at: point.at, points: [point]}, @now, true, true).agents
+        |> Enum.map(& &1.id)
+      end
+
+      assert ids.(first) == ["a", "b"]
+      assert ids.(second) == ["a", "b"]
+    end
+  end
+
   test "label/1 maps known adapters and humanizes others" do
     assert Monitor.label(:claude_code) == "Claude Code"
     assert Monitor.label(:openai_chat) == "OpenAI Chat"

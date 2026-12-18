@@ -14,7 +14,7 @@ defmodule CymphoWeb.MonitorLive do
   require Logger
 
   alias Cympho.Monitor
-  alias Cympho.Monitor.Storage
+  alias Cympho.Monitor.{Sampler, Storage}
   alias CymphoWeb.MonitorLive.{Files, Readings}
 
   @refresh_ms 10_000
@@ -55,6 +55,7 @@ defmodule CymphoWeb.MonitorLive do
       |> read_data()
 
     if connected?(socket) do
+      Sampler.subscribe()
       schedule_refresh()
       {:ok, start_scan(socket)}
     else
@@ -150,6 +151,25 @@ defmodule CymphoWeb.MonitorLive do
   def handle_info(:refresh, socket) do
     schedule_refresh()
     {:noreply, socket |> read_data() |> expire_review(DateTime.utc_now())}
+  end
+
+  # The sampler broadcasts only the newest reading's time; the page re-reads
+  # the ETS live window from the roster it already holds, so a live tick
+  # never queries the database. The MonitorAccess hook still rechecks access
+  # before this runs.
+  def handle_info({:monitor_live, _at}, socket) do
+    %{current_company: %{id: company_id}, data: data} = socket.assigns
+
+    live =
+      Monitor.live(
+        data.roster || [],
+        Sampler.live(company_id),
+        DateTime.utc_now(),
+        data.enabled?,
+        data.local_ready?
+      )
+
+    {:noreply, assign(socket, :live, live)}
   end
 
   # Company broadcasts for the shell's badges (UserAuth hooks) also reach this view.
@@ -292,7 +312,18 @@ defmodule CymphoWeb.MonitorLive do
 
   defp read_data(socket) do
     %{current_company: %{id: company_id}, interval: interval} = socket.assigns
-    socket |> assign(:data, Monitor.read(company_id, interval)) |> assign_storage()
+    data = Monitor.read(company_id, interval)
+
+    live =
+      Monitor.live(
+        data.roster || [],
+        Sampler.live(company_id),
+        DateTime.utc_now(),
+        data.enabled?,
+        data.local_ready?
+      )
+
+    socket |> assign(:data, data) |> assign(:live, live) |> assign_storage()
   end
 
   defp assign_storage(%{assigns: %{inventory: nil}} = socket), do: assign(socket, :storage, nil)

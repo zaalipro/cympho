@@ -12,17 +12,25 @@ defmodule Cympho.Monitor do
   or when the sample saw it running a local harness (`runtimes`), as after a
   runtime-profile fallback from a gateway. So local history survives a change
   of configuration, and a row's `runtime` is the local harness it runs now.
+
+  `live/5` is the flat, per-agent view behind the Monitor page's live list:
+  every roster agent's own reading (never rolled up into its creator), its
+  newest runtime and a plain status. `read/2` reports `:enabled?` from
+  `Cympho.Chat.runs_enabled?/0` (which also covers a web-only release) and
+  `:local_ready?` from the local sandbox prerequisite, plus the `:roster`
+  `live/5` consumes.
   """
 
   import Ecto.Query
 
-  alias Cympho.Adapters.{Adapter, Registry}
+  alias Cympho.Adapters.{Adapter, LocalSandbox, Registry}
   alias Cympho.Agents.Agent
+  alias Cympho.Chat
   alias Cympho.Monitor.Sampler
-  alias Cympho.Orchestrator.Dispatcher
   alias Cympho.Repo
 
   @stale_after_seconds 90
+  @live_stale_after_seconds 10
   @harnesses [:claude_code, :codex, :cursor, :process]
   @labels %{
     claude_code: "Claude Code",
@@ -36,26 +44,40 @@ defmodule Cympho.Monitor do
     native: "Native agent"
   }
 
-  @doc "Reads samples and agent rows for one company."
+  @doc """
+  Reads samples and agent rows for one company.
+
+  `:enabled?` is whether agent runs are on in this release
+  (`Cympho.Chat.runs_enabled?/0`: the orchestrator is on and this is not a
+  web-only build) and `:local_ready?` is whether local agents could start
+  (no sandbox prerequisite missing). `:roster` carries the company's agents
+  (with `:remote?`) for `live/5`.
+  """
   def read(company_id, interval) when is_binary(company_id) and interval in [:minute, :hour] do
     build(
       company_agents(company_id),
       Sampler.read(company_id, interval),
-      Dispatcher.enabled?(),
+      Chat.runs_enabled?(),
       DateTime.utc_now()
     )
+    |> Map.put(:local_ready?, LocalSandbox.missing_prerequisite() == nil)
   end
 
   @doc """
   Pure form of `read/2`: `agents` are maps with `:id`, `:name`, `:adapter`
-  and `:created_by_agent_id`; `sampled` is a `Sampler.read/2` result.
+  and `:created_by_agent_id`; `sampled` is a `Sampler.read/2` result. The
+  `:roster` is the same agents with `:adapter` resolved and `:remote?` set.
   """
   def build(agents, %{current: current, history: history}, enabled?, now) do
+    roster = roster(agents)
+
     %{
       current: current,
       history: history,
-      agents: agent_rows(agents, current, history),
+      agents: agent_rows(roster, current, history),
+      roster: roster,
       enabled?: enabled?,
+      local_ready?: LocalSandbox.missing_prerequisite() == nil,
       stale?: stale?(current, now)
     }
   end
@@ -97,6 +119,158 @@ defmodule Cympho.Monitor do
     Map.get_lazy(@labels, adapter, fn -> adapter |> to_string() |> String.replace("_", " ") end)
   end
 
+  @live_status_group %{
+    running: 0,
+    starting: 0,
+    no_reading: 0,
+    no_process: 1,
+    elsewhere: 2,
+    native: 2,
+    off: 2,
+    running_elsewhere: 2
+  }
+
+  @doc """
+  Builds the flat live list from a `read/2` `:roster` and a
+  `Cympho.Monitor.Sampler.live/2` result, with `now` as the current time:
+
+      live(roster, live, now, enabled?, local_ready?)
+
+  Returns `%{at, stale?, agents: [row]}`. Each row is the agent's own reading
+  (never rolled up into its creator): `:id`, `:name`, `:adapter`, `:runtime`
+  (the local harness the newest reading ran it on; when a gateway runs on a
+  local fallback `runtime` is that harness and the status is `:running`),
+  `:hired_by` (its creator's name, or nil), `:status`, `:ram` (its own bytes,
+  or nil when unmeasured), `:starting` (its starting worker count), `:points`
+  (the 60-slot live series of its own values, nil where absent or
+  unmeasured) and `:active` (the adapter's running count for a gateway agent
+  running elsewhere, or nil).
+
+  Statuses: `:running`, `:starting`, `:no_reading` (a local worker is present
+  but its tree could not be read), `:no_process` (a local agent with no
+  worker), `:elsewhere` (a gateway agent), `:running_elsewhere` (a gateway
+  agent whose run is in flight elsewhere; its `:active` count rides along),
+  `:native` (inside Cympho, never measured) and `:off` (runs are off, or
+  a missing bubblewrap for a local agent). Gateway classification is
+  `Adapter.execution_class/1` (a registered `:mock` is a gateway and an
+  unregistered custom adapter is local); native is checked first.
+
+  Order is group (:running/:starting/:no_reading, then :no_process, then the
+  rest), then name, then id, so rows do not jump as byte values change.
+  `:at` is the newest live reading's time and `:stale?` is true when it is
+  more than #{@live_stale_after_seconds} seconds old (or absent).
+  """
+  @spec live([map()], map(), DateTime.t(), boolean(), boolean()) :: map()
+  def live(roster, live, now, enabled?, local_ready?)
+      when is_list(roster) and is_map(live) and is_boolean(enabled?) and
+             is_boolean(local_ready?) do
+    points = Map.get(live, :points) || []
+    at = Map.get(live, :at)
+    newest = List.last(points)
+    names = Map.new(roster, &{&1.id, &1.name})
+
+    agents =
+      roster
+      |> Enum.map(&live_row(&1, points, newest, enabled?, local_ready?, names))
+      |> Enum.sort_by(&live_sort_key/1)
+
+    %{at: at, stale?: live_stale?(at, now), agents: agents}
+  end
+
+  defp live_sort_key(row),
+    do: {Map.fetch!(@live_status_group, row.status), to_string(row.name), row.id}
+
+  defp live_stale?(%DateTime{} = at, %DateTime{} = now),
+    do: DateTime.diff(now, at) > @live_stale_after_seconds
+
+  defp live_stale?(_at, _now), do: true
+
+  defp live_row(agent, points, newest, enabled?, local_ready?, names) do
+    %{id: id, name: name, adapter: adapter} = agent
+    remote? = agent[:remote?] == true
+    runtime = newest && newest[:runtimes] && newest.runtimes[id]
+    own_nil? = is_nil(newest) or not Map.has_key?(newest[:agents] || %{}, id)
+    ram = if own_nil?, do: nil, else: newest.agents[id]
+    starting = count_at(newest, :starting, id)
+    points_series = Enum.map(points, &live_point(&1, agent))
+
+    active =
+      if remote? and is_nil(newest[:runtimes][id]),
+        do: count_at(newest, :active, adapter),
+        else: nil
+
+    base = %{
+      id: id,
+      name: name,
+      adapter: adapter,
+      runtime: runtime,
+      hired_by: hired_by(agent, names),
+      ram: ram,
+      starting: starting,
+      points: points_series,
+      active: active
+    }
+
+    status_opts = %{
+      adapter: adapter,
+      remote?: remote?,
+      runtime: runtime,
+      ram: ram,
+      own_nil?: own_nil?,
+      starting: starting,
+      enabled?: enabled?,
+      local_ready?: local_ready?,
+      active: active || 0
+    }
+
+    Map.put(base, :status, live_status(status_opts))
+  end
+
+  defp count_at(nil, _key, _id), do: 0
+  defp count_at(point, key, id), do: (point[key] || %{})[id] || 0
+
+  defp hired_by(%{created_by_agent_id: creator}, names) when is_binary(creator),
+    do: Map.get(names, creator)
+
+  defp hired_by(_agent, _names), do: nil
+
+  # One point of an agent's live series: its own measured bytes, or nil where
+  # it was absent or unmeasured (never a roll-up into its creator).
+  defp live_point(point, %{id: id} = agent) do
+    if local_point?(agent, point), do: point.agents && point.agents[id]
+  end
+
+  defp local_point?(%{remote?: false}, _point), do: true
+
+  defp local_point?(agent, point),
+    do: (point[:runtimes] && point.runtimes[agent.id]) != nil
+
+  defp live_status(%{adapter: :native, enabled?: true}), do: :native
+  defp live_status(%{adapter: :native}), do: :off
+  defp live_status(%{enabled?: false}), do: :off
+
+  defp live_status(%{remote?: true, runtime: nil, active: active}) when active > 0,
+    do: :running_elsewhere
+
+  defp live_status(%{remote?: true, runtime: nil}), do: :elsewhere
+  defp live_status(%{local_ready?: false}), do: :off
+
+  defp live_status(%{ram: ram, own_nil?: own_nil?, starting: starting}) do
+    cond do
+      is_integer(ram) -> :running
+      starting > 0 -> :starting
+      own_nil? -> :no_process
+      true -> :no_reading
+    end
+  end
+
+  defp roster(agents) do
+    Enum.map(agents, fn agent ->
+      adapter = agent.adapter || Registry.default_adapter()
+      Map.merge(agent, %{adapter: adapter, remote?: remote?(adapter)})
+    end)
+  end
+
   defp company_agents(company_id) do
     Agent
     |> where([a], a.company_id == ^company_id)
@@ -115,12 +289,6 @@ defmodule Cympho.Monitor do
   # Agent tree and RAM rollups
 
   defp agent_rows(agents, current, history) do
-    agents =
-      Enum.map(agents, fn agent ->
-        adapter = agent.adapter || Registry.default_adapter()
-        Map.merge(agent, %{adapter: adapter, remote?: remote?(adapter)})
-      end)
-
     by_id = Map.new(agents, &{&1.id, &1})
 
     {children, roots} =

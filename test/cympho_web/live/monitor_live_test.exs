@@ -318,6 +318,47 @@ defmodule CymphoWeb.MonitorLiveTest do
     refute hook =~ "clear("
   end
 
+  describe "live updates" do
+    defp operator_page(conn) do
+      user_id = Plug.Conn.get_session(conn, :user_id)
+      previous = Application.fetch_env(:cympho, :monitor_operator_ids)
+      Application.put_env(:cympho, :monitor_operator_ids, [user_id])
+
+      on_exit(fn ->
+        case previous do
+          {:ok, ids} -> Application.put_env(:cympho, :monitor_operator_ids, ids)
+          :error -> Application.delete_env(:cympho, :monitor_operator_ids)
+        end
+      end)
+
+      {:ok, view, _html} = live(conn, "/monitor")
+      %{user_id: user_id, view: view}
+    end
+
+    test "a monitor_live message updates @live without crashing", %{conn: conn} do
+      %{view: view} = operator_page(conn)
+
+      before = assigns_of(view)
+      assert Map.has_key?(before, :live)
+
+      send(view.pid, {:monitor_live, DateTime.utc_now()})
+      render(view)
+
+      assert Process.alive?(view.pid)
+      assert Map.has_key?(assigns_of(view), :live)
+    end
+
+    test "a monitor_live message rechecks access and denies a revoked user", %{conn: conn} do
+      %{view: view, user_id: user_id} = operator_page(conn)
+
+      Application.put_env(:cympho, :monitor_operator_ids, [Ecto.UUID.generate()])
+      send(view.pid, {:monitor_live, DateTime.utc_now()})
+
+      assert_redirect(view, "/")
+      refute user_id == nil
+    end
+  end
+
   describe "the operator page" do
     setup %{conn: conn} do
       user_id = Plug.Conn.get_session(conn, :user_id)
