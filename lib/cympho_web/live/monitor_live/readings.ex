@@ -1,8 +1,9 @@
 defmodule CymphoWeb.MonitorLive.Readings do
   @moduledoc """
-  Headroom readings for the operator Monitor: the server line, the
-  two capacity rulers (Simple), the compact strip (Advanced), server history and
-  memory by agent.
+  Headroom readings for the operator Monitor: the live per-agent memory list
+  (the main column in both modes), the server side panel (server line, RAM,
+  load and disk compact strips, disk review pills and Simple server history),
+  the Advanced memory-by-agent ledger, and server history.
 
   Pure function components over `Cympho.Monitor.read/2` data; `CymphoWeb.MonitorLive`
   owns every event (`history`, `interval`, `agent`, `review_cache`). A missing
@@ -33,14 +34,22 @@ defmodule CymphoWeb.MonitorLive.Readings do
       "M7 10l6.5-6.5a1.85 1.85 0 0 1 2.6 2.6L9.5 12.7M7 10c-3.3-.2-2.4 4.3-5.5 5.2 3.9 2.4 8.8 1.2 8-2.5ZM13 15.8h4.7"
   }
 
-  # The DIMM's five chips and 22 gold pins, fixed at compile time.
-  @chips for i <- 0..4,
-             do: "translate(#{:erlang.float_to_binary(4 + 13.5 * i, [:compact, decimals: 2])} 6)"
-  @pins Enum.map_join(0..21, fn i ->
-          "M#{:erlang.float_to_binary(3 + 3.15 * i, [:compact, decimals: 2])} 27v4"
-        end)
-
   ## ── Overview ──────────────────────────────────────────────────
+
+  # `alerts/1` declares only `:data`; `overview/1` declares the rest below.
+  attr :data, :map, required: true
+
+  @doc "Only the delayed-readings notice; the disk Next step sits in the side panel with the disk metric."
+  def alerts(assigns) do
+    ~H"""
+    <p :if={@data.stale?} class="mon-notice" role="status">
+      <.r3_icon name="i-alert" />
+      <span>
+        <b>Readings delayed.</b> Last known values are shown. Cleanup is paused until readings resume.
+      </span>
+    </p>
+    """
+  end
 
   attr :data, :map, required: true
   attr :interval, :atom, required: true
@@ -49,16 +58,21 @@ defmodule CymphoWeb.MonitorLive.Readings do
   attr :storage, :any, default: nil
   attr :scanning?, :boolean, default: false
 
-  @doc "The server line, Next step at 80% disk, Simple bands, Advanced strip and (Simple) server history."
+  @doc "The server side panel: server line, RAM, load and disk compact strips, the disk Next step and Simple review pills, and (Simple) server history."
   def overview(assigns) do
     %{current: current, stale?: stale?} = assigns.data
     ram = usage(current, :ram)
     disk = usage(current, :disk)
+    load = load_reading(current)
 
     assigns =
       assign(assigns,
         ram: ram,
         disk: disk,
+        load: load,
+        load_pct: load && load_ruler_pct(load),
+        teeth: 0..(@ticks - 1),
+        load_filled: load && div(load_ruler_pct(load) * @ticks, 100),
         state: state(current, stale?, ram, disk),
         stamp: stamp(current, stale?),
         low?: warn?(disk),
@@ -88,51 +102,75 @@ defmodule CymphoWeb.MonitorLive.Readings do
         </button>
       </div>
 
-      <p :if={@data.stale?} class="mon-notice" role="status">
-        <.r3_icon name="i-alert" />
-        <span>
-          <b>Readings delayed.</b>
-          Last known values are shown. Cleanup is paused until readings resume.
-        </span>
-      </p>
-
-      <.next_step :if={@low?} id="mon-disk-">
-        <:problem>
-          <.problem_card title={"Disk is #{percent(@disk)}% full"} title_id="mon-disk-t">
-            <:eyebrow><.status_glyph kind={:waiting} /> Disk space</:eyebrow>
-            <p class="obj">{size(@disk.available)} left on this server's disk.</p>
-            <p :if={@review.bytes == 0 and @review.current?} class="obj">
-              No disposable cache to remove. Work files and saved sessions are protected.
-            </p>
-            <p :if={@review.unverified?} class="obj">{@unverified}</p>
-          </.problem_card>
-        </:problem>
-        <:resolution :if={positive?(@review.bytes)}>
-          <.ink_card heading={"Free up to #{size(@review.bytes)}"} heading_id="mon-disk-i">
-            <.ink_note>Only unused Claude Code cache. Work files and saved sessions stay.</.ink_note>
-            <.ink_note :if={@review.reason}>{@review.reason}</.ink_note>
-            <.ink_foot>
-              <:secondary :if={@review.rescan?}>
-                <.ghost_pill id="monitor-rescan" phx-click="scan">Rescan</.ghost_pill>
-              </:secondary>
-              <:primary>
-                <.primary_pill
-                  id="monitor-review-cache"
-                  phx-click={JS.push_focus(to: "#monitor-server") |> JS.push("review_cache")}
-                  disabled={@review.reason != nil}
+      <section class="paper mon-strip" aria-label="Server usage">
+        <.strip_metric kind={:memory} usage={@ram} />
+        <div class="mon-short mon-load">
+          <div class="mon-short-h">
+            <.glyph name={:server} />
+            <h2>Load</h2>
+            <span :if={@load} class="mono">{fmt_load(@load.one)} · {@load.cores} cores</span>
+          </div>
+          <%= if @load do %>
+            <div
+              class="mon-meter compact"
+              role="img"
+              aria-label={"Load #{fmt_load(@load.one)} on #{@load.cores} cores, 1-minute average"}
+              style={"--at:#{@load_pct}%"}
+            >
+              <div class="mon-teeth" aria-hidden="true">
+                <i
+                  :for={i <- @teeth}
+                  class={[i < @load_filled && "on", rem(i, 5) == 0 && "tall"]}
                 >
-                  Review cleanup
-                </.primary_pill>
-              </:primary>
-            </.ink_foot>
-          </.ink_card>
-        </:resolution>
-      </.next_step>
-
-      <div class="mon-bands ui-simple-only">
-        <.band kind={:memory} usage={@ram} />
-        <.band kind={:disk} usage={@disk}>
-          <span :if={@review.bytes == nil} class="mon-review">
+                </i>
+              </div>
+            </div>
+            <div class="mon-short-f">
+              <span>Load {fmt_load(@load.one)} · {@load.cores} cores · 1-min average</span>
+              <span>not CPU %</span>
+            </div>
+          <% else %>
+            <div class="mon-short-f"><span>Load: no reading</span></div>
+          <% end %>
+        </div>
+        <div class="mon-short mon-disk-block">
+          <.strip_metric kind={:disk} usage={@disk} />
+          <h2 id="mon-band-disk" tabindex="-1" class="sr">Disk storage</h2>
+          <.next_step :if={@low?} id="mon-disk-">
+            <:problem>
+              <.problem_card title={"Disk is #{percent(@disk)}% full"} title_id="mon-disk-t">
+                <:eyebrow><.status_glyph kind={:waiting} /> Disk space</:eyebrow>
+                <p class="obj">{size(@disk.available)} left on this server's disk.</p>
+                <p :if={@review.bytes == 0 and @review.current?} class="obj">
+                  No disposable cache to remove. Work files and saved sessions are protected.
+                </p>
+                <p :if={@review.unverified?} class="obj">{@unverified}</p>
+              </.problem_card>
+            </:problem>
+            <:resolution :if={positive?(@review.bytes)}>
+              <.ink_card heading={"Free up to #{size(@review.bytes)}"} heading_id="mon-disk-i">
+                <.ink_note>
+                  Only unused Claude Code cache. Work files and saved sessions stay.
+                </.ink_note>
+                <.ink_note :if={@review.reason}>{@review.reason}</.ink_note>
+                <.ink_foot>
+                  <:secondary :if={@review.rescan?}>
+                    <.ghost_pill id="monitor-rescan" phx-click="scan">Rescan</.ghost_pill>
+                  </:secondary>
+                  <:primary>
+                    <.primary_pill
+                      id="monitor-review-cache"
+                      phx-click={JS.push_focus(to: "#monitor-server") |> JS.push("review_cache")}
+                      disabled={@review.reason != nil}
+                    >
+                      Review cleanup
+                    </.primary_pill>
+                  </:primary>
+                </.ink_foot>
+              </.ink_card>
+            </:resolution>
+          </.next_step>
+          <span :if={@review.bytes == nil} class="mon-review ui-simple-only">
             <span class="mon-note">
               {cond do
                 @scanning? -> "Checking disk use…"
@@ -142,7 +180,7 @@ defmodule CymphoWeb.MonitorLive.Readings do
             </span>
             <.pill :if={!@scanning?} id="monitor-rescan" phx-click="scan">Rescan</.pill>
           </span>
-          <span :if={!@low? and positive?(@review.bytes)} class="mon-review">
+          <span :if={!@low? and positive?(@review.bytes)} class="mon-review ui-simple-only">
             <span :if={@review.reason} class="mon-note">{@review.reason}</span>
             <.pill :if={@review.rescan?} id="monitor-rescan" phx-click="scan">Rescan</.pill>
             <.pill
@@ -154,16 +192,11 @@ defmodule CymphoWeb.MonitorLive.Readings do
             </.pill>
           </span>
           <%!-- An old scan that found no cache may be wrong now: one Rescan, no claim. --%>
-          <span :if={@review.bytes == 0 and @review.rescan?} class="mon-review">
+          <span :if={@review.bytes == 0 and @review.rescan?} class="mon-review ui-simple-only">
             <span class="mon-note">{@review.reason}</span>
             <.pill id="monitor-rescan" phx-click="scan">Rescan</.pill>
           </span>
-        </.band>
-      </div>
-
-      <section class="paper mon-strip ui-advanced-only" aria-label="Server usage">
-        <.strip_metric kind={:memory} usage={@ram} />
-        <.strip_metric kind={:disk} usage={@disk} />
+        </div>
       </section>
 
       <div :if={@history?} id="monitor-server-history" class="mon-history ui-simple-only">
@@ -179,42 +212,171 @@ defmodule CymphoWeb.MonitorLive.Readings do
     """
   end
 
-  attr :kind, :atom, required: true
-  attr :usage, :any, required: true
-  slot :inner_block
+  # One combined live card: header, summary, flat rows on a shared scale, panels and caveat.
+  attr :live, :any, required: true
+  attr :enabled?, :boolean, required: true
+  attr :local_ready?, :boolean, required: true
 
-  defp band(assigns) do
-    assigns = assign(assigns, split: assigns.usage && split(assigns.usage.used))
+  @doc "The live per-agent memory list: header with Live dot and update time, summary, flat rows, Off/bubblewrap panels and the footer caveat. Nil is words, never a number."
+  def live(assigns) do
+    agents = assigns.live[:agents] || []
+    running = Enum.filter(agents, &(&1.status == :running))
+
+    all_values =
+      agents
+      |> Enum.flat_map(fn agent -> agent[:points] || [] end)
+      |> Enum.reject(&is_nil/1)
+
+    {lo, hi} = zero_axis(all_values, nil)
+
+    stamp = live_stamp(assigns.live)
+
+    assigns =
+      assign(assigns,
+        running: running,
+        total: Enum.reduce(running, 0, fn agent, acc -> (agent[:ram] || 0) + acc end),
+        summary:
+          if(running == [],
+            do: "No agent is running here now. Memory appears while an agent works.",
+            else: nil
+          ),
+        stamp: stamp,
+        lo: lo,
+        hi: hi
+      )
 
     ~H"""
-    <section class={["paper mon-band", @kind]} aria-labelledby={"mon-band-#{@kind}"}>
-      <div class="mon-band-text">
-        <.device kind={@kind} />
-        <div class="mon-band-read">
-          <h2 id={"mon-band-#{@kind}"} tabindex={@kind == :disk && "-1"}>
-            {name(@kind)}<span :if={@kind == :memory} class="mon-muted"> (RAM)</span>
-          </h2>
-          <%= if @usage do %>
-            <p class="mon-figure">{elem(@split, 0)}<small>{elem(@split, 1)}</small></p>
-            <p class="mon-of">of {size(@usage.total)} used</p>
-          <% else %>
-            <p class="mon-figure" aria-hidden="true">–</p>
-            <p class="mon-of">No reading</p>
-          <% end %>
-        </div>
+    <section class="paper mon-live-card" aria-labelledby="mon-live-h">
+      <div class="mon-live-head">
+        <h2 id="mon-live-h">Agent memory</h2>
+        <span :if={!@live.stale?} class="mon-live-dot" aria-label="Live">Live</span>
+        <span class="mon-live-stamp mono">{@stamp}</span>
       </div>
-      <div class="mon-meter-side">
-        <.ruler usage={@usage} kind={@kind} />
-        <div class="mon-meter-foot">
-          <span :if={@usage} class="mon-left">
-            <.status_glyph kind={if warn?(@usage), do: :waiting, else: :done} />
-            <strong>{size(@usage.available)}</strong> {left_word(@kind)}
-          </span>
-          {render_slot(@inner_block)}
-        </div>
+      <p :if={!@enabled?} class="mon-live-panel" role="status">
+        Agent execution is off on this server — this release runs the web app only.
+      </p>
+      <p :if={@enabled? && !@local_ready?} class="mon-live-panel" role="status">
+        Local agents can’t start: bubblewrap is not installed.
+      </p>
+      <p class="mon-live-summary">
+        {if @summary,
+          do: @summary,
+          else: "#{length(@running)} running here · #{size(@total)}"}
+      </p>
+      <p :if={@live.agents == []} class="mon-none">No agents in this company yet.</p>
+      <div :if={@live.agents != []} class="mon-live-rows">
+        <.live_row
+          :for={row <- @live.agents}
+          row={row}
+          lo={@lo}
+          hi={@hi}
+          stale?={@live.stale?}
+          at={@live[:at]}
+        />
       </div>
+      <p class="mon-base">
+        Memory of each agent’s processes, including the sandbox (about 10–18 MiB per job). Shared libraries count in every agent, so rows can add up to more than the server uses. Jobs shorter than 2 s may not appear.
+      </p>
     </section>
     """
+  end
+
+  attr :row, :map, required: true
+  attr :lo, :integer, required: true
+  attr :hi, :integer, required: true
+  attr :stale?, :boolean, required: true
+  attr :at, :any, default: nil
+
+  defp live_row(assigns) do
+    row = assigns.row
+    values = Enum.reject(row[:points] || [], &is_nil/1)
+
+    at = if match?(%DateTime{}, assigns.at), do: assigns.at, else: DateTime.utc_now()
+
+    # The last point is newest and sits 2-second steps back from `at`; the mini plot
+    # only reads `.slot` for labels (hidden when mini), so synthetic times are safe.
+    frames =
+      (row[:points] || [])
+      |> Enum.with_index()
+      |> Enum.map(fn {_v, i} ->
+        %{at: DateTime.add(at, -2 * (length(row[:points] || []) - 1 - i))}
+      end)
+
+    points = place(frames, row[:points] || [], :live)
+
+    caption =
+      [live_harness(row), row.hired_by && "hired by #{row.hired_by}", starting_label(row)]
+      |> Enum.reject(&(&1 in [nil, ""]))
+      |> Enum.join(" · ")
+
+    assigns =
+      assign(assigns,
+        has_points?: values != [],
+        points: points,
+        caption: caption,
+        value: live_value(row, assigns.stale?)
+      )
+
+    ~H"""
+    <div class={["mon-lrow", "st-" <> Atom.to_string(@row.status)]}>
+      <div class="mon-who">
+        <span class="mon-av" aria-hidden="true">{String.first(@row.name || "?")}</span>
+        <span class="mon-person">
+          <b>{@row.name}</b>
+          <small :if={@caption != ""}>{@caption}</small>
+        </span>
+      </div>
+      <div :if={@has_points?} class="mon-mini" aria-hidden="true">
+        <.plot points={@points} lo={@lo} hi={@hi} label="" mini />
+      </div>
+      <div :if={!@has_points?} class="mon-mini" aria-hidden="true"></div>
+      <span class="mon-live-val mono">
+        <span :if={@row.starting > 0 && is_integer(@row.ram)} class="mon-live-starting">
+          +{@row.starting} starting
+        </span>{@value}
+      </span>
+    </div>
+    """
+  end
+
+  defp live_harness(row) do
+    runtime = Map.get(row, :runtime)
+
+    if runtime != nil and runtime != row.adapter,
+      do: "#{Monitor.label(runtime)} · fallback",
+      else: Monitor.label(row.adapter)
+  end
+
+  defp starting_label(%{starting: n}) when is_integer(n) and n > 0, do: "+#{n} starting"
+  defp starting_label(_row), do: nil
+
+  defp live_value(%{status: :running, ram: ram}, _stale?) when is_integer(ram), do: size(ram)
+  defp live_value(%{status: :starting}, _stale?), do: "Starting…"
+  defp live_value(%{status: :no_reading}, _stale?), do: "No reading"
+  defp live_value(%{status: :no_process}, _stale?), do: "No process"
+  defp live_value(%{status: :native}, _stale?), do: "Inside Cympho"
+  defp live_value(%{status: :elsewhere}, _stale?), do: "Runs elsewhere"
+  defp live_value(%{status: :running_elsewhere}, _stale?), do: "Runs elsewhere"
+  defp live_value(%{status: :off}, _stale?), do: "Off"
+  defp live_value(%{ram: ram}, _stale?) when is_integer(ram), do: size(ram)
+  defp live_value(_row, _stale?), do: "No reading"
+
+  defp live_stamp(%{at: %DateTime{} = at, stale?: true}), do: "Last reading #{hms(at)}"
+  defp live_stamp(%{at: %DateTime{} = at}), do: "Updated #{hms(at)}"
+  defp live_stamp(_live), do: "No reading yet"
+
+  defp hms(%DateTime{} = at), do: Calendar.strftime(at, "%H:%M:%S")
+
+  defp load_reading(%{load: %{one: one, cores: cores}})
+       when is_number(one) and is_integer(cores) and cores > 0,
+       do: %{one: one, cores: cores}
+
+  defp load_reading(_current), do: nil
+
+  defp load_ruler_pct(%{one: one, cores: cores}), do: round(clamp(one * 100 / cores))
+
+  defp fmt_load(one) when is_number(one) do
+    one |> Kernel.*(1.0) |> Float.round(2) |> :erlang.float_to_binary([:compact, decimals: 2])
   end
 
   attr :kind, :atom, required: true
@@ -803,51 +965,6 @@ defmodule CymphoWeb.MonitorLive.Readings do
     """
   end
 
-  attr :kind, :atom, required: true
-
-  # A hand-drawn memory module and drive.
-  defp device(assigns) do
-    assigns = assign(assigns, chips: @chips, pins: @pins)
-
-    ~H"""
-    <svg
-      class="mon-device"
-      viewBox="0 0 100 100"
-      aria-hidden="true"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="1.35"
-      stroke-linejoin="round"
-      stroke-linecap="round"
-    >
-      <%= if @kind == :disk do %>
-        <path class="ground" d="M5 74l31 18 58-32-31-17z" />
-        <path class="edge" d="M6 43 61 13l30 16v29L36 88 6 71z" />
-        <path class="face" d="M6 43 61 13l30 16-55 31zM6 43l30 17v28L6 71z" />
-        <path d="M6 51l30 17 55-31M6 61l30 17 55-31M36 60v28M14 53l12 7m-12 3 12 7m-12 3 12 7" />
-        <g transform="matrix(.82 -.45 .82 .45 48.5 36.5)">
-          <circle class="edge" r="14" /><circle class="face" r="11" /><circle r="4" />
-          <path d="M-14 18 4 7l-8 9z" />
-        </g>
-        <path class="pins" d="M42 61l23-13m-23 23 23-13m-23 23 23-13" />
-        <path d="M83 38l3-2m-3 12 3-2m-3 12 3-2" />
-      <% else %>
-        <path class="ground" d="M8 81l12 7 75-41-13-7z" />
-        <path class="face" d="M9 48 82 9l6 3v32L15 84l-6-4z" />
-        <path class="edge" d="M9 48l6 4v32l-6-4zM15 52l73-40v32L15 84z" />
-        <g transform="matrix(1 -.55 0 1 15 52)">
-          <path class="face" d="M0 0h73v31H0z" />
-          <g :for={t <- @chips} transform={t}>
-            <rect class="edge" width="10" height="15" rx="1" />
-            <path d="M1 4h8M3 0v-2m4 2v-2m-4 17v2m4-2v2" />
-          </g>
-          <path d="M0 26h73" /><path class="pins" d={@pins} />
-        </g>
-      <% end %>
-    </svg>
-    """
-  end
-
   ## ── Values ────────────────────────────────────────────────────
 
   @doc "Bytes as a short binary size (`9.4 GiB`, `768 MiB`); nil stays nil."
@@ -994,12 +1111,20 @@ defmodule CymphoWeb.MonitorLive.Readings do
 
   @doc """
   Places one value per history sample on the interval's fixed slots (60 minutes or 24
-  hours) that end at the newest sample. A slot without a sample keeps `value: nil`.
+  hours, or the 60-slot 2-second live window for `:live`) that end at the newest sample.
+  A slot without a sample keeps `value: nil`. For `:live`, `history` is the sample times
+  and `values` are aligned with them; missing times keep their slot with a nil value.
   """
   def place([], _values, _interval), do: []
 
   def place(history, values, interval) do
-    {n, step} = if interval == :hour, do: {24, 3600}, else: {60, 60}
+    {n, step} =
+      cond do
+        interval == :hour -> {24, 3600}
+        interval == :live -> {60, 2}
+        true -> {60, 60}
+      end
+
     last = history |> List.last() |> Map.fetch!(:at) |> DateTime.to_unix() |> div(step)
 
     # The newest sample in a slot wins; a placeholder never hides a measured value.

@@ -17,8 +17,33 @@
 .cy-r3 [data-page="monitor"] .mon-tab[aria-pressed="true"]{background:var(--card);color:var(--ink-hi);border-color:var(--line);box-shadow:var(--sh-tile)}
 .cy-r3 [data-page="monitor"] .mon-tab[aria-pressed="true"] .ico{color:var(--accent-text)}
 
+/* ---------- layout: live list main column + sticky server side panel ---------- */
+.cy-r3 [data-page="monitor"] .mon-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,340px);gap:16px;align-items:start;min-width:0}
+.cy-r3 [data-page="monitor"] .mon-main{display:grid;gap:14px;min-width:0}
+.cy-r3 [data-page="monitor"] .mon-side{display:grid;gap:14px;min-width:0;position:sticky;top:76px;max-height:calc(100dvh - 92px);overflow:auto}
+.cy-r3 [data-page="monitor"] .mon-overview{display:grid;gap:14px;min-width:0}
+.cy-r3 [data-page="monitor"] .mon-history,.cy-r3 [data-page="monitor"] .mon-agents{display:grid;gap:14px;min-width:0}
+
+/* ---------- live per-agent list ---------- */
+.cy-r3 [data-page="monitor"] .mon-live-card{display:grid;gap:6px;padding:16px 18px 8px;min-width:0}
+.cy-r3 [data-page="monitor"] .mon-live-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.cy-r3 [data-page="monitor"] .mon-live-head h2{font-size:18px;line-height:24px;font-weight:500;letter-spacing:-.03em;color:var(--ink)}
+.cy-r3 [data-page="monitor"] .mon-live-dot{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:var(--ink-2)}
+.cy-r3 [data-page="monitor"] .mon-live-dot::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--accent)}
+.cy-r3 [data-page="monitor"] .mon-live-stamp{margin-left:auto;font-size:12px;color:var(--ink-2)}
+.cy-r3 [data-page="monitor"] .mon-live-summary{font-size:13px;color:var(--ink-2)}
+.cy-r3 [data-page="monitor"] .mon-live-panel{padding:10px 12px;border-radius:10px;background:var(--waiting-bg);color:var(--waiting);font-size:13px;line-height:19px}
+.cy-r3 [data-page="monitor"] .mon-live-rows{display:grid}
+.cy-r3 [data-page="monitor"] .mon-lrow{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(80px,2fr) minmax(96px,auto);align-items:center;column-gap:16px;min-height:56px;padding:6px 2px;font-size:14px}
+.cy-r3 [data-page="monitor"] .mon-lrow+.mon-lrow{border-top:1px solid var(--hair)}
+.cy-r3 [data-page="monitor"] .mon-lrow .mon-mini{min-width:0}
+.cy-r3 [data-page="monitor"] .mon-lrow .mon-chart.mini .mon-plot{height:36px}
+.cy-r3 [data-page="monitor"] .mon-live-val{text-align:right;font-size:13px;white-space:nowrap}
+.cy-r3 [data-page="monitor"] .mon-live-starting{display:block;font-size:12px;color:var(--ink-2)}
+.cy-r3 [data-page="monitor"] .mon-lrow:is(.st-no_process,.st-elsewhere,.st-running_elsewhere,.st-native,.st-off,.st-no_reading,.st-starting) .mon-live-val{color:var(--ink-2);font-weight:500}
+.cy-r3 [data-page="monitor"] .mon-live-card .mon-base{padding:12px 0 6px}
+
 /* ---------- the server line ---------- */
-.cy-r3 [data-page="monitor"] .mon-overview,.cy-r3 [data-page="monitor"] .mon-bands,.cy-r3 [data-page="monitor"] .mon-history,.cy-r3 [data-page="monitor"] .mon-agents{display:grid;gap:14px;min-width:0}
 .cy-r3 [data-page="monitor"] .mon-context{display:flex;align-items:center;gap:16px;min-height:38px;padding:0 7px}
 .cy-r3 [data-page="monitor"] .mon-origin{display:flex;align-items:center;gap:9px;min-width:0}
 .cy-r3 [data-page="monitor"] .mon-origin b{color:var(--ink-hi)}
@@ -30,37 +55,22 @@
 .cy-r3 [data-page="monitor"] .mon-none,.cy-r3 [data-page="monitor"] .mon-note{font-size:13px;color:var(--ink-2)}
 .cy-r3 [data-page="monitor"] .mon-none.mini{font-size:12px}
 
-/* ---------- Simple: two paper bands, a device, the figure and the 60-tooth ruler ---------- */
-.cy-r3 [data-page="monitor"] .mon-band{display:grid;grid-template-columns:minmax(254px,31%) minmax(0,1fr);align-items:center;gap:3%;padding:clamp(32px,4.7vw,84px) clamp(26px,3.3vw,68px);min-height:clamp(210px,29vh,320px)}
-.cy-r3 [data-page="monitor"] .mon-band-text{display:flex;align-items:center;gap:clamp(18px,2vw,38px);min-width:0}
-.cy-r3 [data-page="monitor"] .mon-band h2{font-size:18px;line-height:24px;font-weight:500;letter-spacing:-.03em;color:var(--ink)}
-.cy-r3 [data-page="monitor"] .mon-device{flex:none;width:clamp(68px,6.5vw,110px);overflow:visible;color:var(--ink)}
-.cy-r3 [data-page="monitor"] .mon-device .ground{stroke:none;fill:var(--hair)}
-.cy-r3 [data-page="monitor"] .mon-device .face{fill:var(--card)}
-.cy-r3 [data-page="monitor"] .mon-device .edge{fill:var(--tray)}
-.cy-r3 [data-page="monitor"] .mon-device .pins{stroke:var(--monitor-plot);stroke-width:2}
+/* ---------- the 60-tooth ruler and the big history figure ---------- */
 .cy-r3 [data-page="monitor"] .mon-figure{margin:12px 0 4px;font-size:clamp(44px,4.3vw,72px);line-height:1.13;font-weight:500;letter-spacing:-.07em;color:var(--ink-hi)}
 .cy-r3 [data-page="monitor"] .mon-figure small{margin-left:9px;font-size:20px;font-weight:400;letter-spacing:-.04em;color:var(--ink-2)}
 .cy-r3 [data-page="monitor"] .mon-of{font-size:14px;color:var(--ink-2)}
-.cy-r3 [data-page="monitor"] .mon-meter-side{min-width:0;padding-top:37px}
 .cy-r3 [data-page="monitor"] .mon-meter{position:relative}
 .cy-r3 [data-page="monitor"] .mon-teeth{display:flex;align-items:flex-end;justify-content:space-between;gap:2px;height:46px}
 .cy-r3 [data-page="monitor"] .mon-teeth i{width:clamp(2px,.34vw,6px);height:82%;border-radius:2px;background:var(--monitor-plot);opacity:.2}
 .cy-r3 [data-page="monitor"] .mon-teeth :is(.tall,i:last-child){height:100%}
 .cy-r3 [data-page="monitor"] .mon-teeth .on{opacity:1}
 .cy-r3 [data-page="monitor"] .mon-meter.warn .mon-teeth i{background:var(--waiting)}
-.cy-r3 [data-page="monitor"] .mon-needle{position:absolute;top:-38px;left:clamp(20px,var(--at,0%),calc(100% - 20px));transform:translateX(-50%);padding:3px 8px;border-radius:7px;background:var(--brand-bg);color:var(--brand-ink);font-size:13px;line-height:18px}
-.cy-r3 [data-page="monitor"] .mon-needle::after{content:"";position:absolute;left:50%;bottom:-4px;margin-left:-4px;border:4px solid transparent;border-top-color:var(--brand-bg);border-bottom:0}
-.cy-r3 [data-page="monitor"] .mon-ticks{display:flex;justify-content:space-between;margin-top:9px;font-size:12px;color:var(--ink-2)}
-.cy-r3 [data-page="monitor"] .mon-meter-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;min-height:34px;margin-top:15px}
-.cy-r3 [data-page="monitor"] .mon-left{display:inline-flex;align-items:center;gap:5px;font-size:13px;color:var(--ink-2)}
-.cy-r3 [data-page="monitor"] .mon-left strong{color:var(--ink)}
 .cy-r3 [data-page="monitor"] .mon-review{display:inline-flex;flex-wrap:wrap;align-items:center;gap:10px;margin-left:auto}
 
-/* ---------- Advanced: the compact strip ---------- */
-.cy-r3 [data-page="monitor"] .mon-strip{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0;padding:20px 24px}
-.cy-r3 [data-page="monitor"] .mon-short{display:grid;gap:10px;min-width:0;padding-right:8%}
-.cy-r3 [data-page="monitor"] .mon-short+.mon-short{padding:0 0 0 8%;border-left:1px solid var(--hair)}
+/* ---------- side panel: the compact strip (both modes) ---------- */
+.cy-r3 [data-page="monitor"] .mon-strip{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;padding:16px}
+.cy-r3 [data-page="monitor"] .mon-short{display:grid;gap:10px;min-width:0}
+.cy-r3 [data-page="monitor"] .mon-short+.mon-short{padding-top:14px;border-top:1px solid var(--hair)}
 .cy-r3 [data-page="monitor"] .mon-short-h{display:flex;align-items:center;gap:8px}
 .cy-r3 [data-page="monitor"] .mon-short-h h2{font-size:15px;font-weight:500;color:var(--ink)}
 .cy-r3 [data-page="monitor"] .mon-short-h .mono{margin-left:auto;font-weight:500;color:var(--ink-hi)}
@@ -150,16 +160,18 @@
 .cy-r3 [data-page="monitor"] .mon-account-in{display:grid;gap:12px;padding:0 22px 18px}
 .cy-r3 [data-page="monitor"] .mon-account-line{font-size:13px;color:var(--ink-2)}
 
+@media (min-width:1181px){
+  .cy-r3 [data-page="monitor"] .mon-side .mon-timeline{display:flex;flex-direction:column;align-items:stretch;gap:14px;padding:16px}
+  .cy-r3 [data-page="monitor"] .mon-side .mon-timeline .mon-figure{font-size:36px;margin:6px 0 0}
+  .cy-r3 [data-page="monitor"] .mon-side .mon-plot{height:104px}
+}
+
 /* ---------- 1024 ---------- */
 @media (max-width:1180px){
-  .cy-r3 [data-page="monitor"] .mon-band{grid-template-columns:205px minmax(0,1fr);gap:28px;padding:36px 26px}
-  .cy-r3 [data-page="monitor"] .mon-band-text{gap:14px}
-  .cy-r3 [data-page="monitor"] .mon-device{width:54px}
-  .cy-r3 [data-page="monitor"] .mon-band h2{font-size:16px}
+  .cy-r3 [data-page="monitor"] .mon-layout{grid-template-columns:minmax(0,1fr)}
+  .cy-r3 [data-page="monitor"] .mon-side{position:static;max-height:none;overflow:visible}
   .cy-r3 [data-page="monitor"] .mon-figure{font-size:44px}
   .cy-r3 [data-page="monitor"] .mon-timeline{gap:3%}
-  .cy-r3 [data-page="monitor"] .mon-short{padding-right:5%}
-  .cy-r3 [data-page="monitor"] .mon-short+.mon-short{padding-left:5%}
   /* the harness moves under the name */
   .cy-r3 [data-page="monitor"] .mon-arow{grid-template-columns:minmax(150px,1.4fr) minmax(80px,2fr) 75px 75px 32px;column-gap:10px}
   .cy-r3 [data-page="monitor"] .mon-arow>.mon-harness{display:none}
@@ -173,25 +185,20 @@
   .cy-r3 [data-page="monitor"] :is(.seg,.mon-mode) button{height:44px;padding:0 11px;gap:5px}
   .cy-r3 [data-page="monitor"] .seg button{flex:1;justify-content:center}
   .cy-r3 [data-page="monitor"] .mon-tab{min-height:44px;padding:0 12px;font-size:13px}
-  .cy-r3 [data-page="monitor"] .mon-overview,.cy-r3 [data-page="monitor"] .mon-bands,.cy-r3 [data-page="monitor"] .mon-history,.cy-r3 [data-page="monitor"] .mon-agents{gap:10px}
+  .cy-r3 [data-page="monitor"] .mon-layout{grid-template-columns:minmax(0,1fr);gap:10px}
+  .cy-r3 [data-page="monitor"] .mon-main{gap:10px}
+  .cy-r3 [data-page="monitor"] .mon-side{gap:10px}
+  .cy-r3 [data-page="monitor"] .mon-live-card{padding:12px 10px 4px}
+  .cy-r3 [data-page="monitor"] .mon-live-head h2{font-size:16px}
+  .cy-r3 [data-page="monitor"] .mon-lrow{grid-template-columns:minmax(0,1fr) 64px 84px;column-gap:8px;min-height:52px;padding:4px 0}
+  .cy-r3 [data-page="monitor"] .mon-lrow .mon-live-val{font-size:12px;overflow-wrap:anywhere;white-space:normal}
+  .cy-r3 [data-page="monitor"] .mon-lrow .mon-av{width:28px;height:28px;border-radius:8px;font-size:12px}
+  .cy-r3 [data-page="monitor"] .mon-overview,.cy-r3 [data-page="monitor"] .mon-history,.cy-r3 [data-page="monitor"] .mon-agents{gap:10px}
   .cy-r3 [data-page="monitor"] .mon-context{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 8px;padding:0 6px}
   .cy-r3 [data-page="monitor"] .mon-context>.pl{grid-column:2;grid-row:1/3}
   .cy-r3 [data-page="monitor"] .mon-stamp{grid-row:2;margin:0}
-  .cy-r3 [data-page="monitor"] .mon-band{display:flex;flex-direction:column;align-items:stretch;gap:14px;min-height:0;padding:18px 16px 12px}
-  .cy-r3 [data-page="monitor"] .mon-band-text{gap:12px}
-  .cy-r3 [data-page="monitor"] .mon-device{width:46px}
-  .cy-r3 [data-page="monitor"] .mon-band-read{flex:1;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center}
-  .cy-r3 [data-page="monitor"] .mon-band h2{grid-column:1;grid-row:1;font-size:15px}
-  .cy-r3 [data-page="monitor"] .mon-band .mon-of{grid-column:1;grid-row:2;font-size:13px}
-  .cy-r3 [data-page="monitor"] .mon-band .mon-figure{grid-column:2;grid-row:1/3;margin:0;font-size:35px}
-  .cy-r3 [data-page="monitor"] .mon-figure small{margin-left:5px;font-size:15px}
-  .cy-r3 [data-page="monitor"] .mon-meter-side{padding-top:32px}
   .cy-r3 [data-page="monitor"] .mon-teeth{height:31px}
   .cy-r3 [data-page="monitor"] .mon-teeth i{width:3px;flex:0 1 3px}
-  .cy-r3 [data-page="monitor"] .mon-needle{top:-32px;padding:2px 7px;font-size:12px}
-  .cy-r3 [data-page="monitor"] .mon-ticks{margin-top:5px}
-  .cy-r3 [data-page="monitor"] .mon-meter-foot{min-height:44px;margin-top:6px}
-  .cy-r3 [data-page="monitor"] .mon-left{font-size:12px}
   .cy-r3 [data-page="monitor"] .mon-strip{grid-template-columns:minmax(0,1fr);gap:10px;padding:11px 14px}
   .cy-r3 [data-page="monitor"] .mon-short,.cy-r3 [data-page="monitor"] .mon-short+.mon-short{padding:0;border:0}
   .cy-r3 [data-page="monitor"] .mon-short+.mon-short{padding-top:10px;border-top:1px solid var(--hair)}

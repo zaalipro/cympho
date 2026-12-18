@@ -69,6 +69,42 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
     render_component(&Readings.overview/1, attrs) |> Floki.parse_fragment!()
   end
 
+  defp alerts(attrs) do
+    attrs = Keyword.merge([data: data()], attrs)
+    render_component(&Readings.alerts/1, attrs) |> Floki.parse_fragment!()
+  end
+
+  defp with_load(current, one, cores), do: Map.put(current, :load, %{one: one, cores: cores})
+
+  defp live_card(attrs) do
+    base = [
+      live: %{at: @now, stale?: false, agents: []},
+      enabled?: true,
+      local_ready?: true
+    ]
+
+    attrs = Keyword.merge(base, attrs)
+    render_component(&Readings.live/1, attrs) |> Floki.parse_fragment!()
+  end
+
+  defp live_row(id, overrides \\ %{}) do
+    Map.merge(
+      %{
+        id: id,
+        name: "Agent #{id}",
+        adapter: :claude_code,
+        runtime: nil,
+        hired_by: nil,
+        status: :running,
+        ram: gib(1),
+        starting: 0,
+        points: [gib(1)],
+        active: nil
+      },
+      overrides
+    )
+  end
+
   defp agents(attrs) do
     attrs = Keyword.merge([interval: :minute, expanded: nil], attrs)
     render_component(&Readings.agents/1, attrs) |> Floki.parse_fragment!()
@@ -80,11 +116,14 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
   describe "overview" do
     test "the rulers show used, total, share and what is left" do
       doc = overview([])
-      memory = Floki.find(doc, ".mon-band.memory")
-      disk = Floki.find(doc, ".mon-band.disk")
+      shorts = Floki.find(doc, ".mon-short")
+      # memory strip, load block, disk wrapper, disk strip inside it
+      assert length(shorts) == 4
+      memory = Enum.at(shorts, 0)
+      disk = Enum.at(shorts, 3)
 
       assert text(memory) =~ "59%"
-      assert text(memory) =~ "9.4GiB"
+      assert text(memory) =~ "9.4 GiB"
       assert text(memory) =~ "of 16 GiB used"
       assert text(memory) =~ "6.6 GiB available"
       assert text(disk) =~ "69%"
@@ -103,14 +142,29 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
       assert text(Floki.find(doc, ".mon-stamp")) =~ "14:00 UTC"
     end
 
-    test "Simple shows the bands, Advanced the compact strip" do
+    test "the side panel strip shows in both modes with no mode gate and a load line" do
       doc = overview([])
 
-      assert attr(doc, ".mon-bands", "class") =~ "ui-simple-only"
-      assert attr(doc, ".mon-strip", "class") =~ "ui-advanced-only"
+      assert Floki.find(doc, ".mon-bands") == []
+      assert Floki.find(doc, ".mon-strip.ui-advanced-only") == []
       assert text(Floki.find(doc, ".mon-strip")) =~ "59%"
       assert text(Floki.find(doc, ".mon-strip")) =~ "69%"
+      # RAM and disk strips carry 60 teeth each; with no load reading the load block has none.
       assert length(Floki.find(doc, ".mon-strip .mon-teeth i")) == 120
+      assert text(Floki.find(doc, ".mon-load")) =~ "Load: no reading"
+
+      loaded =
+        overview(
+          data: data(%{current: with_load(sample(@now, usage(9.4, 16), usage(176, 256)), 0.4, 4)})
+        )
+
+      assert text(Floki.find(loaded, ".mon-load")) =~ "Load 0.4 · 4 cores · 1-min average"
+      assert length(Floki.find(loaded, ".mon-load .mon-teeth i.on")) == 6
+    end
+
+    test "alerts holds only the delayed notice" do
+      assert Floki.find(alerts([]), ".mon-notice") == []
+      assert text(alerts(data: data(%{stale?: true}))) =~ "Readings delayed"
     end
 
     test "with no reading, values are unknown, never zero" do
@@ -119,8 +173,8 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
       assert text(doc) =~ "No reading"
       assert Floki.find(doc, ".mon-teeth i.on") == []
       assert Floki.find(doc, ".mon-needle") == []
-      refute text(Floki.find(doc, ".mon-band")) =~ "0 GiB"
-      assert attr(doc, ".mon-band.memory .mon-meter", "aria-label") == "Memory: no reading"
+      refute text(doc) =~ "0 GiB"
+      assert attr(doc, ".mon-short .mon-meter", "aria-label") == "Memory: no reading"
     end
 
     test "History opens the server history; without samples it says so" do
@@ -185,11 +239,12 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
       assert Jason.decode!(tips) |> length() == 24
     end
 
-    test "Review cleanup sits on the disk band when eligible Claude cache exists" do
+    test "Review cleanup sits in the side panel when eligible Claude cache exists" do
       doc = overview(storage: storage(gib(1.5)), inventory: fresh_inventory())
 
       assert [button] = Floki.find(doc, "#monitor-review-cache")
-      assert Floki.find(doc, ".mon-band.disk #monitor-review-cache") != []
+      assert Floki.find(doc, ".mon-disk-block #monitor-review-cache") != []
+      assert Floki.find(doc, ".ui-simple-only #monitor-review-cache") != []
       # Closing the dialog returns focus to the disk heading, which outlasts the opener.
       assert attr(doc, "#monitor-review-cache", "phx-click") =~ ~s(["push_focus",{"to")
       assert attr(doc, "#monitor-review-cache", "phx-click") =~ ~s("event":"review_cache")
@@ -217,7 +272,8 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
         )
 
       assert attr(stale, "#monitor-review-cache", "disabled") != nil
-      assert text(stale) =~ "Readings delayed"
+      refute text(stale) =~ "Readings delayed"
+      assert text(alerts(data: data(%{stale?: true}))) =~ "Readings delayed"
       assert text(Floki.find(stale, ".mon-state")) =~ "Delayed"
       assert text(Floki.find(stale, ".mon-stamp")) =~ "Last reading 14:00 UTC"
 
@@ -245,15 +301,15 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
       assert Floki.find(doc, "section.next .pw#monitor-review-cache") != []
       assert attr(doc, "#monitor-review-cache", "phx-click") =~ ~s(["push_focus",{"to")
       assert text(Floki.find(doc, ".mon-state")) =~ "Disk low"
-      assert attr(doc, ".mon-band.disk .mon-meter", "class") =~ "warn"
+      assert attr(doc, ".mon-disk-block .mon-meter", "class") =~ "warn"
     end
 
     test "79.5% stays under the 80% line; exactly 80% crosses it" do
       under = overview(data: data(%{current: sample(@now, usage(9.4, 16), usage(159, 200))}))
 
       assert Floki.find(under, "section.next") == []
-      assert text(Floki.find(under, ".mon-band.disk")) =~ "79%"
-      refute attr(under, ".mon-band.disk .mon-meter", "class") =~ "warn"
+      assert text(Floki.find(under, ".mon-disk-block")) =~ "79%"
+      refute attr(under, ".mon-disk-block .mon-meter", "class") =~ "warn"
       assert text(Floki.find(under, ".mon-state")) =~ "Normal"
 
       at = overview(data: data(%{current: sample(@now, usage(9.4, 16), usage(200, 250))}))
@@ -283,7 +339,7 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
       assert Floki.find(low, "section.next #monitor-rescan") != []
 
       failed = overview(storage: nil, inventory: nil)
-      assert attr(failed, ".mon-band.disk #monitor-rescan", "phx-click") == "scan"
+      assert attr(failed, ".mon-disk-block #monitor-rescan", "phx-click") == "scan"
       assert text(failed) =~ "Disk use not checked"
 
       assert Floki.find(overview(scanning?: true), "#monitor-rescan") == []
@@ -334,9 +390,9 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
 
         refute text(doc) =~ "No disposable cache"
         assert Floki.find(doc, "#monitor-review-cache") == []
-        assert text(Floki.find(doc, ".mon-band.disk")) =~ "could not be verified"
+        assert text(Floki.find(doc, ".mon-disk-block")) =~ "could not be verified"
         assert [_] = Floki.find(doc, "#monitor-rescan")
-        assert attr(doc, ".mon-band.disk #monitor-rescan", "phx-click") == "scan"
+        assert attr(doc, ".mon-disk-block #monitor-rescan", "phx-click") == "scan"
       end
 
       low =
@@ -349,6 +405,7 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
       band = overview(storage: storage(gib(1.5)), inventory: fresh_inventory())
       assert attr(band, "#monitor-review-cache", "phx-click") =~ ~s("to":"#mon-band-disk")
       assert attr(band, "#mon-band-disk", "tabindex") == "-1"
+      assert Floki.find(band, ".mon-disk-block #mon-band-disk") != []
 
       full = sample(@now, usage(9.4, 16), usage(220, 256))
 
@@ -373,8 +430,8 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
 
         refute text(doc) =~ "No disposable cache"
         assert [_] = Floki.find(doc, "#monitor-rescan")
-        assert attr(doc, ".mon-band.disk #monitor-rescan", "phx-click") == "scan"
-        assert text(Floki.find(doc, ".mon-band.disk")) =~ "Scan is over two minutes old."
+        assert attr(doc, ".mon-disk-block #monitor-rescan", "phx-click") == "scan"
+        assert text(Floki.find(doc, ".mon-disk-block")) =~ "Scan is over two minutes old."
       end
 
       scanning =
@@ -721,6 +778,105 @@ defmodule CymphoWeb.MonitorLive.ReadingsTest do
       assert length(ids) == 4 and Enum.uniq(ids) == ids
       assert length(Floki.attribute(details, "phx-mounted")) == 4
       assert attr(page, "details.mon-account", "id") == "monitor-account"
+    end
+  end
+
+  describe "live" do
+    defp live_with(agents, overrides \\ %{}, attrs \\ []) do
+      live_map = Map.merge(%{at: @now, stale?: false, agents: agents}, overrides)
+      live_card(Keyword.merge([live: live_map], attrs))
+    end
+
+    defp live_doc_row(doc, name) do
+      doc
+      |> Floki.find(".mon-lrow")
+      |> Enum.find(&(Floki.text(&1) =~ name))
+    end
+
+    test "header, Live dot, stamp and running summary with a sparkline row" do
+      doc =
+        live_with([
+          live_row("a1", %{
+            name: "Mira",
+            ram: gib(1.5),
+            points: [gib(1), gib(1.5)],
+            hired_by: "Ana",
+            starting: 1
+          })
+        ])
+
+      assert text(doc) =~ "Agent memory"
+      assert Floki.find(doc, ".mon-live-dot") != []
+      assert text(Floki.find(doc, ".mon-live-stamp")) =~ "Updated 14:00:00"
+      assert text(Floki.find(doc, ".mon-live-summary")) =~ "1 running here · 1.5 GiB"
+      row = live_doc_row(doc, "Mira")
+      assert row != nil
+      assert text(row) =~ "Claude Code"
+      assert text(row) =~ "hired by Ana"
+      assert text(row) =~ "+1 starting"
+      assert text(row) =~ "1.5 GiB"
+      assert Floki.find(row, ".mon-chart.mini") != []
+      refute text(doc) =~ "0 B"
+      assert text(doc) =~ "Jobs shorter than 2 s may not appear"
+    end
+
+    test "stale header names the last reading and drops the Live dot" do
+      doc = live_with([], %{stale?: true})
+      assert Floki.find(doc, ".mon-live-dot") == []
+      assert text(Floki.find(doc, ".mon-live-stamp")) =~ "Last reading 14:00:00"
+      assert text(Floki.find(doc, ".mon-live-summary")) =~ "No agent is running here now"
+    end
+
+    test "state words for every status and never a zero size" do
+      agents = [
+        live_row("s1", %{name: "StartingOne", status: :starting, ram: nil, points: [nil]}),
+        live_row("s2", %{name: "NoRead", status: :no_reading, ram: nil, points: [nil]}),
+        live_row("s3", %{name: "NoProc", status: :no_process, ram: nil, points: []}),
+        live_row("s4", %{
+          name: "NativeOne",
+          status: :native,
+          ram: nil,
+          points: [nil],
+          adapter: :native
+        }),
+        live_row("s5", %{name: "Elsewhere", status: :elsewhere, ram: nil, points: [nil]}),
+        live_row("s6", %{name: "RunningElse", status: :running_elsewhere, ram: nil, points: [nil]}),
+        live_row("s7", %{name: "OffOne", status: :off, ram: nil, points: [nil]})
+      ]
+
+      doc = live_with(agents)
+      assert text(live_doc_row(doc, "StartingOne")) =~ "Starting…"
+      assert text(live_doc_row(doc, "NoRead")) =~ "No reading"
+      assert text(live_doc_row(doc, "NoProc")) =~ "No process"
+      assert text(live_doc_row(doc, "NativeOne")) =~ "Inside Cympho"
+      assert text(live_doc_row(doc, "Elsewhere")) =~ "Runs elsewhere"
+      assert text(live_doc_row(doc, "RunningElse")) =~ "Runs elsewhere"
+      assert text(live_doc_row(doc, "OffOne")) =~ "Off"
+      refute text(doc) =~ "0 B"
+      # No value in any window: empty mini cells, no chart.
+      assert Floki.find(doc, ".mon-chart.mini") == []
+      assert length(Floki.find(doc, ".mon-lrow .mon-mini")) == 7
+    end
+
+    test "fallback caption names the runtime harness" do
+      doc =
+        live_with([
+          live_row("f1", %{name: "Gale", adapter: :openclaw, runtime: :codex, ram: gib(2)})
+        ])
+
+      assert text(live_doc_row(doc, "Gale")) =~ "Codex · fallback"
+    end
+
+    test "off and bubblewrap panels" do
+      off = live_with([live_row("o1")], %{}, enabled?: false)
+      assert text(off) =~ "Agent execution is off on this server"
+      bwrap = live_with([live_row("b1")], %{}, local_ready?: false)
+      assert text(bwrap) =~ "bubblewrap is not installed"
+    end
+
+    test "empty company note" do
+      doc = live_with([])
+      assert text(doc) =~ "No agents in this company yet"
     end
   end
 

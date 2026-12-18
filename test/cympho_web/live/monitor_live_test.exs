@@ -400,6 +400,28 @@ defmodule CymphoWeb.MonitorLiveTest do
       assert has_element?(view, ~s(#monitor-tab-storage[aria-pressed="false"]))
     end
 
+    test "the live list is in the main column and the server panel in aside, in both tabs", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, "/monitor")
+      assert has_element?(view, ".mon-main .mon-live-card")
+      assert has_element?(view, ".mon-main .mon-live-card #mon-live-h")
+      assert has_element?(view, "aside.mon-side #monitor-server")
+      assert has_element?(view, "aside.mon-side .mon-strip")
+
+      view |> element("#monitor-tab-storage") |> render_click()
+      assert has_element?(view, ".mon-main .mon-live-card")
+      assert has_element?(view, "aside.mon-side #monitor-server")
+
+      view |> element("#monitor-tab-agents") |> render_click()
+      assert has_element?(view, ".mon-main .mon-live-card")
+      assert has_element?(view, "aside.mon-side #monitor-server")
+      # The list is never Advanced-only.
+      assert render(view)
+             |> Floki.parse_document!()
+             |> Floki.find(".mon-live-card.ui-advanced-only") == []
+    end
+
     test "with no samples yet the page still opens and cleanup stays closed", %{conn: conn} do
       {:ok, view, _html} = live(conn, "/monitor")
       render_async(view, 5_000)

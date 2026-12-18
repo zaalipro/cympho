@@ -41,63 +41,73 @@
 
   <.flash_line flash={@flash} />
 
-  <Readings.overview
-    data={@data}
-    interval={@interval}
-    history?={@history?}
-    inventory={@inventory}
-    storage={@storage}
-    scanning?={@scanning?}
-  />
+  <Readings.alerts data={@data} />
 
-  <div class="mon-tabs ui-advanced-only" role="group" aria-label="Details">
-    <button
-      id="monitor-tab-agents"
-      type="button"
-      class="mon-tab"
-      value="agents"
-      phx-click="tab"
-      phx-value-value="agents"
-      aria-pressed={to_string(@tab == :agents)}
-    >
-      <svg class="ico s16" viewBox="0 0 20 20" aria-hidden="true">
-        <path d="M2.75 10.5h3.1l1.9-4.75 3.5 9 2-4.25h4" />
-      </svg>
-      Agent RAM
-    </button>
-    <button
-      id="monitor-tab-storage"
-      type="button"
-      class="mon-tab"
-      value="storage"
-      phx-click="tab"
-      phx-value-value="storage"
-      aria-pressed={to_string(@tab == :storage)}
-    >
-      <svg class="ico s16" viewBox="0 0 20 20" aria-hidden="true">
-        <rect x="3" y="5.25" width="14" height="9.5" rx="2.25" /><path d="M3 10.75h14M13.75 12.75h.01" />
-      </svg>
-      Storage &amp; sessions
-    </button>
+  <div class="mon-layout">
+    <div class="mon-main">
+      <Readings.live live={@live} enabled?={@data.enabled?} local_ready?={@data.local_ready?} />
+
+      <div class="mon-tabs ui-advanced-only" role="group" aria-label="Details">
+        <button
+          id="monitor-tab-agents"
+          type="button"
+          class="mon-tab"
+          value="agents"
+          phx-click="tab"
+          phx-value-value="agents"
+          aria-pressed={to_string(@tab == :agents)}
+        >
+          <svg class="ico s16" viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M2.75 10.5h3.1l1.9-4.75 3.5 9 2-4.25h4" />
+          </svg>
+          Agent RAM
+        </button>
+        <button
+          id="monitor-tab-storage"
+          type="button"
+          class="mon-tab"
+          value="storage"
+          phx-click="tab"
+          phx-value-value="storage"
+          aria-pressed={to_string(@tab == :storage)}
+        >
+          <svg class="ico s16" viewBox="0 0 20 20" aria-hidden="true">
+            <rect x="3" y="5.25" width="14" height="9.5" rx="2.25" /><path d="M3 10.75h14M13.75 12.75h.01" />
+          </svg>
+          Storage &amp; sessions
+        </button>
+      </div>
+
+      <section :if={@tab == :agents} class="mon-panel ui-advanced-only" aria-label="Agent RAM">
+        <Readings.agents data={@data} interval={@interval} expanded={@expanded} />
+      </section>
+
+      <section
+        :if={@tab == :storage}
+        class="mon-panel ui-advanced-only"
+        aria-label="Storage and sessions"
+      >
+        <Files.storage
+          data={@data}
+          inventory={with_log(@inventory, @visit_log)}
+          storage={@storage}
+          scanning?={@scanning?}
+          group={@group}
+        />
+      </section>
+    </div>
+
+    <aside class="mon-side" aria-label="This server">
+      <Readings.overview
+        data={@data}
+        interval={@interval}
+        history?={@history?}
+        inventory={@inventory}
+        storage={@storage}
+        scanning?={@scanning?}
+      />
+    </aside>
   </div>
-
-  <section :if={@tab == :agents} class="mon-panel ui-advanced-only" aria-label="Agent RAM">
-    <Readings.agents data={@data} interval={@interval} expanded={@expanded} />
-  </section>
-
-  <section
-    :if={@tab == :storage}
-    class="mon-panel ui-advanced-only"
-    aria-label="Storage and sessions"
-  >
-    <Files.storage
-      data={@data}
-      inventory={with_log(@inventory, @visit_log)}
-      storage={@storage}
-      scanning?={@scanning?}
-      group={@group}
-    />
-  </section>
 
   <Files.dialog
     data={@data}
