@@ -309,7 +309,7 @@ defmodule Cympho.Chat.Turn do
 
   defp invoke(%{agent: agent, runtime: runtime}, prompt, timeout_ms) do
     claim = {runtime.token, runtime.server, Adapter.execution_class(runtime.module)}
-    owner = {agent.company_id, agent.id, agent.adapter}
+    owner = {agent.company_id, agent.id, runtime.module}
 
     sid =
       if runtime.module == NativeAdapter do

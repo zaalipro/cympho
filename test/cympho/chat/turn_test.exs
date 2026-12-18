@@ -463,6 +463,58 @@ defmodule Cympho.Chat.TurnTest do
 
       assert agent_rows(ctx) == []
     end
+
+    test "the worker monitor tag uses the resolved runtime, not the agent setting", ctx do
+      # The agent is configured as :claude_code, but the turn resolves to
+      # OpenAI chat: the worker tag must name what actually runs.
+      parent = self()
+      set!(Agent, ctx.agent.id, adapter: :claude_code)
+      send!(ctx, "Hi")
+      script(ctx, [%{result: %{"result" => "Hello"}}])
+
+      with_mocks [
+        {Cympho.Adapters, [:passthrough],
+         resolve: fn _ -> {:ok, OpenAIChatAdapter, %{"model" => "m"}} end},
+        {OpenAIChatAdapter, [:passthrough],
+         run: fn issue, agent_id, recipient, opts ->
+           sid = MockAdapter.run(issue, agent_id, recipient, opts)
+           send(parent, {:tag_opts, sid, opts})
+           sid
+         end}
+      ] do
+        assert {:replied, reply} = run(ctx, chat_adapters: [OpenAIChatAdapter])
+        assert reply.adapter == "openai_chat"
+      end
+
+      assert_received {:tag_opts, _sid, opts}
+      %{company: company, agent: agent} = ctx
+      # AdapterSessions maps the module to its adapter key (:openai_chat) when
+      # it stamps the worker's monitor_tag, so the tag names what ran — unlike
+      # agent.adapter (:claude_code) above.
+      assert Keyword.fetch!(opts, :runtime_owner) == {company.id, agent.id, OpenAIChatAdapter}
+    end
+
+    test "a second resolved runtime module is tagged with its own module", ctx do
+      parent = self()
+      send!(ctx, "Hi")
+      script(ctx, [%{result: %{"result" => "Hello"}}])
+
+      with_mocks [
+        {Cympho.Adapters, [:passthrough], resolve: fn _ -> {:ok, MockAdapter, %{}} end},
+        {MockAdapter, [:passthrough],
+         run: fn issue, agent_id, recipient, opts ->
+           send(parent, {:tag_opts, opts})
+           :meck.passthrough([issue, agent_id, recipient, opts])
+         end}
+      ] do
+        assert {:replied, _reply} = run(ctx, chat_adapters: [MockAdapter])
+      end
+
+      assert_received {:tag_opts, opts}
+      %{company: company, agent: agent} = ctx
+
+      assert Keyword.fetch!(opts, :runtime_owner) == {company.id, agent.id, MockAdapter}
+    end
   end
 
   describe "reply text and secrets" do

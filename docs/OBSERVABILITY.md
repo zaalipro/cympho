@@ -142,6 +142,8 @@ Only route templates and sanitized metadata attributes are exported.
 
 Monitor shows, for the company you have selected, how much RAM and disk the host has left, how much memory each local agent uses over time, and how much space Cympho's own files take. It can remove reviewed, disposable agent files. It never stops runs or changes agent settings.
 
+Per-agent memory is resident memory (RSS) of each agent's processes, including the Linux sandbox around a local job (about 10–18 MiB per job). Shared libraries count in every agent that maps them, so rows can add up to more than the server uses; the numbers are for spotting a heavy agent, not for accounting. Nothing measured — no PID, path or command — leaves the probe module for the browser.
+
 ### 6.1 Operator enrollment
 Monitor is off by default. Access is granted per signed-in user, by user UUID, at deploy time. Put the user's real id in place of this example:
 ```bash
@@ -156,25 +158,28 @@ CYMPHO_MONITOR_OPERATOR_IDS=6f1c2a4e-9b3d-4c57-8e21-0d4a7b9c3e15
 
 Host requirements:
 - `python3` at `/usr/bin/python3` or `/bin/python3`, run with `-I` on `priv/monitor_home.py`, for measuring and cleaning Claude Code homes and for measuring the application and the workspaces. Without it, those sizes show as unknown and nothing can be cleaned.
-- `ps` and `df` on the release's `PATH`, for agent memory and the disk reading. Without them, those readings show as unknown. Host RAM comes from `/proc/meminfo` on Linux.
+- On Linux, agent memory is read from `/proc` and host load from `/proc/loadavg` (the 1-minute load divided by the logical core count, shown on a ruler and labelled as not a CPU percentage); `ps` is used only off Linux, to sum the same process tree from one snapshot. `df` on the release's `PATH` gives the disk reading. Without the reading a host needs, that reading shows as unknown. Host RAM comes from `/proc/meminfo` on Linux.
 
 `/beam` is separate. It uses HTTP Basic credentials (§2.1) and shows node-wide BEAM internals. Neither one grants access to the other.
 
 ### 6.2 Scope
 - "This server" is the node that served the page. Host RAM, the disk volume holding the installed application and the BEAM's own memory describe that one host. They are the same for every company.
-- Agent memory, the agent tree and storage are limited to the selected company's agents, issues and homes.
+- Agent memory and storage are limited to the selected company's agents, issues and homes.
 - Samples are kept per node. Behind a load balancer, each node shows only its own host.
 
 ### 6.3 Agent hosts and web-only releases
-- Agent memory is measured only for agents running as local processes on this host. Remote or gateway agents (for example OpenClaw or HTTP) are shown as remote, never as zero. A missing reading is shown as unknown, not as zero.
-- Memory follows the harness that actually runs, not only the agent's setting. When a runtime-profile fallback moves a gateway agent to a local harness (for example OpenClaw to Codex), the samples taken while it runs here are measured and the Harness column reads "Codex · fallback". Local samples stay in the history after an agent is switched to a gateway; such a row then reads "Remote now". Samples from other companies are never shown.
-- A web-only release (`CYMPHO_WEB_ONLY=1` at build time) has the orchestrator switched off, so no local agents run. Monitor still shows host RAM, disk and application memory, and marks agents as off.
+- The live list is flat — one row per agent in the company, each with its own reading, never rolled up into the agent that hired it. A caption names the harness that actually runs (with "fallback" when a runtime-profile fallback runs a gateway agent locally) and who hired the agent, plus a "+N starting" note while a launch is still starting. Rows keep a stable order — running, starting and unreadable first, then no-process, then the rest — so they do not jump as byte values change. Jobs shorter than the 2-second tick may not appear at all.
+- Row states: **Running** (a measured byte count, with a 2-minute sparkline of its own values over the shared zero-to-max axis) and **Starting…** (a worker whose launch the adapter has not confirmed yet; it never blanks a measured sibling, and a running row shows "+N starting" beside its number). **No reading** means a local worker is present but its process tree could not be read — it is shown as words, never as "0 B". **No process** means a local agent with no worker. A gateway agent reads **Runs elsewhere** (even while a run is in flight elsewhere), measured only if it is running here on a local fallback. **Inside Cympho** means a `native` agent: it runs in-process, is not measured, and — unlike a local agent — is not affected by a missing bubblewrap. Historical local samples stay in the history after an agent is switched to a gateway; such a row then reads "Remote now" in the history ledger. Samples from other companies are never shown.
+- A missing or unreadable reading is always unknown, never zero. On Linux each agent's bytes are the resident memory (`VmRSS`) of the single OS process its registered adapter worker opened as a Port, plus everything under it found by walking `/proc/<pid>/task/*/children` down from that launch root and stopping at any other agent's root (capped at 4,096 processes; a vanished or zombie descendant adds nothing, while a vanished or unreadable root makes only that worker unreadable). Off Linux the same tree is summed from one `ps -A` snapshot instead. Memory follows the harness that actually runs, not only the agent's setting: when a runtime-profile fallback moves a gateway agent to a local harness (for example OpenClaw to Codex), the samples taken while it runs here are measured and the row reads "Codex · fallback". Chat turns are tagged the same way — with the resolved runtime module — so a chat worker is attributed to the harness that actually ran it.
+- Two panels sit above the rows when local agents cannot run. When agent execution is off — the orchestrator is disabled, or the release is web-only (`CYMPHO_WEB_ONLY=1` at build time) — the panel reads "Agent execution is off on this server — this release runs the web app only." and every row reads **Off**. When bubblewrap is not installed, the panel reads "Local agents can't start: bubblewrap is not installed.", local rows read **Off** (including a fallback agent that is running locally), and gateway and native rows are unaffected. Monitor still shows host RAM, load, disk and application memory in both cases.
 - Saved Claude Code homes exist only where local agents run inside the Linux sandbox (bubblewrap). Elsewhere there is nothing to clean.
+- The live list is a main-column card in both Simple and Advanced modes — per-agent memory is never Advanced-only — and the server RAM, load and disk live in a secondary side panel ("This server") beside it, falling below the list on narrow screens. Advanced adds the existing history and storage tabs below the list.
 
 ### 6.4 Sample windows and retention
-- One probe every 10 seconds. History keeps the latest sample in each of the last 60 one-minute buckets and the last 24 one-hour buckets, including the current partial one.
+- One timer drives everything, rescheduled only after each tick finishes, so a slow probe delays the next tick rather than stacking ticks. Agents are sampled every 2 seconds with an agents-only read (no host reads); the live window in memory keeps the newest 60 readings — up to 2 minutes ending at the newest reading — and each successful store broadcasts only its timestamp on the node-local `monitor:live` topic, so an open page can re-read the public-facing live list without a database query. The list is stale when its newest reading is more than 10 seconds old (or absent); it then reads "Last reading …" instead of "Updated …".
+- A full host sample — host RAM, load, disk and application memory as well as agents — is taken every 10 seconds and is the only kind written to the history buckets. History keeps the latest full sample in each of the last 60 one-minute buckets and the last 24 one-hour buckets, including the current partial one. A full sample also lands in the 2-minute live window, so host readings and agent readings can be up to ~10 seconds apart.
 - Missing buckets are drawn as gaps. Nothing is filled in or extrapolated. Peak is the highest displayed sample, not a continuous maximum.
-- History lives only in the node's memory. There is no database table, and a restart starts it again from empty.
+- History and the live window live only in the node's memory. There is no database table, and a restart starts them again from empty.
 - Readings older than 90 seconds mark the page stale, and stale readings block cleanup.
 
 ### 6.5 Storage and cleanup
